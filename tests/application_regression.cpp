@@ -4516,6 +4516,60 @@ struct ApplicationRegression {
         app.storage_.load(disconnectedReload);
         assert(disconnectedReload.buffers.at(room.id).readMarker == room.readMarker);
     }
+    static void queryRenameReadMarker() {
+        Application app;
+        app.model = Model{};
+        app.model.settings.retentionDays = 0;
+        app.storage_.prune(app.model.settings);
+        Event message;
+        message.type = "message";
+        message.server = "query-rename-read";
+        app.model.networks[message.server].nick = message.target = "Me";
+        message.timestamp = *irc::parseTimestamp("2026-11-05T12:00:00Z");
+        message.nick = "New";
+        message.text = "Earlier untimed DM";
+        app.reduce(message);
+        auto &destination = app.buffer(message.server, message.nick, "query");
+        app.action({"read", destination.id, {}, {}});
+        assert(!destination.unread &&
+               destination.readMarker == "local:" + destination.messages.back().id);
+
+        message.nick = "Old";
+        message.text = "Later untimed DM";
+        ++message.timestamp;
+        app.reduce(message);
+        auto &source = app.buffer(message.server, message.nick, "query");
+        const auto oldId = source.id;
+        app.action({"read", oldId, {}, {}});
+        const auto laterMarker = source.readMarker;
+        assert(!source.unread && laterMarker == "local:" + source.messages.back().id);
+        // The cache does not contain this durable unread suffix.
+        Message unread;
+        unread.nick = message.nick;
+        unread.text = "Unread suffix";
+        unread.timestamp = message.timestamp;
+        for (int i = 0; i < 300; ++i) {
+            unread.id = "unread-" + std::to_string(i);
+            ++unread.timestamp;
+            app.storage_.append(oldId, unread);
+        }
+
+        Event rename;
+        rename.type = "nick";
+        rename.server = message.server;
+        rename.nick = message.nick;
+        rename.text = destination.target;
+        app.reduce(rename);
+        assert(!app.findBuffer(oldId) && !destination.unread &&
+               destination.readMarker == laterMarker);
+        Storage reopened;
+        Model restored;
+        reopened.load(restored);
+        assert(!restored.buffers.contains(oldId));
+        const auto &merged = restored.buffers.at(destination.id);
+        assert(merged.messages.size() == 200 && merged.unread == 300 &&
+               merged.readMarker == laterMarker);
+    }
     static void historyReadyWithoutIsupport() {
         for (const int numeric : {376, 422}) {
             RenameDrainPeer peer;
@@ -7525,6 +7579,7 @@ struct ApplicationRegression {
         networkStatusErrors();
         sojuHierarchy();
         globalRead();
+        queryRenameReadMarker();
         historyReadyWithoutIsupport();
         zncReconnectPlaybackCursor();
         historyRenameContinuity();

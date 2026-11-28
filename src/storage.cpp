@@ -2657,11 +2657,11 @@ void Storage::eraseMessage(const string &buffer, const string &id) {
             anonymous.step();
         }
 }
-void Storage::renameBuffer(const string &oldId, const string &newId) {
+string Storage::renameBuffer(const string &oldId, const string &newId) {
     if (oldId.empty() || newId.empty())
         fail("cannot rename an empty buffer ID");
     if (oldId == newId)
-        return;
+        return {};
     Transaction transaction(impl->db);
     Buffer oldHistory, mergedHistory;
     oldHistory.id = oldId;
@@ -2948,6 +2948,7 @@ void Storage::renameBuffer(const string &oldId, const string &newId) {
     transaction.commit();
     impl->mentionScans.erase(oldId);
     impl->mentionScans.erase(newId);
+    return marker;
 }
 vector<Message> Storage::history(const string &buffer, int limit, const string &before) {
     if (limit == 0 || limit < -1)
@@ -3077,14 +3078,6 @@ void Storage::read(const string &buffer, const string &marker) {
     write.bind(4, target);
     write.bind(5, target == "*server*" ? string("server") : string("channel"));
     write.bind(6, marker);
-    write.step();
-}
-void Storage::saveMergedReadState(const Buffer &buffer) {
-    Statement write(impl->db, "UPDATE buffers SET read_marker=?1,unread=?2 WHERE id=?3 "
-                              "AND (read_marker<>?1 OR unread<>?2)");
-    write.bind(1, buffer.readMarker);
-    write.bind(2, static_cast<int64_t>(buffer.unread));
-    write.bind(3, buffer.id);
     write.step();
 }
 void Storage::clearHistory() {

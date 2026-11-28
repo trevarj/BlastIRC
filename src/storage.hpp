@@ -114,8 +114,8 @@ class Storage {
     // Confirmed history remains available for reopening, even without server IDs/times.
     // Captures current authoritative source context atomically, even before first save.
     void closeBuffer(const Buffer &buffer, const vector<string> &submissions = {});
-    // Atomically migrate/merge durable state; caller rekeys Model/workspace.
-    void renameBuffer(const string &oldId, const string &newId);
+    // Atomically migrate/merge durable state and return the chosen read marker.
+    string renameBuffer(const string &oldId, const string &newId);
     void read(const string &buffer, const string &marker);
     void clearHistory();
     void clearHistory(const string &buffer);

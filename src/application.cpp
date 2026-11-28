@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 
@@ -81,6 +82,22 @@ bool historyMessageLess(const Message &a, const Message &b) {
     if (aFraction != bFraction)
         return aFraction < bFraction;
     return historyTieLess(a, b);
+}
+using ReadPosition = std::tuple<int64_t, int, size_t>;
+std::optional<ReadPosition> mergedReadPosition(const Buffer &b, const string &marker) {
+    if (marker.empty())
+        return {};
+    if (const auto time = irc::parseTimestampParts(marker))
+        return ReadPosition{time->seconds, time->nanoseconds, std::numeric_limits<size_t>::max()};
+    auto id = std::string_view(marker);
+    if (id.starts_with("local:"))
+        id.remove_prefix(6);
+    const auto row = std::find_if(b.messages.begin(), b.messages.end(),
+                                  [&](const auto &m) { return m.id == marker || m.id == id; });
+    if (row == b.messages.end())
+        return {};
+    return ReadPosition{orderingTime(*row), markerFraction(row->time),
+                        static_cast<size_t>(row - b.messages.begin())};
 }
 string eventBody(const Event &e) {
     if (tag(e, "command") == "324" &&
@@ -565,8 +582,9 @@ void Application::renameBuffer(string oldId, string target) {
             model.bufferRenamed(oldId, id);
         return;
     }
+    string storedMarker;
     if (savingAllowed_)
-        storage_.renameBuffer(oldId, id);
+        storedMarker = storage_.renameBuffer(oldId, id);
     auto source = std::move(old->second);
     model.buffers.erase(old);
     for (auto &[bufferId, retained] : model.buffers)
@@ -665,10 +683,16 @@ void Application::renameBuffer(string oldId, string target) {
         }
         std::stable_sort(b.messages.begin(), b.messages.end(), historyMessageLess);
         restoreDraft(b, source.draft);
-        if (b.readMarker.empty() || markerTime(source.readMarker) > markerTime(b.readMarker) ||
-            (markerTime(source.readMarker) == markerTime(b.readMarker) &&
-             markerFraction(source.readMarker) > markerFraction(b.readMarker)))
-            b.readMarker = source.readMarker;
+        if (!storedMarker.empty()) {
+            b.readMarker = std::move(storedMarker);
+        } else if (b.readMarker.empty()) {
+            b.readMarker = std::move(source.readMarker);
+        } else if (!source.readMarker.empty() && b.readMarker != source.readMarker) {
+            const auto current = mergedReadPosition(b, b.readMarker);
+            const auto candidate = mergedReadPosition(b, source.readMarker);
+            if (candidate && (!current || *candidate > *current))
+                b.readMarker = std::move(source.readMarker);
+        }
         if (source.joined) {
             b.topic = std::move(source.topic);
             b.nicks = std::move(source.nicks);

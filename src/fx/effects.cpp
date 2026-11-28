@@ -989,6 +989,8 @@ void Effects::draw(Model &model) {
         }
     if (model.settings.reducedMotion)
         p.clearMotion();
+    else if (model.settings.fx == FxLevel::Subtle)
+        p.split = p.shake = -100;
     const auto active = model.buffers.find(model.activeBuffer);
     p.fontSize = active == model.buffers.end()
                      ? presentationMetrics().fontSize * themeMessageScale()

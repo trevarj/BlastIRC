@@ -109,6 +109,34 @@ class EffectsTestAccess {
         assert(playing() == 0 && p.count == 0);
         model.effects.clear();
         model.settings.fx = FxLevel::Full;
+        // Returning to Full must not bring back a split or shake canceled by Subtle.
+        const bool reducedMotion = std::exchange(model.settings.reducedMotion, false);
+        Event netsplit;
+        netsplit.type = "netsplit";
+        netsplit.silent = true;
+        Event kick = mention;
+        kick.type = "kick";
+        fxViewport(0, 0, 128, 80);
+        fxAnchor(kick.server, kick.target, kick.id, 12, 30, 60, 12);
+        model.effects = {netsplit, kick};
+        effects.draw(model);
+        model.effects.clear();
+        const auto beforeSplit = visualRevision();
+        model.now += .05;
+        effects.draw(model);
+        assert(visualRevision() != beforeSplit && p.jitter.x != 0);
+        const auto activeVisual = visualRevision();
+        model.settings.fx = FxLevel::Subtle;
+        model.now += .05;
+        effects.draw(model);
+        const auto settledVisual = visualRevision();
+        assert(settledVisual != activeVisual && p.jitter.x == 0);
+        model.settings.fx = FxLevel::Full;
+        model.now += .05;
+        effects.draw(model);
+        assert(visualRevision() == settledVisual && p.jitter.x == 0);
+        model.settings.reducedMotion = reducedMotion;
+
         const auto checkLive = [&](const char *type, std::string_view clip, float gain = .5f) {
             p.stop();
             model.effects.assign(1, Event{});

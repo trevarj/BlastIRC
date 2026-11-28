@@ -268,7 +268,8 @@ void Theme::update(Model &model) {
     auto &p = *impl;
     const bool requested = reloadRequested != 0;
     reloadRequested = 0;
-    if (requested || p.poll < 0 || model.now - p.poll >= .25 ||
+    const bool firstPoll = p.poll < 0;
+    if (requested || firstPoll || model.now - p.poll >= .25 ||
         p.selection != model.settings.themeSource) {
         p.poll = model.now;
         std::error_code ec;
@@ -277,7 +278,7 @@ void Theme::update(Model &model) {
                                   : std::filesystem::file_time_type{};
         const auto size = exists ? std::filesystem::file_size(p.path, ec) : 0;
         if (requested || p.selection != model.settings.themeSource || p.existed != exists ||
-            p.stamp != stamp || p.size != size || p.changed < 0) {
+            p.stamp != stamp || p.size != size || firstPoll) {
             p.selection = model.settings.themeSource;
             p.existed = exists;
             p.stamp = stamp;
@@ -315,10 +316,6 @@ void Theme::update(Model &model) {
             } catch (const std::exception &error) {
                 source = "invalid palette (retained)";
                 model.status = std::string("Theme: ") + error.what();
-                p.from = current;
-                p.to = current;
-                p.changed = model.now;
-                p.progress = -1;
             }
         }
     }

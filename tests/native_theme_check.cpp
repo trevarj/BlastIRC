@@ -105,13 +105,13 @@ Palette publish(const ConfigDirectory &config, const char *primary, const char *
 }
 void surfaces(const ConfigDirectory &config) {
     selectionPlates();
-    const auto writeSurface = [&](const char *surface) {
+    const auto writeSurface = [&](const char *surface, const char *onSurface = "#e2e2e944") {
         std::ofstream output(config.path / "blastirc" / "noctalia.toml");
         output << "[colors]\n"
                << "primary = '#a8c7fa55'\n"
                << "on_primary = '#062e6f'\n"
                << "surface = '" << surface << "'\n"
-               << "on_surface = '#e2e2e944'\n"
+               << "on_surface = '" << onSurface << "'\n"
                << "tertiary = '#d5baf566'\n"
                << "error = '#ffb4ab77'\n"
                << "background = '#10131a22'\n"
@@ -213,6 +213,25 @@ void surfaces(const ConfigDirectory &config) {
     model.settings.transparency = false;
     theme.update(model);
     assertAlpha(1.f);
+
+    // A bad reload must not freeze a dark-to-light transition at low contrast.
+    model.settings.reducedMotion = false;
+    writeSurface("#ffffff", "#000000");
+    assert(std::raise(SIGUSR1) == 0);
+    model.now = 1;
+    theme.update(model);
+    model.now = 1.2;
+    theme.update(model);
+    assert(near(::palette.surface, lerpColor(hex("#39414f"), hex("#ffffff"), .5f)));
+
+    writeSurface("invalid");
+    assert(std::raise(SIGUSR1) == 0);
+    theme.update(model);
+    assert(std::string(themeSource()) == "invalid palette (retained)");
+    model.now = 1.5;
+    theme.update(model);
+    assert(near(::palette.surface, hex("#ffffff")));
+    assert(near(::palette.onSurface, hex("#000000")));
 }
 void presentation() {
     Model model;

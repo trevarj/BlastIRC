@@ -41,6 +41,8 @@ bool validUtf8(std::string_view text) {
 
 bool letter(gunichar ch) { return g_unichar_isalpha(ch) || g_unichar_ismark(ch); }
 bool joiner(gunichar ch) { return ch == '\'' || ch == '-' || ch == 0x2019; }
+// Reject mixed letter/number tokens as a whole rather than learning their fragments.
+bool tokenCharacter(gunichar ch) { return g_unichar_isalnum(ch) || g_unichar_ismark(ch); }
 
 bool validWord(std::string_view word) {
     if (word.empty() || word.size() > maxWordBytes || !validUtf8(word))
@@ -68,6 +70,7 @@ std::string lower(std::string_view text) {
 std::string_view boundedSnippet(std::string_view text) {
     // Do not turn a truncated UTF-8 codepoint into a malformed history entry.
     if (text.size() > maxSnippetBytes) {
+        const auto *fullEnd = text.data() + text.size();
         text = text.substr(0, maxSnippetBytes);
         auto end = text.size();
         while (end && (static_cast<unsigned char>(text[end - 1]) & 0xc0) == 0x80)
@@ -78,6 +81,34 @@ std::string_view boundedSnippet(std::string_view text) {
             if (lead >= 0xc2 && lead <= 0xf4 && text.size() - (end - 1) < length)
                 text = text.substr(0, end - 1);
         }
+        if (!validUtf8(text))
+            return {};
+
+        const auto *begin = text.data();
+        const auto *cut = begin + text.size();
+        auto next = g_utf8_get_char_validated(cut, fullEnd - cut);
+        if (joiner(next)) {
+            const auto *previous = g_utf8_find_prev_char(begin, cut);
+            if (previous && tokenCharacter(g_utf8_get_char(previous))) {
+                const auto *after = g_utf8_next_char(cut);
+                next = after < fullEnd ? g_utf8_get_char_validated(after, fullEnd - after) : 0;
+            }
+        }
+        if (tokenCharacter(next)) {
+            // Walk back over the chopped token, but not over a separator such as "--".
+            while (const auto *p = g_utf8_find_prev_char(begin, cut)) {
+                const auto ch = g_utf8_get_char(p);
+                if (!tokenCharacter(ch)) {
+                    if (!joiner(ch))
+                        break;
+                    const auto *previous = g_utf8_find_prev_char(begin, p);
+                    if (!previous || !tokenCharacter(g_utf8_get_char(previous)))
+                        break;
+                }
+                cut = p;
+            }
+        }
+        return text.substr(0, cut - begin);
     }
     return validUtf8(text) ? text : std::string_view{};
 }
@@ -101,7 +132,8 @@ void tokenize(std::string_view text, Word word, Boundary boundary) {
     for (const char *p = text.data(); p < end; p = g_utf8_next_char(p)) {
         const auto ch = g_utf8_get_char(p);
         const auto *next = g_utf8_next_char(p);
-        if (letter(ch) || (start && joiner(ch) && next < end && letter(g_utf8_get_char(next)))) {
+        if (tokenCharacter(ch) ||
+            (start && joiner(ch) && next < end && tokenCharacter(g_utf8_get_char(next)))) {
             if (!start)
                 start = p;
         } else {

@@ -141,6 +141,11 @@ int main() {
     local.setHistory(std::vector<std::string>{"remember remember remember", "can you", "review"});
     assert(local.complete("", "re") == "remember");
     assert(local.complete("can you ", "re") == local.complete("", "re")); // No message crossing.
+    local.setHistory(std::vector<std::string>{"ready issue123 tomorrow", "check ticket١٢suffix"});
+    assert(local.complete("ready ", "").empty()); // Do not turn “issue123” into “issue”.
+    assert(local.complete("", "iss").empty());
+    assert(local.complete("", "suf").empty());
+    assert(local.complete("", "tom") == "tomorrow");
     local.setHistory(std::vector<std::string>{"can you review", "please you remember"});
     assert(local.complete("can you ", "re") == "review"); // Trigram beats shared bigram.
     assert(local.complete("please you ", "re") == "remember");
@@ -150,6 +155,15 @@ int main() {
     assert(local.complete("", "hidden").empty());
     local.setHistory(std::vector<std::string>{std::string(511, ' ') + "éclair"});
     assert(local.complete("", "écl").empty()); // Byte bound cannot split UTF-8 into a token.
+    local.setHistory(std::vector<std::string>{
+        std::string(507, ' ') + "issue123", std::string(508, ' ') + "caféteria",
+        std::string(507, ' ') + "well-known", std::string(506, ' ') + "whole…tail"});
+    assert(local.complete("", "iss").empty());
+    assert(local.complete("", "caf").empty());
+    assert(local.complete("", "wel").empty());
+    assert(local.complete("", "who") == "whole"); // Preserve a whole word before a delimiter.
+    local.setHistory(std::vector<std::string>{std::string(507, ' ') + "well--known"});
+    assert(local.complete("", "wel") == "well"); // Consecutive joiners separate tokens.
     std::vector<std::string> bounded(32, "ordinary");
     bounded.push_back("excludedword");
     local.setHistory(bounded);

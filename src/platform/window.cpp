@@ -137,6 +137,20 @@ void Window::configureToplevel(void *data, xdg_toplevel *, std::int32_t width, s
         self.height_ = static_cast<std::uint32_t>(height);
     else if (normal)
         self.height_ = std::max(self.normalHeight_, self.minimumHeight_);
+    // Use the sole output's reported logical bounds before mapping, when the
+    // compositor leaves sizing to us. Fit even if the zoom minimum is larger.
+    if (normal && self.width() == 0 && (width == 0 || height == 0)) {
+        const auto &outputs = self.m_connection.outputs();
+        if (outputs.size() == 1) {
+            const auto &output = outputs.front();
+            if (width == 0 && output.logicalWidth > 0)
+                self.width_ =
+                    std::min(self.width_, static_cast<std::uint32_t>(output.logicalWidth));
+            if (height == 0 && output.logicalHeight > 0)
+                self.height_ =
+                    std::min(self.height_, static_cast<std::uint32_t>(output.logicalHeight));
+        }
+    }
     if (normal) {
         self.normalWidth_ = self.width_;
         self.normalHeight_ = self.height_;

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Exercise one real native Noctalia window on a private two-output Sway session.
+"""Exercise native Noctalia window geometry on a private Sway session.
 
 Run inside the project's nix develop shell, for example:
   python3 tests/dpi_smoke.py \
     --output-dir /tmp/blastirc-dpi \
     -- build-native/blastirc --frames 1800
+
+Add --compact-startup to check that the default floating window fits a
+1280x720 logical display at 2x, instead of running the output transitions.
 
 The client must remain alive for the scenario. Screenshots, native Wayland
 protocol logs, and report.json are retained; the private runtime is removed.
@@ -30,6 +33,7 @@ import time
 
 LOGICAL = (1440, 960)
 PROBE = (1280, 800)
+COMPACT = (1280, 720)
 STAGES = (("01-1x", "HEADLESS-1", 1.0),
           ("02-1.25x", "HEADLESS-2", 1.25),
           ("03-1.5x", "HEADLESS-2", 1.5),
@@ -277,6 +281,8 @@ def main():
                         help="deadline in seconds for each native operation (default: 20)")
     parser.add_argument("--zoom", type=float, default=1,
                         help="user zoom in private test preferences (.7..2; default: 1)")
+    parser.add_argument("--compact-startup", action="store_true",
+                        help="check default-sized floating window placement on one compact output")
     parser.add_argument("command", nargs=argparse.REMAINDER,
                         help="-- CLIENT [ARGS], including a sufficient --frames limit if desired")
     args = parser.parse_args()
@@ -292,6 +298,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     original_env = os.environ.copy()
     report = {"status": "running", "command": command, "zoom": args.zoom, "stages": [],
+              "compact_startup": args.compact_startup,
               "limits": "Actual SHM/dma-buf dimensions and configure/ack/commit are measured; font crispness requires capture inspection. Unknown buffer transports fail, never substitute inferred dimensions."}
     sway = client = None
     phase = "initializing isolated compositor"
@@ -320,8 +327,10 @@ def main():
                 f'[appearance]\nscale = {args.zoom}\n'
             )
             settings.chmod(0o600)
-            sway = cleanup.enter_context(HeadlessSway(runtime / "wayland", out, env,
-                                                    timeout=args.timeout))
+            compact_outputs = (("HEADLESS-1", 2 * COMPACT[0], 2 * COMPACT[1], 0, 0, 2),)
+            sway = cleanup.enter_context(HeadlessSway(
+                runtime / "wayland", out, env,
+                outputs=compact_outputs if args.compact_startup else None, timeout=args.timeout))
             env = sway.env
 
             def alive():
@@ -344,9 +353,11 @@ def main():
             ipc_message = sway.ipc
             report["compositor"] = ipc_message("get_version")
             outputs = ipc_message("get_outputs")
-            require({item["name"] for item in outputs if item["active"]} == {"HEADLESS-1", "HEADLESS-2"},
-                    f"expected only two isolated headless outputs, found {outputs}")
+            require({item["name"] for item in outputs if item["active"]} ==
+                    {item[0] for item in sway.outputs}, f"unexpected private outputs: {outputs}")
             report["initial_outputs"] = outputs
+            if args.compact_startup:
+                ipc_message("command", 'for_window [app_id="io.github.trevarj.blastirc"] floating enable')
             phase = "starting native Noctalia client"
             client_env = env | {"LIBGL_ALWAYS_SOFTWARE": "1", "WAYLAND_DEBUG": "client"}
             stdout = (out / "client.stdout.log").open("wb")
@@ -398,16 +409,25 @@ def main():
                     return node
                 return None
 
-            # A newly mapped window is already in the IPC tree while Sway still
-            # awaits its initial tiled-size commit. Do not race that transaction
-            # with a floating resize: an old client geometry can otherwise win.
-            report["initial_response"] = until(
-                "initial tiled configure/ack/commit at 1x",
-                lambda: protocol_evidence(debug_path, ids, 0, LOGICAL, 1.0))
-            until("initial committed window geometry",
-                  lambda: current_window("HEADLESS-1", LOGICAL, False))
+            if args.compact_startup:
+                phase = "checking compact floating startup"
+                native = until("floating window at compact logical size",
+                               lambda: current_window("HEADLESS-1", COMPACT, False))
+                rect = native["rect"]
+                require(native["type"] == "floating_con" and
+                        (rect["x"], rect["y"], rect["width"], rect["height"]) == (0, 0, *COMPACT),
+                        f"floating startup window is not fully onscreen: {native}")
+                report["startup_window"] = native
+            else:
+                # A new window is in the IPC tree before Sway's initial tiled-size commit.
+                # Wait for that commit so an old geometry cannot win over the next resize.
+                report["initial_response"] = until(
+                    "initial tiled configure/ack/commit at 1x",
+                    lambda: protocol_evidence(debug_path, ids, 0, LOGICAL, 1.0))
+                until("initial committed window geometry",
+                      lambda: current_window("HEADLESS-1", LOGICAL, False))
 
-            for label, output, scale in STAGES:
+            for label, output, scale in (() if args.compact_startup else STAGES):
                 phase = f"{label}: moving/configuring the same running native window"
                 pixels = tuple(round(value * scale) for value in LOGICAL)
                 marker = debug_path.stat().st_size
@@ -471,7 +491,9 @@ def main():
                 print("\n".join(path.read_text(errors="replace").splitlines()[-30:]), file=sys.stderr)
         print(f"All diagnostics retained in {out}", file=sys.stderr)
         return 1
-    print(f"PASS: same native Noctalia window, 1x -> 1.25x -> 1.5x -> 2x -> 1x; {out / 'report.json'}")
+    scenario = ("floating startup fits a compact 2x output" if args.compact_startup
+                else "same native Noctalia window, 1x -> 1.25x -> 1.5x -> 2x -> 1x")
+    print(f"PASS: {scenario}; {out / 'report.json'}")
     return 0
 
 

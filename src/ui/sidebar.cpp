@@ -2591,9 +2591,19 @@ struct People::Impl final : VirtualListAdapter {
                                               : a->name < b->name;
             });
             if (!members.contains(keyboardNick)) {
-                keyboardNick = order.empty() ? std::string{} : order.front()->name;
-                if (navigation->focused() && !order.empty())
-                    list->scrollToIndex(0);
+                auto selected = order.begin();
+                if (selected != order.end() && !keyboardNick.empty()) {
+                    const auto foldedNick = irc::casefold(keyboardNick, mapping);
+                    const auto renamed =
+                        std::find_if(order.begin(), order.end(), [&](const Member *member) {
+                            return irc::casefold(member->name, mapping) == foldedNick;
+                        });
+                    if (renamed != order.end())
+                        selected = renamed;
+                }
+                keyboardNick = selected == order.end() ? std::string{} : (*selected)->name;
+                if (navigation->focused() && selected != order.end())
+                    list->scrollToIndex(std::size_t(selected - order.begin()));
             }
             list->notifyDataChanged();
         }

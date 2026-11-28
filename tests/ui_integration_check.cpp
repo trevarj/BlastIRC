@@ -5297,7 +5297,7 @@ void peopleFriendOrderingCheck() {
 
     for (int i = 0; i < 64; ++i)
         buffer.nicks.push_back({.name = "Roster" + std::to_string(i), .account = {}, .prefix = {}});
-    buffer.nicks.push_back({.name = "zzzLast", .account = {}, .prefix = {}});
+    buffer.nicks.push_back({.name = "zzzLast[", .account = {}, .prefix = {}});
     frame();
     auto *people = areaWithKey(ui.root(), "people-members");
     assert(people && visible(*people));
@@ -5307,6 +5307,14 @@ void peopleFriendOrderingCheck() {
     nativeKey(ui, dispatcher, XKB_KEY_End);
     frame();
     assert(scroll->scrollOffset() == scroll->maxScrollOffset());
+
+    const auto beforeRename = buffer.draft;
+    buffer.nicks.back().name = "ZZZLast{";
+    frame();
+    nativeKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    assert(buffer.draft == beforeRename + "ZZZLast{: ");
+    dispatcher.setFocus(people);
 
     buffer.nicks.pop_back();
     frame();

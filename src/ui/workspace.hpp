@@ -60,6 +60,7 @@ class Workspace {
     bool suppressHistory_ = true;
     std::optional<std::string> activityOrigin_;
     std::vector<std::string> activityPending_;
+    std::uint64_t activityStartView_ = 0;
     bool advancingActivity_ = false;
 
     std::uint64_t freshId();

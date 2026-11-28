@@ -914,6 +914,64 @@ void conversationHistoryBound() {
         historyStep(w, m, true, "chat-" + std::to_string(i));
     historyStep(w, m, true, "");
 }
+void activityCycleRemapsPendingConversations() {
+    for (const bool merge : {false, true}) {
+        auto m = model();
+        auto &query = m.buffers.at("other");
+        query.kind = "query";
+        query.unread = 1;
+        query.lastChatTimestamp = 20;
+        auto &first = m.buffers.at("renamed");
+        first.unread = 1;
+        first.lastChatTimestamp = 30;
+        auto &later = m.buffers["later"];
+        later.id = "later";
+        later.kind = "channel";
+        later.unread = 1;
+        later.lastChatTimestamp = 15;
+        if (merge) {
+            auto &destination = m.buffers["moved"];
+            destination.id = "moved";
+            destination.kind = "query";
+            destination.unread = 1;
+            destination.lastChatTimestamp = 10;
+        }
+        Workspace w(m);
+        assert(w.navigateActivity() && m.activeBuffer == "renamed");
+        if (merge)
+            m.buffers.erase("other");
+        else {
+            auto node = m.buffers.extract("other");
+            node.key() = "moved";
+            node.mapped().id = "moved";
+            m.buffers.insert(std::move(node));
+        }
+        w.remapBuffer("other", "moved");
+        assert(w.navigateActivity() && m.activeBuffer == "moved");
+        assert(w.navigateActivity() && m.activeBuffer == "later");
+        assert(w.navigateActivity() && m.activeBuffer == "room");
+    }
+
+    auto m = model();
+    auto &first = m.buffers.at("other");
+    first.kind = "query";
+    first.unread = 1;
+    first.lastChatTimestamp = 30;
+    auto &second = m.buffers.at("renamed");
+    second.unread = 1;
+    second.lastChatTimestamp = 20;
+    auto &third = m.buffers["pending"];
+    third.id = "pending";
+    third.kind = "query";
+    third.unread = 1;
+    third.lastChatTimestamp = 10;
+    Workspace w(m);
+    assert(w.navigateActivity() && m.activeBuffer == "other");
+    m.buffers.erase("pending");
+    w.remapBuffer("pending", "other");
+    assert(w.navigateActivity() && m.activeBuffer == "renamed");
+    assert(w.navigateActivity() && m.activeBuffer == "room");
+}
 } // namespace
 int main() {
     retainedSelectionCache();
@@ -937,4 +995,5 @@ int main() {
     conversationHistoryRename();
     conversationHistoryMergeCursor();
     conversationHistoryBound();
+    activityCycleRemapsPendingConversations();
 }

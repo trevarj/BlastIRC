@@ -269,10 +269,13 @@ std::optional<Id> Workspace::navigateActivity() {
         for (const auto *buffer : candidates)
             activityPending_.push_back(buffer->id);
         activityOrigin_ = publishedActive_;
+        activityStartView_ = viewSequence_;
     }
     while (!activityPending_.empty()) {
         auto target = std::move(activityPending_.back());
         activityPending_.pop_back();
+        if (target == *activityOrigin_ || lastViewed(target) > activityStartView_)
+            continue;
         const auto found = model_.buffers.find(target);
         if (found != model_.buffers.end() && unreadChat(found->second)) {
             advancingActivity_ = true;
@@ -295,6 +298,7 @@ void Workspace::remapNavigation(const std::string &oldId, const std::string &new
     }
     if (activityOrigin_ && *activityOrigin_ == oldId)
         *activityOrigin_ = newId;
+    std::ranges::replace(activityPending_, oldId, newId);
     std::size_t count = 0;
     const auto oldCursor = historyCursor_;
     for (std::size_t i = 0; i < history_.size(); ++i) {

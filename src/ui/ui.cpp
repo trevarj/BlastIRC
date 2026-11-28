@@ -1265,6 +1265,8 @@ struct Ui::Impl {
             });
             resizeEdges[i] = static_cast<InputArea *>(scene->addChild(std::move(edge)));
         }
+        // Workspace has already reconciled and published the restored pane.
+        publishedActive = model.activeBuffer;
         if (const auto it = model.settings.workspace.find("selected_server");
             it != model.settings.workspace.end())
             selectedServer = it->second;
@@ -3437,16 +3439,26 @@ void Ui::Impl::selectServer(std::string_view name) {
     }
     if (const auto last = lastServerBuffer.find(selectedServer); last != lastServerBuffer.end()) {
         const auto buffer = model.buffers.find(last->second);
-        if (buffer != model.buffers.end() && buffer->second.server == selectedServer) {
+        if (buffer != model.buffers.end() && buffer->second.server == selectedServer &&
+            !buffer->second.archived) {
             changeBuffer(buffer->first);
             return;
         }
     }
-    const auto conversation =
-        std::find_if(model.buffers.begin(), model.buffers.end(),
-                     [&](const auto &item) { return item.second.server == selectedServer; });
-    if (conversation != model.buffers.end())
-        changeBuffer(conversation->first);
+    auto log = model.buffers.end();
+    for (auto it = model.buffers.begin(); it != model.buffers.end(); ++it) {
+        const auto &buffer = it->second;
+        if (buffer.server != selectedServer || buffer.archived)
+            continue;
+        if (buffer.kind == "channel" || buffer.kind == "query") {
+            changeBuffer(it->first);
+            return;
+        }
+        if (buffer.kind == "server" && log == model.buffers.end())
+            log = it;
+    }
+    if (log != model.buffers.end())
+        changeBuffer(log->first);
 }
 void Ui::Impl::persistShell() {
     if (!shellDirty)
@@ -5032,8 +5044,14 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
             dismissPalette();
             return consume();
         }
+        const bool resultFocused = withinNode(area, paletteList->content());
         if (listUp || listDown) {
             if (!matches.empty()) {
+                if (resultFocused) {
+                    const auto row = std::ranges::find(paletteRows, area, &Button::inputArea);
+                    if (row != paletteRows.end())
+                        selected = paletteStart + std::size_t(row - paletteRows.begin());
+                }
                 if (listUp)
                     selected = selected ? selected - 1 : matches.size() - 1;
                 else
@@ -5042,22 +5060,31 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
                     rebuildPaletteRows();
                 for (std::size_t i = 0; i < paletteRows.size(); ++i)
                     paletteRows[i]->setSelected(paletteStart + i == selected);
-                if (selected >= paletteStart && selected - paletteStart < paletteRows.size())
-                    paletteList->requestScrollIntoView(paletteRows[selected - paletteStart]);
+                if (selected >= paletteStart && selected - paletteStart < paletteRows.size()) {
+                    auto *row = paletteRows[selected - paletteStart];
+                    if (resultFocused)
+                        dispatcher->setFocus(row->inputArea());
+                    paletteList->requestScrollIntoView(row);
+                }
             }
             return consume();
         }
         if (event.sym == XKB_KEY_Return || event.sym == XKB_KEY_KP_Enter) {
-            choose();
+            if (resultFocused)
+                area->dispatchKey(event.sym, event.utf32, event.modifiers, event.pressed,
+                                  event.preedit);
+            else
+                choose();
             if (jumpOpen)
                 jumpActivationKey = keyId;
             if (reactionTarget)
                 reactionActivationKey = keyId;
             return consume();
         }
-        if (event.sym == XKB_KEY_Tab) {
+        if (KeySymbol::isTab(event.sym)) {
             if (dispatcher)
-                dispatcher->cycleTabFocusInSubtree(palette, event.modifiers & KeyMod::Shift);
+                dispatcher->cycleTabFocusInSubtree(palette, event.sym == XKB_KEY_ISO_Left_Tab ||
+                                                                (event.modifiers & KeyMod::Shift));
             return consume();
         }
         return false;

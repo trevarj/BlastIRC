@@ -1693,7 +1693,7 @@ void sidebarConversationFilterCheck() {
     using namespace blast;
     const std::string firstLog = "one/*server*", secondLog = "two/*server*";
     const std::string channelId = "one/#room", queryId = "one/person";
-    const std::string secondQueryId = "two/remote-person";
+    const std::string secondQueryId = "two/remote-person", archivedId = "two/#archived";
     Model model;
     model.firstRun = false;
     model.now = 100;
@@ -1733,9 +1733,14 @@ void sidebarConversationFilterCheck() {
     remoteQuery.kind = "query";
     remoteQuery.unread = 3;
     remoteQuery.draft = "Keep this remote draft";
+    auto &archived = model.buffers[archivedId];
+    archived.id = archivedId;
+    archived.server = "two";
+    archived.target = "#archived";
+    archived.kind = "channel";
+    archived.archived = true;
     model.activeBuffer = channelId;
     model.settings.workspace["selected_server"] = "one";
-    model.settings.workspace["last_buffer:two"] = secondQueryId;
     Clipboard clipboard;
     Theme theme;
     theme.update(model);
@@ -1876,9 +1881,13 @@ void sidebarConversationFilterCheck() {
     activate(*first);
     assert(model.activeBuffer == queryId);
     assert(model.settings.workspace.at("visible_buffers") == queryId);
+    // No remembered buffer: the live query wins over both earlier map entries.
+    assert(!model.settings.workspace.contains("last_buffer:two"));
     activate(*secondServer);
     assert(model.settings.workspace.at("selected_server") == "two");
     assert(model.activeBuffer == secondQueryId);
+    const auto *archivedRow = areaWithKey(ui.root(), "buffer:" + archivedId);
+    assert(archivedRow && !visible(*archivedRow));
     // Selection changes painted geometry even with every color ignored.
     assert(selectionGeometry(*firstServer) != selectedGeometry);
     assert(selectionGeometry(*secondServer) != unselectedGeometry);
@@ -1913,6 +1922,20 @@ void sidebarConversationFilterCheck() {
     assert(model.activeBuffer == firstLog);
     logsHidden(); // Even selected or unread logs never become ordinary channel rows.
     assert(model.buffers.at(queryId).draft == "Keep this query draft");
+
+    // An explicit open can remember an archived chat, but the rail must not restore it.
+    ui.execute("buffer:" + archivedId);
+    frame();
+    assert(model.activeBuffer == archivedId);
+    assert(model.settings.workspace.at("last_buffer:two") == archivedId);
+    activate(*firstServer);
+    activate(*secondServer);
+    assert(model.activeBuffer == secondQueryId);
+    model.buffers.at(secondQueryId).archived = true;
+    activate(*firstServer);
+    activate(*secondServer);
+    assert(model.activeBuffer == secondLog);
+    logsHidden();
     dispatcher.setFocus(nullptr);
     dispatcher.setSceneRoot(nullptr);
 }
@@ -9514,6 +9537,23 @@ void pinnedCurrentSendCheck() {
            model.buffers.at("foreign/zumba").draft == "zumba foreign draft");
     dispatcher.setFocus(nullptr);
     dispatcher.setSceneRoot(nullptr);
+
+    // Restore the saved pane, not the pre-reconciliation active buffer. A real activation
+    // before the first refresh must still take precedence over the saved rail selection.
+    for (bool pendingActivation : {false, true}) {
+        auto restored = edgeModel();
+        restored.servers = model.servers;
+        restored.settings.workspace = model.settings.workspace;
+        restored.activeBuffer = edgeBuffers[2];
+        Ui restarted(restored, clipboard);
+        assert(restored.activeBuffer == origin);
+        if (pendingActivation)
+            restored.activeBuffer = edgeBuffers[1];
+        restarted.update(1600, 1000, 1);
+        assert(restored.activeBuffer == (pendingActivation ? edgeBuffers[1] : origin));
+        assert(restored.settings.workspace.at("selected_server") ==
+               (pendingActivation ? "test" : "foreign"));
+    }
 }
 
 void minimumPendingPasteBoundsCheck() {
@@ -11116,6 +11156,13 @@ void conversationFinderOrderNativeCheck() {
                         : utility && pointerPoint(*utility)[1] > pointerPoint(*previous)[1]);
     };
     assertOrder(false);
+    auto *lastResult = dispatcher.lastTabFocusUnder(&picker);
+    assert(lastResult && dynamic_cast<Button *>(lastResult->parent()));
+    hostKey(ui, dispatcher, XKB_KEY_ISO_Left_Tab, KeyMod::Shift);
+    assert(dispatcher.focusedArea() == lastResult);
+    hostKey(ui, dispatcher, XKB_KEY_Tab);
+    assert(dispatcher.focusedArea() == query->inputArea());
+
     // "review" has a stronger fuzzy score than the viewed chats and "re-view".
     for (char ch : std::string_view("review"))
         hostKey(ui, dispatcher, ch, 0, ch);
@@ -11128,6 +11175,35 @@ void conversationFinderOrderNativeCheck() {
     hostKey(ui, dispatcher, XKB_KEY_Return);
     frame();
     assert(model.activeBuffer == edgeBuffers[0]);
+
+    const auto focusResult = [&](std::uint32_t sym, std::size_t i) {
+        hostKey(ui, dispatcher, sym);
+        auto *area = dispatcher.focusedArea();
+        auto *row = area ? dynamic_cast<Button *>(area->parent()) : nullptr;
+        assert(row && row->inputArea() == area &&
+               visibleLabelContaining(*row, std::string(targets[i]) + "  ·  "));
+    };
+    // Tab focus sets the starting point for Enter and arrow navigation.
+    for (const bool stepArrows : {false, true}) {
+        if (stepArrows)
+            ui.execute("buffer:" + std::string(edgeBuffers[0]));
+        ui.execute("switch-buffer");
+        frame();
+        assert(dispatcher.focusedArea() == query->inputArea());
+        focusResult(XKB_KEY_Tab, 0);
+        focusResult(XKB_KEY_Tab, 1);
+        if (stepArrows) {
+            focusResult(XKB_KEY_Down, 2);
+            focusResult(XKB_KEY_Up, 1);
+        }
+        hostKey(ui, dispatcher, XKB_KEY_Return);
+        frame();
+        assert(!visible(*query) && model.activeBuffer == edgeBuffers[1]);
+        auto *composer = inputWithText(ui.root(), edgeDrafts[1]);
+        assert(composer && visible(*composer) &&
+               model.buffers.at(edgeBuffers[0]).draft == edgeDrafts[0] &&
+               model.buffers.at(edgeBuffers[1]).draft == edgeDrafts[1]);
+    }
 
     dispatcher.setFocus(nullptr);
     dispatcher.setSceneRoot(nullptr);

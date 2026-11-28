@@ -3279,15 +3279,19 @@ struct TranscriptView::Impl {
             (row.activitySummary && !row.activityExpanded))
             return false;
         const auto &g = cache->geometry;
-        if (g.bubbles && (!g.groupsByMinute() || buffer.messages[index].presence))
+        const bool byMinute = g.groupsByMinute();
+        const auto separateActivityClock = [&](const Message &entry) {
+            return g.bubbles ? entry.presence : byMinute && typedActivity(entry);
+        };
+        if ((g.bubbles && !byMinute) || separateActivityClock(buffer.messages[index]))
             return true;
-        if (row.grouped && g.groupsByMinute())
+        if (row.grouped && byMinute)
             return false;
         size_t previous = row.projected ? row.previousVisible : index ? index - 1 : absent;
         while (previous < cache->rows.size()) {
             const auto &prior = cache->rows[previous];
             if (!prior.hiddenActivity && (!prior.activitySummary || prior.activityExpanded) &&
-                (!g.bubbles || !buffer.messages[previous].presence))
+                !separateActivityClock(buffer.messages[previous]))
                 break;
             previous = prior.previousVisible;
         }

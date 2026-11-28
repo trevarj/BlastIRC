@@ -2829,6 +2829,9 @@ void minuteAuthorGroups(TranscriptTestRenderer &renderer, const char *kind) {
     append("AfterGap");
     append("MinuteBreak", "Peer[", "2026-11-07T12:35:05Z");
     append("DayBreak", "Peer[", "2026-11-08T12:35:05Z");
+    auto &nextMinuteNotice = append("Next minute join", "Other", "2026-11-08T12:36:01Z");
+    nextMinuteNotice.presence = true;
+    nextMinuteNotice.activity = blast::ActivityKind::Join;
     append("OwnNextMinute", "Peer[", "2026-11-08T12:36:05Z").own = true;
     append("MissingTime", "Peer[", "");
     append("InvalidTimeA", "Peer[", "2026-11-08T25:35:05Z");
@@ -2916,9 +2919,13 @@ void minuteAuthorGroups(TranscriptTestRenderer &renderer, const char *kind) {
             clock("DayBreak", "12:35", timestamps);
         }
         model.settings.presence = blast::PresenceMode::All;
+        model.settings.timestamps = true;
         arrange();
         assert(bodyText(view, "Someone joined"));
         header("RunContinues", true, "pEER{");
+        assert(plainText(body(view, "Someone joined").content, "· 12:34"));
+        assert(plainText(body(view, "Next minute join").content, "· 12:36"));
+        clock("OwnNextMinute", "12:36", true);
         model.settings.presence = blast::PresenceMode::Hidden;
     }
     unchanged(buffer, before);

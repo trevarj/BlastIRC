@@ -473,13 +473,13 @@ struct Uploader::State {
         if (code != CURLE_OK)
             return fail(UploadError::Network,
                         "Upload connection failed or timed out; retry explicitly.");
-        if (t.readBytes != static_cast<std::uint64_t>(initial.st_size))
-            return fail(UploadError::File, "Server did not consume the complete file.");
         bool customRedirect = c.provider == UploadProvider::Custom && status >= 300 && status < 400;
         if ((!customRedirect && (status < 200 || status >= 300)) ||
             (c.provider == UploadProvider::Soju && status != 201))
             return fail(UploadError::Http,
                         "Upload server returned HTTP " + std::to_string(status) + ".");
+        if (t.readBytes != static_cast<std::uint64_t>(initial.st_size))
+            return fail(UploadError::File, "Server did not consume the complete file.");
         std::string result;
         if ((c.provider == UploadProvider::Custom || c.provider == UploadProvider::Soju) &&
             !t.location.empty()) {

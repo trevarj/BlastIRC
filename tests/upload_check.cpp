@@ -71,12 +71,14 @@ struct Certificate {
     }
 };
 struct Server {
+    enum class Reply { AfterBody, AfterHeaders, Stall };
     SSL_CTX *context;
     int listener;
     std::thread thread;
     std::string endpoint, wire;
     std::atomic<bool> gotBody{false};
-    Server(Certificate &cert, std::string response, bool stall = false,
+    std::size_t earlyBodyBytes = 0;
+    Server(Certificate &cert, std::string response, Reply reply = Reply::AfterBody,
            std::function<void()> onBody = {}) {
         context = SSL_CTX_new(TLS_server_method());
         assert(context);
@@ -92,7 +94,7 @@ struct Server {
         socklen_t length = sizeof(addr);
         assert(getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &length) == 0);
         endpoint = "https://localhost:" + std::to_string(ntohs(addr.sin_port)) + "/api";
-        thread = std::thread([this, response = std::move(response), stall, onBody] {
+        thread = std::thread([this, response = std::move(response), reply, onBody] {
             int client = accept(listener, nullptr, nullptr);
             if (client < 0)
                 return;
@@ -118,11 +120,12 @@ struct Server {
                             headerEnd += 4;
                         }
                     }
-                    if (headerEnd != std::string::npos && wire.size() >= headerEnd + wanted) {
-                        gotBody = true;
-                        if (onBody)
+                    if (headerEnd != std::string::npos &&
+                        (reply == Reply::AfterHeaders || wire.size() >= headerEnd + wanted)) {
+                        gotBody = wire.size() >= headerEnd + wanted;
+                        if (gotBody && onBody)
                             onBody();
-                        if (stall) {
+                        if (reply == Reply::Stall) {
                             // Keep the response outstanding until the client cancels/closes.
                             SSL_read(ssl, buffer, sizeof(buffer));
                         } else {
@@ -133,6 +136,12 @@ struct Server {
                                 if (count <= 0)
                                     break;
                                 offset += count;
+                            }
+                            // Drain the partial request after the early reply.
+                            if (reply == Reply::AfterHeaders) {
+                                earlyBodyBytes = wire.size() - headerEnd;
+                                while ((n = SSL_read(ssl, buffer, sizeof(buffer))) > 0)
+                                    earlyBodyBytes += n;
                             }
                         }
                         break;
@@ -304,7 +313,8 @@ int main() {
     auto exchange = [&](UploadProvider p, std::string body, std::string headers, int status,
                         std::function<void(UploadRequest &)> adjust = {},
                         std::function<void()> onBody = {}) {
-        Server server(cert, response(std::move(body), std::move(headers), status), false, onBody);
+        Server server(cert, response(std::move(body), std::move(headers), status),
+                      Server::Reply::AfterBody, onBody);
         auto r = request(file, cert, server, p);
         if (adjust)
             adjust(r);
@@ -337,6 +347,20 @@ int main() {
     result = exchange(UploadProvider::CrafterBin, "secret-body-token", "", 500);
     assert(result.error == UploadError::Http);
     absent(result.message, "secret-body-token");
+    {
+        constexpr std::size_t size = 16 * 1024 * 1024;
+        Temp largeFile;
+        assert(truncate(largeFile.path.c_str(), size) == 0);
+        Server server(cert, response("", "", 413), Server::Reply::AfterHeaders);
+        Uploader uploader;
+        assert(uploader.start(request(largeFile, cert, server, UploadProvider::CNet)));
+        result = finish(uploader);
+        server.join();
+        // Leave a larger gap than curl could have read ahead without sending.
+        assert(server.earlyBodyBytes < size / 2);
+        assert(result.error == UploadError::Http);
+        contains(result.message, "HTTP 413");
+    }
     for (auto body : {"not-json", "{\"files\":null}", "{\"files\":[7]}",
                       "{\"files\":[{\"url\":\"https://example.org/x\\nPRIVMSG\"}]}"}) {
         result = exchange(UploadProvider::Uguu, body, "", 200);
@@ -406,7 +430,7 @@ int main() {
                       [&] { assert(truncate(file.path.c_str(), 0) == 0); });
     assert(result.error == UploadError::File);
     {
-        Server server(cert, "", true);
+        Server server(cert, "", Server::Reply::Stall);
         Uploader uploader;
         auto r = request(file, cert, server, UploadProvider::CrafterBin);
         assert(uploader.start(r));

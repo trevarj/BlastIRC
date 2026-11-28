@@ -877,6 +877,9 @@ void parseSettings(const toml::table &document, Settings &settings) {
         field(*row, "avatars", settings.avatars);
         field(*row, "avatar_style", settings.avatarStyle);
         field(*row, "theme_source", settings.themeSource);
+        // The theme picker and renderer also recognize this built-in palette alias.
+        if (settings.themeSource == "built-in")
+            settings.themeSource = "builtin";
         field(*row, "nick_palette", settings.nickPalette);
         field(*row, "reduced_motion", settings.reducedMotion);
     }

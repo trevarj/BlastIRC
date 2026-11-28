@@ -3545,6 +3545,23 @@ int main() {
                    reopened.settings.directMessageLayout == direct &&
                    reopened.settings.messageLayouts == layouts.settings.messageLayouts);
         }
+        // The built-in palette alias loads without rewriting the file and saves canonically.
+        {
+            const auto file = config / "settings.toml";
+            const string source = "[appearance]\ntheme_source = 'built-in'\n";
+            std::ofstream(file) << source;
+            Storage storage;
+            Model configured;
+            storage.load(configured);
+            assert(configured.settings.themeSource == "builtin" && contents(file) == source);
+            configured.settings.opacity = .5f;
+            storage.save(configured);
+            const auto saved = toml::parse_file(file.string());
+            assert(saved["appearance"]["theme_source"].value<string>() == "builtin");
+            Model reopened;
+            storage.load(reopened);
+            assert(reopened.settings.themeSource == "builtin" && reopened.settings.opacity == .5f);
+        }
         // Every motion/reveal pairing is independently decoded and survives save/restart.
         for (const auto &[motionToken, motion] :
              vector<std::pair<string, SendMotion>>{{"none", SendMotion::None},

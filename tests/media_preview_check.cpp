@@ -69,6 +69,20 @@ std::string imageBody() {
     WebPFree(encoded);
     return body;
 }
+std::string rotatedPngBody() {
+    // Stored as 1×8 RGB; the eXIf Orientation tag rotates it to 8×1.
+    constexpr unsigned char bytes[]{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x08, 0x02, 0x00, 0x00,
+        0x00, 0xb7, 0x78, 0x02, 0x16, 0x00, 0x00, 0x00, 0x1a, 0x65, 0x58, 0x49, 0x66, 0x49,
+        0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb7, 0x48, 0x11,
+        0x29, 0x00, 0x00, 0x00, 0x0e, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x10, 0xd1,
+        0xb0, 0x61, 0xc0, 0x83, 0x01, 0x3a, 0xe0, 0x03, 0xc1, 0x55, 0x66, 0xd3, 0xb5, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    return {reinterpret_cast<const char *>(bytes), sizeof(bytes)};
+}
 std::string audioBody() {
     std::string body(44 + 160, '\0');
     auto little = [&](std::size_t offset, unsigned value, unsigned bytes) {
@@ -599,6 +613,8 @@ void captionConsumers(Certificate &certificate, const std::string &body) {
                          "<meta property='og:image' content='/actual.webp'>"};
         if (path == "/actual.webp")
             return Reply{body, "Content-Type: image/webp\r\n"};
+        if (path == "/rotated.png")
+            return Reply{rotatedPngBody(), "Content-Type: image/png\r\n"};
         if (path == "/audio.wav")
             return Reply{audioBody(), "Content-Type: audio/wav\r\n"};
         assert(path == "/video.y4m");
@@ -621,7 +637,8 @@ void captionConsumers(Certificate &certificate, const std::string &body) {
     auto *view = card.get();
     root.addChild(std::move(card));
     std::uint64_t id = 0;
-    for (const auto path : {"/page", "/audio.wav", "/video.y4m"}) {
+    for (const auto path : {"/page", "/rotated.png", "/audio.wav", "/video.y4m"}) {
+        const bool rotated = std::string_view(path) == "/rotated.png";
         const auto url = server.endpoint + path + "#original";
         view->bind(++id, url, true);
         until([&] {
@@ -633,7 +650,12 @@ void captionConsumers(Certificate &certificate, const std::string &body) {
         view->sync(renderer, 400, 1);
         root.layout(renderer);
         if (id != 1)
-            checkCaption(renderer, *view, url, 96);
+            checkCaption(renderer, *view, url, rotated ? 64 : 96);
+        if (rotated) {
+            auto *image = previewImage(*view);
+            assert(image && image->visible() && image->hasImage());
+            assert(image->sourceWidth() == 8 && image->sourceHeight() == 1);
+        }
         if (id == 1) {
             auto *image = previewImage(*view);
             assert(image && image->visible() && image->hasImage());

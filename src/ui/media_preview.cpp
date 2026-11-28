@@ -115,11 +115,8 @@ std::optional<DecodedRasterImage> readRaster(const PreviewAsset &asset, int targ
         static_cast<std::uint64_t>(raster->width) * raster->height > 16ULL * 1024 * 1024)
         return std::nullopt;
     auto decoded = decodeRasterImage(bytes.data(), bytes.size());
-    if (!decoded ||
-        !((decoded->width == static_cast<int>(raster->width) &&
-           decoded->height == static_cast<int>(raster->height)) ||
-          (raster->extension == ".jpg" && decoded->width == static_cast<int>(raster->height) &&
-           decoded->height == static_cast<int>(raster->width))) ||
+    if (!decoded || decoded->width != static_cast<int>(raster->width) ||
+        decoded->height != static_cast<int>(raster->height) ||
         decoded->pixels.size() != static_cast<std::uint64_t>(decoded->width) * decoded->height * 4)
         return std::nullopt;
     if (target > 0 && std::max(decoded->width, decoded->height) > target) {

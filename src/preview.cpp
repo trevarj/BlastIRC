@@ -20,6 +20,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <render/codecs/codecs.h>
+#include <render/core/image_orientation.h>
 #include <render/core/image_resize.h>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -440,6 +441,8 @@ std::optional<PreviewRaster> PreviewService::raster(std::span<const std::uint8_t
         return {};
     if (!dimensions(w, h))
         return {};
+    if (ext != ".gif" && exifOrientation(b.data(), b.size()) >= ImageOrientation::Transpose)
+        std::swap(w, h);
     return PreviewRaster{w, h, std::move(ext), gifFrames};
 }
 

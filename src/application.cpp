@@ -4257,7 +4257,20 @@ void Application::action(const Action &a) {
         return;
     }
     if (a.type == "connect" || a.type == "disconnect") {
-        const string target = a.text.empty() ? server : a.text;
+        if (a.text.empty() && !b && !a.buffer.empty()) {
+            // Network settings can target a utility buffer that has never been opened.
+            constexpr std::string_view utilitySuffix = "/*server*";
+            if (a.buffer.size() <= utilitySuffix.size() || !a.buffer.ends_with(utilitySuffix)) {
+                model.status = "Action refers to a closed buffer";
+                return;
+            }
+            server.assign(a.buffer, 0, a.buffer.size() - utilitySuffix.size());
+        }
+        const string &target = a.text.empty() ? server : a.text;
+        if (target.empty()) {
+            model.status = "Choose a network to connect or disconnect";
+            return;
+        }
         const auto profile = std::find_if(model.servers.begin(), model.servers.end(),
                                           [&](const auto &s) { return s.name == target; });
         if (profile != model.servers.end() && !profile->sojuParent.empty()) {

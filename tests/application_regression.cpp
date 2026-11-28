@@ -1795,6 +1795,48 @@ struct ApplicationRegression {
         assert(app.commandOrigins_.empty() && app.model.activeBuffer == elsewhere);
         assert(app.model.buffers.size() == 1 && !app.model.status.empty());
     }
+    static void connectionActionRouting() {
+        Application app;
+        app.model = Model{};
+        app.savingAllowed_ = false;
+        app.messageCount_ = 0;
+        ServerConfig first;
+        first.name = "connection-action-first";
+        ServerConfig second;
+        second.name = "connection-action-second";
+        app.model.servers = {first, second};
+        auto &firstRuntime = app.model.networks[first.name];
+        auto &secondRuntime = app.model.networks[second.name];
+        firstRuntime.state = secondRuntime.state = "Ready";
+
+        app.action({"disconnect", {}, {}, {}});
+        assert(firstRuntime.state == "Disconnected" && secondRuntime.state == "Ready");
+        assert(app.model.activeBuffer.empty());
+        firstRuntime.state = "Ready";
+
+        // Network Settings supplies a qualified utility ID even if no buffer exists.
+        const string utility = second.name + "/*server*";
+        assert(!app.findBuffer(utility));
+        app.action({"disconnect", utility, {}, {}});
+        assert(firstRuntime.state == "Ready" && secondRuntime.state == "Disconnected");
+        assert(!app.findBuffer(utility));
+
+        secondRuntime.state = "Ready";
+        app.model.activeBuffer = app.buffer(first.name, "#elsewhere").id;
+        const string closed = app.buffer(second.name, "#closed").id;
+        app.model.actions = {{"close_buffer", closed, {}, {}}, {"disconnect", closed, {}, {}}};
+        app.dispatchActions();
+        assert(app.model.actions.empty() && !app.findBuffer(closed));
+        assert(firstRuntime.state == "Ready" && secondRuntime.state == "Ready");
+        assert(app.model.status == "Action refers to a closed buffer");
+
+        app.action({"global-mentions", {}, {}, {}});
+        assert(app.model.buffers.at(GlobalMentionsBufferId).server.empty());
+        app.action({"disconnect", GlobalMentionsBufferId, {}, {}});
+        assert(firstRuntime.state == "Ready" && secondRuntime.state == "Ready");
+        assert(app.model.activeBuffer == GlobalMentionsBufferId);
+        assert(app.model.status == "Choose a network to connect or disconnect");
+    }
     static void networkStatusErrors() {
         Application app;
         app.model = Model{};
@@ -7479,6 +7521,7 @@ struct ApplicationRegression {
         unlabeledChannelToolsLifecycle("closed-mid-ban-with-mode-reopen");
         localOriginErrors();
         closedQueuedCommandOrigin();
+        connectionActionRouting();
         networkStatusErrors();
         sojuHierarchy();
         globalRead();

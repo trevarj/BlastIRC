@@ -171,6 +171,7 @@ executable('blastirc',
 
 if get_option('tests')
   check_args = ['-UNDEBUG']
+  check_driver_options = get_option('optimization') in ['2', '3'] ? ['optimization=1'] : []
   protocol_check = executable('blastirc-protocol-check', 'src/irc/core_check.cpp',
     dependencies: irc_dep, cpp_args: check_args)
   test('protocol', protocol_check)
@@ -273,6 +274,7 @@ if get_option('tests')
     include_directories: src_inc,
     dependencies: native_ui_deps,
     link_whole: native_ui_core,
+    override_options: check_driver_options,
     cpp_args: check_args + app_cpp_args + [
       '-DBLASTIRC_TEST_SHELL="' + find_program('sh').full_path() + '"',
     ])
@@ -287,6 +289,7 @@ if get_option('tests')
   storage_check = executable('blastirc-storage-check',
     'tests/storage_check.cpp',
     objects: native_ui_core.extract_objects('src/storage.cpp'),
+    override_options: check_driver_options,
     include_directories: src_inc, dependencies: [irc_dep] + storage_deps, cpp_args: check_args)
   test('storage', storage_check)
 
@@ -305,6 +308,7 @@ if get_option('tests')
   application_check = executable('blastirc-application-check',
     'tests/application_regression.cpp',
     objects: native_ui_core.extract_objects(application_sources + files('src/storage.cpp')),
+    override_options: check_driver_options,
     include_directories: src_inc, dependencies: [irc_dep, avatar_dep] + storage_deps,
     cpp_args: check_args)
   test('application', application_check)

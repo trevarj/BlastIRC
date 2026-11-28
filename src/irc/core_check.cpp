@@ -64,6 +64,10 @@ int main() {
            futureTags->tags.at("bad/key/again") == "value" && futureTags->tags.contains("+"));
     assert(!futureTags->tags.contains(""));
     rejects(*futureTags); // Only inbound keys are opaque; we emit the registered key syntax.
+    const auto paddedTags = parse("@label=one\\stwo   :Nick!user@host PRIVMSG #room :  hello  ");
+    assert(paddedTags && paddedTags->tags.at("label") == "one two");
+    assert(paddedTags->prefix == "Nick!user@host" && paddedTags->params.back() == "  hello  ");
+    assert(parse("@flag   PING"));
     assert(parse(":2001:db8::1 NOTICE * :server punctuation"));
     assert(parse("ping  one   :two  three ")->command == "PING");
     assert(parse("PING  one   :two  three ")->params[1] == "two  three ");
@@ -74,7 +78,7 @@ int main() {
     assert(serialize(WireMessage{{}, {}, "PING", {"a:b"}}) == "PING a:b");
 
     for (const auto *invalid :
-         {"", " PING", "@ PING", "@x", ": PING", ":server", "12 x", "1234 x",
+         {"", " PING", "@ PING", "@x", "@x   ", ": PING", ":server", "12 x", "1234 x",
           "PRI1VMSG #room :text", "PING\r\n", "PING :x\nPRIVMSG #room :injected",
           "PRIVMSG :#room bad", "PRIVMSG :", "PRIVMSG #a,,#b :text"}) {
         assert(!parse(invalid));
@@ -135,6 +139,8 @@ int main() {
     assert(incomingTags.size() == 8191 && parse(incomingTags + core));
     assert(!parse("@x=" + std::string(8188, 'x') + " PING"));
     assert(!parse(incomingTags + core + "x"));
+    assert(parse(incomingTags + " " + core.substr(0, 509)));
+    assert(!parse("@x  " + core));
 
     // Captured over verified TLS: soju sends this CAP LS before any LINELEN.
     const std::string sojuCapabilities =

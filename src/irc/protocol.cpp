@@ -145,7 +145,7 @@ bool trailing(std::string_view value) {
 
 std::optional<WireMessage> parse(std::string_view line, std::size_t coreLimit) {
     if (coreLimit < minimumCoreLimit || coreLimit > maximumCoreLimit || line.empty() ||
-        line.size() > incomingTagLimit + coreLimit || framing(line))
+        line.size() > incomingTagLimit + coreLimit || line.front() == ' ' || framing(line))
         return std::nullopt;
     WireMessage message;
     if (line.front() == '@') {
@@ -173,7 +173,12 @@ std::optional<WireMessage> parse(std::string_view line, std::size_t coreLimit) {
         }
         line.remove_prefix(end + 1);
     }
-    if (line.empty() || line.size() > coreLimit || line.front() == ' ')
+    if (line.size() > coreLimit)
+        return std::nullopt;
+    // Extra separators after the first tag space still count toward the core limit.
+    if (line.starts_with(' '))
+        spaces(line);
+    if (line.empty())
         return std::nullopt;
     if (line.front() == ':') {
         line.remove_prefix(1);

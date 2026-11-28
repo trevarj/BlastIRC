@@ -22,13 +22,13 @@ struct WireMessage {
 inline constexpr std::size_t incomingCoreLimit = 65534;
 
 // Input is one frame without CRLF. Malformed fields, framing bytes and limits
-// return nullopt. Repeated spaces after prefix/command/parameters are accepted;
-// leading spaces and repeated spaces immediately after tags are rejected.
+// return nullopt. Repeated spaces after tags/prefix/command/parameters are
+// accepted; leading spaces are rejected.
 // Commands are ASCII-uppercased; incoming tag keys are opaque, empty entries are
 // ignored, and duplicate tags use the last value. Unknown escapes lose their
 // backslash, and a final tag backslash is discarded (IRCv3). Tag limits (incoming
-// 8191, outgoing 4096) include '@' and its separating space; outgoing tag data
-// alone is limited to 4094 bytes. The core excludes tags and defaults to 510 bytes.
+// 8191, outgoing 4096) include '@' and the first separating space; outgoing tag
+// data alone is limited to 4094 bytes. The core excludes tags and defaults to 510 bytes.
 // Explicit core limits outside [510, incomingCoreLimit] are rejected.
 // At most 15 parameters are accepted. This validates wire syntax, not command
 // arity or server-specific nick rules.

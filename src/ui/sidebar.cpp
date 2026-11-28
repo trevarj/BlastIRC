@@ -621,11 +621,19 @@ struct Popup {
 void serverMenu(Model &model, Popup &popup, Node &anchor, float scale, const std::string &name,
                 const std::function<void(std::string)> &execute,
                 std::optional<InputArea::PointerData> pointer = {}) {
-    const auto network = model.networks.find(name);
-    const bool retrying = network != model.networks.end() && network->second.retrying;
-    const bool connected =
-        retrying || (network != model.networks.end() && network->second.state != "Disconnected" &&
-                     network->second.state != "Failed");
+    const auto connectionState = [](const Model &model, const std::string &name) {
+        const auto network = model.networks.find(name);
+        if (network == model.networks.end())
+            return std::pair{std::string_view{"Disconnected"}, std::uint64_t{0}};
+        const auto &current = network->second;
+        const std::string_view state = current.retrying        ? "Retrying"
+                                       : current.state.empty() ? "Disconnected"
+                                                               : std::string_view{current.state};
+        return std::pair{state, current.sessionGeneration};
+    };
+    const auto [state, session] = connectionState(model, name);
+    const bool retrying = state == "Retrying";
+    const bool connected = state != "Disconnected" && state != "Failed";
     const auto profile = std::find_if(model.servers.begin(), model.servers.end(),
                                       [&](const auto &config) { return config.name == name; });
     const bool account = profile != model.servers.end() && profile->sojuAccount;
@@ -658,7 +666,8 @@ void serverMenu(Model &model, Popup &popup, Node &anchor, float scale, const std
     }
     popup.show(
         anchor, scale, std::move(menu),
-        [&model, execute, name, connected](std::size_t index) {
+        [&model, execute, name, connected, connectionState, state = std::string(state),
+         session](std::size_t index) {
             if (index == 3)
                 execute("open-server-log:" + name);
             else if (index == (connected ? 2u : 1u))
@@ -673,8 +682,13 @@ void serverMenu(Model &model, Popup &popup, Node &anchor, float scale, const std
                 execute("soju-delete:" + name);
             else if (index == 8)
                 execute("review-certificate:" + name);
-            else if (index <= (connected ? 1u : 0u))
-                model.actions.push_back({index == 1 ? "disconnect" : "connect", {}, name, {}});
+            else if (index <= (connected ? 1u : 0u)) {
+                const auto [latestState, latestSession] = connectionState(model, name);
+                if (latestState == state && latestSession == session &&
+                    std::any_of(model.servers.begin(), model.servers.end(),
+                                [&](const auto &config) { return config.name == name; }))
+                    model.actions.push_back({index == 1 ? "disconnect" : "connect", {}, name, {}});
+            }
         },
         pointer);
 }

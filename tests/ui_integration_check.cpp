@@ -3570,7 +3570,34 @@ void statusActionsCheck() {
     assert(std::count_if(model.actions.begin(), model.actions.end(), [](const auto &action) {
                return action.type == "disconnect" && action.text == "test";
            }) == 2);
-    network.retrying = false;
+    const auto openAvatarMenu = [&] { click(dispatcher, *control("server:test"), BTN_RIGHT); };
+    const auto actionCount = model.actions.size();
+    for (const auto label : {"Stop retrying", "Retry now"}) {
+        network.state = "Disconnected";
+        network.retrying = true;
+        frame();
+        openAvatarMenu();
+        network.retrying = false;
+        network.state = "Ready";
+        frame();
+        menu.select(label);
+        assert(model.actions.size() == actionCount);
+    }
+    openAvatarMenu();
+    ++network.sessionGeneration;
+    frame();
+    menu.select("Disconnect");
+    assert(model.actions.size() == actionCount);
+    openAvatarMenu();
+    menu.select("Disconnect");
+    assert(model.actions.size() == actionCount + 1 && model.actions.back().type == "disconnect" &&
+           model.actions.back().text == "test");
+    network.state = "Disconnected";
+    frame();
+    openAvatarMenu();
+    menu.select("Connect");
+    assert(model.actions.size() == actionCount + 2 && model.actions.back().type == "connect" &&
+           model.actions.back().text == "test");
     network.state = "Ready";
     frame();
     click(dispatcher, *connection);
@@ -3586,6 +3613,16 @@ void statusActionsCheck() {
     menu.select("Local alias/DM second — Queued");
     frame();
     assert(model.activeBuffer == edgeBuffers[1]);
+
+    network.state.clear();
+    network.sessionGeneration = 0;
+    frame();
+    openAvatarMenu();
+    const auto beforeRemoval = model.actions.size();
+    model.networks.erase("test");
+    model.servers.clear();
+    menu.select("Connect");
+    assert(model.actions.size() == beforeRemoval);
     dispatcher.setFocus(nullptr);
     dispatcher.setSceneRoot(nullptr);
 }

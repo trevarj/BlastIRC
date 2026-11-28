@@ -1,4 +1,5 @@
 #include "irc/protocol.hpp"
+#include "ui/channel_avatar.hpp"
 #include "ui/foundry_atlas_data.hpp"
 #include "ui/foundry_avatar.hpp"
 
@@ -14,6 +15,10 @@
 #include <string>
 
 int main() {
+    assert(blast::nativeAvatarInitials("_Alice") == "AL");
+    assert(blast::nativeAvatarInitials("#-Alice__Bob-", true) == "AB");
+    assert(blast::nativeAvatarInitials("_\xc3\x89_", false) == "\xc3\x89");
+
     namespace atlas = blast::foundryAtlas;
     setApplicationIdentity({.name = "blastirc", .envPrefix = "BLASTIRC"});
     codecs::installImageDecoder();

@@ -25,6 +25,11 @@ inline std::string nativeAvatarInitials(std::string_view name, bool channel = fa
         if (first != std::string_view::npos)
             name.remove_prefix(first);
     }
+    constexpr std::string_view separators = " \t-_";
+    const auto first = name.find_first_not_of(separators);
+    if (first == std::string_view::npos)
+        return "?";
+    name = name.substr(first, name.find_last_not_of(separators) - first + 1);
     std::string result;
     const auto append = [&](std::size_t at) {
         if (at >= name.size())
@@ -37,15 +42,9 @@ inline std::string nativeAvatarInitials(std::string_view name, bool channel = fa
         else
             result.append(name.substr(at, end - at));
     };
-    const auto first = name.find_first_not_of(" \t-_");
-    if (first == std::string_view::npos)
-        return "?";
-    append(first);
-    const auto last = name.find_last_of(" \t-_");
-    if (last != std::string_view::npos && last + 1 < name.size())
-        append(last + 1);
-    else
-        append(first + result.size());
+    append(0);
+    const auto last = name.find_last_of(separators);
+    append(last == std::string_view::npos ? result.size() : last + 1);
     return result;
 }
 

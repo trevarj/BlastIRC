@@ -1027,6 +1027,28 @@ void replyFallbackChecks(SSL_CTX *context, const Identity &identity) {
     client.stop();
 }
 
+void awayNotifyChecks(SSL_CTX *context, const Identity &identity) {
+    WirePeer peer(context);
+    NetworkClient client(server(peer.port), identity);
+    vector<Event> events;
+    registerClient(peer, client, events, identity, "away-notify");
+    auto expectAway = [&](const string &line, const string &reason, const char *state) {
+        const auto from = events.size();
+        peer.send(line);
+        const auto index =
+            waitEvent(client, events, from, [](const Event &e) { return e.type == "away"; });
+        const auto &event = events[index];
+        require(event.nick == "alice" && !event.own && event.text == reason &&
+                    tag(event, "away") == state,
+                "Away state must not depend on the reason's text");
+    };
+    expectAway(":alice!user@localhost AWAY :out for lunch", "out for lunch", "1");
+    expectAway(":alice!user@localhost AWAY :", "", "1");
+    expectAway(":alice!user@localhost AWAY", "", "0");
+    expectAway(":server 301 " + identity.nick + " alice :", "", "1");
+    client.stop();
+}
+
 void renameChecks(SSL_CTX *context, const Identity &identity) {
     WirePeer peer(context);
     NetworkClient client(server(peer.port), identity);
@@ -2912,6 +2934,8 @@ int main(int argc, char **argv) {
         replyFallbackChecks(context.get(), identity);
         phase = "queued reply revocation / no-echo retirement";
         queuedReplyRevocationChecks(context.get(), identity);
+        phase = "away-notify / away reply";
+        awayNotifyChecks(context.get(), identity);
         phase = "RENAME";
         renameChecks(context.get(), identity);
         phase = "full-write status / bounded transport";

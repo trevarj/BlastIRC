@@ -2698,15 +2698,18 @@ struct NetworkClient::Impl {
         }
         if (m.command == "AWAY" || m.command == "301") {
             e.type = "away";
-            if (m.command == "301" && m.params.size() > 2) {
+            const bool numeric = m.command == "301";
+            if (numeric && m.params.size() < 3)
+                return;
+            const bool away = numeric || !m.params.empty();
+            if (numeric)
                 e.nick = m.params[1];
-                e.text = m.params[2];
-            } else if (!m.params.empty())
-                e.text = m.params[0];
+            if (away)
+                e.text = m.params[numeric ? 2 : 0];
             e.own = own(e.nick);
             e.target =
                 e.history && e.tags.contains("history-target") ? e.tags["history-target"] : "";
-            e.tags["away"] = e.text.empty() ? "0" : "1";
+            e.tags["away"] = away ? "1" : "0";
             emit(std::move(e));
             return;
         }

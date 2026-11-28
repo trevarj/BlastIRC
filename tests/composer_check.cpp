@@ -4338,6 +4338,37 @@ void runComposerNativeCheck(bool predictionOnly) {
                    !dispatcher.focusedArea());
             animations.tick(200);
             assert(panel->opacity() == 1 && !picker.hitTestVisible());
+
+            picker.sync(800, 280, 1, false);
+            bool canceled = false;
+            std::string chosen;
+            const auto choose = [&](std::string glyph) { chosen = std::move(glyph); };
+            picker.show("React", {}, choose, [&] { canceled = true; });
+            picker.layout(renderer);
+            auto *results = completionPopup(picker);
+            assert(results && results->visible());
+            auto *scroll = dynamic_cast<ScrollView *>(results->children().front().get());
+            assert(scroll && scroll->scrollable());
+            const auto bounds = sceneBounds(*results);
+            assert(dispatcher.pointerAxis(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2,
+                                          WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                          WL_POINTER_AXIS_SOURCE_FINGER, 1000, 0, 0, 0));
+            auto &first = *scroll->content()->children().front();
+            assert(scroll->scrollOffset() > first.height() &&
+                   dispatcher.focusedArea() == picker.searchInput().inputArea());
+            dispatcher.keyEvent(XKB_KEY_Escape, 0, 0, true);
+            dispatcher.keyEvent(XKB_KEY_Escape, 0, 0, false);
+            assert(canceled && !picker.active() && chosen.empty());
+
+            picker.show("React", {}, choose, [] {});
+            picker.layout(renderer);
+            assert(scroll->scrollOffset() == 0 &&
+                   dispatcher.focusedArea() == picker.searchInput().inputArea());
+            assert(nativeVisible(first));
+            within(first, *results);
+            dispatcher.keyEvent(XKB_KEY_Return, 0, 0, true);
+            dispatcher.keyEvent(XKB_KEY_Return, 0, 0, false);
+            assert(!picker.active() && chosen == catalog.matches("").front().glyph);
             dispatcher.setSceneRoot(nullptr);
             motion.setSpeed(previousSpeed);
             motion.setEnabled(wasEnabled);

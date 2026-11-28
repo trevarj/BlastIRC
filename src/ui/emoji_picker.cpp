@@ -203,7 +203,8 @@ void Picker::hide() {
     auto &state = *impl_;
     if (active() && state.dispatcher)
         state.dispatcher->cancelPointerCapture();
-    state.results->setVisible(false);
+    // Reopening on the same matches must reveal the first row after manual scrolling.
+    state.results->setMatches({}, 0);
     if (auto *manager = animationManager())
         manager->cancelForOwner(state.panel);
     state.panel->setOpacity(1);

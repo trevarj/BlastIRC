@@ -116,9 +116,24 @@ struct FilePicker::State {
                 bool failed = false;
                 bool overflow = false;
                 bool serviceGone = false;
+                bool busClosed = false;
                 std::string path;
                 std::vector<std::pair<std::string, GVariant *>> responses;
             } request;
+            // GLib emits "closed" in the connection's construction context, which is ours.
+            const gulong closedHandler = g_signal_connect(
+                bus, "closed",
+                G_CALLBACK(+[](GDBusConnection *, gboolean, GError *, gpointer data) {
+                    static_cast<Request *>(data)->busClosed = true;
+                }),
+                &request);
+            // Wake a blocked (or about-to-block) iteration without leaving a ready source
+            // behind while the OpenFile callback is still pending.
+            const gulong cancelHandler =
+                g_cancellable_connect(cancellable, G_CALLBACK(+[](GCancellable *, gpointer data) {
+                                          g_main_context_wakeup(static_cast<GMainContext *>(data));
+                                      }),
+                                      context, nullptr);
             static std::atomic<unsigned long> sequence{0};
             const std::string token = "blastirc_" + std::to_string(++sequence);
             std::string sender = g_dbus_connection_get_unique_name(bus);
@@ -187,14 +202,8 @@ struct FilePicker::State {
                 &request);
             bool cancelled = false;
             for (;;) {
-                while (g_main_context_pending(context))
-                    g_main_context_iteration(context, false);
-                if (cancelRequested.load()) {
-                    cancelled = true;
-                    g_cancellable_cancel(cancellable);
-                    if (request.replied)
-                        break;
-                } else if (request.replied) {
+                cancelled = cancelRequested.load();
+                if (!cancelled && request.replied) {
                     if (request.failed || request.overflow)
                         break;
                     const auto match = std::find_if(
@@ -205,14 +214,16 @@ struct FilePicker::State {
                         break;
                     }
                 }
-                if (request.serviceGone || g_dbus_connection_is_closed(bus)) {
+                if (cancelled || request.serviceGone || request.busClosed) {
                     g_cancellable_cancel(cancellable);
                     if (request.replied)
                         break;
                 }
-                // A worker-only wait keeps cancellation bounded without UI callbacks.
-                g_usleep(10000);
+                // The method callback owns a pointer to request, so even on cancellation
+                // or disconnect we must keep dispatching until it has run.
+                g_main_context_iteration(context, true);
             }
+            g_cancellable_disconnect(cancellable, cancelHandler);
             g_dbus_connection_signal_unsubscribe(bus, subscription);
             g_dbus_connection_signal_unsubscribe(bus, ownerSubscription);
             if (!request.serviceGone && (cancelled || request.failed || request.overflow)) {
@@ -232,6 +243,14 @@ struct FilePicker::State {
                 outcome = {FilePickerStatus::Cancelled, {}, {}};
             for (auto &response : request.responses)
                 g_variant_unref(response.second);
+            // A queued "closed" emission holds a connection reference, and the connection
+            // holds the context. Dispatch it before retiring this private context.
+            if (!request.busClosed) {
+                g_dbus_connection_close_sync(bus, nullptr, nullptr);
+                while (!request.busClosed)
+                    g_main_context_iteration(context, true);
+            }
+            g_signal_handler_disconnect(bus, closedHandler);
             g_object_unref(bus);
         }
         g_clear_error(&error);
@@ -240,6 +259,10 @@ struct FilePicker::State {
             activeCancel = nullptr;
         }
         g_object_unref(cancellable);
+        // Queued subscription deliveries and "closed" from failed bus setup can still
+        // retain the connection and this context.
+        while (g_main_context_iteration(context, false)) {
+        }
         g_main_context_pop_thread_default(context);
         g_main_context_unref(context);
         if (cancelRequested.load())

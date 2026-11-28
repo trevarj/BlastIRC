@@ -56,6 +56,7 @@ class MessageSelectionFragment {
     struct Cell {
         MessageSelectionRect rect;
         std::size_t begin, end;
+        int lineIndex;
         bool rtl;
     };
     TextMetrics metrics_;

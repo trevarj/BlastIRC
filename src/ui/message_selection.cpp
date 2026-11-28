@@ -156,13 +156,30 @@ void MessageSelectionFragment::rebuild(Renderer &renderer, const MessageSelectio
             cells_.push_back({{stop.cellX, stop.y, stop.cellWidth, stop.height},
                               body.snap(begin + offsets_[i], MessageSelectionSnap::Before),
                               body.snap(begin + offsets_[i + 1], MessageSelectionSnap::After),
+                              stop.lineIndex,
                               (levels.get()[character] & 1) != 0});
         }
         paragraph = paragraphNext;
     }
+    // Hit testing compares whole-body cell endpoints with these native caret stops.
+    if (begin)
+        for (auto &offset : offsets_)
+            offset += begin;
 }
 
 std::size_t MessageSelectionFragment::hit(float localX, float localY) const {
+    const auto endpoint = [localX](const Cell &cell) {
+        const bool rightHalf = localX >= cell.rect.x + cell.rect.width * 0.5F;
+        return rightHalf != cell.rtl ? cell.end : cell.begin;
+    };
+    const auto atStrongCaret = [&](const Cell &cell) {
+        const auto byte = endpoint(cell);
+        const auto it = std::lower_bound(offsets_.begin(), offsets_.end(), byte);
+        if (it == offsets_.end() || *it != byte)
+            return false;
+        const auto &stop = stops_[it - offsets_.begin()];
+        return stop.x == localX && stop.lineIndex == cell.lineIndex;
+    };
     const Cell *nearest = nullptr;
     float bestY = std::numeric_limits<float>::infinity();
     float bestX = std::numeric_limits<float>::infinity();
@@ -179,16 +196,22 @@ std::size_t MessageSelectionFragment::hit(float localX, float localY) const {
             if ((trailing && cell.end > nearest->end) || (!trailing && cell.begin < nearest->begin))
                 nearest = &cell;
         }
+        if (nearest && dy == 0 && bestY == 0 && cell.rtl != nearest->rtl &&
+            cell.lineIndex == nearest->lineIndex) {
+            const auto &n = nearest->rect;
+            const bool sharedEdge = (r.x == localX && n.x + n.width == localX) ||
+                                    (n.x == localX && r.x + r.width == localX);
+            // At a shared bidi edge, prefer the strong caret on this native line.
+            if (sharedEdge && atStrongCaret(cell) && !atStrongCaret(*nearest))
+                nearest = &cell;
+        }
         if (dy < bestY || (dy == bestY && dx < bestX)) {
             nearest = &cell;
             bestY = dy;
             bestX = dx;
         }
     }
-    if (!nearest)
-        return emptyHit_;
-    const bool rightHalf = localX >= nearest->rect.x + nearest->rect.width * 0.5F;
-    return rightHalf != nearest->rtl ? nearest->end : nearest->begin;
+    return nearest ? endpoint(*nearest) : emptyHit_;
 }
 
 void MessageSelectionFragment::rectangles(std::size_t begin, std::size_t end,

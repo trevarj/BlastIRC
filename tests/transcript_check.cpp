@@ -461,6 +461,10 @@ void messageSelectionGeometry(TranscriptTestRenderer &renderer) {
         assert(bidi.hit(cell.cellX + cell.cellWidth * .9f, cell.y + cell.height * .5f) ==
                text.boundaries()[i]);
     }
+    // Both bidi run edges have two logical endpoints. An exact native strong
+    // caret should round-trip instead of picking the first cell in byte order.
+    for (std::size_t i : {1u, 3u})
+        assert(bidi.hit(native[i].x, native[i].y + native[i].height * .5f) == text.boundaries()[i]);
     bidi.rectangles(0, text.text().size(), rectangles);
     assert(!rectangles.empty());
     float selectedWidth = 0, paintedWidth = 0;
@@ -472,6 +476,23 @@ void messageSelectionGeometry(TranscriptTestRenderer &renderer) {
     assert(native.back().cellWidth > 0); // Native end caret is not painted message text.
     bidi.rectangles(text.text().size(), text.text().size(), rectangles);
     assert(rectangles.empty());
+
+    assert(text.update("aא\naאb"));
+    TextFont seamFont;
+    seamFont.family = "DejaVu Sans";
+    // Compress the line pitch so the lower run's top edge also hits the upper
+    // run, even when the font's normal line pitch leaves a small gap.
+    constexpr std::string_view seamMarkup = "<span line_height=\"0.8\">aא\naאb</span>";
+    bidi.rebuild(renderer, text, 0, text.text().size(), seamMarkup, 14, seamFont, 0, true);
+    renderer.measureTextCaretStops(seamMarkup, 14, text.boundaries(), 0, native, seamFont, true);
+    const auto &upperHebrew = native[1];
+    const auto &lowerLatin = native[5];
+    assert(upperHebrew.lineIndex != lowerLatin.lineIndex);
+    assert(upperHebrew.cellX + upperHebrew.cellWidth == lowerLatin.cellX);
+    assert(upperHebrew.y < lowerLatin.y && lowerLatin.y < upperHebrew.y + upperHebrew.height);
+    // At the lower run's exact top edge, its strong caret must not override
+    // the upper line's cell in logical hit order.
+    assert(bidi.hit(lowerLatin.cellX, lowerLatin.y) == text.boundaries()[1]);
 
     assert(text.update("\U0001F1E6\U0001F1E7\U0001F1E8"));
     assert((text.boundaries() == std::vector<std::size_t>{0, 8, 12}));
@@ -5315,6 +5336,12 @@ void messageTextSelection(TranscriptTestRenderer &renderer, float zoom) {
     lines.nick = "Peer";
     lines.text = "q\nA substantially longer second visual line.";
     buffer.messages.push_back(std::move(lines));
+    constexpr std::string_view bidiLead = "First bidi selection line.";
+    blast::Message bidiLines;
+    bidiLines.id = "selection-bidi-lines";
+    bidiLines.nick = "Peer";
+    bidiLines.text = std::string(bidiLead) + "\nzאבb";
+    buffer.messages.push_back(std::move(bidiLines));
     blast::Message link;
     link.id = "selection-link";
     link.nick = "Peer";
@@ -5330,6 +5357,10 @@ void messageTextSelection(TranscriptTestRenderer &renderer, float zoom) {
                                     .width;
     drag(shortLine, std::pair{shortLine.first + longLineWidth * .8f, shortLine.second});
     assert(view.copySelection() && clipboard.clipboardText() == "q");
+    view.clearTextSelection();
+    // point() walks rendered bytes, so the newline has no native offset.
+    drag(point("zאבb", 0), point("zאבb", bidiLead.size() + 5));
+    assert(view.copySelection() && clipboard.clipboardText() == std::string(bidiLead) + "\nzאב");
     view.clearTextSelection();
     drag(point(link.text, 0), point(link.text, link.text.size()));
     assert(view.copySelection() && clipboard.clipboardText() == link.text);

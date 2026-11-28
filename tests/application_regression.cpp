@@ -4084,8 +4084,28 @@ struct ApplicationRegression {
         event.id = "quiet-quit";
         event.nick = "Renamed";
         event.text = "connection closed";
+        auto &query = app.buffer(event.server, event.nick);
+        auto &otherQuery = app.buffer("other-activity", event.nick);
+        Event typing;
+        typing.type = "typing";
+        typing.nick = "rENAMED";
+        typing.text = "active";
+        for (const auto *buffer : {&room, &query, &otherQuery}) {
+            typing.server = buffer->server;
+            typing.target = buffer->target;
+            app.reduce(typing);
+            assert(buffer->typing.contains(typing.nick));
+        }
+        assert(query.nicks.empty());
+        auto historicalQuit = event;
+        historicalQuit.history = true;
+        historicalQuit.target.clear();
+        app.reduce(historicalQuit);
+        assert(query.typing.contains(typing.nick));
         app.reduce(event);
         expectRow(event, ActivityKind::Quit, "Renamed quit: connection closed");
+        assert(room.typing.empty() && query.typing.empty() && query.messages.empty() &&
+               otherQuery.typing.contains(typing.nick));
         assert(room.messages.size() == 5 && app.model.effects.empty());
         app.tick(111);
         assert(room.messages.size() == 5 && app.model.effects.empty());
@@ -4267,6 +4287,58 @@ struct ApplicationRegression {
                                 [&](const auto &nick) { return nick.name == event.nick; }));
         }
         assert(room.messages.size() == beforeHistory && app.model.effects.empty());
+
+        app.model.networks["activity"].nick = "[Me]";
+        for (const string type : {"part", "kick"}) {
+            const bool kick = type == "kick";
+            auto &channel = app.buffer(room.server, "#" + type);
+            Event departure;
+            departure.server = channel.server;
+            departure.target = channel.target;
+            departure.type = "join";
+            departure.nick = "[Me]";
+            app.reduce(departure);
+            auto names = departure;
+            names.type = "names";
+            names.params = {"[Me]", "Leaves", "Stays"};
+            app.reduce(names);
+            assert(channel.joined && app.namesCache_.contains(channel.id) &&
+                   app.namesInProgress_.contains(channel.id));
+            typing.server = channel.server;
+            typing.target = channel.target;
+            for (const auto *nick : {"Leaves", "Stays"}) {
+                typing.nick = nick;
+                app.reduce(typing);
+            }
+
+            departure.type = type;
+            departure.nick = kick ? "Stays" : "{mE}";
+            if (kick)
+                departure.params = {channel.target, "{mE}"};
+            departure.history = true;
+            app.reduce(departure);
+            assert(channel.joined && channel.nicks.size() == 3 && channel.typing.size() == 2 &&
+                   app.namesCache_.contains(channel.id) &&
+                   app.namesInProgress_.contains(channel.id));
+
+            auto otherDeparture = departure;
+            otherDeparture.history = false;
+            otherDeparture.nick = kick ? "[Me]" : "lEAVES";
+            otherDeparture.own = kick;
+            if (kick)
+                otherDeparture.params[1] = "lEAVES";
+            app.reduce(otherDeparture);
+            assert(channel.joined && channel.nicks.size() == 2 &&
+                   std::none_of(channel.nicks.begin(), channel.nicks.end(),
+                                [](const auto &nick) { return nick.name == "Leaves"; }) &&
+                   channel.typing.size() == 1 && channel.typing.contains("Stays"));
+
+            departure.history = false;
+            app.reduce(departure);
+            assert(!channel.joined && channel.nicks.empty() && channel.typing.empty() &&
+                   !app.namesCache_.contains(channel.id) &&
+                   !app.namesInProgress_.contains(channel.id));
+        }
     }
     static void globalRead() {
         RenameDrainPeer peer;

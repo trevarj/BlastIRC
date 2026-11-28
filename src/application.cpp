@@ -2603,26 +2603,31 @@ void Application::reduce(const Event &input) {
         return;
     }
     if (e.type == "quit" || e.type == "away") {
+        const bool quit = e.type == "quit";
         if (e.history) {
-            if (e.type == "quit" && !e.target.empty())
+            if (quit && !e.target.empty())
                 groupPresence(e, false, tag(e, "batch-type") == "netsplit");
             return;
         }
+        const auto sender = fold(e.server, e.nick);
         for (auto &[id, b] : model.buffers)
             if (b.server == e.server) {
                 auto nick = std::find_if(b.nicks.begin(), b.nicks.end(), [&](const auto &value) {
-                    return fold(e.server, value.name) == fold(e.server, e.nick);
+                    return fold(e.server, value.name) == sender;
                 });
-                if (nick == b.nicks.end())
-                    continue;
-                if (e.type == "away") {
-                    nick->away = flag(e, "away") || (!e.text.empty() && tag(e, "away") != "0");
+                if (!quit) {
+                    if (nick != b.nicks.end())
+                        nick->away = flag(e, "away") || (!e.text.empty() && tag(e, "away") != "0");
                     continue;
                 }
+                if (nick != b.nicks.end() ||
+                    (b.kind == "query" && fold(e.server, b.target) == sender))
+                    std::erase_if(b.typing, [&](const auto &item) {
+                        return fold(e.server, item.first) == sender;
+                    });
+                if (nick == b.nicks.end())
+                    continue;
                 b.nicks.erase(nick);
-                std::erase_if(b.typing, [&](const auto &item) {
-                    return fold(e.server, item.first) == fold(e.server, e.nick);
-                });
                 auto event = e;
                 event.target = b.target;
                 groupPresence(event, false, tag(e, "batch-type") == "netsplit");
@@ -2797,16 +2802,12 @@ void Application::reduce(const Event &input) {
             e.type == "kick" ? (e.params.size() > 1 ? e.params[1] : tag(e, "victim")) : e.nick;
         if (victim.empty())
             victim = e.nick;
-        if (!e.history) {
-            std::erase_if(b.nicks, [&](const auto &nick) {
-                return fold(e.server, nick.name) == fold(e.server, victim);
-            });
-            std::erase_if(b.typing, [&](const auto &item) {
-                return fold(e.server, item.first) == fold(e.server, victim);
-            });
-        }
         if (!e.history && fold(e.server, victim) == fold(e.server, n.nick)) {
             b.joined = false;
+            b.nicks.clear();
+            b.typing.clear();
+            namesCache_.erase(b.id);
+            namesInProgress_.erase(b.id);
             if (model.channelTools.buffer == b.id) {
                 invalidateChannelTools("Channel is no longer joined");
                 model.channelTools.open = false;
@@ -2818,6 +2819,13 @@ void Application::reduce(const Event &input) {
                     std::erase_if(s.channels, [&](const auto &target) {
                         return fold(e.server, target) == fold(e.server, b.target);
                     });
+        } else if (!e.history) {
+            std::erase_if(b.nicks, [&](const auto &nick) {
+                return fold(e.server, nick.name) == fold(e.server, victim);
+            });
+            std::erase_if(b.typing, [&](const auto &item) {
+                return fold(e.server, item.first) == fold(e.server, victim);
+            });
         }
         if (e.type == "kick") {
             // Kicks are moderation events, not optional SMART presence noise.

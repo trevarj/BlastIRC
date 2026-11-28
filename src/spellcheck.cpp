@@ -298,13 +298,6 @@ struct Spellcheck::State {
                     bool accepted = false;
                     for (auto &engine : engines) {
                         auto encoded = convert(word, engine.encoding.c_str(), "UTF-8");
-                        if (!encoded && !all) {
-                            checked.error =
-                                "Text cannot be represented in spelling dictionary encoding: " +
-                                checked.language;
-                            checked.misspelled.clear();
-                            return checked;
-                        }
                         if (encoded && engine.dictionary->spell(*encoded)) {
                             accepted = true;
                             break;

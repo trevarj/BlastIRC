@@ -41,16 +41,17 @@ void customDictionaries() {
     const auto folder = root / "first", other = root / "second";
     fs::create_directory(folder);
     fs::create_directory(other);
-    auto writePair = [](const fs::path &base, std::string_view words) {
+    auto writePair = [](const fs::path &base, std::string_view words,
+                        std::string_view encoding = "UTF-8") {
         std::ofstream aff(base.string() + ".aff");
         std::ofstream dic(base.string() + ".dic");
-        aff << "SET UTF-8\nTRY abcdefghijklmnopqrstuvwxyz\nREP 1\nREP ziggno ziggon\n";
+        aff << "SET " << encoding << "\nTRY abcdefghijklmnopqrstuvwxyz\nREP 1\nREP ziggno ziggon\n";
         dic << words;
         assert(aff && dic);
     };
     const auto first = folder / "xx_AA", second = other / "xx_BB";
     writePair(first, "2\nziggon\nfroblen\n");
-    writePair(second, "2\nziggon\nquarnen\n");
+    writePair(second, "2\nziggon\nquarnen\n", "ISO8859-1");
     writePair(other / "xx_AA", "1\ndribnen\n");
     writePair(folder / "bad.id", "1\ndribnen\n");
     writePair(folder / "auto", "1\ndribnen\n");
@@ -92,6 +93,16 @@ void customDictionaries() {
     assert(result.error.empty() && result.misspelled.size() == 1);
     assert(result.misspelled.front().begin == 0 && result.misspelled.front().end == 7);
     assert(contains(checker.suggest("ziggno", all), "ziggon"));
+
+    // A word outside this dictionary's encoding must not hide the rest of the draft's spelling.
+    constexpr std::string_view mixed = "quarnen Жора quarnne";
+    checker.request(4, std::string(mixed), "xx_BB");
+    result = await(checker, 4);
+    assert(result.error.empty() && result.misspelled.size() == 2);
+    assert(mixed.substr(result.misspelled[0].begin,
+                        result.misspelled[0].end - result.misspelled[0].begin) == "Жора");
+    assert(mixed.substr(result.misspelled[1].begin,
+                        result.misspelled[1].end - result.misspelled[1].begin) == "quarnne");
 
     fs::remove_all(root);
 }

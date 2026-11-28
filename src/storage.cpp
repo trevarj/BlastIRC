@@ -2641,9 +2641,12 @@ void Storage::renameBuffer(const string &oldId, const string &newId) {
     };
     auto &source = oldHistory.historyState;
     auto &destination = mergedHistory.historyState;
-    bool overlap =
-        sameId(source.oldest, destination.oldest) || sameId(source.oldest, destination.newest) ||
-        sameId(source.newest, destination.oldest) || sameId(source.newest, destination.newest);
+    const bool sourcePrecedes = sameId(source.newest, destination.oldest);
+    const bool sourceFollows = sameId(source.oldest, destination.newest);
+    const bool sharedOldest = sameId(source.oldest, destination.oldest);
+    const bool sharedNewest = sameId(source.newest, destination.newest);
+    const bool sameOldest = sharedOldest || source.oldest == destination.oldest;
+    bool overlap = sourcePrecedes || sourceFollows || sharedOldest || sharedNewest;
     if (!overlap) {
         Statement shared(impl->db, "SELECT 1 FROM messages AS s JOIN messages AS d "
                                    "ON d.buffer=? AND d.id=s.id WHERE s.buffer=? "
@@ -2660,13 +2663,23 @@ void Storage::renameBuffer(const string &oldId, const string &newId) {
                  sameTime(destination.newest, source.oldest))
             destination.gaps.push_back({0, destination.newest, source.oldest, false});
     }
-    if (destination.oldest.time.empty() || before(source.oldest, destination.oldest)) {
+    const auto hasCursor = [](const HistoryCursor &cursor) {
+        return !cursor.id.empty() || !cursor.time.empty();
+    };
+    if (hasCursor(source.oldest) &&
+        (!hasCursor(destination.oldest) || (sourcePrecedes && !sameOldest) ||
+         (sharedOldest && destination.oldest.time.empty() && !source.oldest.time.empty()) ||
+         before(source.oldest, destination.oldest))) {
         destination.oldest = source.oldest;
-        destination.beginning = source.beginning;
-    } else if (destination.oldest == source.oldest) {
-        destination.beginning = destination.beginning || source.beginning;
+        if (!sameOldest)
+            destination.beginning = source.beginning;
     }
-    if (destination.newest.time.empty() || before(destination.newest, source.newest))
+    if (sameOldest)
+        destination.beginning = destination.beginning || source.beginning;
+    if (hasCursor(source.newest) &&
+        (!hasCursor(destination.newest) || (sourceFollows && !sharedNewest) ||
+         (sharedNewest && destination.newest.time.empty() && !source.newest.time.empty()) ||
+         before(destination.newest, source.newest)))
         destination.newest = source.newest;
     {
         Statement move(impl->db, "UPDATE history_gaps SET buffer=? WHERE buffer=?");

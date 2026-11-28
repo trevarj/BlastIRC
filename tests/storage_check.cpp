@@ -2363,13 +2363,62 @@ static void protocolHistoryStorage(const fs::path &database, int64_t now) {
         // Conversely an exact shared opaque boundary proves the seam, even in a tie.
         tiedSource.id = "HistoryNet/OverlapSource";
         tiedDestination.id = "HistoryNet/OverlapDestination";
-        tiedSource.historyState = {{"z", tie}, {"A", tie}, false, {}};
+        tiedSource.historyState = {{"z", tie}, {"A", tie}, true, {}};
         tiedDestination.historyState = {{"A", tie}, {"B", tie}, false, {}};
         storage.saveHistoryState(tiedSource);
         storage.saveHistoryState(tiedDestination);
         storage.renameBuffer(tiedSource.id, tiedDestination.id);
         storage.loadHistoryState(tiedDestination);
-        assert(tiedDestination.historyState.gaps.empty());
+        assert((tiedDestination.historyState.oldest == HistoryCursor{"z", tie} &&
+                tiedDestination.historyState.newest == HistoryCursor{"B", tie} &&
+                tiedDestination.historyState.beginning &&
+                tiedDestination.historyState.gaps.empty()));
+        // A query without saved history bounds must not erase msgid-only destination bounds.
+        auto unbounded = sendBuffer("HistoryNet/Unbounded");
+        unbounded.kind = "query";
+        const HistoryCursor oldestId{"first-id", ""}, newestId{"last-id", ""};
+        const auto last = message(newestId.id, now + 1);
+        storage.append(unbounded.id, last, "", 0, false, &unbounded);
+        auto msgidOnly = sendBuffer("HistoryNet/MsgidOnly");
+        msgidOnly.kind = "query";
+        storage.append(msgidOnly.id, message(oldestId.id, now), "", 0, false, &msgidOnly);
+        storage.append(msgidOnly.id, last);
+        msgidOnly.historyState = {oldestId, newestId, true, {}};
+        storage.saveHistoryState(msgidOnly);
+        storage.renameBuffer(unbounded.id, msgidOnly.id);
+        Storage reopened;
+        reopened.loadHistoryState(msgidOnly);
+        assert(msgidOnly.historyState.oldest == oldestId &&
+               msgidOnly.historyState.newest == newestId && msgidOnly.historyState.beginning);
+        // Conversely, a newer source sharing the destination's last ID extends only that end.
+        const HistoryCursor nextId{"next-id", ""};
+        unbounded.historyState = {newestId, nextId, false, {}};
+        storage.append(unbounded.id, last, "", 0, false, &unbounded);
+        storage.append(unbounded.id, message(nextId.id, now + 2));
+        storage.saveHistoryState(unbounded);
+        storage.renameBuffer(unbounded.id, msgidOnly.id);
+        reopened.loadHistoryState(msgidOnly);
+        assert(msgidOnly.historyState.oldest == oldestId &&
+               msgidOnly.historyState.newest == nextId && msgidOnly.historyState.beginning &&
+               msgidOnly.historyState.gaps.empty());
+        msgidOnly.historyState.beginning = false;
+        storage.saveHistoryState(msgidOnly);
+        unbounded.historyState = {oldestId, oldestId, true, {}};
+        storage.saveHistoryState(unbounded);
+        storage.renameBuffer(unbounded.id, msgidOnly.id);
+        reopened.loadHistoryState(msgidOnly);
+        assert(msgidOnly.historyState.oldest == oldestId &&
+               msgidOnly.historyState.newest == nextId && msgidOnly.historyState.beginning);
+        // Matching IDs can supply server times without replacing the known beginning.
+        const HistoryCursor timedOldest{oldestId.id, "2026-11-03T12:00:01Z"};
+        const HistoryCursor timedNewest{nextId.id, "2026-11-03T12:00:02Z"};
+        unbounded.historyState = {timedOldest, timedNewest, false, {}};
+        storage.saveHistoryState(unbounded);
+        storage.renameBuffer(unbounded.id, msgidOnly.id);
+        Storage timestampReopened;
+        timestampReopened.loadHistoryState(msgidOnly);
+        assert(msgidOnly.historyState.oldest == timedOldest &&
+               msgidOnly.historyState.newest == timedNewest && msgidOnly.historyState.beginning);
         storage.clearHistory(target.id);
         storage.loadHistoryState(target);
         assert(target.historyState.oldest.id.empty() && target.historyState.gaps.empty() &&

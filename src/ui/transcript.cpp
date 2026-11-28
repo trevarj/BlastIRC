@@ -6067,7 +6067,7 @@ struct TranscriptView::Impl {
                     desired = ui_logic::anchoredBodyScroll(
                         oldScroll, oldBodyTop, rowTop + (anchorMeasured ? row.bodyOffset : 0),
                         oldBodyHeight, row.bodyHeight, reflow && anchorMeasured);
-                const double rowEnd = rowTop + row.height;
+                const double rowEnd = rowTop + (row.height - row.gapHeight);
                 if ((reflow || row.height != oldRowHeight) && desired >= rowEnd)
                     desired = std::nextafter(static_cast<float>(rowEnd),
                                              -std::numeric_limits<float>::infinity());

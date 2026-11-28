@@ -3437,6 +3437,30 @@ void durableHistoryGaps(TranscriptTestRenderer &renderer) {
             buffer.historyState.gaps.clear();
             arrange();
             near(sceneBounds(body(view, "GapBody4", true).row).y, anchoredY);
+
+            // Shrinking a row below a history gap must clamp to the row's real end.
+            buffer.historyState.gaps = {{77, {}, {"gap-row-4", {}}, true}};
+            buffer.messages[4].reactions["👍"] = {"Peer"};
+            arrange();
+            const auto beforeShrink = sceneBounds(body(view, "GapBody4", true).row);
+            const auto *shrinkGap = control(":history-gap:77");
+            assert(shrinkGap && shrinkGap->visible() && shrinkGap->height() > scale);
+            near(sceneBounds(*shrinkGap).y + shrinkGap->height(), beforeShrink.y);
+            scroll->setScrollOffset(scroll->scrollOffset() + beforeShrink.y + beforeShrink.height -
+                                    viewport.y - scale);
+            arrange();
+            const auto readingRow = sceneBounds(body(view, "GapBody4", true).row);
+            near(readingRow.y + readingRow.height, viewport.y + scale);
+            assert(!pane.following);
+
+            buffer.messages[4].reactions.clear();
+            arrange();
+            const auto afterShrink = sceneBounds(body(view, "GapBody4", true).row);
+            assert(readingRow.height - afterShrink.height > scale);
+            near(afterShrink.y + afterShrink.height, viewport.y);
+            assert(!pane.following);
+            buffer.historyState.gaps.clear();
+
             viewport.height = 1800 * scale;
             buffer.historyState.gaps = {{76, {}, {"pruned-boundary", {}}, false}};
             arrange();

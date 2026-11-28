@@ -6923,6 +6923,33 @@ void commandShortcutCheck() {
     dispatcher.setSceneRoot(nullptr);
 }
 
+void unicodeChordCheck() {
+    using namespace blast;
+    auto model = edgeModel();
+    model.settings.bindings["jump-channel"] = "C-x S-É";
+    Clipboard clipboard;
+    Theme theme;
+    theme.update(model);
+    InputDispatcher dispatcher;
+    PangoRenderer renderer;
+    Ui ui(model, clipboard);
+    dispatcher.setSceneRoot(&ui.root());
+    ui.setInputDispatcher(dispatcher);
+    ui.setWindowActive(true);
+    ui.update(1600, 1000, 1);
+    ui.root().layout(renderer);
+    auto *input = inputWithText(ui.root(), edgeDrafts[0]);
+    assert(input && visible(*input));
+    dispatcher.setFocus(input->inputArea());
+    hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Ctrl);
+    hostKey(ui, dispatcher, XKB_KEY_Eacute, KeyMod::Shift, 0x00c9);
+    auto *jump = areaWithKey(ui.root(), "channel-jump");
+    assert(jump && visible(*jump) && dispatcher.focusedArea() == jump);
+    assert(input->value() == edgeDrafts[0] && model.buffers.at(edgeBuffers[0]).draft == edgeDrafts[0]);
+    dispatcher.setFocus(nullptr);
+    dispatcher.setSceneRoot(nullptr);
+}
+
 void ordinaryTypingFocusCheck() {
     using namespace blast;
     auto model = edgeModel();
@@ -11645,6 +11672,7 @@ void runTranscriptLinkFocusCheck(
 void runUiIntegrationCheck() {
     codecs::installImageDecoder();
     commandShortcutCheck();
+    unicodeChordCheck();
     wordPredictionBindingsCheck();
     cycleSpellingBindingsCheck();
     nextActivityNativeCheck();

@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <glib.h>
 #include <optional>
 #include <span>
 #include <string>
@@ -358,7 +359,8 @@ inline std::string canonical(std::string_view chord) {
         std::string token(chord.substr(0, length));
         chord.remove_prefix(length);
         for (auto &c : token)
-            c = std::tolower(static_cast<unsigned char>(c));
+            if (c >= 'A' && c <= 'Z')
+                c += 'a' - 'A';
         std::array<bool, modifiers.size()> present{};
         std::string_view key = token;
         for (;;) {
@@ -389,6 +391,16 @@ inline std::string canonical(std::string_view chord) {
         for (std::size_t i = 0; i < modifiers.size(); ++i)
             if (present[i])
                 result += modifiers[i];
+        char lowercase[6];
+        if (key.size() >= 2 && key.size() <= 4 && static_cast<unsigned char>(key.front()) >= 0x80) {
+            const auto scalar = g_utf8_get_char_validated(key.data(), key.size());
+            if (scalar <= 0x10ffff && g_utf8_next_char(key.data()) == key.data() + key.size()) {
+                const auto lower = g_unichar_tolower(scalar);
+                if (lower != scalar)
+                    key = {lowercase,
+                           static_cast<std::size_t>(g_unichar_to_utf8(lower, lowercase))};
+            }
+        }
         result += key;
     }
     return result;

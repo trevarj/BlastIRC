@@ -360,10 +360,9 @@ std::string bindingStroke(const InputArea::KeyData &key) {
         return {};
     default: {
         char text[64]{};
-        const auto sym = xkb_keysym_to_lower(key.sym);
-        if (xkb_keysym_to_utf8(sym, text, sizeof(text)) > 1)
+        if (xkb_keysym_to_utf8(key.sym, text, sizeof(text)) > 1)
             name = text;
-        else if (xkb_keysym_get_name(sym, text, sizeof(text)) > 0)
+        else if (xkb_keysym_get_name(xkb_keysym_to_lower(key.sym), text, sizeof(text)) > 0)
             name = text;
         break;
     }

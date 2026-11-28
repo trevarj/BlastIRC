@@ -44,6 +44,7 @@ toml_dep = dependency('tomlplusplus')
 fontconfig_dep = dependency('fontconfig')
 sdl_dep = dependency('sdl3')
 sdl_mixer_dep = dependency('sdl3-mixer')
+glib_dep = dependency('glib-2.0')
 gio_dep = dependency('gio-2.0')
 json_dep = dependency('nlohmann_json')
 
@@ -95,7 +96,7 @@ picker_dep = declare_dependency(
   include_directories: src_inc,
   dependencies: [gio_dep, threads_dep, upload_dep],
 )
-storage_deps = [sqlite_dep, toml_dep, upload_dep]
+storage_deps = [sqlite_dep, toml_dep, upload_dep, glib_dep]
 asset_dir = get_option('datadir') / 'blastirc' / 'assets'
 app_cpp_args = [
   '-DBLASTIRC_ASSET_DIR="' + (get_option('prefix') / asset_dir) + '"',
@@ -215,12 +216,12 @@ if get_option('tests')
   test('upload', upload_check)
 
   ui_check = executable('blastirc-ui-check', 'src/ui/logic_check.cpp',
-    include_directories: src_inc, dependencies: irc_dep, cpp_args: check_args)
+    include_directories: src_inc, dependencies: [irc_dep, glib_dep], cpp_args: check_args)
   test('workspace_logic', ui_check)
 
   workspace_check = executable('blastirc-workspace-check',
     'tests/workspace_check.cpp', 'src/ui/workspace.cpp',
-    dependencies: irc_dep, cpp_args: check_args)
+    dependencies: [irc_dep, glib_dep], cpp_args: check_args)
   test('workspace_check', workspace_check)
 
   native_input_check = executable('blastirc-native-input-check', 'tests/native_input_check.cpp',

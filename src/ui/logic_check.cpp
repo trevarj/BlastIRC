@@ -684,6 +684,8 @@ int main() {
     editingCommands();
     assert(fuzzy("br", "blastirc") > fuzzy("zz", "blastirc"));
     assert(canonical("C-x  B") == "c-x b");
+    assert(canonical("C-x S-É") == "c-x s-é");
+    assert(bindingConflicts("C-x S-É", "c-x s-é"));
     assert(bindingConflicts("c-x j", "c-x j"));
     assert(bindingConflicts("C-X J", "\t c-x  j \n"));
     assert(bindingConflicts("C-x Enter", "c-x RETURN"));

@@ -3998,12 +3998,26 @@ struct Dialogs::Impl {
         label(*profiles, "Identity changes affect every network listed above; network-only "
                          "server passwords stay in Networks.");
         auto *details = section("identities.profile", "Profile");
-        text(*details, "Profile name", identity.name, [this, ii](const std::string &value) {
-            const std::string old = model.identities.at(ii).name;
-            model.identities.at(ii).name = value;
+        auto *profileName = text(*details, "Profile name", identity.name, {});
+        profileName->setOnChange([this, ii, profileName](const std::string &value) {
+            auto &identity = model.identities.at(ii);
+            const bool unique = !value.empty() &&
+                                std::none_of(model.identities.begin(), model.identities.end(),
+                                             [&](const auto &entry) {
+                                                 return &entry != &identity && entry.name == value;
+                                             });
+            profileName->setInvalid(!unique);
+            if (!unique) {
+                invalidFields.insert(profileName);
+                return;
+            }
+            invalidFields.erase(profileName);
+            if (value == identity.name)
+                return;
             for (auto &server : model.servers)
-                if (server.identity == old)
+                if (server.identity == identity.name)
                     server.identity = value;
+            identity.name = value;
             identityPicker->setOptions(identityNames());
             identityPicker->setSelectedIndexSilently(ii);
             if (networkIdentityPicker && serverIndex < model.servers.size()) {

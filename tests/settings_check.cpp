@@ -1886,7 +1886,7 @@ void runSettingsCheck() {
     model.identities.push_back({"shared", "SharedNick", "shareduser", "Shared Real Name",
                                 "identity-secret", "/private/cert.pem", "/private/key.pem"});
     model.identities.push_back(
-        {"separate", "OtherNick", "otheruser", "Other Real Name", "other-secret", {}, {}});
+        {"Home", "OtherNick", "otheruser", "Other Real Name", "other-secret", {}, {}});
     ServerConfig alpha, beta;
     alpha.name = "Alpha network";
     beta.name = "Beta network";
@@ -2558,13 +2558,50 @@ void runSettingsCheck() {
     // The link enters the one credential editor for the chosen shared identity.
     edit(dispatcher, *named<Input>(dialogs, "Nickname"), "RenamedNick");
     edit(dispatcher, *named<Input>(dialogs, "SASL password (PLAIN)"), "new-identity-secret");
-    edit(dispatcher, *named<Input>(dialogs, "Profile name"), "shared-renamed");
+    edit(dispatcher, *named<Input>(dialogs, "Profile name"), "Work");
     assert(model.identities[0].nick == "RenamedNick" &&
            model.identities[0].password == "new-identity-secret");
-    assert(model.servers[0].identity == "shared-renamed" &&
-           model.servers[1].identity == "shared-renamed");
+    assert(model.servers[0].identity == "Work" && model.servers[1].identity == "Work");
     assert(model.identities[1].password == "other-secret");
+
+    category("Networks");
+    named<Select>(dialogs, "Shared identity profile")->setSelectedIndex(1);
+    sync();
     category("Identities");
+    auto *profileName = named<Input>(dialogs, "Profile name");
+    const auto expectIdentityNames = [&](std::string_view workName) {
+        assert(model.identities[0].name == workName && model.identities[1].name == "Home" &&
+               model.servers[0].identity == workName && model.servers[1].identity == "Home");
+    };
+    expectIdentityNames("Work");
+    model.actions.clear();
+    for (const auto *invalid : {"Home", ""}) {
+        edit(dispatcher, *profileName, invalid);
+        assert(profileName->invalid());
+        expectIdentityNames("Work");
+        press(dispatcher, *button(dialogs, "Save now"));
+        assert(model.actions.empty() && profileName->value() == invalid);
+    }
+    for (const auto *valid : {"Office", "home", " Office "}) {
+        edit(dispatcher, *profileName, valid);
+        assert(!profileName->invalid());
+        expectIdentityNames(valid);
+    }
+    category("Networks");
+    assert(named<Select>(dialogs, "Shared identity profile")->selectedText() == "Home");
+    named<Select>(dialogs, "Network")->setSelectedIndex(0);
+    sync();
+    assert(named<Select>(dialogs, "Shared identity profile")->selectedText() == " Office ");
+
+    category("Identities");
+    press(dispatcher, *button(dialogs, "Add identity"));
+    sync();
+    assert(model.identities.size() == 3 && named<Select>(dialogs, "Profile")->selectedIndex() == 2);
+    press(dispatcher, *button(dialogs, "Remove identity…"));
+    press(dispatcher, *button(dialogs, "Remove identity"));
+    sync();
+    assert(model.identities.size() == 2);
+    expectIdentityNames(" Office ");
     named<Select>(dialogs, "Profile")->setSelectedIndex(1);
     sync();
     edit(dispatcher, *named<Input>(dialogs, "Nickname"), "OnlyOtherNick");
@@ -2652,8 +2689,8 @@ void runSettingsCheck() {
     assert(loaded.settings.uiFontWeight == 400 && loaded.settings.messageFontWeight == 600);
     assert(loaded.identities[0].nick == "RenamedNick" &&
            loaded.identities[1].nick == "OnlyOtherNick" &&
-           loaded.servers[0].identity == "shared-renamed" &&
-           loaded.servers[1].identity == "shared-renamed");
+           loaded.identities[0].name == " Office " && loaded.identities[1].name == "Home" &&
+           loaded.servers[0].identity == " Office " && loaded.servers[1].identity == "Home");
     assert(loaded.settings.transparency && std::abs(loaded.settings.opacity - .64f) < .001f &&
            loaded.servers[0].alias == "Friendly alpha" &&
            loaded.servers[0].avatar == "/tmp/alpha avatar.png");

@@ -4637,6 +4637,192 @@ struct ApplicationRegression {
                              [](const auto &entry) { return entry.second.target == "#unknown"; }));
         }
     }
+    static void textReactionAnnotations() {
+        RenameDrainPeer peer;
+        Application app;
+        app.model = Model{};
+        app.model.settings.retentionDays = 0;
+        app.storage_.prune(app.model.settings);
+        Identity identity;
+        identity.nick = "Me";
+        ServerConfig config;
+        config.name = "text-reaction-annotations";
+        config.host = "127.0.0.1";
+        config.port = peer.port;
+        config.tls = false;
+        app.model.servers = {config};
+        app.clients_[config.name] = std::make_unique<NetworkClient>(config, identity);
+        auto &client = *app.clients_.at(config.name);
+        client.start();
+        peer.accept();
+        peer.expect("CAP", {"LS", "302"});
+        peer.send(":server CAP * LS :batch message-tags server-time");
+        peer.expect("NICK", {identity.nick});
+        peer.expect("USER", {identity.username, "0", "*", identity.realname});
+        peer.expect("CAP", {"REQ", "batch message-tags server-time"});
+        peer.send(":server CAP Me ACK :batch message-tags server-time");
+        peer.expect("CAP", {"END"});
+        peer.send(":server 001 Me :Welcome");
+        peer.send(":server 376 Me :End of MOTD");
+        const auto drain = [&] {
+            peer.fence();
+            auto events = client.poll();
+            for (const auto &event : events)
+                app.reduce(event);
+            return events;
+        };
+        drain();
+        const auto &network = app.model.networks.at(config.name);
+        assert(network.state == "Ready" && network.caps.contains("message-tags"));
+
+        peer.send("@msgid=parent;time=2026-11-01T00:00:00.000Z :Peer!u@host PRIVMSG Me :Original");
+        peer.send("@msgid=added;+reply=parent;+draft/react=+1 :Peer!u@host PRIVMSG Me :Agreed");
+        drain();
+        auto &room = app.model.buffers.at(config.name + "/peer");
+        const auto row = [&](const string &id) { return sourceMessage(app.model, room.id, id); };
+        const auto assertBody = [&](const string &id, const string &body) {
+            assert(row(id) && row(id)->text == body && row(id)->reply == "parent");
+        };
+        assert(room.messages.size() == 2);
+        assertBody("added", "Agreed");
+        assert(row("parent")->reactions.at("+1") == vector<string>{"Peer"});
+        assert(app.storage_.message(room.id, "parent")->reactions.at("+1") ==
+               vector<string>{"Peer"});
+
+        peer.send("@msgid=removed;+reply=parent;+draft/unreact=+1 :Peer!u@host PRIVMSG Me :Wait");
+        drain();
+        assert(room.messages.size() == 3);
+        assertBody("removed", "Wait");
+        assert(row("parent")->reactions.empty() &&
+               app.storage_.message(room.id, "parent")->reactions.empty());
+
+        Event result;
+        result.type = "message";
+        result.history = true;
+        result.server = room.server;
+        result.target = room.target;
+        result.nick = "Peer";
+        result.id = "search-annotation";
+        result.reply = "parent";
+        result.text = "Old search result";
+        result.label = "annotation-search";
+        result.tags = {{"search", "1"}, {"+draft/react", "+1"}};
+        app.searchRequests_[room.server] = {result.label, room.id, room.server, room.target,
+                                            network.sessionGeneration};
+        app.reduce(result);
+        const auto &results = app.model.buffers.at(config.name + "/*search*");
+        assert(results.messages.size() == 1 && results.messages.front().sourceId == result.id &&
+               row("parent")->reactions.empty());
+        peer.send(":server BATCH +reaction-search soju.im/search Peer");
+        peer.send("@batch=reaction-search;+reply=parent;+draft/react=+1 "
+                  ":Peer!u@host TAGMSG Me");
+        peer.send(":server BATCH -reaction-search");
+        const auto searchEvents = drain();
+        assert(std::any_of(searchEvents.begin(), searchEvents.end(), [](const auto &event) {
+            return event.type == "reaction" && event.tags.contains("search");
+        }));
+        assert(row("parent")->reactions.empty());
+
+        const auto history = [&](const string &id, const string &wireId, const string &text) {
+            peer.send(":server BATCH +" + id + " chathistory Peer");
+            peer.send("@batch=" + id + ";msgid=" + wireId +
+                      ";time=2026-11-02T00:00:00.000Z;+reply=parent;+draft/react=+1 "
+                      ":Peer!u@host PRIVMSG Me :" +
+                      text);
+            peer.send(":server BATCH -" + id);
+            const auto events = drain();
+            const auto end = std::find_if(events.begin(), events.end(), [](const auto &event) {
+                return event.type == "history_end";
+            });
+            assert(end != events.end() && end->tags.at("count") == "1" &&
+                   end->tags.at("oldest-id") == wireId && end->tags.at("newest-id") == wireId);
+        };
+        history("repeat-loaded", "added", "Agreed");
+        assert(row("parent")->reactions.empty());
+        app.messageCount_ -=
+            std::erase_if(room.messages, [](const auto &message) { return message.id == "added"; });
+        assert(app.storage_.message(room.id, "added") && !row("added"));
+        history("repeat-durable", "added", "Agreed");
+        assertBody("added", "Agreed");
+        assert(row("parent")->reactions.empty() &&
+               app.storage_.message(room.id, "parent")->reactions.empty());
+
+        const auto database =
+            std::filesystem::path(std::getenv("XDG_DATA_HOME")) / "blastirc/state.sqlite3";
+        sqlite3 *fault = nullptr;
+        assert(sqlite3_open(database.c_str(), &fault) == SQLITE_OK);
+        assert(sqlite3_exec(fault,
+                            "CREATE TRIGGER reject_text_annotation BEFORE INSERT ON history_state "
+                            "WHEN NEW.buffer='text-reaction-annotations/peer' BEGIN "
+                            "SELECT RAISE(ABORT,'text annotation history rejected'); END;",
+                            nullptr, nullptr, nullptr) == SQLITE_OK);
+        history("annotation-failed", "history-tagged", "History annotation");
+        assert(!row("history-tagged") && !app.storage_.message(room.id, "history-tagged") &&
+               row("parent")->reactions.empty() &&
+               app.storage_.message(room.id, "parent")->reactions.empty());
+        assert(sqlite3_exec(fault, "DROP TRIGGER reject_text_annotation", nullptr, nullptr,
+                            nullptr) == SQLITE_OK);
+        sqlite3_close(fault);
+        history("annotation-retry", "history-tagged", "History annotation");
+        assertBody("history-tagged", "History annotation");
+        assert(row("parent")->reactions.at("+1") == vector<string>{"Peer"});
+        assert(app.storage_.message(room.id, "parent")->reactions.at("+1") ==
+               vector<string>{"Peer"});
+        assert(room.historyState.newest.id == "history-tagged");
+
+        Event ghost;
+        ghost.type = "message";
+        ghost.server = room.server;
+        ghost.target = room.target;
+        ghost.nick = identity.nick;
+        ghost.own = true;
+        ghost.label = "annotation-confirmation";
+        ghost.text = "Pending reply";
+        ghost.tags["pending"] = "1";
+        app.reduce(ghost);
+        peer.send("@label=annotation-confirmation;msgid=echo-annotation;+reply=parent;"
+                  "+draft/react=ok :Me!u@host PRIVMSG PreviousNick :Pending reply");
+        drain();
+        assertBody("echo-annotation", "Pending reply");
+        assert(!row("echo-annotation")->pending && row("echo-annotation")->own &&
+               row("parent")->reactions.at("ok") == vector<string>{"Me"} &&
+               !app.model.buffers.contains(config.name + "/previousnick"));
+
+        ghost.label = "annotation-no-msgid";
+        ghost.text = "Pending reply without a wire ID";
+        app.reduce(ghost);
+        const string noIdEcho = "@label=annotation-no-msgid;+reply=parent;+draft/react=idless "
+                                ":Me!u@host PRIVMSG Peer :Pending reply without a wire ID";
+        peer.send(noIdEcho);
+        drain();
+        const auto confirmed =
+            std::find_if(room.messages.begin(), room.messages.end(),
+                         [&](const auto &message) { return message.label == ghost.label; });
+        assert(confirmed != room.messages.end() && confirmed->id.starts_with("local:") &&
+               !confirmed->pending && confirmed->sendStatus == SendStatus::Confirmed &&
+               confirmed->reply == "parent" && confirmed->text == ghost.text &&
+               row("parent")->reactions.at("idless") == vector<string>{"Me"});
+        peer.send("@+reply=parent;+draft/unreact=idless :Me!u@host TAGMSG Peer");
+        drain();
+        assert(!row("parent")->reactions.contains("idless"));
+        const auto confirmedSize = room.messages.size();
+        peer.send(noIdEcho);
+        drain();
+        assert(room.messages.size() == confirmedSize &&
+               !row("parent")->reactions.contains("idless") &&
+               !app.storage_.message(room.id, "parent")->reactions.contains("idless"));
+
+        peer.send("@msgid=server-parent :irc.example NOTICE Me :Server parent");
+        peer.send("@msgid=server-annotation;+reply=server-parent;+draft/react=ok "
+                  ":irc.example NOTICE Me :Server annotation");
+        drain();
+        const auto serverBuffer = config.name + "/*server*";
+        const auto *annotation = sourceMessage(app.model, serverBuffer, "server-annotation");
+        const auto *parent = sourceMessage(app.model, serverBuffer, "server-parent");
+        assert(annotation && annotation->reply == "server-parent" && parent &&
+               parent->reactions.at("ok") == vector<string>{"irc.example"} &&
+               !app.model.buffers.contains(config.name + "/irc.example"));
+    }
     static void zncReconnectPlaybackCursor() {
         RenameDrainPeer peer;
         Application app;
@@ -7591,6 +7777,7 @@ struct ApplicationRegression {
         sparseAroundRollbackPreservesLoadedWindow();
         historyWriterRollback();
         sameTimestampLatestThenOwnedBefore();
+        textReactionAnnotations();
         idlessReplayReusesUnloadedServerRow();
         sameTimestampCanonicalContextAndConfirmedOverlap();
         sameTimestampRankReconciliationRollback();

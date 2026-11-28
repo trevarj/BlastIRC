@@ -1406,7 +1406,9 @@ void Application::presence(Buffer &b, Event e, const string &text, bool emit) {
         effect(std::move(e), b);
 }
 bool Application::insert(Buffer &b, Message m, bool persist, const string &completedSend,
-                         bool confirmed) {
+                         bool confirmed, bool *firstAdmission) {
+    if (firstAdmission)
+        *firstAdmission = false;
     ++mentionsLiveRevision_;
     if (!m.id.empty()) {
         auto duplicate = std::find_if(b.messages.begin(), b.messages.end(),
@@ -1430,6 +1432,7 @@ bool Application::insert(Buffer &b, Message m, bool persist, const string &compl
             return false;
         }
     }
+    bool admissionKnown = true;
     bool anonymousReplay = false;
     if (m.history && m.id.empty() && savingAllowed_ && persist && completedSend.empty() &&
         (b.kind == "channel" || b.kind == "query")) {
@@ -1445,6 +1448,7 @@ bool Application::insert(Buffer &b, Message m, bool persist, const string &compl
         } catch (const std::exception &e) {
             if (applyingHistory_)
                 throw;
+            admissionKnown = false;
             report(e.what(), b.server);
         }
     }
@@ -1469,17 +1473,25 @@ bool Application::insert(Buffer &b, Message m, bool persist, const string &compl
                 }
             }
         } catch (const std::exception &e) {
+            if (applyingHistory_)
+                throw;
+            admissionKnown = false;
             report(e.what(), b.server);
         }
     }
     if (auto source = unsavedSources_.find(b.id); source != unsavedSources_.end())
         for (const auto &row : source->second.messages)
-            if (row.id == m.id && row.deleted) {
+            if (row.id == m.id) {
+                admissionKnown = false;
+                if (!row.deleted)
+                    continue;
                 m.deleted = true;
                 m.text.clear();
                 m.reactions.clear();
                 break;
             }
+    if (firstAdmission)
+        *firstAdmission = admissionKnown && !durableReplay && !m.deleted;
     if (m.orderingTimestamp <= 0)
         m.orderingTimestamp = m.timestamp;
     const bool stored = anonymousReplay || !persist || store(b, m, false, completedSend, confirmed);
@@ -1623,6 +1635,27 @@ void Application::receive(Event e) {
     e.own =
         e.own || (!network.nick.empty() && fold(e.server, e.nick) == fold(e.server, network.nick));
     const bool pending = flag(e, "pending");
+    const auto reaction =
+        pending || e.reply.empty() ? irc::ReactionTag{} : irc::reactionTag(e.tags);
+    const auto applyAnnotation = [&] {
+        Event annotation;
+        annotation.type = "reaction";
+        annotation.server = e.server;
+        annotation.target = b.target;
+        annotation.nick = e.nick;
+        annotation.id = e.reply;
+        annotation.text = reaction.text;
+        annotation.time = e.time;
+        annotation.timestamp = e.timestamp;
+        annotation.own = e.own;
+        annotation.history = e.history;
+        if (reaction.removing)
+            annotation.tags["remove"] = "1";
+        // The text row, not its reaction target, anchors this wire event in history.
+        auto canonical = std::move(historyCanonicalId_);
+        reduce(annotation);
+        historyCanonicalId_ = std::move(canonical);
+    };
     const string submission = pending ? tag(e, "submission") : string{};
     auto queued = pending ? queuedSends_.find(submission) : queuedSends_.end();
     auto retry =
@@ -1727,6 +1760,23 @@ void Application::receive(Event e) {
             }
             pending_.erase(b.id + "\n" + old->id);
             const bool idChanged = !e.id.empty() && old->id != e.id;
+            // A labeled confirmation can admit the wire body even without a msgid.
+            bool firstAdmission = !reaction.text.empty() && (idChanged || !e.label.empty()) &&
+                                  previousId.starts_with("local:") && !old->deleted &&
+                                  old->sendStatus != SendStatus::Confirmed;
+            if (firstAdmission && idChanged) {
+                firstAdmission = std::none_of(b.messages.begin(), b.messages.end(),
+                                              [&](const auto &row) { return row.id == e.id; });
+                if (firstAdmission && savingAllowed_)
+                    try {
+                        firstAdmission = !storage_.message(b.id, e.id).has_value();
+                    } catch (const std::exception &error) {
+                        if (applyingHistory_)
+                            throw;
+                        firstAdmission = false;
+                        report(error.what(), b.server);
+                    }
+            }
             const auto previousTimestamp = old->timestamp;
             const auto previousOrdering = orderingTime(*old);
             const auto previousFraction = markerFraction(old->time);
@@ -1825,6 +1875,8 @@ void Application::receive(Event e) {
             }
             effect(e, b);
             recount(b);
+            if (firstAdmission)
+                applyAnnotation();
             return;
         }
         completedSend = confirmQueuedSend(b, e.label);
@@ -1877,7 +1929,9 @@ void Application::receive(Event e) {
     if (pending)
         if (const auto raw = e.tags.find("original-text"); raw != e.tags.end())
             pending_.at(b.id + "\n" + id).originalText = raw->second;
-    const bool stored = insert(b, std::move(m), true, completedSend, e.own && !pending);
+    bool firstAdmission = false;
+    const bool stored = insert(b, std::move(m), true, completedSend, e.own && !pending,
+                               reaction.text.empty() ? nullptr : &firstAdmission);
     if (queued != queuedSends_.end()) {
         queued->second.stored &= stored;
         if (stored && !completedSend.empty())
@@ -1913,6 +1967,8 @@ void Application::receive(Event e) {
         model.status = activityStatusPrefix + b.target;
         activityStatusBuffer_ = b.id;
     }
+    if (firstAdmission)
+        applyAnnotation();
 }
 void Application::groupPresence(Event e, bool joins, bool explicitBatch) {
     auto &b = buffer(e.server, e.target);
@@ -1981,6 +2037,8 @@ void Application::flushPresence(PresenceGroup &group, bool aggregate) {
 
 void Application::reduce(const Event &input) {
     if (sojuRetired_.contains(input.server))
+        return;
+    if (historyMutation(input) && flag(input, "search"))
         return;
     if (!applyingHistory_ && historyEvent(input))
         return;

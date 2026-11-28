@@ -2580,18 +2580,12 @@ struct NetworkClient::Impl {
                 e.text = typing;
                 emit(e);
             }
-            string reaction, removed;
-            for (const auto &name : {"+draft/react", "+react", "draft/react", "react"})
-                if (reaction.empty())
-                    reaction = attr(m, name);
-            for (const auto &name : {"+draft/unreact", "+unreact", "draft/unreact", "unreact"})
-                if (removed.empty())
-                    removed = attr(m, name);
-            if ((!reaction.empty() || !removed.empty()) && !e.reply.empty()) {
+            const auto reaction = e.reply.empty() ? irc::ReactionTag{} : irc::reactionTag(m.tags);
+            if (!reaction.text.empty()) {
                 e.type = "reaction";
-                e.text = removed.empty() ? reaction : removed;
+                e.text = reaction.text;
                 e.id = e.reply;
-                if (!removed.empty())
+                if (reaction.removing)
                     e.tags["remove"] = "1";
                 confirmReaction(e);
                 emit(std::move(e));

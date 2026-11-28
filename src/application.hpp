@@ -200,7 +200,7 @@ class Application {
     bool failedSubmission(const string &label) const;
     void receive(Event);
     bool insert(Buffer &, Message, bool persist = true, const string &completedSend = "",
-                bool confirmed = false);
+                bool confirmed = false, bool *firstAdmission = nullptr);
     bool store(const Buffer &, Message &, bool update = false, const string &completedSend = "",
                bool confirmed = false);
     void captureHistoryRow(const Buffer &, Message &);

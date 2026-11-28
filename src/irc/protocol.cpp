@@ -333,6 +333,16 @@ std::string unescapeTag(std::string_view value) {
     return result;
 }
 
+ReactionTag reactionTag(const std::map<std::string, std::string> &tags) {
+    for (const auto *name : {"+draft/unreact", "+unreact", "draft/unreact", "unreact"})
+        if (const auto found = tags.find(name); found != tags.end() && !found->second.empty())
+            return {found->second, true};
+    for (const auto *name : {"+draft/react", "+react", "draft/react", "react"})
+        if (const auto found = tags.find(name); found != tags.end() && !found->second.empty())
+            return {found->second, false};
+    return {};
+}
+
 std::optional<Timestamp> parseTimestampParts(std::string_view value) {
     if (value.size() < 20 || value[4] != '-' || value[7] != '-' ||
         (value[10] != 'T' && value[10] != 't') || value[13] != ':' || value[16] != ':')

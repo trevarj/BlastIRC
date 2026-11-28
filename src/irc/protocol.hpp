@@ -64,6 +64,13 @@ inline std::string casefold(std::string_view value, std::string_view mapping = "
 std::string escapeTag(std::string_view value);
 std::string unescapeTag(std::string_view value);
 
+struct ReactionTag {
+    std::string_view text{};
+    bool removing = false;
+};
+// The returned text borrows from tags; callers supply the accompanying reply ID.
+ReactionTag reactionTag(const std::map<std::string, std::string> &tags);
+
 // CLIENTTAGDENY omits the client-only '+' prefix. Exceptions override matching
 // denies; preserve namespace wildcard rules used by the client feature policy.
 // Capability negotiation is a separate prerequisite for sending client tags.

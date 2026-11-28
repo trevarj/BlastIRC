@@ -145,6 +145,23 @@
           "-Dblastirc_ui_profile=true"
         ];
       };
+      appCheckSources = pkgs.lib.fileset.unions [
+        ./src/irc/core_check.cpp
+        ./src/ui/logic_check.cpp
+      ];
+      appSources = pkgs.lib.fileset.unions [
+        (pkgs.lib.fileset.difference ./src appCheckSources)
+        ./meson.build
+        ./meson.options
+        ./LICENSE
+        ./assets/action-star.svg
+        ./assets/foundry/atlas.png
+        ./assets/icon.png
+        ./assets/lucide
+        ./assets/sfx
+        ./noctalia-template
+        ./packaging/io.github.trevarj.blastirc.desktop
+      ];
       blastirc = releaseStdenv.mkDerivation {
         pname = "blastirc";
         version = "0.1.0";
@@ -152,29 +169,9 @@
           mit
           cc-by-sa-40
         ];
-        src = pkgs.lib.cleanSourceWith {
-          src = self;
-          filter =
-            path: type:
-            let
-              relative = pkgs.lib.removePrefix (toString self + "/") (toString path);
-            in
-            !(builtins.elem (builtins.baseNameOf path) [
-              "result"
-              ".direnv"
-              ".git"
-              ".cache"
-              ".env"
-              "__pycache__"
-            ])
-            && !(type == "directory" && pkgs.lib.hasPrefix "build" relative)
-            && relative != "output"
-            && relative != "vendor/noctalia"
-            && relative != "profiles"
-            && relative != "subprojects/noctalia-ui"
-            && !(type == "directory" && pkgs.lib.hasPrefix "subprojects/noctalia-" relative)
-            && relative != "subprojects/packagecache"
-            && relative != "subprojects/.wraplock";
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = appSources;
         };
         nativeBuildInputs =
           nativeTools
@@ -257,6 +254,14 @@
         );
       };
       checks.${system}.regression = blastirc.overrideAttrs (old: {
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            appSources
+            appCheckSources
+            (pkgs.lib.fileset.fileFilter (file: file.hasExt "cpp" || file.hasExt "hpp") ./tests)
+          ];
+        };
         mesonFlags = old.mesonFlags ++ [ "-Dtests=true" ];
         doCheck = true;
         preCheck = ''

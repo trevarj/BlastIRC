@@ -114,7 +114,7 @@ struct Timestamp {
     int nanoseconds;
 };
 // RFC3339: explicit Z or +/-HH:MM required. Fractions are padded/truncated to
-// nanoseconds. Invalid calendar dates, year zero and leap seconds return nullopt.
+// nanoseconds. UTC month-end leap seconds map to the last instant before midnight.
 std::optional<Timestamp> parseTimestampParts(std::string_view value);
 // Seconds-only convenience for existing event/storage timestamp fields.
 std::optional<int64_t> parseTimestamp(std::string_view value);

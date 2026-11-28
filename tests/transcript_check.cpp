@@ -10639,6 +10639,58 @@ void replyCardNativeGeometry(TranscriptTestRenderer &renderer) {
     }
 }
 
+void lateReplyParent(TranscriptTestRenderer &renderer) {
+    blast::Model model;
+    model.settings.channelMessageLayout = blast::MessageLayout::Bubbles;
+    model.settings.timestamps = model.settings.avatars = false;
+    model.settings.reducedMotion = true;
+    blast::Theme theme;
+    theme.update(model);
+    auto &buffer = model.buffers["reply-late-parent"];
+    buffer.id = buffer.target = "reply-late-parent";
+    buffer.kind = "channel";
+    blast::Message parent;
+    parent.id = "Opaque-Parent";
+    parent.nick = "ParentAuthor";
+    parent.text = "Live parent excerpt";
+    auto &reply = buffer.messages.emplace_back();
+    reply.id = "reply";
+    reply.nick = "Responder";
+    reply.text = "ReplyBody";
+    reply.reply = parent.id;
+    blast::PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
+    Clipboard clipboard;
+    blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+    view.setReadEligible(false);
+    const auto expect = [&](std::string_view excerpt) {
+        view.sync();
+        view.arrange(renderer, {17, 23, 900, 380});
+        auto &content = body(view, "ReplyBody", true).content;
+        const auto contains = [&](auto &&self, const Node &node) -> bool {
+            if (const auto *text = dynamic_cast<const TextNode *>(&node);
+                text && text->useMarkup() && decodedMarkup(text->text()) == excerpt)
+                return true;
+            return std::ranges::any_of(node.children(),
+                                       [&](const auto &child) { return self(self, *child); });
+        };
+        assert(contains(contains, content));
+    };
+    expect("Message unavailable");
+    expect("Message unavailable"); // Reuse the negative live lookup.
+
+    auto &retained = model.mentionSources[buffer.id];
+    retained.messages.push_back(parent);
+    retained.messages.back().text = "Retained parent excerpt";
+    retained.sourceMessageIndex.emplace(parent.id, 0);
+    expect("Retained parent excerpt"); // Retained history can arrive without a live change.
+
+    buffer.messages.push_back(parent); // A live tail append does not bump messagesRevision.
+    expect("Live parent excerpt");
+    buffer.messages.back().deleted = true;
+    ++buffer.participationRevision;
+    expect("Message deleted"); // The live tombstone must beat the retained excerpt.
+}
+
 void foundryTranscriptAvatars(TranscriptTestRenderer &renderer) {
     std::array<uint64_t, 3> hashes{};
     for (size_t variant = 0; variant < hashes.size(); ++variant) {
@@ -11487,6 +11539,7 @@ void runTranscriptCheck() {
     messageSelectionGeometry(renderer);
     selectedContentGeometry(renderer);
     replyCardNativeGeometry(renderer);
+    lateReplyParent(renderer);
     actionPresentation(renderer);
     friendAuthorIndicators(renderer);
     foundryTranscriptAvatars(renderer);

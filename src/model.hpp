@@ -469,21 +469,8 @@ inline std::string_view serverDisplayName(const Model &model, std::string_view k
     }
     return "Network";
 }
-// Prefer live state, including tombstones, over the retained-source snapshot.
-inline const Message *sourceMessage(const Model &model, const string &buffer, const string &id) {
-    auto live = model.buffers.find(buffer);
-    if (live != model.buffers.end()) {
-        const auto indexed = live->second.sourceMessageIndex.find(id);
-        if (indexed != live->second.sourceMessageIndex.end() &&
-            indexed->second < live->second.messages.size()) {
-            const auto &message = live->second.messages[indexed->second];
-            if (message.id == id)
-                return message.deleted ? nullptr : &message;
-        }
-        for (const auto &message : live->second.messages)
-            if (message.id == id)
-                return message.deleted ? nullptr : &message;
-    }
+inline const Message *retainedSourceMessage(const Model &model, const string &buffer,
+                                            const string &id) {
     auto source = model.mentionSources.find(buffer);
     if (source != model.mentionSources.end()) {
         const auto indexed = source->second.sourceMessageIndex.find(id);
@@ -499,6 +486,23 @@ inline const Message *sourceMessage(const Model &model, const string &buffer, co
                     return message.deleted ? nullptr : &message;
     }
     return nullptr;
+}
+// Prefer live state, including tombstones, over the retained-source snapshot.
+inline const Message *sourceMessage(const Model &model, const string &buffer, const string &id) {
+    auto live = model.buffers.find(buffer);
+    if (live != model.buffers.end()) {
+        const auto indexed = live->second.sourceMessageIndex.find(id);
+        if (indexed != live->second.sourceMessageIndex.end() &&
+            indexed->second < live->second.messages.size()) {
+            const auto &message = live->second.messages[indexed->second];
+            if (message.id == id)
+                return message.deleted ? nullptr : &message;
+        }
+        for (const auto &message : live->second.messages)
+            if (message.id == id)
+                return message.deleted ? nullptr : &message;
+    }
+    return retainedSourceMessage(model, buffer, id);
 }
 inline const Buffer *resolveMessageSource(const Model &model, const Buffer &rowBuffer,
                                           const Message &rowMessage) {

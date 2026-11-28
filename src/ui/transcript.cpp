@@ -1777,13 +1777,16 @@ struct TranscriptView::Impl {
     }
     const Message *quotedMessage(const Buffer &buffer, const Message &entry) const {
         const auto *source = sourceContext(buffer, entry);
-        if (source && source->id == buffer.id && !entry.reply.empty()) {
+        if (!source || entry.reply.empty())
+            return nullptr;
+        if (source == &buffer) {
             const auto index = resolve(buffer, entry.reply);
             if (index < buffer.messages.size())
                 return &buffer.messages[index];
+            // The live lookup already missed; the retained snapshot can change independently.
+            return retainedSourceMessage(model, buffer.id, entry.reply);
         }
-        return source && !entry.reply.empty() ? sourceMessage(model, source->id, entry.reply)
-                                              : nullptr;
+        return sourceMessage(model, source->id, entry.reply);
     }
     bool quoteReadable(const Buffer &buffer, const Message &entry, const Message &quote) const {
         const auto *source = sourceContext(buffer, entry);
@@ -2980,7 +2983,8 @@ struct TranscriptView::Impl {
     size_t resolve(const Buffer &buffer, const std::string &id) const {
         const auto found = cache->ids.find(id);
         if (found != cache->ids.end()) {
-            if (found->second == absent)
+            if (found->second == absent && cache->messagesRevision == buffer.messagesRevision &&
+                cache->rows.size() == buffer.messages.size())
                 return absent;
             if (found->second < buffer.messages.size() && buffer.messages[found->second].id == id)
                 return found->second;

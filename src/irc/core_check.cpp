@@ -223,6 +223,15 @@ int main() {
     assert(parseTimestampParts("2026-11-05T00:00:00.1Z")->nanoseconds == 100000000);
     assert(parseTimestampParts("2026-11-05T00:00:00.000Z")->nanoseconds == 0);
     assert(parseTimestampParts("9999-12-31T23:59:59.999999999Z")->nanoseconds == 999999999);
+    // The IRCv3 server-time spec's leap-second example.
+    const auto leap = parse("@time=2012-06-30T23:59:60.419Z :John!~john@1.2.3.4 JOIN #chan");
+    assert(leap);
+    const auto leapTime = parseTimestampParts(leap->tags.at("time"));
+    const auto midnight = parseTimestamp("2012-07-01T00:00:00Z");
+    assert(leapTime && midnight && leapTime->seconds == *midnight - 1 &&
+           leapTime->nanoseconds == 999999999);
+    assert(parseTimestamp("2012-07-01T00:59:60.419+01:00") == leapTime->seconds);
+    assert(!parseTimestamp("2012-06-29T23:59:60.419Z"));
     for (const auto *invalid :
          {"", "2023-02-29T00:00:00Z", "1900-02-29T00:00:00Z", "2024-04-31T00:00:00Z",
           "2024-00-01T00:00:00Z", "2024-13-01T00:00:00Z", "2024-01-00T00:00:00Z",

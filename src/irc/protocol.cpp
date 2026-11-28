@@ -349,7 +349,7 @@ std::optional<Timestamp> parseTimestampParts(std::string_view value) {
     const int year = number(0, 4), month = number(5, 2), day = number(8, 2);
     const int hour = number(11, 2), minute = number(14, 2), second = number(17, 2);
     if (year < 1 || month < 1 || day < 1 || hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
-        second < 0 || second > 59)
+        second < 0 || second > 60)
         return std::nullopt;
     const std::chrono::year_month_day date{std::chrono::year{year},
                                            std::chrono::month{static_cast<unsigned>(month)},
@@ -388,6 +388,17 @@ std::optional<Timestamp> parseTimestampParts(std::string_view value) {
                              std::chrono::sys_days{date}.time_since_epoch())
                              .count() +
                          hour * 3600 + minute * 60 + second - offset;
+    if (second == 60) {
+        // ponytail: check the UTC boundary, not an IERS leap-second table.
+        const std::chrono::seconds nextSecond{seconds};
+        const auto nextDay = std::chrono::floor<std::chrono::days>(nextSecond);
+        if (nextSecond != nextDay ||
+            std::chrono::year_month_day{std::chrono::sys_days{nextDay}}.day() !=
+                std::chrono::day{1})
+            return std::nullopt;
+        // Unix time has no leap second; use the last instant before UTC midnight.
+        return Timestamp{seconds - 1, 999999999};
+    }
     return Timestamp{seconds, nanoseconds};
 }
 

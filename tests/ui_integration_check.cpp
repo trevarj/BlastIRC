@@ -3679,6 +3679,10 @@ void onboardingWorkspaceCheck() {
     };
     frame();
     assert(text("Welcome to BlastIRC"));
+    ui.root().clearDirty();
+    model.now += .016;
+    ui.update(1280, 760, 1);
+    assert(!ui.root().paintDirty());
     press("welcome-add");
     auto *dialogs = visibleNode<Dialogs>(ui.root());
     assert(dialogs && dialogs->active());

@@ -808,13 +808,15 @@ void Input::setAnimationManager(AnimationManager* manager) {
 }
 
 void Input::setFontFamily(std::string family) {
-  if (m_label->font().family != family) resetCaretEffects();
+  if (m_label->font().family == family)
+    return;
   m_label->setFontFamily(std::move(family));
   m_logicalStrutDirty = true;
   markTextContentChanged();
 }
 void Input::setFontFeatures(std::string features) {
-  if (m_label->font().features != features) resetCaretEffects();
+  if (m_label->font().features == features)
+    return;
   m_label->setFontFeatures(std::move(features));
   m_logicalStrutDirty = true;
   markTextContentChanged();
@@ -1160,11 +1162,10 @@ void Input::setEmbeddedOnSolidPrimary(bool embedded) {
 }
 
 void Input::setFontWeight(FontWeight fontWeight) {
-  if (m_label != nullptr) {
-    if (m_label->font().weight != fontWeight) resetCaretEffects();
-    m_label->setFontWeight(fontWeight);
-    m_logicalStrutDirty = true;
-  }
+  if (m_label == nullptr || m_label->font().weight == fontWeight)
+    return;
+  m_label->setFontWeight(fontWeight);
+  m_logicalStrutDirty = true;
   markTextContentChanged();
 }
 

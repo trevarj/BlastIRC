@@ -285,7 +285,8 @@ if get_option('tests')
     env: ['ALSOFT_DRIVERS=null'])
 
   storage_check = executable('blastirc-storage-check',
-    'tests/storage_check.cpp', 'src/storage.cpp',
+    'tests/storage_check.cpp',
+    objects: native_ui_core.extract_objects('src/storage.cpp'),
     include_directories: src_inc, dependencies: [irc_dep] + storage_deps, cpp_args: check_args)
   test('storage', storage_check)
 
@@ -302,7 +303,8 @@ if get_option('tests')
   test('effects_headless_integration', fx_integration_check, workdir: meson.project_source_root())
 
   application_check = executable('blastirc-application-check',
-    ['tests/application_regression.cpp', 'src/storage.cpp'] + application_sources,
+    'tests/application_regression.cpp',
+    objects: native_ui_core.extract_objects(application_sources + files('src/storage.cpp')),
     include_directories: src_inc, dependencies: [irc_dep, avatar_dep] + storage_deps,
     cpp_args: check_args)
   test('application', application_check)

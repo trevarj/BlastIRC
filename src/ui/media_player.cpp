@@ -279,6 +279,7 @@ bool MediaPlayer::load(std::shared_ptr<const PreviewAsset> asset, double maxSeco
         {"video-timing-offset", "0"},
         {"pause", "yes"},
         {"keep-open", "yes"},
+        {"gapless-audio", "no"}, // One asset per player; report EOF after audio drains.
         {"idle", "yes"},
         {"audio-display", "no"},
         {"volume-max", "100"}};
@@ -397,6 +398,13 @@ void MediaPlayer::playPause() {
         return;
     }
     int pause = s.paused ? 0 : 1;
+    // With keep-open, unpausing at EOF just pauses again unless we rewind.
+    int eof = 0;
+    if (!pause && mpv_get_property(s.mpv, "eof-reached", MPV_FORMAT_FLAG, &eof) >= 0 && eof) {
+        double start = 0;
+        if (mpv_set_property(s.mpv, "time-pos", MPV_FORMAT_DOUBLE, &start) < 0)
+            return;
+    }
     if (mpv_set_property(s.mpv, "pause", MPV_FORMAT_FLAG, &pause) >= 0)
         s.paused = pause;
 }

@@ -163,9 +163,28 @@ int main(int argc, char **argv) {
     assert(player.volume() == 0);
     player.volume(200);
     assert(player.volume() == 100);
-    player.seek(1);
-    player.poll();
+    auto waitFor = [&](auto done) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (player.ready() && !done() && std::chrono::steady_clock::now() < deadline) {
+            player.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(player.ready() && done());
+    };
+    player.seek(1.5);
+    waitFor([&] { return player.paused() && player.position() >= 1.4; });
+    player.playPause();
+    assert(!player.paused());
+    player.playPause();
     assert(player.paused());
+    player.playPause();
+    assert(!player.paused());
+    waitFor([&] {
+        assert(player.position() >= 1.4); // manual resume must not rewind
+        return player.paused() && player.position() > 1.5;
+    });
+    player.playPause();
+    waitFor([&] { return !player.paused() && player.position() >= .1 && player.position() < 1; });
     const std::string ownedPath = audio->path;
     audio.reset();
     assert(::access(ownedPath.c_str(), F_OK) == 0); // player holds the asset lease

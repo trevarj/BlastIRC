@@ -47,11 +47,16 @@ namespace {
 size_t literalTokenStart(std::string_view text, size_t caret) {
     while (caret) {
         const auto previous = ui_logic::previous(text, caret);
-        if (std::isspace(static_cast<unsigned char>(text[previous])))
+        if (g_unichar_isspace(g_utf8_get_char(text.data() + previous)))
             break;
         caret = previous;
     }
     return caret;
+}
+bool uriLikeToken(std::string_view token) {
+    return token.find("://") != token.npos ||
+           (token.size() >= 4 && g_ascii_strncasecmp(token.data(), "www.", 4) == 0) ||
+           (token.size() >= 7 && g_ascii_strncasecmp(token.data(), "mailto:", 7) == 0);
 }
 bool literalPrefixMatches(std::string_view name, std::string_view prefix) {
     return !name.empty() && prefix.size() <= name.size() &&
@@ -1646,11 +1651,7 @@ void EditorStore::Impl::Composer::excludeSpelling() {
         while (!token.empty() &&
                std::string_view{".,:;!?()\"<>"}.find(token.back()) != std::string_view::npos)
             token.remove_suffix(1);
-        // URI-like tokens are never dictionary prose, even for schemes not launchable by chat.
-        const bool uri =
-            token.find("://") != token.npos ||
-            (token.size() >= 4 && g_ascii_strncasecmp(token.data(), "www.", 4) == 0) ||
-            (token.size() >= 7 && g_ascii_strncasecmp(token.data(), "mailto:", 7) == 0);
+        const bool uri = uriLikeToken(token);
         const bool channel =
             !token.empty() && channelTypes.find(token.front()) != channelTypes.npos;
         if (uri || channel)
@@ -2774,9 +2775,16 @@ void EditorStore::Impl::Composer::updatePrediction() {
     while (start) {
         const auto previous = ui_logic::previous(text, start);
         const auto character = g_utf8_get_char(text.data() + previous);
-        if (!g_unichar_isalpha(character) && !g_unichar_ismark(character))
-            break;
-        letters += g_unichar_isalpha(character) ? 1 : 0;
+        if (g_unichar_isalpha(character))
+            ++letters;
+        else if (!g_unichar_ismark(character)) {
+            if (start == end || previous == 0 ||
+                (character != '\'' && character != '-' && character != 0x2019))
+                break;
+            const auto before = g_utf8_get_char(text.data() + ui_logic::previous(text, previous));
+            if (!g_unichar_isalpha(before) && !g_unichar_ismark(before))
+                break;
+        }
         start = previous;
     }
     if (!letters || end - start > 128)
@@ -2788,6 +2796,13 @@ void EditorStore::Impl::Composer::updatePrediction() {
              std::string_view("#&+!/:@`_-").find(char(previous)) != std::string_view::npos))
             return;
     }
+    const auto tokenStart = literalTokenStart(text, start);
+    auto token = std::string_view(text).substr(tokenStart, end - tokenStart);
+    while (std::string_view{"(\"'<"}.find(token.front()) != token.npos)
+        token.remove_prefix(1);
+    if (uriLikeToken(token) || token.front() == '@' ||
+        completionChannelTypes.find(token.front()) != std::string::npos)
+        return;
     for (const auto &run : formatDocument.runs)
         if (run.end > start && run.style.monospace)
             return;
@@ -2797,7 +2812,7 @@ void EditorStore::Impl::Composer::updatePrediction() {
     const auto prefixStart = end == text.size() ? start : text.size();
     const auto prefix = std::string_view(text).substr(prefixStart);
     if (!prefix.empty()) {
-        predictionQuery = std::string_view(text).substr(literalTokenStart(text, start));
+        predictionQuery = std::string_view(text).substr(tokenStart);
         predictionCompeting = hasLiteralCandidate(predictionQuery);
         predictionPrefix = prefix;
         if (predictionCompeting)

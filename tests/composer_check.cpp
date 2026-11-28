@@ -1768,6 +1768,29 @@ void checkComposerWordPrediction(Renderer &renderer) {
     frame();
     assert(ghost("tzite")); // Prediction preserves the typed prefix's capitalization.
 
+    Message compound;
+    compound.own = true;
+    compound.text = "luroq-qzmeet at noon";
+    buffer.messages.push_back(compound);
+    ++buffer.messagesRevision;
+    input->setValue("luroq-qz");
+    frame();
+    assert(ghost("meet at noon"));
+    input->setValue("luroq-qzmeet ");
+    frame();
+    assert(ghost("at noon"));
+    assert(editors.execute("complete", pane) && input->value() == compound.text);
+    input->setValue("#ops\u00a0luroq-qzmeet ");
+    frame();
+    assert(ghost("at noon"));
+    for (const auto *excluded :
+         {"#luroq-qzmeet ", "#ops.luroq-qzmeet ", "say\u00a0#ops.luroq-qzmeet ",
+          "https://example.test/luroq-qzmeet ", "https://example.test/?q=luroq-qzmeet "}) {
+        input->setValue(excluded);
+        frame();
+        assert(!visibleGhost(visibleGhost, *input));
+    }
+
     // Command arguments are not ordinary sent history and must never teach secrets.
     input->setValue("/quote PASS Secretquartzword");
     frame();

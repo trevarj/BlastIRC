@@ -846,6 +846,9 @@ void Application::preloadScrollback() {
         return;
 
     const auto limit = static_cast<size_t>(std::clamp(model.settings.maxMessages, 1, 100000));
+    // A full cache is temporary: closing another buffer can make room without a tab switch.
+    if (messageCount_ >= limit)
+        return;
     const auto target = std::min<size_t>(600, limit);
     const Message *oldest = nullptr;
     size_t count = 0;
@@ -857,7 +860,7 @@ void Application::preloadScrollback() {
         if (++count == target)
             break;
     }
-    if (!oldest || count == target || messageCount_ >= limit) {
+    if (!oldest || count == target) {
         scrollbackPreloadAt_.reset();
         return;
     }

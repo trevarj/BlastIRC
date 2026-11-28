@@ -6616,6 +6616,41 @@ struct ApplicationRegression {
         app.action({"history", room.id, {}, {}});
         assert(room.messages.size() == 626 && oldestHistoryMessage(room)->id == "chat-0");
     }
+    static void preloadResumesWhenCacheHasRoom() {
+        Application app;
+        app.model = Model{};
+        app.messageCount_ = 0;
+        app.model.settings.retentionDays = 0;
+        app.storage_.prune(app.model.settings);
+        app.model.settings.maxMessages = 201;
+        auto &room = app.buffer("preload-cap", "#room");
+        auto &other = app.buffer("preload-cap", "#other");
+        auto write = app.storage_.historyWrite();
+        for (int i = 0; i < 201; ++i) {
+            Message row;
+            row.id = "cap-" + std::to_string(i);
+            row.timestamp = 1793491200 + i;
+            app.storage_.append(room.id, row, {}, 0, false, &room);
+        }
+        write.commit();
+        for (auto &row : app.storage_.history(room.id))
+            app.insert(room, std::move(row), false);
+        Message presence;
+        presence.id = "transient-presence";
+        presence.presence = true;
+        app.insert(other, std::move(presence), false);
+        app.model.activeBuffer = room.id;
+        app.model.now = 0;
+        app.preloadScrollback();
+        app.model.now = 1;
+        app.preloadScrollback();
+        assert(app.messageCount_ == 201 && oldestHistoryMessage(room)->id == "cap-1");
+
+        app.action({"close_buffer", other.id, {}, {}});
+        app.preloadScrollback();
+        assert(app.model.activeBuffer == room.id && app.messageCount_ == 201 &&
+               oldestHistoryMessage(room)->id == "cap-0");
+    }
     static void discoveredLatestHistory() {
         RenameDrainPeer peer;
         Application app;
@@ -7433,6 +7468,7 @@ struct ApplicationRegression {
         sojuCertificateApproval();
         localHistorySkipsProvisionalWindowEdge();
         preloadActiveScrollback();
+        preloadResumesWhenCacheHasRoom();
         commandArgumentContext();
         repeatSearch();
         retainedSearchJump();

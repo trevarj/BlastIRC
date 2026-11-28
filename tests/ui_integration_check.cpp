@@ -5271,6 +5271,36 @@ void peopleFriendOrderingCheck() {
     model.settings.friends.clear();
     frame();
     order({"@Aaron", "@Zed", "+Bea", "Amy", "Carl", "Zoe["});
+
+    for (int i = 0; i < 64; ++i)
+        buffer.nicks.push_back({.name = "Roster" + std::to_string(i), .account = {}, .prefix = {}});
+    buffer.nicks.push_back({.name = "zzzLast", .account = {}, .prefix = {}});
+    frame();
+    auto *people = areaWithKey(ui.root(), "people-members");
+    assert(people && visible(*people));
+    auto *scroll = visibleNode<ScrollView>(*people);
+    assert(scroll && scroll->maxScrollOffset() > 0 && scroll->scrollOffset() == 0);
+    dispatcher.setFocus(people);
+    nativeKey(ui, dispatcher, XKB_KEY_End);
+    frame();
+    assert(scroll->scrollOffset() == scroll->maxScrollOffset());
+
+    buffer.nicks.pop_back();
+    frame();
+    assert(dispatcher.focusedArea() == people && scroll->scrollOffset() == 0);
+    frame();
+    auto *first = memberRow(*people, "@Aaron");
+    assert(first && visible(*first));
+
+    const float offset = scroll->maxScrollOffset() / 2;
+    scroll->setScrollOffset(offset);
+    buffer.nicks.push_back({.name = "zzzLast", .account = {}, .prefix = {}});
+    frame();
+    assert(offset > 0 && scroll->scrollOffset() == offset && dispatcher.focusedArea() == people);
+    const auto draft = buffer.draft;
+    nativeKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    assert(buffer.draft == draft + "Aaron: ");
     dispatcher.setFocus(nullptr);
     dispatcher.setSceneRoot(nullptr);
 }

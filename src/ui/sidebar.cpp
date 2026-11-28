@@ -2590,8 +2590,11 @@ struct People::Impl final : VirtualListAdapter {
                        : a->lower != b->lower ? a->lower < b->lower
                                               : a->name < b->name;
             });
-            if (!members.contains(keyboardNick))
+            if (!members.contains(keyboardNick)) {
                 keyboardNick = order.empty() ? std::string{} : order.front()->name;
+                if (navigation->focused() && !order.empty())
+                    list->scrollToIndex(0);
+            }
             list->notifyDataChanged();
         }
         const auto &font = themeUiFont();

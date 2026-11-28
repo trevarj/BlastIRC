@@ -652,7 +652,8 @@ struct Editor {
             }
             return;
         } else if (op == "yank") {
-            insert(kill);
+            if (!kill.empty())
+                insert(kill);
             return;
         } else if (op == "kill-region" || op == "copy-region") {
             if (mark && cursor != anchor) {

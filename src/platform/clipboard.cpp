@@ -160,10 +160,15 @@ struct Clipboard::State {
         cache = std::move(text);
         auto callbacks = std::move(requests);
         requests.clear();
+        // Dropping the cache on selection change also invalidates queued completions.
         for (auto &callback : callbacks) {
-            DeferredCall::callLater([callback = std::move(callback), result = cache]() mutable {
-                callback(result ? std::optional(*result) : std::nullopt);
-            });
+            DeferredCall::callLater(
+                [callback = std::move(callback), result = std::weak_ptr(cache)]() mutable {
+                    std::optional<std::string> value;
+                    if (const auto text = result.lock())
+                        value.emplace(*text);
+                    callback(std::move(value));
+                });
         }
     }
     void receive() {

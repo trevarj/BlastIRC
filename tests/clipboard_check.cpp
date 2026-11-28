@@ -9,6 +9,13 @@ class ClipboardTestAccess {
         for (auto &callback : DeferredCall::takePending())
             callback();
     }
+    static int openReadPipe(int &reader) {
+        int fds[2];
+        assert(pipe2(fds, O_CLOEXEC) == 0);
+        assert(nonblocking(fds[0]));
+        reader = fds[0];
+        return fds[1];
+    }
     static int begin(Clipboard &clipboard, std::size_t cap, std::string mime,
                      Clipboard::PayloadCallback callback) {
         auto &state = *clipboard.state_;
@@ -19,11 +26,7 @@ class ClipboardTestAccess {
         state.payloadLimit = cap;
         state.payloadMime = std::move(mime);
         state.payloadBytes.clear();
-        int fds[2];
-        assert(pipe2(fds, O_CLOEXEC) == 0);
-        assert(nonblocking(fds[0]));
-        state.payloadFd = fds[0];
-        return fds[1];
+        return openReadPipe(state.payloadFd);
     }
     static void deliver(Clipboard &clipboard, int writer, std::string_view bytes) {
         assert(::write(writer, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()));
@@ -57,6 +60,22 @@ class ClipboardTestAccess {
         assert(textOnly.imageMime.empty() && textOnly.mime == "text/plain");
 
         WaylandConnection connection;
+        for (const bool release : {false, true}) {
+            Clipboard textClipboard(connection);
+            textClipboard.state_->selection = &textOnly;
+            const auto writer = openReadPipe(textClipboard.state_->readFd);
+            std::vector<std::optional<std::string>> textResults;
+            textClipboard.requestClipboardText(
+                [&](std::optional<std::string> text) { textResults.push_back(std::move(text)); });
+            deliver(textClipboard, writer, "remote");
+            assert(textResults.empty() && textClipboard.clipboardText() == "remote");
+            if (release)
+                textClipboard.releaseGlobals();
+            drain();
+            assert(textResults.size() == 1);
+            assert(release ? !textResults.back() : textResults.back() == "remote");
+        }
+
         Clipboard clipboard(connection);
         std::vector<Clipboard::Payload> results;
         auto receive = [&](Clipboard::Payload value) { results.push_back(std::move(value)); };

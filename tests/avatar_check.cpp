@@ -377,8 +377,9 @@ void lifecycle() {
     const char *previousTmp = std::getenv("TMPDIR");
     const bool hadTmp = previousTmp != nullptr;
     const std::string savedTmp = previousTmp ? previousTmp : "";
-    std::string root =
-        (std::filesystem::temp_directory_path() / "blastirc-avatar-check-XXXXXX").string();
+    const auto previousCwd = std::filesystem::current_path();
+    const auto temporary = std::filesystem::absolute(std::filesystem::temp_directory_path());
+    std::string root = (temporary / "blastirc-avatar-check-XXXXXX").string();
     assert(::mkdtemp(root.data()));
     assert(::setenv("TMPDIR", root.c_str(), 1) == 0);
     const auto before = cacheDirectories();
@@ -423,6 +424,14 @@ void lifecycle() {
         assert(!std::filesystem::exists(directory));
     assert(std::filesystem::exists(foreign.data()));
     assert(::unlink(foreign.data()) == 0);
+    std::filesystem::current_path(root);
+    assert(::setenv("TMPDIR", ".", 1) == 0);
+    {
+        AvatarLoader loader;
+        assert(loader.hasCapacity() == !created.empty());
+        std::filesystem::current_path(previousCwd);
+    }
+    assert(std::filesystem::is_empty(root)); // Relative TMPDIR remains anchored after a chdir.
     assert(::setenv("TMPDIR", (root + "/missing").c_str(), 1) == 0);
     {
         AvatarLoader unavailable;

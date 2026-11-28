@@ -335,7 +335,10 @@ struct AvatarLoader::Impl {
         if (!version || !(version->features & CURL_VERSION_ASYNCHDNS))
             return;
         std::error_code error;
-        const auto temporary = std::filesystem::temp_directory_path(error);
+        auto temporary = std::filesystem::temp_directory_path(error);
+        // The worker and renderer must keep using the same directory after a chdir.
+        if (!error && temporary.is_relative())
+            temporary = std::filesystem::absolute(temporary, error);
         if (error)
             return;
         directory = (temporary / "blastirc-avatars-XXXXXX").string();

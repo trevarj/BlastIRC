@@ -465,6 +465,96 @@ void checkIndependentMessageScales(Renderer &renderer) {
     dispatcher.setSceneRoot(nullptr);
 }
 
+void checkComposerYank(Renderer &renderer) {
+    using namespace blast;
+    Model model;
+    model.firstRun = false;
+    model.settings.reducedMotion = true;
+    model.settings.spellcheck = false;
+    model.identities.emplace_back();
+    ServerConfig server;
+    server.name = "test";
+    server.host = "example.invalid";
+    model.servers.push_back(server);
+    model.networks["test"].state = "Ready";
+    auto &buffer = model.buffers["test/#yank"];
+    buffer.id = model.activeBuffer = "test/#yank";
+    buffer.server = "test";
+    buffer.target = "#yank";
+    buffer.kind = "channel";
+    buffer.joined = true;
+    buffer.draft = "A";
+    model.settings.workspace = {{"1", buffer.id}, {"focused", "1"}};
+    model.settings.bindings["yank"] = "C-y";
+    Theme theme;
+    theme.update(model);
+    DeferredClipboard clipboard;
+    InputDispatcher dispatcher;
+    Ui ui(model, clipboard);
+    dispatcher.setSceneRoot(&ui.root());
+    ui.setInputDispatcher(dispatcher);
+    ui.setWindowActive(true);
+    const auto frame = [&] {
+        ui.update(720, minimumWindowHeight(renderer), 1);
+        ui.root().layout(renderer);
+    };
+    frame();
+    auto *input = inputWithDraft(ui.root(), buffer.draft);
+    assert(input);
+    dispatcher.setFocus(input->inputArea());
+    const auto yank = [&] {
+        for (const bool pressed : {true, false}) {
+            const InputArea::KeyData key{
+                .sym = XKB_KEY_y, .modifiers = KeyMod::Ctrl, .pressed = pressed};
+            const bool handled = ui.handleKey(key, KEY_Y);
+            assert(handled);
+        }
+        frame();
+    };
+    assert(input->insertText("猫😀Z"));
+    input->selectAll();
+    assert(input->insertText("temporary"));
+    ui.execute("undo");
+    auto selection = input->editingState();
+    const auto suffix = std::string_view("A猫😀").size();
+    selection.current.selectionAnchor = 1;
+    selection.current.cursorPos = suffix;
+    input->restoreEditingState(selection);
+    frame();
+    const auto selected = input->editingState();
+    const auto undo = selected.history->undo, redo = selected.history->redo;
+    assert(selected.current.value == "A猫😀Z" && selected.current.cursorPos == suffix &&
+           selected.current.selectionAnchor == 1 && !undo.empty() && !redo.empty());
+    ui.execute("paste");
+    assert(clipboard.pending);
+    yank();
+    assert(editingDocumentMatches(*input, selected) && selected.history->undo == undo &&
+           selected.history->redo == redo && buffer.draft == selected.current.value);
+    clipboard.deliver("é");
+    frame();
+    assert(input->value() == "AéZ" && buffer.draft == "AéZ");
+    ui.execute("undo");
+    assert(input->editingState().current == selected.current);
+
+    auto tail = selected;
+    tail.current.selectionAnchor = suffix;
+    tail.current.cursorPos = tail.current.value.size();
+    input->restoreEditingState(tail);
+    ui.execute("kill-region");
+    assert(input->value() == "A猫😀");
+    selection = input->editingState();
+    selection.current.selectionAnchor = 1;
+    selection.current.cursorPos = suffix;
+    input->restoreEditingState(selection);
+    yank();
+    assert(input->value() == "AZ" && buffer.draft == "AZ" && input->cursorPosition() == 2 &&
+           input->selectionAnchor() == 2);
+    ui.execute("undo");
+    assert(input->editingState().current == selection.current);
+    dispatcher.setFocus(nullptr);
+    dispatcher.setSceneRoot(nullptr);
+}
+
 void checkComposerReplyCard(Renderer &renderer) {
     using namespace blast;
     Model model;
@@ -1780,9 +1870,14 @@ void checkComposerWordPrediction(Renderer &renderer) {
     frame();
     assert(ghost("at noon"));
     assert(editors.execute("complete", pane) && input->value() == compound.text);
-    input->setValue("#ops\u00a0luroq-qzmeet ");
+    // End the preceding phrase with punctuation; NBSP only separates tokens.
+    input->setValue("#ops.\u00a0luroq-qzmeet ");
     frame();
     assert(ghost("at noon"));
+    input->setValue("luroq-qzmeet\u202f");
+    frame();
+    assert(ghost("at noon"));
+    assert(editors.execute("complete", pane) && input->value() == "luroq-qzmeet\u202fat noon");
     for (const auto *excluded :
          {"#luroq-qzmeet ", "#ops.luroq-qzmeet ", "say\u00a0#ops.luroq-qzmeet ",
           "https://example.test/luroq-qzmeet ", "https://example.test/?q=luroq-qzmeet "}) {
@@ -4278,6 +4373,7 @@ void runComposerNativeCheck(bool predictionOnly) {
         checkIndependentMessageScales(renderer);
         checkComposerReplyCard(renderer);
         checkComposerEditingCommands(renderer);
+        checkComposerYank(renderer);
         checkComposerSpellcheck(renderer);
         checkComposerWordPrediction(renderer);
         checkComposerColors(renderer);

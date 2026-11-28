@@ -1099,9 +1099,13 @@ bool EditorStore::Impl::execute(std::string_view op, PaneState &pane) {
             paste(**view);
         return true;
     }
-    if (op == "yank" && view != views.end() && (*view)->input->composing()) {
-        model.status = "Finish or cancel the input-method composition before yanking.";
-        return true;
+    if (op == "yank") {
+        if (view != views.end() && (*view)->input->composing()) {
+            model.status = "Finish or cancel the input-method composition before yanking.";
+            return true;
+        }
+        if (kill.empty())
+            return true;
     }
     if (op == "cancel" && view != views.end()) {
         auto &v = **view;
@@ -2769,8 +2773,12 @@ void EditorStore::Impl::Composer::updatePrediction() {
         return;
     const auto &text = projection->text;
     size_t end = text.size();
-    while (end && (text[end - 1] == ' ' || text[end - 1] == '\t'))
-        --end;
+    while (end) {
+        const auto previous = ui_logic::previous(text, end);
+        if (!WordCompletion::isWordSpace(g_utf8_get_char(text.data() + previous)))
+            break;
+        end = previous;
+    }
     size_t start = end, letters = 0;
     while (start) {
         const auto previous = ui_logic::previous(text, start);

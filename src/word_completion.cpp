@@ -18,6 +18,10 @@
 #endif
 
 namespace blast {
+bool WordCompletion::isWordSpace(char32_t ch) {
+    return ch < 0x80 ? ch == ' ' || ch == '\t' : g_unichar_type(ch) == G_UNICODE_SPACE_SEPARATOR;
+}
+
 namespace {
 constexpr std::size_t maxWordBytes = 128;
 constexpr std::size_t maxFileBytes = 16 * 1024 * 1024;
@@ -138,7 +142,7 @@ void tokenize(std::string_view text, Word word, Boundary boundary) {
                 start = p;
         } else {
             finish(p);
-            if (ch != ' ' && ch != '\t')
+            if (!WordCompletion::isWordSpace(ch))
                 boundary();
         }
     }
@@ -291,7 +295,8 @@ std::size_t WordCompletion::State::complete(std::string_view before, std::string
     if (output.empty() || !validUtf8(before))
         return 0;
     if (prefix.empty()) {
-        if (extensionsOnly || before.empty() || (before.back() != ' ' && before.back() != '\t'))
+        if (extensionsOnly || before.empty() ||
+            !isWordSpace(g_utf8_get_char(g_utf8_prev_char(before.data() + before.size()))))
             return 0;
     } else if (!validWord(prefix)) {
         return 0;
@@ -301,9 +306,14 @@ std::size_t WordCompletion::State::complete(std::string_view before, std::string
         before.remove_prefix(before.size() - maxSnippetBytes);
         while (!before.empty() && (static_cast<unsigned char>(before.front()) & 0xc0) == 0x80)
             before.remove_prefix(1);
-        // A clipped first word is not context.
-        const auto space = before.find_first_of(" \t\n\r");
-        before = space == before.npos ? std::string_view{} : before.substr(space + 1);
+        // Skip a clipped first word, but keep one starting after an aligned separator.
+        const char *start = before.data();
+        if (!g_unichar_isspace(g_utf8_get_char(g_utf8_prev_char(start)))) {
+            const char *p = start, *end = start + before.size();
+            while (p < end && !g_unichar_isspace(g_utf8_get_char(p)))
+                p = g_utf8_next_char(p);
+            before.remove_prefix(static_cast<std::size_t>(p - start));
+        }
     }
     std::string previous1, previous2;
     tokenize(

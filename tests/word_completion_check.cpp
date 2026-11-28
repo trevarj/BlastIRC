@@ -181,6 +181,23 @@ int main() {
            popupWord == "Quartzmeet");
     assert(local.completions("quartzmeet ", "", std::span(&popupWord, 1)) == 0);
 
+    // Pasted word spaces keep phrases together; Unicode line and paragraph breaks do not.
+    local.setHistory(std::vector<std::string>{"bonjour\u00a0tout\u202fle monde", "salut tout va",
+                                              "line\u2028suivante", "paragraph\u2029suivant"});
+    assert(local.complete("bonjour ", "") == "tout le monde");
+    assert(local.complete("bonjour\u00a0tout ", "") == "le monde");
+    assert(local.complete("bonjour\u00a0", "") == "tout le monde");
+    assert(local.complete("bonjour\u00a0tout\u202f", "") == "le monde");
+    assert(local.complete("tout ", "").empty()); // The competing bigrams need a trigram.
+    assert(local.complete(std::string(512, 'x') + "\u00e9\u00a0bonjour\u202ftout\u00a0", "") ==
+           "le monde");
+    // The byte window begins inside NBSP, so the following word is still complete.
+    assert(local.complete("x\u00a0bonjour" + std::string(504, ' '), "") == "tout le monde");
+    assert(local.complete("bonjour\u2028", "").empty());
+    assert(local.complete("bonjour\u2029", "").empty());
+    assert(local.complete("line ", "").empty());
+    assert(local.complete("paragraph ", "").empty());
+
     local.setHistory(
         std::vector<std::string>{"can you review the draft tomorrow morning", "please review this"});
     // The exact trigram resolves the shared “review” bigram. Only new words count toward the cap.

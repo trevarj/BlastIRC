@@ -18,6 +18,7 @@ class WordCompletion {
     // Ranked extensions only, at most eight; complete() also considers the typed word.
     std::size_t completions(std::string_view before, std::string_view prefix,
                             std::span<std::string> output);
+    static bool isWordSpace(char32_t ch);
 
   private:
     struct State;

@@ -8530,6 +8530,7 @@ void hiddenUnreadStatusCheck(
     using namespace blast;
     model = edgeModel();
     model.settings.workspace["native_navigation_mode"] = "hidden";
+    model.settings.themeSource = "builtin";
     model.servers[0].alias = "Local";
     model.identities[0].nick = "Me";
     model.networks["test"].state = "Ready";
@@ -8730,9 +8731,66 @@ void hiddenUnreadStatusCheck(
     assert(activity(normal)->hovered() && !activity(mention)->hovered());
     card(normal, "Local/#ops: 12", "Local", "#ops", "12");
     assert(remotePlate->style().fill == restingFill);
+
+    // Keep the same card hovered while the live palette transitions.
+    const auto themePath =
+        std::filesystem::path(std::getenv("XDG_CONFIG_HOME")) / "blastirc" / "noctalia.toml";
+    std::filesystem::create_directories(themePath.parent_path());
+    assert(!std::filesystem::exists(themePath));
+    {
+        std::ofstream output(themePath);
+        output << "[colors]\n"
+                  "background = '#102c12'\n"
+                  "primary = '#a8c7fa'\n"
+                  "on_primary = '#062e6f'\n"
+                  "surface = '#14171e'\n"
+                  "on_surface = '#e2e2e9'\n"
+                  "on_surface_variant = '#f8c972'\n"
+                  "tertiary = '#d5baf5'\n"
+                  "hover = '#ff7030'\n"
+                  "error = '#ffb4ab'\n";
+        output.close();
+        assert(output);
+    }
+    const auto *hoveredCard = activity(normal);
+    const auto *networkLabel = shownLabel(*activity(normal), "Local");
+    const auto assertPalette = [&](bool hovered) {
+        assert(visibleNode<ModeLine>(ui.root()) == line && activity(normal) == hoveredCard &&
+               hoveredCard->hovered() == hovered);
+        const auto resting =
+            lerpColor(themeForegroundColor("background"), themeForegroundColor("on_surface"), .07f);
+        const auto fill =
+            hovered ? lerpColor(resting, themeForegroundColor("hover"), .16f) : resting;
+        assert(localPlate->style().fill == fill);
+        const auto variant = themeForegroundColor("on_surface_variant");
+        assert(networkLabel->color() ==
+               themePairedForeground(fill, lerpColor(variant, fill, .18f)));
+    };
+    const auto now = model.now;
+    model.settings.reducedMotion = false;
+    model.settings.themeSource = "auto";
+    theme.update(model);
+    assert(std::string_view(themeSource()) == "Noctalia");
+    for (double elapsed : {.2, .5}) {
+        const auto previousFill = localPlate->style().fill;
+        const auto previousInk = networkLabel->color();
+        model.now = now + elapsed;
+        theme.update(model);
+        frame();
+        assertPalette(true);
+        assert(localPlate->style().fill != previousFill && networkLabel->color() != previousInk);
+    }
     dispatcher.pointerMotion(0, 0, 2);
     frame();
-    assert(!activity(normal)->hovered() && localPlate->style().fill == restingFill);
+    assertPalette(false);
+    std::filesystem::remove(themePath);
+    model.settings.reducedMotion = true;
+    model.settings.themeSource = "builtin";
+    theme.update(model);
+    model.settings.themeSource = "auto";
+    model.now = now;
+    frame();
+    assert(localPlate->style().fill == restingFill);
     const auto *otherTitle = shownLabel(*activity(mention), "#ops");
     const auto normalColor = otherTitle->color();
     const auto normalWeight = otherTitle->font().weight;

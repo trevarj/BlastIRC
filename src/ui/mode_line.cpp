@@ -178,6 +178,12 @@ struct ModeLine::Impl {
         Color fill, ink;
     };
     std::array<std::array<ControlColors, 2>, GroupCount> controlColors{};
+    struct PaletteKey {
+        uint64_t revision;
+        bool ledger, mentions, healthy, stateError, failureFeedback;
+        bool operator==(const PaletteKey &) const = default;
+    };
+    std::optional<PaletteKey> paletteKey;
     std::array<Color, 2> historyCountInks{};
     Color historyInk{};
     size_t paintedHistoryCount = 0;
@@ -321,6 +327,80 @@ struct ModeLine::Impl {
         button.title->setColor(button.highlight->visible()
                                    ? themePairedForeground(hoverFill, activityInk)
                                    : activityInk);
+    }
+    void syncPalette(bool mentions, bool stateError) {
+        const PaletteKey key{themeRevision(), visible,    mentions,
+                             healthy,         stateError, failureFeedback};
+        if (paletteKey == key)
+            return;
+        paletteKey = key;
+
+        const auto backdrop = themeForegroundColor("background");
+        activityInk = themePairedForeground(backdrop, themeForegroundColor("primary"));
+        if (const auto hover = themeForegroundColor("hover"); hoverFill != hover) {
+            hoverFill = hover;
+            owner.markLayoutDirty();
+        }
+        if (const auto secondary =
+                themePairedForeground(backdrop, themeForegroundColor("secondary"));
+            focusInk != secondary) {
+            focusInk = secondary;
+            owner.markLayoutDirty();
+        }
+        const auto text = themeForegroundColor("on_surface");
+        const auto variant = themeForegroundColor("on_surface_variant");
+        const auto primary = themeForegroundColor("primary");
+        const auto error = themeForegroundColor("error");
+        const auto restingFill = lerpColor(backdrop, text, .07f);
+        identityPlate->setFill(restingFill);
+        const auto divider = lerpColor(restingFill, themePairedForeground(restingFill, text), .22f);
+        for (auto *rule : identityRules)
+            rule->setFill(divider);
+        for (size_t i = 0; i < controls.size(); ++i) {
+            const auto group = static_cast<Group>(i);
+            auto fill = restingFill;
+            auto preferred = group == Nick ? text : variant;
+            std::string_view fallback;
+            if ((group == Feedback && failureFeedback) || (group == State && stateError)) {
+                if (group == Feedback)
+                    fill = lerpColor(fill, error, .10f);
+                preferred = error;
+                fallback = "on_error_container";
+            } else if (group == Chord) {
+                fill = lerpColor(fill, primary, .12f);
+                preferred = primary;
+                fallback = "on_primary_container";
+            } else if (group == State && !healthy && !mentions) {
+                preferred = themeForegroundColor("tertiary");
+                fallback = "on_tertiary_container";
+            }
+            for (size_t active = 0; active < 2; ++active) {
+                const auto plate = active ? lerpColor(fill, hoverFill, .16f) : fill;
+                const auto normal = themePairedForeground(plate, text);
+                const auto foreground = fallback.empty()
+                                            ? themePairedForeground(plate, preferred)
+                                            : statusAccent(plate, normal, preferred, fallback);
+                controlColors[group][active] = {plate, foreground};
+                if (group == History)
+                    historyCountInks[active] =
+                        statusAccent(plate, normal, primary, "on_primary_container");
+            }
+        }
+        if (!visible)
+            return;
+        for (size_t i = 0; i < cardColors.size(); ++i) {
+            const auto fill = i ? lerpColor(restingFill, hoverFill, .16f) : restingFill;
+            const auto foreground = themePairedForeground(fill, text);
+            auto network = themePairedForeground(fill, lerpColor(variant, fill, .18f));
+            if (network == foreground)
+                network = themePairedForeground(fill, lerpColor(foreground, fill, .18f));
+            cardColors[i] = {fill,
+                             network,
+                             foreground,
+                             statusAccent(fill, foreground, primary, "on_primary_container"),
+                             statusAccent(fill, foreground, error, "on_error_container"),
+                             lerpColor(fill, foreground, .22f)};
+        }
     }
     std::string_view caption(Group group) const {
         return group == History ? std::string_view(historyCaption) : controls[group].title->text();
@@ -826,60 +906,10 @@ void ModeLine::sync(float userScale, SidebarMode effectiveNavigation, std::strin
     p.icons[Feedback]->setGlyph(p.failureFeedback ? "alert-circle" : "info-circle");
     p.syncHistory();
     const auto &font = themeUiFont();
-    const auto backdrop = themeForegroundColor("background");
-    const auto ink = [backdrop](std::string_view role) {
-        return themePairedForeground(backdrop, themeForegroundColor(role));
-    };
-    p.activityInk = ink("primary");
-    if (const auto hover = themeForegroundColor("hover"); p.hoverFill != hover) {
-        p.hoverFill = hover;
-        markLayoutDirty();
-    }
-    if (const auto secondary = ink("secondary"); p.focusInk != secondary) {
-        p.focusInk = secondary;
-        markLayoutDirty();
-    }
-    const auto text = themeForegroundColor("on_surface");
-    const auto variant = themeForegroundColor("on_surface_variant");
-    const auto primary = themeForegroundColor("primary");
-    const auto error = themeForegroundColor("error");
-    const auto restingFill = lerpColor(backdrop, text, .07f);
-    p.identityPlate->setFill(restingFill);
-    const auto divider = lerpColor(restingFill, themePairedForeground(restingFill, text), .22f);
-    for (auto *rule : p.identityRules)
-        rule->setFill(divider);
-    const bool stateError = state != "Retrying" && (state == "Failed" || connectionError);
+    p.syncPalette(mentions, state != "Retrying" && (state == "Failed" || connectionError));
     for (size_t i = 0; i < p.controls.size(); ++i) {
         auto &button = p.controls[i];
-        const auto group = static_cast<Impl::Group>(i);
-        const bool hasCaption = !p.caption(group).empty();
-        auto fill = restingFill;
-        auto preferred = group == Nick ? text : variant;
-        std::string_view fallback;
-        if ((group == Feedback && p.failureFeedback) || (group == State && stateError)) {
-            if (group == Feedback)
-                fill = lerpColor(fill, error, .10f);
-            preferred = error;
-            fallback = "on_error_container";
-        } else if (group == Chord) {
-            fill = lerpColor(fill, primary, .12f);
-            preferred = primary;
-            fallback = "on_primary_container";
-        } else if (group == State && !p.healthy && !mentions) {
-            preferred = themeForegroundColor("tertiary");
-            fallback = "on_tertiary_container";
-        }
-        for (size_t active = 0; active < 2; ++active) {
-            const auto plate = active ? lerpColor(fill, p.hoverFill, .16f) : fill;
-            const auto normal = themePairedForeground(plate, text);
-            const auto foreground = fallback.empty()
-                                        ? themePairedForeground(plate, preferred)
-                                        : statusAccent(plate, normal, preferred, fallback);
-            p.controlColors[group][active] = {plate, foreground};
-            if (group == History)
-                p.historyCountInks[active] =
-                    statusAccent(plate, normal, primary, "on_primary_container");
-        }
+        const bool hasCaption = !p.caption(static_cast<Impl::Group>(i)).empty();
         button.area->setHitTestVisible(allowActivityMenu && hasCaption);
         p.enableButton(button, hasCaption);
         style(*button.title, font, p.scale);
@@ -892,19 +922,6 @@ void ModeLine::sync(float userScale, SidebarMode effectiveNavigation, std::strin
         return;
     }
 
-    for (size_t i = 0; i < p.cardColors.size(); ++i) {
-        const auto fill = i ? lerpColor(restingFill, p.hoverFill, .16f) : restingFill;
-        const auto foreground = themePairedForeground(fill, text);
-        auto network = themePairedForeground(fill, lerpColor(variant, fill, .18f));
-        if (network == foreground)
-            network = themePairedForeground(fill, lerpColor(foreground, fill, .18f));
-        p.cardColors[i] = {fill,
-                           network,
-                           foreground,
-                           statusAccent(fill, foreground, primary, "on_primary_container"),
-                           statusAccent(fill, foreground, error, "on_error_container"),
-                           lerpColor(fill, foreground, .22f)};
-    }
     const bool foolRulesChanged =
         p.foolUnread != model.settings.foolUnread || p.fools != model.settings.fools;
     if (foolRulesChanged) {

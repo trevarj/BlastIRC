@@ -96,7 +96,18 @@ struct FilePicker::State {
                 g_cancellable_cancel(cancellable);
         }
         GError *error = nullptr;
-        GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, cancellable, &error);
+        // A shared session bus connection exits the process on disconnect by default.
+        // Keep bus loss local to the chooser instead.
+        gchar *address = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, cancellable, &error);
+        GDBusConnection *bus = nullptr;
+        if (address) {
+            constexpr auto flags =
+                static_cast<GDBusConnectionFlags>(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+                                                  G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION);
+            bus = g_dbus_connection_new_for_address_sync(address, flags, nullptr, cancellable,
+                                                         &error);
+            g_free(address);
+        }
         FilePickerResult outcome{
             FilePickerStatus::Error, {}, "The desktop file chooser is unavailable."};
         if (bus) {

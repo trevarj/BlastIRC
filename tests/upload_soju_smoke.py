@@ -118,14 +118,21 @@ class DesktopServices:
         bus = subprocess.Popen(["dbus-daemon", "--config-file", str(bus_config), "--nofork", "--print-address=1"],
                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, start_new_session=True)
+        self.bus_process = bus
         self.children.append(bus)
-        address = bus.stdout.readline().strip()
-        assert address.startswith("unix:"), "private D-Bus did not provide an address"
-        self.env["DBUS_SESSION_BUS_ADDRESS"] = address
-        self.env.update(XDG_CURRENT_DESKTOP="sway", GTK_USE_PORTAL="0", GDK_BACKEND="wayland")
-        config = Path(self.env["XDG_CONFIG_HOME"]) / "xdg-desktop-portal"
-        config.mkdir(parents=True, exist_ok=True)
-        (config / "portals.conf").write_text("[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.FileChooser=gtk\n")
+        self.streams.extend((bus.stdout, bus.stderr))
+        try:
+            address = bus.stdout.readline().strip()
+            assert address.startswith("unix:"), "private D-Bus did not provide an address"
+            self.env["DBUS_SESSION_BUS_ADDRESS"] = address
+            self.env.update(XDG_CURRENT_DESKTOP="sway", GTK_USE_PORTAL="0", GDK_BACKEND="wayland")
+            config = Path(self.env["XDG_CONFIG_HOME"]) / "xdg-desktop-portal"
+            config.mkdir(parents=True, exist_ok=True)
+            (config / "portals.conf").write_text(
+                "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.FileChooser=gtk\n")
+        except BaseException:
+            self.__exit__()
+            raise
         return self
 
     def start_portals(self):
@@ -310,14 +317,18 @@ def panel_action(window, destination, text):
     click_label(window, destination, text, region=upload_panel_region(window))
 
 
-def native_choose(window, file, destination, services):
+def native_chooser(services):
     def chooser():
         candidates = [node for node, _ in gui.tree_windows(gui.SESSION.ipc("get_tree"))
                       if node.get("pid") == services.backend_process.pid and
                       node.get("shell") == "xdg_shell" and node.get("name") == "Choose a file"]
         assert len(candidates) <= 1, "multiple owned portal chooser roots"
         return candidates[0] if candidates else None
-    dialog = gui.SESSION.until("genuine owned GTK portal file chooser", chooser)
+    return gui.SESSION.until("genuine owned GTK portal file chooser", chooser)
+
+
+def native_choose(window, file, destination, services):
+    dialog = native_chooser(services)
     identifier = dialog["id"]
     print("Owned native portal chooser:", json.dumps({
         key: dialog.get(key) for key in ("id", "pid", "app_id", "name", "shell")}), flush=True)
@@ -390,6 +401,31 @@ def native_choose(window, file, destination, services):
                       label_rect(window, destination, f"{selected_size} bytes",
                                  region=upload_panel_region(window), multiline=True))
     gui.capture_window(window, destination, "public-source-review")
+
+
+def probe_portal_bus_loss(proc, window, preferences, destination, services):
+    services.start_portals()
+    focus_composer(window)
+    choose_host(window, preferences, 1, destination, index=0)
+    native_chooser(services)
+
+    # Disconnect the actual in-flight chooser by stopping only our private daemon.
+    bus = services.bus_process
+    assert bus.poll() is None, "private D-Bus exited before the chooser mapped"
+    bus.terminate()
+    bus.wait(timeout=5)
+
+    def chooser_failure():
+        assert proc.poll() is None, f"BlastIRC exited on private bus loss: {proc.returncode}"
+        geometry = gui.window_geometry(window)
+        if (geometry["WIDTH"], geometry["HEIGHT"]) != gui.display_geometry():
+            return None
+        return label_rect(window, destination, "desktop file chooser is unavailable.",
+                          region=upload_panel_region(window), multiline=True)
+
+    gui.SESSION.until("BlastIRC survives private bus loss and renders the chooser error", chooser_failure)
+    gui.capture_window(window, destination, "portal-bus-loss")
+    return {"real_chooser_mapped": True, "private_daemon_terminated": True, "chooser_error_rendered": True}
 
 
 def set_upload_settings(proc, window, preferences, database, destination, endpoint):
@@ -1250,7 +1286,8 @@ def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="?", type=Path, default=gui.ROOT / "build-native/blastirc")
     parser.add_argument("--output-dir", type=Path, default=Path("/tmp/blastirc-upload-soju"))
-    parser.add_argument("--scope", choices=("uploads", "soju", "network-names", "all"), default="all",
+    parser.add_argument("--scope", choices=("uploads", "soju", "network-names", "portal-bus-loss", "all"),
+                        default="all",
                         help="independent native consumer scope; default all preserves the complete workflow")
     parser.add_argument("--portal", type=Path, default=os.environ.get("BLASTIRC_PORTAL"))
     parser.add_argument("--portal-backend", type=Path, default=os.environ.get("BLASTIRC_PORTAL_BACKEND"))
@@ -1276,6 +1313,7 @@ def run():
         endpoint = lab.endpoints["soju"]
         q = json.dumps
         native_soju_setup = args.scope in ("soju", "network-names", "all")
+        verify_fold_restart = args.scope in ("uploads", "soju", "all")
         config.write_text(
             "schema_version = 1\n"
             '[[identity]]\nname = "soju-user"\nnick = "soju"\nusername = "fixture"\n'
@@ -1342,12 +1380,16 @@ def run():
             else:
                 first, second, _, channels = discover_children(proc, window, preferences, config, database)
                 report["soju_discovery"] = {"live_children": channels}
-                gui.switch_buffer("#blastirc-soju-other", second)
-                gui.type_text("second independent draft")
-                snapshot(proc, window, preferences, database)
-                gui.switch_buffer("#blastirc-soju", first)
-                gui.clear_draft()
-                snapshot(proc, window, preferences, database)
+                if args.scope == "portal-bus-loss":
+                    gui.switch_buffer("#blastirc-soju", first)
+                    report["portal_bus_loss"] = probe_portal_bus_loss(proc, window, preferences, destination, services)
+                else:
+                    gui.switch_buffer("#blastirc-soju-other", second)
+                    gui.type_text("second independent draft")
+                    snapshot(proc, window, preferences, database)
+                    gui.switch_buffer("#blastirc-soju", first)
+                    gui.clear_draft()
+                    snapshot(proc, window, preferences, database)
             if args.scope in ("uploads", "all"):
                 report["uploads"] = probe_uploads(proc, window, preferences, database, destination,
                                                  services, fixture, file, ime, second)
@@ -1355,7 +1397,7 @@ def run():
                     proc, window, preferences, database, destination, fixture, file, observer, first, lab, services)
                 gui.switch_buffer("#blastirc-soju", first)
                 report["filehost"] = probe_filehost(proc, window, preferences, database, destination, lab, file, services)
-            if args.scope != "network-names":
+            if verify_fold_restart:
                 gui.click(window, *rail_point(preferences, 0))
                 persisted = snapshot(proc, window, preferences, database)
                 gui.wait_preference(proc, preferences, "workspace", "soju-group:Account", "collapsed")
@@ -1363,7 +1405,7 @@ def run():
             stdout, stderr = gui.finish_gui(proc, window, root / "initial.bmp", destination, (1440, 940))
             logs.append(("initial", stdout, stderr))
             proc = None
-            if args.scope != "network-names":
+            if verify_fold_restart:
                 proc, window = gui.launch_gui(binary, root / "restart.bmp", env, (1440, 940), logs)
                 restored = snapshot(proc, window, preferences, database)
                 gui.wait_preference(proc, preferences, "workspace", "soju-group:Account", "collapsed")
@@ -1423,9 +1465,13 @@ def run():
             report["passed"] = True
         finally:
             if proc is not None:
-                if proc.poll() is None:
-                    gui.capture_window(window, destination, "failed-live")
-                gui.stop_group(proc)
+                try:
+                    if proc.poll() is None:
+                        gui.capture_window(window, destination, "failed-live")
+                except Exception as error:
+                    print("Could not capture failed GUI:", error, flush=True)
+                finally:
+                    gui.stop_group(proc)
                 stdout, stderr = gui.collect_gui(proc)
                 logs.append(("failure", stdout, stderr))
             def redact(text):

@@ -388,28 +388,56 @@ struct ApplicationRegression {
         assert(!app.searchJump_ && !source.loading &&
                app.model.pendingSourceJump.revision == initialRevision);
         end.tags.erase("error");
-        start("successful");
+        // Queue real jump requests without starting the worker; deliver their pages in order below.
+        ServerConfig server;
+        server.name = source.server;
+        app.clients_.emplace(server.name, std::make_unique<NetworkClient>(server, Identity{}));
+        auto &network = app.model.networks.at(source.server);
+        network.state = "Ready";
+        network.caps.insert("draft/chathistory");
+        source.joined = true;
+        const Action jump{"search-jump", results.id, row.id, {}};
+        app.action(jump);
+        assert(app.searchJump_ && source.loading);
+        const auto retired = app.searchJump_->label;
         Event original;
         original.type = "message";
         original.server = source.server;
         original.target = source.target;
-        original.label = "successful";
+        original.label = retired;
         original.id = row.sourceId;
         original.nick = row.nick;
         original.text = row.sourceText;
         original.time = row.time;
         original.history = true;
         app.reduce(original);
-        assert(app.searchJump_ && app.searchJump_->matches == 0 &&
-               app.model.pendingSourceJump.revision == initialRevision);
-        end.label = "successful";
+        assert(app.historyPages_.at(retired).events.size() == 1);
+        app.action(jump);
+        assert(app.searchJump_ && app.searchJump_->label != retired && source.loading);
+        const auto replacement = app.searchJump_->label;
+        assert(!app.historyPages_.contains(retired) && app.historyPages_.contains(replacement));
+
         end.tags["oldest-id"] = end.tags["newest-id"] = original.id;
         end.tags["oldest-time"] = end.tags["newest-time"] = original.time;
+        app.reduce(original); // More retired rows can arrive after the replacement starts.
+        end.label = retired;
+        app.reduce(end);
+        assert(app.searchJump_ && app.searchJump_->label == replacement && source.loading &&
+               app.model.pendingSourceJump.revision == initialRevision &&
+               app.model.activeBuffer == results.id && source.messages.empty() &&
+               !app.storage_.message(source.id, original.id));
+
+        original.label = replacement;
+        app.reduce(original);
+        assert(app.searchJump_ && app.searchJump_->matches == 0 &&
+               app.model.pendingSourceJump.revision == initialRevision);
+        end.label = replacement;
         app.reduce(end);
         assert(!app.searchJump_ && !source.loading &&
                app.model.pendingSourceJump.revision == initialRevision + 1 &&
                app.model.pendingSourceJump.message == original.id &&
                app.model.activeBuffer == source.id && source.draft == "pending draft");
+        assert(app.storage_.message(source.id, original.id));
         app.model.activeBuffer = results.id;
         start("hidden");
         original.label = "hidden";

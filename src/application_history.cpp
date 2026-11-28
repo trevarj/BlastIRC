@@ -789,6 +789,12 @@ void Application::enqueueHistory(Buffer &b, HistoryRequest request, int64_t gapI
               page.request.direction == HistoryDirection::Before) ||
              (page.request.direction == request.direction && page.request.first == request.first &&
               page.request.second == request.second && page.gapId == gapId))) {
+            // A replacement search jump owns a new label; the retired page cannot complete it.
+            if (request.direction == HistoryDirection::Around &&
+                retiredSearchHistory_.contains(label)) {
+                historyPages_.erase(label);
+                break;
+            }
             if (request.initial && !page.request.initial) {
                 page.request.initial = true;
                 page.seed = false;

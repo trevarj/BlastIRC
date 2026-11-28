@@ -64,6 +64,9 @@ bool literalPrefixMatches(std::string_view name, std::string_view prefix) {
                prefix, name.substr(0, prefix.size()),
                [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
 }
+bool isLiteralIrcTarget(const Buffer &target, std::string_view server) {
+    return target.server == server && (target.kind == "channel" || target.kind == "query");
+}
 void shown(Node &node, bool visible) {
     node.setVisible(visible);
     node.setParticipatesInLayout(visible);
@@ -2404,12 +2407,8 @@ void EditorStore::Impl::Composer::openLiteralCompletion() {
     for (const auto &nick : context.nicks)
         add(nick.name, prefix, Source::Nick);
     for (const auto &[id, target] : owner.model.buffers) {
-        if (target.server != context.server || target.target.empty())
-            continue;
-        const auto type = target.target.front();
-        const bool channel =
-            type == '#' || type == '&' || completionChannelTypes.find(type) != std::string::npos;
-        add(target.target, prefix, channel ? Source::Channel : Source::Nick);
+        if (isLiteralIrcTarget(target, context.server))
+            add(target.target, prefix, target.kind == "channel" ? Source::Channel : Source::Nick);
     }
     if (!count)
         return;
@@ -2754,7 +2753,8 @@ bool EditorStore::Impl::Composer::hasLiteralCandidate(std::string_view prefix) c
         if (literalPrefixMatches(nick.name, prefix))
             return true;
     for (const auto &[id, target] : owner.model.buffers)
-        if (target.server == source->second.server && literalPrefixMatches(target.target, prefix))
+        if (isLiteralIrcTarget(target, source->second.server) &&
+            literalPrefixMatches(target.target, prefix))
             return true;
     return false;
 }

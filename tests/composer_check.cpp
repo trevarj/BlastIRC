@@ -1920,6 +1920,7 @@ void checkComposerWordPrediction(Renderer &renderer) {
     auto &candidate = model.buffers["test/live-query"];
     candidate.id = "test/live-query";
     candidate.server = "test";
+    candidate.kind = "query";
     candidate.target = "quartzTarget";
     frame();
     assert(!visibleGhost(visibleGhost, *input));
@@ -4517,6 +4518,16 @@ void runComposerNativeCheck(bool predictionOnly) {
             foreign.server = "foreign";
             foreign.target = "#outside";
             foreign.kind = "channel";
+            auto &server = model.buffers["test/*server*"];
+            server.id = "test/*server*";
+            server.server = "test";
+            server.target = "*server*";
+            server.kind = "server";
+            auto &query = model.buffers["test/Zelda"];
+            query.id = "test/Zelda";
+            query.server = "test";
+            query.target = "Zelda";
+            query.kind = "query";
             const auto openExplicit = [&](std::string_view text) {
                 input->setValue(text);
                 frame();
@@ -4568,9 +4579,12 @@ void runComposerNativeCheck(bool predictionOnly) {
                    input->value() == "AlE"); // Nicks from another buffer are not candidates.
             openExplicit("#out");
             assert(!popup->visible() && input->value() == "#out"); // Nor another server's targets.
+            openExplicit("/msg *ser");
+            assert(!popup->visible() && !editors.handleCompletionKey(XKB_KEY_Tab, 0) &&
+                   input->value() == "/msg *ser");
             for (const auto &[prefix, accepted] :
                  {std::pair{"#ot", "#other"}, std::pair{"&lo", "&local"},
-                  std::pair{"/ki", "/kick "}}) {
+                  std::pair{"Zel", "Zelda: "}, std::pair{"/ki", "/kick "}}) {
                 if (std::string_view(prefix).starts_with("&")) {
                     auto &local = model.buffers["test/&local"];
                     local.id = "test/&local";

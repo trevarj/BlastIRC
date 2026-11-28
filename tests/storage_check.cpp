@@ -2700,6 +2700,59 @@ static void historyPlaybackOrdering(const fs::path &database, int64_t now) {
         storage.clearHistory();
     }
 }
+static void idleConfigWrites(const fs::path &root) {
+    ::setenv("XDG_CONFIG_HOME", (root / "config").c_str(), 1);
+    ::setenv("XDG_DATA_HOME", (root / "data").c_str(), 1);
+    const auto config = root / "config" / "blastirc";
+    const auto profiles = config / "config.toml", preferences = config / "settings.toml";
+    Storage storage;
+    Model model;
+    storage.load(model);
+    model.firstRun = false;
+    model.servers.at(0).alias = "Idle writes A";
+    auto &payload = model.settings.workspace["idle_write_fixture"];
+    payload.assign(8192, 'a');
+    storage.save(model);
+
+    const auto sentinel = fs::file_time_type::clock::now() - std::chrono::hours(24);
+    fs::last_write_time(profiles, sentinel);
+    fs::last_write_time(preferences, sentinel);
+    const auto profilesTime = fs::last_write_time(profiles);
+    const auto preferencesTime = fs::last_write_time(preferences);
+    {
+        // A fresh instance has not synced the directory, but need not replace either file.
+        Storage reopened;
+        reopened.save(model);
+        assert(fs::last_write_time(profiles) == profilesTime &&
+               fs::last_write_time(preferences) == preferencesTime);
+    }
+    storage.save(model);
+    assert(fs::last_write_time(profiles) == profilesTime &&
+           fs::last_write_time(preferences) == preferencesTime);
+
+    assert(::chmod(profiles.c_str(), 0644) == 0);
+    assert(::chmod(preferences.c_str(), 0644) == 0);
+    storage.save(model);
+    mode(profiles, 0600);
+    mode(preferences, 0600);
+
+    const auto alias = config / "settings-link.toml";
+    fs::create_hard_link(preferences, alias);
+    const auto bytes = contents(alias);
+    storage.save(model);
+    assert(!fs::equivalent(preferences, alias) && contents(preferences) == bytes &&
+           contents(alias) == bytes);
+
+    // Same-size changes, including one beyond the first comparison chunk.
+    model.servers.at(0).alias.back() = 'B';
+    payload.back() = 'b';
+    storage.save(model);
+    Model loaded;
+    storage.load(loaded);
+    assert(loaded.servers.at(0).alias == "Idle writes B" &&
+           loaded.settings.workspace.at("idle_write_fixture") == payload);
+}
+
 static void localDataScopes(const fs::path &root, int64_t now) {
     ::setenv("XDG_CONFIG_HOME", (root / "config").c_str(), 1);
     ::setenv("XDG_DATA_HOME", (root / "data").c_str(), 1);
@@ -4616,6 +4669,7 @@ int main() {
                    contents(config / "config.toml") == sojuProfiles + extra &&
                    contents(config / "settings.toml") == uploadSettings);
         }
+        idleConfigWrites(root / "idle-config-writes");
         localDataScopes(root / "local-data-scopes", now);
         fs::remove_all(root);
         std::cout << "storage round-trip, retention, migrations, redaction, echo correlation, "

@@ -88,7 +88,64 @@ struct WriterLock {
         }
     }
 };
-void atomicWrite(const fs::path &path, const string &content) {
+bool samePrivateFile(const fs::path &path, std::string_view content) {
+    struct stat entry{};
+    if (::lstat(path.c_str(), &entry) != 0 || !S_ISREG(entry.st_mode) || entry.st_nlink != 1)
+        return false;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    struct stat before{};
+    bool same = ::fstat(fd, &before) == 0 && entry.st_dev == before.st_dev &&
+                entry.st_ino == before.st_ino && S_ISREG(before.st_mode) && before.st_nlink == 1 &&
+                before.st_uid == ::geteuid() && (before.st_mode & 07777) == 0600 &&
+                std::cmp_equal(before.st_size, content.size());
+    char chunk[4096];
+    while (same) {
+        const auto size = content.empty() ? 1 : std::min(content.size(), sizeof chunk);
+        const auto length = ::read(fd, chunk, size);
+        if (length < 0 && errno == EINTR)
+            continue;
+        if (content.empty()) {
+            same = length == 0;
+            break;
+        }
+        same = length > 0 && std::memcmp(chunk, content.data(), static_cast<size_t>(length)) == 0;
+        if (same)
+            content.remove_prefix(static_cast<size_t>(length));
+    }
+    // Do not trust a match against a file replaced or edited during the comparison.
+    struct stat after{};
+    if (same)
+        same = ::lstat(path.c_str(), &after) == 0 && before.st_dev == after.st_dev &&
+               before.st_ino == after.st_ino && after.st_nlink == 1 &&
+               before.st_uid == after.st_uid && before.st_mode == after.st_mode &&
+               before.st_size == after.st_size && before.st_mtim.tv_sec == after.st_mtim.tv_sec &&
+               before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
+               before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
+               before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+    return ::close(fd) == 0 && same;
+}
+void syncDirectory(const fs::path &path) {
+    const int directory = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0)
+        systemFail("open directory", path);
+    const int synced = ::fsync(directory);
+    const int error = errno;
+    ::close(directory);
+    if (synced != 0) {
+        errno = error;
+        systemFail("sync directory", path);
+    }
+}
+void atomicWrite(const fs::path &path, const string &content, bool &directorySyncPending) {
+    if (samePrivateFile(path, content)) {
+        if (directorySyncPending) {
+            syncDirectory(path.parent_path());
+            directorySyncPending = false;
+        }
+        return;
+    }
     string pattern = path.string() + ".tmp.XXXXXX";
     vector<char> name(pattern.begin(), pattern.end());
     name.push_back('\0');
@@ -96,7 +153,6 @@ void atomicWrite(const fs::path &path, const string &content) {
     if (fd < 0)
         systemFail("create temporary file for", path);
     const fs::path temporary(name.data());
-    bool renamed = false;
     try {
         if (::fchmod(fd, 0600) != 0)
             systemFail("secure", temporary);
@@ -119,25 +175,15 @@ void atomicWrite(const fs::path &path, const string &content) {
         closeChecked(toClose, temporary);
         if (::rename(temporary.c_str(), path.c_str()) != 0)
             systemFail("replace", path);
-        renamed = true;
-        const int directory =
-            ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (directory < 0)
-            systemFail("open directory", path.parent_path());
-        const int synced = ::fsync(directory);
-        const int error = errno;
-        ::close(directory);
-        if (synced != 0) {
-            errno = error;
-            systemFail("sync directory", path.parent_path());
-        }
     } catch (...) {
         if (fd >= 0)
             ::close(fd);
-        if (!renamed)
-            ::unlink(temporary.c_str());
+        ::unlink(temporary.c_str());
         throw;
     }
+    directorySyncPending = true;
+    syncDirectory(path.parent_path());
+    directorySyncPending = false;
 }
 void removeConfigFile(const fs::path &path) {
     const auto parent = path.parent_path();
@@ -1333,6 +1379,8 @@ struct Storage::Impl {
     unsigned historyWriteDepth = 0;
     vector<string> historyInvalidations;
     bool configSafe = true;
+    // Both canonical files share the same directory-sync state.
+    bool configDirectorySyncPending = true;
     struct MentionScan {
         string nick, mapping;
         int64_t sequence = 0;
@@ -2423,12 +2471,14 @@ void Storage::seedChatActivity(Buffer &buffer, bool initialize) {
 void Storage::saveSettings(const Settings &settings) {
     impl->requireSafeConfig();
     validate(settings);
-    atomicWrite(impl->config / "settings.toml", formatted(settingsDocument(settings)));
+    atomicWrite(impl->config / "settings.toml", formatted(settingsDocument(settings)),
+                impl->configDirectorySyncPending);
 }
 void Storage::saveProfiles(const Model &model) {
     impl->requireSafeConfig();
     validateProfiles(model);
-    atomicWrite(impl->config / "config.toml", formatted(profileDocument(model)));
+    atomicWrite(impl->config / "config.toml", formatted(profileDocument(model)),
+                impl->configDirectorySyncPending);
 }
 void Storage::save(const Model &model) {
     impl->requireSafeConfig();
@@ -2437,7 +2487,7 @@ void Storage::save(const Model &model) {
     // Cancelling the wizard must not turn default profiles into saved connections.
     if (!model.firstRun)
         saveProfiles(model);
-    atomicWrite(impl->config / "settings.toml", preferences);
+    atomicWrite(impl->config / "settings.toml", preferences, impl->configDirectorySyncPending);
     Transaction transaction(impl->db);
     for (const auto &[id, buffer] : model.buffers) {
         if (buffer.kind == "mentions" || buffer.kind == "search")
@@ -2698,17 +2748,15 @@ void Storage::renameBuffer(const string &oldId, const string &newId) {
         remove.step();
     }
     using Position = std::tuple<int64_t, int64_t, int64_t, int64_t>;
-    auto positionFor = [&](const string &buffer, const string &marker) -> std::optional<Position> {
-        if (marker.empty())
-            return {};
+    auto rowPosition = [&](const string &buffer, const string &id) -> std::optional<Position> {
         Statement row(impl->db,
                       "SELECT sort_time,server_nanoseconds(time),tie_order,seq FROM messages "
                       "WHERE buffer=? AND id=?");
         row.bind(1, buffer);
-        row.bind(2, marker);
+        row.bind(2, id);
         if (row.step())
             return Position{row.integer(0), row.integer(1), row.integer(2), row.integer(3)};
-        if (const auto local = localSequence(marker)) {
+        if (const auto local = localSequence(id)) {
             Statement anonymous(
                 impl->db, "SELECT sort_time,server_nanoseconds(time),tie_order,seq FROM messages "
                           "WHERE seq=? AND buffer=? AND id IS NULL");
@@ -2718,6 +2766,14 @@ void Storage::renameBuffer(const string &oldId, const string &newId) {
                 return Position{anonymous.integer(0), anonymous.integer(1), anonymous.integer(2),
                                 anonymous.integer(3)};
         }
+        return {};
+    };
+    auto positionFor = [&](const string &buffer, const string &marker) -> std::optional<Position> {
+        if (const auto position = rowPosition(buffer, marker))
+            return position;
+        if (marker.starts_with("local:"))
+            if (const auto position = rowPosition(buffer, marker.substr(6)))
+                return position;
         if (const auto timestamp = irc::parseTimestampParts(marker))
             return Position{timestamp->seconds, timestamp->nanoseconds,
                             std::numeric_limits<int64_t>::max(),
@@ -3021,6 +3077,14 @@ void Storage::read(const string &buffer, const string &marker) {
     write.bind(4, target);
     write.bind(5, target == "*server*" ? string("server") : string("channel"));
     write.bind(6, marker);
+    write.step();
+}
+void Storage::saveMergedReadState(const Buffer &buffer) {
+    Statement write(impl->db, "UPDATE buffers SET read_marker=?1,unread=?2 WHERE id=?3 "
+                              "AND (read_marker<>?1 OR unread<>?2)");
+    write.bind(1, buffer.readMarker);
+    write.bind(2, static_cast<int64_t>(buffer.unread));
+    write.bind(3, buffer.id);
     write.step();
 }
 void Storage::clearHistory() {

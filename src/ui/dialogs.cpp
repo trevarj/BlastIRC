@@ -5434,7 +5434,7 @@ bool Dialogs::handleKey(const InputArea::KeyData &key) {
             impl_->dispatcher->setFocus(search);
             return true;
         }
-        if (impl_->searchingSettings && (key.sym == XKB_KEY_Escape || controlG)) {
+        if (!impl_->settingsSearch->value().empty() && (key.sym == XKB_KEY_Escape || controlG)) {
             impl_->clearSettingsSearch();
             impl_->dispatcher->setFocus(search);
             return true;

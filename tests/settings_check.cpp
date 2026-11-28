@@ -2019,9 +2019,15 @@ void runSettingsCheck() {
     dialogKey(dialogs, dispatcher, XKB_KEY_g, KeyMod::Ctrl);
     assert(dialogs.settingsOpen() && settingsQuery->value().empty() && !noSettingsFound(dialogs) &&
            !hasSettingResults(dialogs));
-    search("   ");
-    assert(!hasSettingResults(dialogs) && !noSettingsFound(dialogs));
-    edit(dispatcher, *settingsQuery, "");
+    // Whitespace hides the results pane but is still an editable query to cancel.
+    for (const auto &[sym, mods] :
+         {std::pair{XKB_KEY_Escape, 0u}, std::pair{XKB_KEY_g, std::uint32_t(KeyMod::Ctrl)}}) {
+        search("   ");
+        assert(!hasSettingResults(dialogs) && !noSettingsFound(dialogs));
+        dialogKey(dialogs, dispatcher, sym, mods);
+        assert(dialogs.settingsOpen() && settingsQuery->value().empty() &&
+               dispatcher.focusedArea() == settingsQuery->inputArea());
+    }
     dialogKey(dialogs, dispatcher, XKB_KEY_Escape);
     assert(!dialogs.active());
     dialogs.open("settings");

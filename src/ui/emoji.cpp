@@ -38,12 +38,16 @@ constexpr Alias aliases[] = {
 constexpr std::string_view defaults[] = {"😄", "👍", "😂", "❤️", "🎉", "🔥", "🤔", "👀"};
 
 void normalize(std::string_view text, std::string &out) {
+    // Keep the signed alias and its prefix searchable as the user types.
+    if (text == "-" || text == "-1") {
+        out = text;
+        return;
+    }
     out.clear();
     for (unsigned char c : text) {
         if (c >= 'A' && c <= 'Z')
             out += char(c + ('a' - 'A'));
-        else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 128 || c == '+' ||
-                 (c == '-' && out.empty() && text.size() == 2 && text[1] == '1'))
+        else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 128 || c == '+')
             out += char(c);
         else if (!out.empty() && out.back() != '_')
             out += '_';

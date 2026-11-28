@@ -28,11 +28,14 @@ void checkEmojiCompletion() {
     using namespace blast::emoji;
     Catalog catalog;
     assert(catalog.size() == 1913);
-    for (auto query : {"thumbsup", "+1", "THUMBSUP", "thumbs_up"}) {
+    for (auto query : {"thumbsup", "+", "+1", "THUMBSUP", "thumbs_up"}) {
         const auto matches = catalog.matches(query);
         assert(!matches.empty() && matches.front().glyph == "👍");
     }
-    assert(catalog.matches("-1").front().glyph == "👎");
+    for (auto query : {"-", "-1"}) {
+        const auto matches = catalog.matches(query);
+        assert(!matches.empty() && matches.front().glyph == "👎");
+    }
     const auto fuzzy = catalog.matches("smle");
     assert(!fuzzy.empty() && fuzzy.front().glyph == "😄");
     const auto held = fuzzy.front();

@@ -361,11 +361,10 @@ struct MediaPreviewController::Impl {
             consent->inputArea()->setTabFocusKey("blastirc.media.load-type");
             consent->setOnClick([this] { state.activate(state.overlayId); });
             seek = child<Slider>(*panel);
-            seek->setRange(0, 1);
-            seek->setStep(.1);
+            seek->setRange(0, 0);
             seek->setOnValueChanged([this](double value) {
-                if (!settingControls)
-                    state.player.seek(value);
+                if (!settingControls && seek->maxValue() > 0)
+                    state.player.seek(value / seek->maxValue() * state.player.duration());
             });
             volume = child<Slider>(*panel);
             volume->setRange(0, 100);
@@ -1033,7 +1032,7 @@ bool MediaPreviewController::canLoadPreview(std::uint64_t id, std::string_view u
         return s.mode(PreviewKind::Link) != PreviewMode::Off &&
                s.mode(PreviewKind::Image) == PreviewMode::Click;
     return entry.kind == PreviewKind::Link && s.mode(entry.kind) == PreviewMode::Click &&
-           !entry.fetched && !entry.attemptedKinds;
+           !entry.fetched;
 }
 bool MediaPreviewController::loadPreview(std::uint64_t id, std::string_view url) {
     if (!canLoadPreview(id, url))
@@ -1159,9 +1158,9 @@ void MediaPreviewController::update(float width, float height, float scale,
         if (!s.showingInfo &&
             (s.overlayKind == PreviewKind::Audio || s.overlayKind == PreviewKind::Video)) {
             auto it = s.entries.find(s.overlayId);
-            if (it != s.entries.end() && s.player.loaded() && std::isfinite(s.player.duration()) &&
-                s.player.duration() > 0)
-                it->second.duration = s.player.duration();
+            const auto duration = s.player.duration();
+            if (it != s.entries.end() && duration > 0)
+                it->second.duration = duration;
             const auto fetchError = it == s.entries.end() ? std::string{} : it->second.error;
             s.overlay->status->setText(!fetchError.empty()         ? fetchError
                                        : !s.player.error().empty() ? s.player.error()
@@ -1173,9 +1172,12 @@ void MediaPreviewController::update(float width, float height, float scale,
             s.overlay->play->setEnabled(s.player.ready());
             s.overlay->settingControls = true;
             s.overlay->seek->setEnabled(s.player.ready());
-            s.overlay->seek->setRange(0, std::max(1., s.player.duration()));
+            // Whole ticks avoid the slider's small-change cutoff even for very short clips.
+            // Give short clips at least 20 steps and keep long clips' arrow step near 100 ms.
+            const double ticks = duration > 0 ? std::max(20., std::ceil(duration * 10)) : 0;
+            s.overlay->seek->setRange(0, ticks);
             if (!s.overlay->seek->dragging())
-                s.overlay->seek->setValue(s.player.position());
+                s.overlay->seek->setValue(ticks > 0 ? s.player.position() / duration * ticks : 0);
             if (!s.overlay->volume->dragging())
                 s.overlay->volume->setValue(s.player.volume());
             s.overlay->settingControls = false;

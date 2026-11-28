@@ -30,6 +30,7 @@
 #include <ui/controls/label.h>
 #include <ui/controls/select_popup_context.h>
 #include <ui/controls/slider.h>
+#include <vector>
 #include <webp/encode.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
@@ -83,8 +84,8 @@ std::string rotatedPngBody() {
     };
     return {reinterpret_cast<const char *>(bytes), sizeof(bytes)};
 }
-std::string audioBody() {
-    std::string body(44 + 160, '\0');
+std::string audioBody(unsigned samples = 80) {
+    std::string body(44 + samples * 2, '\0');
     auto little = [&](std::size_t offset, unsigned value, unsigned bytes) {
         for (unsigned i = 0; i < bytes; ++i)
             body[offset + i] = static_cast<char>(value >> (8 * i));
@@ -489,21 +490,20 @@ void checkCaption(Renderer &renderer, MediaPreviewCard &card, std::string_view t
     assert(captionX + caption->width() <= actionX + action->width());
     assert(captionY + caption->height() <= actionY + action->height());
 }
-unsigned checkSliderBounds(Node &node) {
+void collectSliders(Node &node, std::vector<Slider *> &sliders) {
     if (auto *slider = dynamic_cast<Slider *>(&node)) {
         auto *area = firstArea(*slider);
         assert(area && area->width() > 0 && area->height() > 0);
-        return 1;
+        sliders.push_back(slider);
+        return;
     }
-    unsigned count = 0;
     for (const auto &child : node.children())
-        count += checkSliderBounds(*child);
-    return count;
+        collectSliders(*child, sliders);
 }
 void pointerControls(Certificate &certificate) {
     Server server(certificate, [](std::string_view path) {
         assert(path == "/pointer.wav");
-        return Reply{audioBody(), "Content-Type: audio/wav\r\n", 200, true};
+        return Reply{audioBody(1920), "Content-Type: audio/wav\r\n", 200, true};
     });
     Model model;
     model.settings.previewAllowLocal = true;
@@ -554,10 +554,41 @@ void pointerControls(Certificate &certificate) {
     assert(close && play && close->visible() && play->visible());
     for (auto *button : {close, play})
         assert(button->inputArea()->width() > 0 && button->inputArea()->height() > 0);
-    assert(checkSliderBounds(root) == 2);
+    std::vector<Slider *> sliders;
+    collectSliders(root, sliders);
+    assert(sliders.size() == 2);
     click(*close);
     assert(!controller.active() && backgroundClicks == 0);
     server.releaseBody = true;
+
+    // Reopen once the body can finish; the 240 ms clip must use the whole seek track.
+    assert(controller.openUrl(server.endpoint + "/pointer.wav"));
+    auto *seek = sliders.front();
+    until([&] {
+        controller.update(800, 600, 1);
+        return controller.ready() && seek->enabled();
+    });
+    root.layout(renderer);
+    const double end = seek->maxValue();
+    assert(end >= 20);
+    auto *seekArea = firstArea(*seek);
+    assert(seekArea);
+    float seekX = 0, seekY = 0;
+    Node::mapToScene(seekArea, seekArea->width() / 2, seekArea->height() / 2, seekX, seekY);
+    assert(dispatcher.inputAreaAt(seekX, seekY) == seekArea);
+    assert(dispatcher.pointerButton(seekX, seekY, BTN_LEFT, true, 3, 3, false));
+    assert(dispatcher.pointerButton(seekX, seekY, BTN_LEFT, false, 4, 4, false));
+    assert(!seek->dragging() && seek->value() == end / 2);
+    // Updates replace the slider value with the paused player's position, not the click target.
+    until([&] {
+        controller.update(800, 600, 1);
+        return seek->value() == end / 2;
+    });
+    assert(play->label()->text() == "Play");
+    dispatcher.setFocus(seekArea);
+    assert(controller.handleKey({.sym = XKB_KEY_End, .pressed = true}));
+    assert(seek->value() == end);
+    controller.close();
     root.removeChild(rowNode);
 }
 class PreviewMenu final : public SelectPopupContext {
@@ -597,6 +628,35 @@ Input *infoInput(Node &node) {
         if (auto *input = infoInput(*child))
             return input;
     return nullptr;
+}
+void retryCancelledPage(Certificate &certificate) {
+    Server server(certificate, [](std::string_view path) {
+        assert(path == "/page");
+        return Reply{"<title>Retried page</title>"};
+    });
+    Model model;
+    model.settings.previewAllowLocal = true;
+    model.settings.linkPreviews = PreviewMode::Click;
+    Node root;
+    MediaPreviewController controller(model, root, certificate.caPath);
+    const auto url = server.endpoint + "/page";
+    controller.bind(1, url, true);
+    assert(controller.loadPreview(1, url));
+    assert(!controller.canLoadPreview(1, url));
+    // Close before update can consume the result, even if the worker already finished.
+    assert(controller.handleKey({.sym = XKB_KEY_Escape, .pressed = true}));
+    assert(!controller.active());
+    assert(controller.loadPreview(1, url));
+
+    auto *info = infoInput(root);
+    assert(info);
+    const auto text = url + "\n\nRetried page\n\nType: Web page";
+    until([&] {
+        controller.update(800, 600, 1);
+        assert(controller.error(1).empty());
+        return info->visible() && info->value() == text;
+    });
+    assert(controller.active() && !controller.canLoadPreview(1, url));
 }
 Image *previewImage(Node &node) {
     if (auto *image = dynamic_cast<Image *>(&node))
@@ -1298,6 +1358,7 @@ void checkMediaPreview() {
     gifConsumers(certificate, true);
     captionConsumers(certificate, body);
     htmlThumbnailConsumers(certificate, body);
+    retryCancelledPage(certificate);
     consent(certificate);
     cacheConsumers(certificate, body);
     unpolledConsumers(certificate, body);

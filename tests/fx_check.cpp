@@ -138,6 +138,23 @@ class EffectsTestAccess {
         checkLive("message", "tick", .3125f);
         model.settings.cues["notice"].sound = CueSound::Clear;
         checkLive("notice", "tick");
+
+        // Master mute stops in-flight cues and does not spend the cadence budget.
+        checkLive("send", "click_clear");
+        model.settings.masterVolume = 0;
+        model.effects.clear();
+        model.now += .1;
+        effects.draw(model);
+        assert(playing() == 0);
+        Event send;
+        send.type = "send";
+        model.effects = {send};
+        effects.draw(model);
+        assert(playing() == 0);
+        model.settings.masterVolume = .5f;
+        model.now += .01;
+        effects.draw(model);
+        expectClip("click_clear");
         p.stop();
         model.effects.clear();
 

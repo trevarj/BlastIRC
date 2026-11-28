@@ -573,7 +573,7 @@ struct Effects::Impl {
             audioError = SDL_GetError();
     }
     void sound(const Settings &s, const Directive &d, std::size_t index, double now) {
-        if (!mixer || !s.sound)
+        if (!mixer)
             return;
         const auto [config, choice] = cue(s, d);
         if (!config.enabled || config.volume <= 0)
@@ -982,7 +982,7 @@ void Effects::draw(Model &model) {
     for (auto &voice : p.voices)
         if (voice.track && MIX_TrackPlaying(voice.track)) {
             const auto &config = p.cue(model.settings, director[voice.directive]).first;
-            if (!model.settings.sound || !config.enabled || config.volume <= 0)
+            if (!audioEnabled || !config.enabled || config.volume <= 0)
                 MIX_StopTrack(voice.track, 0);
             else
                 MIX_SetTrackGain(voice.track, std::clamp(config.volume, 0.f, 1.f));
@@ -1012,7 +1012,7 @@ void Effects::draw(Model &model) {
         }
         for (std::size_t i = 0; i < std::size(director); ++i)
             if (director[i].event == type) {
-                if (!event.silent)
+                if (audioEnabled && !event.silent)
                     p.sound(model.settings, director[i], i, model.now);
                 if (!model.settings.reducedMotion && director[i].effect != Effect::None)
                     p.event(event, director[i], model);

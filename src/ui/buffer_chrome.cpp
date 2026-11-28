@@ -138,7 +138,7 @@ struct BufferTitleLine::Impl {
     float scale = 1;
     bool compact = false, active = false;
     SidebarMode navigationMode = SidebarMode::Expanded;
-    bool channel = false, wantsIdentity = false;
+    bool hasConversation = false, channel = false, wantsIdentity = false;
     bool hiddenTools = false;
     float measuredScale = 0, measuredRenderScale = 0;
     std::uint64_t measuredGeneration = 0;
@@ -237,6 +237,10 @@ struct BufferTitleLine::Impl {
         }
         const auto found = model.buffers.find(state.buffer);
         const auto *buffer = found == model.buffers.end() ? nullptr : &found->second;
+        if (hasConversation != (buffer != nullptr)) {
+            hasConversation = buffer != nullptr;
+            owner.markLayoutDirty();
+        }
         const auto nextHistorySync = buffer ? buffer->initialHistorySync : HistorySyncState::Idle;
         if (historySync != nextHistorySync) {
             historySync = nextHistorySync;
@@ -390,19 +394,20 @@ struct BufferTitleLine::Impl {
                 networkNaturalWidth,
                 std::ceil(renderer.measureText("· M…", 11 * scale, network->font()).width));
         }
-        const int fullCount = channel ? 4 : 2;
+        const int fullCount = channel ? 4 : hasConversation ? 2 : 1;
         const float fullReserved = fullCount * extent + (fullCount - 1) * gap;
         const float padding =
             std::min(8 * scale, std::max(0.f, (owner.width() - fullReserved) / 2));
         const float available = std::max(0.f, owner.width() - 2 * padding);
         const float networkReserve = minimumNetworkWidth > 0 ? minimumNetworkWidth + gap : 0.f;
         const float readableIdentity = avatarExtent + gap + readableTitleWidth + networkReserve;
-        hiddenTools = wantsIdentity && available - fullReserved - gap < readableIdentity;
+        hiddenTools =
+            hasConversation && wantsIdentity && available - fullReserved - gap < readableIdentity;
         // Keep topic and People together when search folds into More.
         const bool showTopic = channel;
         const bool showPeople = channel;
-        const std::array<bool, 3> visible{showPeople, !hiddenTools, true};
-        const int count = hiddenTools ? (channel ? 3 : 1) : fullCount;
+        const std::array<bool, 3> visible{showPeople, hasConversation && !hiddenTools, true};
+        const int count = fullCount - hiddenTools;
         const float reserved = count * extent + (count - 1) * gap;
         const float leftBudget = std::max(0.f, available - reserved - gap);
         const float identityMinimum = wantsIdentity ? avatarExtent + gap + minimumTitleWidth : 0.f;

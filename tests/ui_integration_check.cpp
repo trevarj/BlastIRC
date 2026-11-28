@@ -3639,6 +3639,7 @@ void onboardingWorkspaceCheck() {
     theme.update(model);
     InputDispatcher dispatcher;
     PangoRenderer renderer;
+    MenuHost menu;
     Ui ui(model, clipboard);
     dispatcher.setSceneRoot(&ui.root());
     ui.setInputDispatcher(dispatcher);
@@ -3683,6 +3684,19 @@ void onboardingWorkspaceCheck() {
     model.now += .016;
     ui.update(1280, 760, 1);
     assert(!ui.root().paintDirty());
+    const auto searchTooltip = commandLabel(model, "Search conversation", "search");
+    auto *welcomeHeader = visibleNode<BufferTitleLine>(ui.root());
+    assert(welcomeHeader);
+    auto *welcomeSearch = areaWithTooltip(*welcomeHeader, searchTooltip);
+    assert(welcomeSearch && !visible(*welcomeSearch));
+    assert(!dispatcher.firstTabFocusUnder(welcomeSearch));
+    auto *more = dispatcher.firstTabFocusUnder(welcomeHeader);
+    assert(more && visible(*more));
+    ui.root().setPopupContext(&menu);
+    click(dispatcher, *more);
+    assert(menu.open && !menu.request.menu.empty() &&
+           menu.request.menu.front().label == "Navigation");
+    menu.closeSelectDropdown();
     press("welcome-add");
     auto *dialogs = visibleNode<Dialogs>(ui.root());
     assert(dialogs && dialogs->active());
@@ -3700,6 +3714,10 @@ void onboardingWorkspaceCheck() {
         frame();
         assert(text(std::string(state) + " · direct") && control("onboarding-stop"));
         assert(!control("onboarding-target") && !visibleNode<TranscriptView>(ui.root()));
+        auto *header = visibleNode<BufferTitleLine>(ui.root());
+        assert(header);
+        auto *search = areaWithTooltip(*header, searchTooltip);
+        assert(search && visible(*search) && dispatcher.firstTabFocusUnder(search) == search);
     }
     network.state = "Disconnected";
     network.retrying = true;

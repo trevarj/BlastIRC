@@ -1119,6 +1119,13 @@ void thumbnailConsumers(Certificate &certificate, const std::string &body) {
     const auto panelX = panel->x(), panelY = panel->y(), panelWidth = panel->width();
     assert(panel->opacity() >= .5f && panel->opacity() < 1 &&
            dispatcher.focusedArea() == info->inputArea());
+    auto *dismiss = buttonWithText(*overlay, "Close");
+    assert(dismiss);
+    assert(controller.handleKey(
+        {.sym = XKB_KEY_ISO_Left_Tab, .modifiers = KeyMod::Shift, .pressed = true}));
+    assert(dispatcher.focusedArea() == dismiss->inputArea());
+    assert(controller.handleKey({.sym = XKB_KEY_Tab, .pressed = true}));
+    assert(dispatcher.focusedArea() == info->inputArea());
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     animations.tick(0);
     const float halfway = panel->opacity();

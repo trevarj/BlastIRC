@@ -1190,9 +1190,10 @@ bool MediaPreviewController::handleKey(const InputArea::KeyData &key) {
         close();
         return true;
     }
-    if (!key.preedit && key.pressed && key.sym == XKB_KEY_Tab && impl_->dispatcher) {
-        impl_->dispatcher->cycleTabFocusInSubtree(impl_->overlay,
-                                                  (key.modifiers & KeyMod::Shift) != 0);
+    if (!key.preedit && key.pressed &&
+        (key.sym == XKB_KEY_Tab || key.sym == XKB_KEY_ISO_Left_Tab) && impl_->dispatcher) {
+        impl_->dispatcher->cycleTabFocusInSubtree(
+            impl_->overlay, key.sym == XKB_KEY_ISO_Left_Tab || (key.modifiers & KeyMod::Shift));
         return true;
     }
     if (impl_->dispatcher)

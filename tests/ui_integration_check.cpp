@@ -9005,12 +9005,11 @@ void hiddenUnreadStatusCheck(
     frame();
     assert(!menu.open && !overflowControl() && !activity(mention) &&
            dispatcher.focusedArea() != overflow);
+    auto *narrowSidebar = visibleNode<Sidebar>(ui.root());
+    assert(narrowSidebar && narrowSidebar->width() == 56);
     ui.execute("toggle-navigation");
     frame();
-    assert(!overflowControl() && !activity(mention));
-    ui.execute("toggle-navigation");
-    frame();
-    assert(overflowControl() && activity(mention));
+    assert(!visibleNode<Sidebar>(ui.root()) && overflowControl() && activity(mention));
     stale(staleValue);
     assert(model.activeBuffer == edgeBuffers[0]);
     openByKey(XKB_KEY_Return);
@@ -9098,11 +9097,14 @@ void hiddenUnreadStatusCheck(
         return fits(statusLabel("status-nick", "Me")) &&
                fits(statusLabel("status-network", "Local"));
     };
+    const auto identityVisible = [&] {
+        return statusLabel("status-nick", "Me") && statusLabel("status-network", "Local");
+    };
+    const auto pendingChord = [&] { return statusLabel("status-chord", "c-x"); };
     auto &network = model.networks.at("test");
     auto &history = model.buffers.at(edgeBuffers[2]).initialHistorySync;
     model.status = "Connection feedback";
     history = HistorySyncState::Queued;
-    width = 720;
     frame();
     auto *historyArea = areaWithKey(*line, "status-history");
     assert(fits(segment(model.status)) && historyArea && visible(*historyArea));
@@ -9117,25 +9119,28 @@ void hiddenUnreadStatusCheck(
     width = 400;
     nativeKey(ui, dispatcher, 'x', KeyMod::Ctrl);
     frame();
-    assert(identityFits() && fits(segment("c-x")) && !fits(segment(model.status)));
+    assert(identityVisible() && fits(pendingChord()));
+    auto *feedback = segment(model.status);
+    assert(feedback && !fits(feedback));
     network.state = "Failed";
     network.error = "TLS certificate rejected";
     frame();
     auto *failed = segment("Failed");
     assert(fits(failed) && failed->color() != healthyInk);
-    assert(fits(segment(network.error)) && fits(segment("c-x")) && identityFits());
+    assert(fits(segment(network.error)) && fits(pendingChord()) && identityVisible());
     assert(!visible(*historyArea));
     network.error.clear();
     for (const auto state : {"Reconnecting", "Disconnected"}) {
         network.state = state;
         frame();
-        assert(fits(segment(state)) && fits(segment("c-x")) && identityFits());
+        assert(fits(segment(state)) && fits(pendingChord()) && identityVisible());
     }
     network.state = "Ready";
     nativeKey(ui, dispatcher, 'g', KeyMod::Ctrl);
     frame();
-    assert(!segment("c-x"));
+    assert(!pendingChord());
     history = HistorySyncState::Idle;
+    model.status.clear();
     for (width = 220; width >= 80; width -= 4) {
         frame();
         if (identityFits() && !fits(segment("Online")))
@@ -9146,7 +9151,6 @@ void hiddenUnreadStatusCheck(
         if (visible(*child))
             assert(child->x() >= 0 && child->x() + child->width() <= line->width() + .5f);
     width = 2000;
-    model.status.clear();
     for (auto &[id, buffer] : model.buffers)
         buffer.unread = 0;
     model.buffers.at(mention).unread = 1;

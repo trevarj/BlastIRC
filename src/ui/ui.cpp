@@ -398,7 +398,7 @@ bool workspaceCommand(std::string_view name) {
              name != "end-of-buffer"));
 }
 // Local review only: never pass untrusted files to the SVG-capable file loader.
-class UploadPreview final : public Node {
+class UploadPreview final : public Box {
   public:
     void reset(std::string path = {}, std::optional<UploadFileIdentity> identity = {}) {
         if (image_)
@@ -411,16 +411,24 @@ class UploadPreview final : public Node {
         markLayoutDirty();
     }
 
-  protected:
-    void doLayout(Renderer &renderer) override {
+    void showForReview(bool show) { setVisible(show && (pending_ || image_)); }
+
+    void prepare(Renderer &renderer, float width, float heightCap, float scale) {
         if (pending_) {
             pending_ = false;
             load(renderer);
             setVisible(image_ != nullptr);
         }
-        if (image_)
-            place(*image_, 0, 0, width(), height());
-        Node::doLayout(renderer);
+        if (!image_)
+            return;
+        const float inset = 6 * scale;
+        const float height = std::min(heightCap, width * aspectHeight_ + 2 * inset);
+        setSize(width, height);
+        setFill(themeSurfaceColor("surface"));
+        setBorder(themeForegroundColor("outline_variant"), 1);
+        setRadius(themeCornerRadius());
+        place(*image_, inset, inset, std::max(0.f, width - 2 * inset),
+              std::max(0.f, height - 2 * inset));
     }
 
   private:
@@ -509,13 +517,67 @@ class UploadPreview final : public Node {
         image->setFit(ImageFit::Contain);
         image->setHitTestVisible(false);
         if (image->setSourceRaw(renderer, pixels.data(), pixels.size(), w, h, 0,
-                                PixmapFormat::RGBA))
+                                PixmapFormat::RGBA)) {
+            aspectHeight_ = static_cast<float>(h) / w;
             image_ = static_cast<Image *>(addChild(std::move(image)));
+        }
     }
     Image *image_ = nullptr;
     std::string path_;
     std::optional<UploadFileIdentity> identity_;
     bool pending_ = false;
+    float aspectHeight_ = 1;
+};
+
+std::string uploadSize(std::uint64_t bytes) {
+    if (bytes < 1024)
+        return std::to_string(bytes) + " B";
+    const auto unit = bytes < 1024 * 1024 ? 1024 : 1024 * 1024;
+    const auto tenths = bytes / unit * 10 + (bytes % unit * 10 + unit / 2) / unit;
+    return std::to_string(tenths / 10) + (tenths % 10 ? "." + std::to_string(tenths % 10) : "") +
+           (unit == 1024 ? " KiB" : " MiB");
+}
+
+class UploadSheet final : public Box {
+  public:
+    ScrollView *scroll = nullptr;
+    Input *editor = nullptr;
+    UploadPreview *preview = nullptr;
+
+    void fit(WorkspaceRect bounds, float scale) {
+        if (bounds.x == bounds_.x && bounds.y == bounds_.y && bounds.width == bounds_.width &&
+            bounds.height == bounds_.height && scale == scale_)
+            return;
+        bounds_ = bounds;
+        scale_ = scale;
+        markLayoutDirty();
+    }
+
+  protected:
+    void doLayout(Renderer &renderer) override {
+        const float margin = std::min(12 * scale_, std::min(bounds_.width, bounds_.height) * .05f);
+        const float width = std::max(1.f, std::min(480 * scale_, bounds_.width - 2 * margin));
+        const float bottom =
+            bounds_.y + bounds_.height - margin - std::min(54 * scale_, bounds_.height * .15f);
+        const float available = std::max(1.f, bottom - bounds_.y - margin);
+        const float contentWidth = std::max(1.f, width - scroll->scrollbarGutter());
+        const float inner = std::max(1.f, contentWidth - 28 * scale_);
+        if (editor->visible())
+            editor->setSize(inner, std::clamp(available * .38f, 104 * scale_, 164 * scale_));
+        if (preview->visible())
+            preview->prepare(renderer, inner, std::min(212 * scale_, available * .42f), scale_);
+        LayoutConstraints constraints;
+        constraints.setExactWidth(contentWidth);
+        const float height =
+            std::clamp(scroll->content()->measure(renderer, constraints).height, 1.f, available);
+        place(*this, bounds_.x + (bounds_.width - width) / 2, bottom - height, width, height);
+        place(*scroll, 0, 0, width, height);
+        Box::doLayout(renderer);
+    }
+
+  private:
+    WorkspaceRect bounds_;
+    float scale_ = 1;
 };
 class AppLogo final : public Node {
   public:
@@ -979,15 +1041,18 @@ struct Ui::Impl {
     UploadConfig uploadConfig;
     std::optional<SojuFileHostContext> uploadSoju;
     platform::PickedFile uploadFile;
-    std::string uploadSource, uploadSourceTarget, uploadMessage, uploadUrl;
+    std::string uploadSource, uploadSourceTarget, uploadMessage, uploadUrl, uploadHostAuthority;
     std::optional<UploadFileIdentity> uploadFileIdentity;
     UploadProgress uploadProgress;
     bool uploadCancelRequested = false;
     bool uploadAuthorizationRevoked = false;
-    Box *uploadPanel = nullptr;
-    ScrollView *uploadScroll = nullptr;
-    Flex *uploadContent = nullptr;
-    Label *uploadCaption = nullptr;
+    UploadSheet *uploadPanel = nullptr;
+    Flex *uploadContent = nullptr, *uploadSummary = nullptr, *uploadHost = nullptr,
+         *uploadHostActions = nullptr, *uploadActions = nullptr;
+    Label *uploadTitle = nullptr, *uploadContext = nullptr, *uploadItem = nullptr,
+          *uploadDetail = nullptr, *uploadHostTitle = nullptr, *uploadHostAddress = nullptr,
+          *uploadVisibility = nullptr, *uploadCredentials = nullptr, *uploadNotice = nullptr,
+          *uploadResult = nullptr;
     std::array<Button *, 7> uploadButtons{};
     std::uint64_t uploadMenuGeneration = 0;
     Node *uploadMenuAnchor = nullptr;
@@ -1046,6 +1111,10 @@ struct Ui::Impl {
         editors.setOnUploadRequested([this](std::uint64_t pane, const std::string &buffer,
                                             Node &anchor,
                                             std::optional<InputArea::PointerData> pointer) {
+            if (uploadStage != UploadStage::Closed) {
+                model.status = "Finish or close the current upload first";
+                return;
+            }
             uploadSourceKind = UploadSource::File;
             uploadBytes.clear();
             uploadMime.clear();
@@ -1377,7 +1446,7 @@ struct Ui::Impl {
         if (uploadAuthorizationRevoked)
             return false;
         if (uploadConfig.provider == UploadProvider::Soju)
-            return uploadSoju && sojuFileHostContextCurrent(model, *uploadSoju);
+            return uploadSojuAvailable();
         if (uploadConfig.provider == UploadProvider::Custom) {
             const auto &current = model.settings.uploads;
             return current.customEndpoint == uploadConfig.customEndpoint &&
@@ -1385,6 +1454,9 @@ struct Ui::Impl {
                    current.password == uploadConfig.password;
         }
         return true;
+    }
+    bool uploadSojuAvailable() const {
+        return uploadSoju && sojuFileHostContextCurrent(model, *uploadSoju);
     }
     bool uploadMenuCurrent() const {
         return uploadMenuAnchor &&
@@ -2336,23 +2408,36 @@ void Ui::Impl::remapBuffer(std::string_view oldId, std::string_view newId) {
 }
 
 void Ui::Impl::createUploadPanel() {
-    uploadPanel = static_cast<Box *>(scene->addChild(std::make_unique<Box>()));
+    uploadPanel = static_cast<UploadSheet *>(scene->addChild(std::make_unique<UploadSheet>()));
     uploadPanel->setZIndex(1050);
     uploadPanel->setDialogStyle();
     uploadPanel->setVisible(false);
     uploadPanel->setClipChildren(true);
-    uploadScroll = static_cast<ScrollView *>(uploadPanel->addChild(std::make_unique<ScrollView>()));
-    uploadScroll->setViewportPaddingH(0);
-    uploadScroll->setViewportPaddingV(0);
-    uploadScroll->setReserveScrollbarGutter(true);
-    uploadScroll->content()->setDirection(FlexDirection::Vertical);
-    uploadScroll->content()->setAlign(FlexAlign::Stretch);
-    auto content = ui::column({.align = FlexAlign::Stretch, .gap = 6, .padding = 10},
-                              ui::label({.out = &uploadCaption, .maxLines = 0}));
+    auto *scroll = static_cast<ScrollView *>(uploadPanel->addChild(std::make_unique<ScrollView>()));
+    uploadPanel->scroll = scroll;
+    scroll->setViewportPaddingH(0);
+    scroll->setViewportPaddingV(0);
+    scroll->setReserveScrollbarGutter(true);
+    scroll->content()->setDirection(FlexDirection::Vertical);
+    scroll->content()->setAlign(FlexAlign::Stretch);
+    auto content = ui::column({.align = FlexAlign::Stretch, .fillWidth = true});
+    auto heading = ui::column({.align = FlexAlign::Stretch, .gap = 2},
+                              ui::label({.out = &uploadTitle, .maxLines = 0}),
+                              ui::label({.out = &uploadContext, .maxLines = 0}));
+    content->addChild(std::move(heading));
+    content->addChild(ui::label({.out = &uploadNotice, .maxLines = 0}));
+    content->addChild(ui::label({.out = &uploadResult, .maxLines = 2}));
+    auto summary = ui::column({.align = FlexAlign::Stretch, .gap = 2},
+                              ui::label({.out = &uploadItem, .maxLines = 2}),
+                              ui::label({.out = &uploadDetail, .maxLines = 0}));
+    uploadSummary = summary.get();
+    content->addChild(std::move(summary));
     uploadContent = content.get();
     uploadText = static_cast<Input *>(content->addChild(std::make_unique<Input>()));
     uploadText->inputArea()->setTabFocusKey("upload-text");
     uploadText->setMultiline(true);
+    uploadPanel->editor = uploadText;
+    uploadText->setPlaceholder("Type or paste text…");
     uploadText->setVisible(false);
     uploadText->setOnChange([this](const std::string &) {
         if ((uploadStage == UploadStage::Review || uploadStage == UploadStage::Error) &&
@@ -2367,23 +2452,41 @@ void Ui::Impl::createUploadPanel() {
     });
     uploadPreview =
         static_cast<UploadPreview *>(content->addChild(std::make_unique<UploadPreview>()));
+    uploadPanel->preview = uploadPreview;
+    uploadPreview->setHitTestVisible(false);
     uploadPreview->setVisible(false);
-    uploadContent->setFillWidth(true);
-    auto actions = ui::row({.gap = 6});
+    auto host = ui::column({.align = FlexAlign::Stretch},
+                           ui::label({.out = &uploadHostTitle, .maxLines = 0}),
+                           ui::label({.out = &uploadHostAddress, .maxLines = 0}));
+    uploadHost = host.get();
+    auto hostActions = ui::row({.fillWidth = true});
+    uploadHostActions = hostActions.get();
+    hostActions->setWrap(true);
+    auto actions = ui::row({.justify = FlexJustify::End, .fillWidth = true});
+    uploadActions = actions.get();
     actions->setWrap(true);
     static constexpr std::array<std::string_view, 7> commands = {
         "upload-start",       "upload-insert",  "upload-copy", "upload-close",
         "upload-review-text", "upload-default", "upload-host"};
-    for (std::size_t i = 0; i < commands.size(); ++i) {
+    for (const std::size_t i : {6u, 5u, 3u, 2u, 1u, 4u, 0u}) {
         auto button = std::make_unique<Button>();
+        button->setVariant(i == 0 || i == 1 || i == 4 ? ButtonVariant::Primary
+                           : i == 2 || i == 6         ? ButtonVariant::Outline
+                                                      : ButtonVariant::Ghost);
         button->setTabStop(true);
         button->inputArea()->setTabFocusKey(std::string(commands[i]));
+        button->inputArea()->setFocusOnPointerPress(false);
         button->setOnClick(
             [this, command = std::string(commands[i])] { pending.push_back(command); });
-        uploadButtons[i] = static_cast<Button *>(actions->addChild(std::move(button)));
+        auto &row = i >= 5 ? *hostActions : *actions;
+        uploadButtons[i] = static_cast<Button *>(row.addChild(std::move(button)));
     }
+    host->addChild(std::move(hostActions));
+    host->addChild(ui::label({.out = &uploadVisibility, .maxLines = 0}));
+    host->addChild(ui::label({.out = &uploadCredentials, .maxLines = 0}));
+    content->addChild(std::move(host));
     content->addChild(std::move(actions));
-    uploadScroll->content()->addChild(std::move(content));
+    scroll->content()->addChild(std::move(content));
 }
 
 void Ui::Impl::showUploadMenu(std::uint64_t pane, const std::string &buffer, Node &anchor,
@@ -2411,11 +2514,13 @@ void Ui::Impl::showUploadMenu(std::uint64_t pane, const std::string &buffer, Nod
         return;
     }
     std::vector<ContextMenuEntry> sources;
+    constexpr std::array<std::string_view, 3> icons{"file", "file-text", "clipboard"};
     for (const auto &[value, label] : std::array<std::pair<std::size_t, const char *>, 3>{
              {{0, "File…"}, {1, "Text / paste…"}, {2, "Clipboard…"}}}) {
         ContextMenuEntry entry{};
         entry.value = value;
         entry.label = label;
+        entry.icon = icons[value];
         entry.enabled = value != 2 || payloadClipboard;
         sources.push_back(std::move(entry));
     }
@@ -2463,9 +2568,14 @@ void Ui::Impl::showUploadHosts() {
         entry.icon = providerIcons[static_cast<std::size_t>(provider)];
         entry.radio = true;
         entry.toggleState = provider == uploadConfig.provider ? 1 : 0;
-        entry.enabled = provider != UploadProvider::Soju || uploadSoju.has_value();
+        if (provider == UploadProvider::Soju)
+            entry.enabled = uploadSojuAvailable();
+        else if (provider == UploadProvider::Custom)
+            entry.enabled = safeUploadUrl(model.settings.uploads.customEndpoint) &&
+                            !model.settings.uploads.customEndpoint.contains('#');
         if (!entry.enabled)
-            entry.label += " — unavailable for this source";
+            entry.label += provider == UploadProvider::Soju ? " — unavailable for this source"
+                                                            : " — configure in Settings";
         entries.push_back(std::move(entry));
     }
     ContextMenuEntry settings{};
@@ -2513,27 +2623,36 @@ void Ui::Impl::selectUploadHost(std::size_t value) {
     }
     if (value > static_cast<std::size_t>(UploadProvider::Soju))
         return;
-    uploadConfig = model.settings.uploads;
-    uploadConfig.provider = static_cast<UploadProvider>(value);
-    uploadConfig.maxBytes =
-        std::min(uploadConfig.maxBytes, uploadProviderLimit(uploadConfig.provider));
-    if (uploadConfig.provider != UploadProvider::Custom) {
-        uploadConfig.username.clear();
-        uploadConfig.password.clear();
+    auto next = model.settings.uploads;
+    next.provider = static_cast<UploadProvider>(value);
+    next.maxBytes = std::min(next.maxBytes, uploadProviderLimit(next.provider));
+    if (next.provider != UploadProvider::Custom) {
+        next.username.clear();
+        next.password.clear();
     }
-    if (!uploadTrustCurrent()) {
-        uploadAuthorizationRevoked = true;
-        uploadStage = UploadStage::Error;
-        uploadMessage = "Host authorization or source session changed; choose the host again";
+    std::string authority;
+    if (next.provider != UploadProvider::Soju)
+        authority = uploadAuthority(uploadEndpoint(next));
+    else if (uploadSojuAvailable())
+        authority = uploadAuthority(uploadSoju->endpoint);
+    if (authority.empty() || !validateUploadConfig(next).empty()) {
+        uploadMessage = existing
+                            ? "That file host is unavailable. Choose a different host."
+                            : "That file host is unavailable. Close and reopen the attachment.";
+        if (!existing)
+            uploadStage = UploadStage::Error;
         return;
     }
+    uploadConfig = std::move(next);
+    uploadHostAuthority = std::move(authority);
     if (existing) {
         uploadMessage.clear();
         if (!uploadFile.path.empty()) {
             uploadStage = UploadStage::Review;
             if (uploadFile.size > uploadConfig.maxBytes) {
                 uploadStage = UploadStage::Error;
-                uploadMessage = "Source exceeds this host's size limit; choose another host";
+                uploadMessage = "This host accepts up to " + uploadSize(uploadConfig.maxBytes) +
+                                ". Choose a different host or a smaller file.";
             }
         }
         return;
@@ -2591,8 +2710,9 @@ void Ui::Impl::beginUploadSource() {
     if (!uploadMenuCurrent())
         return;
     const bool available = uploadConfig.provider == UploadProvider::Soju
-                               ? uploadSoju.has_value()
-                               : safeUploadUrl(uploadEndpoint(uploadConfig));
+                               ? uploadSojuAvailable()
+                               : safeUploadUrl(uploadEndpoint(uploadConfig)) &&
+                                     validateUploadConfig(uploadConfig).empty();
     if (!available || !uploadTrustCurrent()) {
         showUploadHosts();
         return;
@@ -2625,7 +2745,8 @@ void Ui::Impl::prepareUploadBytes() {
     uploadFile.identity = *identity;
     uploadFile.size = identity->size;
     uploadFileIdentity = *identity;
-    uploadPreview->reset(uploadFile.path, uploadFileIdentity);
+    if (uploadMime.starts_with("image/"))
+        uploadPreview->reset(uploadFile.path, uploadFileIdentity);
     uploadStage = UploadStage::Review;
     uploadMessage.clear();
 }
@@ -2686,6 +2807,7 @@ void Ui::Impl::uploadAction(std::string_view action) {
             uploadStage = UploadStage::Closed;
             uploadFocusRequested = false;
             uploadUrl.clear();
+            uploadHostAuthority.clear();
             uploadSoju.reset();
             uploadConfig.password.clear();
         }
@@ -2704,7 +2826,8 @@ void Ui::Impl::uploadAction(std::string_view action) {
         }
     } else if (action == "upload-start" &&
                (uploadStage == UploadStage::Review || uploadStage == UploadStage::Error) &&
-               !uploadFile.path.empty() && uploadFile.size <= uploadConfig.maxBytes) {
+               !uploadFile.path.empty() && uploadFile.size <= uploadConfig.maxBytes &&
+               !uploadHostAuthority.empty()) {
         if (uploadMime == "text/plain" && uploadText->composing()) {
             uploadMessage = "Finish input-method composition before uploading reviewed text";
             return;
@@ -2712,11 +2835,12 @@ void Ui::Impl::uploadAction(std::string_view action) {
         if (!uploadTrustCurrent()) {
             uploadAuthorizationRevoked = true;
             uploadStage = UploadStage::Error;
-            uploadMessage = "Host authorization or source session changed; choose the host again";
+            uploadMessage = "Host authorization or source session changed. Close and start again.";
             return;
         }
         if (!uploadFileIdentity || inspectUploadFile(uploadFile.path) != uploadFileIdentity) {
             uploadStage = UploadStage::Error;
+            uploadFileIdentity.reset();
             uploadPreview->reset();
             uploadMessage = "The reviewed file changed; close and choose it again";
             return;
@@ -2735,6 +2859,7 @@ void Ui::Impl::uploadAction(std::string_view action) {
         }
         if (uploader.start(std::move(request))) {
             uploadStage = UploadStage::Uploading;
+            uploadPanel->scroll->requestScrollToOffset(0);
             uploadCancelRequested = false;
             uploadMessage.clear();
             uploadProgress = {};
@@ -2758,6 +2883,7 @@ void Ui::Impl::pollUpload() {
                 const auto currentFile = inspectUploadFile(uploadFile.path);
                 if (!currentFile || *currentFile != *uploadFileIdentity) {
                     uploadFile = {};
+                    uploadFileIdentity.reset();
                     uploadStage = UploadStage::Error;
                     uploadMessage = "The selected file changed before review; choose it again";
                     return;
@@ -2765,6 +2891,11 @@ void Ui::Impl::pollUpload() {
                 uploadStage = UploadStage::Review;
                 uploadMessage.clear();
                 uploadPreview->reset(uploadFile.path, uploadFileIdentity);
+                if (uploadFile.size > uploadConfig.maxBytes) {
+                    uploadStage = UploadStage::Error;
+                    uploadMessage = "This host accepts up to " + uploadSize(uploadConfig.maxBytes) +
+                                    ". Choose a different host or a smaller file.";
+                }
             }
         }
     }
@@ -2781,8 +2912,7 @@ void Ui::Impl::pollUpload() {
          uploadStage == UploadStage::Reading) &&
         !uploadTrustCurrent()) {
         uploadAuthorizationRevoked = true;
-        uploadMessage =
-            "Host authorization or source session changed; close and choose the host again";
+        uploadMessage = "Host authorization or source session changed. Close and start again.";
         if (uploadStage != UploadStage::Choosing)
             uploadStage = UploadStage::Error;
     }
@@ -2800,22 +2930,27 @@ void Ui::Impl::pollUpload() {
             } else {
                 uploadMessage =
                     uploadCancelRequested
-                        ? "Upload finished before cancellation; link retained for Insert or Copy"
-                        : "Link ready; original draft changed or source session unavailable";
+                        ? "The upload finished before it could be cancelled. The link was not sent."
+                        : "The original draft changed or is unavailable. The link was not sent.";
             }
         } else {
             uploadStage = UploadStage::Error;
-            uploadMessage = result->error == UploadError::Cancelled
-                                ? "Upload cancelled. Retry only if you choose."
-                                : result->message;
+            if (inspectUploadFile(uploadFile.path) != uploadFileIdentity) {
+                uploadFileIdentity.reset();
+                uploadPreview->reset();
+            }
+            uploadMessage =
+                result->error == UploadError::Cancelled ? "Upload cancelled." : result->message;
         }
     }
 }
 
 void Ui::Impl::syncUploadPanel() {
     const bool visible = uploadStage != UploadStage::Closed;
-    if (visible && !uploadPanel->visible())
+    if (visible && !uploadPanel->visible()) {
+        uploadPanel->scroll->requestScrollToOffset(0);
         openPanel(*uploadPanel);
+    }
     if (!visible || !motionEnabled())
         resetPanelOpacity(*uploadPanel);
     if (!visible && uploadPanel->visible())
@@ -2825,89 +2960,142 @@ void Ui::Impl::syncUploadPanel() {
     if (!visible)
         return;
     const bool editing = uploadStage == UploadStage::Editing;
-    const bool textReview =
-        uploadMime == "text/plain" && !uploadFile.path.empty() &&
-        (uploadStage == UploadStage::Review || uploadStage == UploadStage::Error);
+    const bool reviewing = uploadStage == UploadStage::Review;
+    const bool failed = uploadStage == UploadStage::Error;
+    const bool complete = uploadStage == UploadStage::Complete;
+    const bool sending = uploadStage == UploadStage::Uploading;
+    const bool choosing = uploadStage == UploadStage::Choosing;
+    const bool reading = uploadStage == UploadStage::Reading;
+    const bool hasFile = !uploadFile.path.empty();
+    const bool textReview = uploadMime == "text/plain" && hasFile && (reviewing || failed);
     const bool showText = editing || textReview;
     if (!showText && uploadText->visible())
         retireSubtreePointerCapture(*uploadText);
     uploadText->setVisible(showText);
     uploadText->setExcludeSubtreeFromTabOrder(!showText);
-    uploadText->setFontSize(13 * scale);
-    uploadText->setFontWeight(themeUiFont().weight);
-    std::string caption = uploadSourceTarget;
-    caption.append(" · ").append(serverDisplayName(model, uploadSource));
-    caption.append(" · ").append(uploadProviderLabel(uploadConfig.provider));
-    if (uploadStage == UploadStage::Choosing)
-        caption += "\nChoose one local file in the native file chooser";
-    else if (uploadStage == UploadStage::Reading)
-        caption += "\nReading a bounded clipboard snapshot…";
-    else if (uploadStage == UploadStage::Editing)
-        caption += "\nEdit or paste text, then review. Nothing is sent automatically.";
-    else if (uploadStage == UploadStage::Review || uploadStage == UploadStage::Error) {
-        if (!uploadFile.path.empty())
-            caption += "\n" + uploadFile.name + " · " +
-                       (uploadFile.mime.empty() ? "application/octet-stream" : uploadFile.mime) +
-                       " · " + std::to_string(uploadFile.size) + " bytes";
-        const auto resolvedEndpoint = uploadConfig.provider == UploadProvider::Soju
-                                          ? std::string{}
-                                          : uploadEndpoint(uploadConfig);
-        const std::string_view endpoint =
-            uploadConfig.provider == UploadProvider::Soju && uploadSoju
-                ? std::string_view(uploadSoju->endpoint)
-                : std::string_view(resolvedEndpoint);
-        if (safeUploadUrl(endpoint)) {
-            const auto schemeEnd = endpoint.find("://");
-            if (schemeEnd != std::string_view::npos) {
-                const auto authorityEnd = endpoint.find_first_of("/?#", schemeEnd + 3);
-                caption.append("\nDestination: ").append(endpoint.substr(0, authorityEnd));
-            }
-        }
-        if (uploadStage == UploadStage::Review)
-            caption +=
-                uploadConfig.secret && (uploadConfig.provider == UploadProvider::CrafterBin ||
-                                        uploadConfig.provider == UploadProvider::Custom)
-                    ? "\nVisibility: unlisted, accessible to anyone with the link."
-                    : "\nVisibility: public/link-accessible; host retention rules apply.";
-        if (uploadStage == UploadStage::Review && uploadConfig.provider == UploadProvider::Soju)
-            caption += "\nThis host receives your soju account username and password via HTTPS.";
+    const auto &font = themeUiFont();
+    uploadText->setFontFamily(font.family);
+    uploadText->setFontSize(14 * scale);
+    uploadText->setFontWeight(font.weight);
+    uploadText->setFrameRadius(themeCornerRadius());
+    uploadPreview->showForReview(reviewing || failed);
+
+    const Color surface = themeSurfaceColor("surface_container_high");
+    const Color hostSurface = themeSurfaceColor("surface_container_low");
+    const auto label = [&](Label *node, std::string_view text, float size, Color foreground,
+                           bool strong = false) {
+        node->setVisible(!text.empty());
+        node->setText(text);
+        node->setFontFamily(font.family);
+        if (node->font().features != font.features)
+            node->setFontFeatures(font.features);
+        node->setFontWeight(strong ? FontWeight::Bold : font.weight);
+        node->setFontSize(size * scale);
+        node->setColor(foreground);
+    };
+    const auto on = [](Color surface, const char *role) {
+        return themePairedForeground(surface, themeForegroundColor(role));
+    };
+    const Color ink = on(surface, "on_surface");
+    const Color muted = on(surface, "on_surface_variant");
+    const Color hostInk = on(hostSurface, "on_surface");
+    const Color hostMuted = on(hostSurface, "on_surface_variant");
+    const std::string_view title = editing     ? "Prepare text"
+                                   : reviewing ? "Review attachment"
+                                   : choosing  ? "Choose a file"
+                                   : reading   ? "Reading clipboard"
+                                   : sending   ? "Uploading attachment"
+                                   : complete  ? "Link ready"
+                                               : "Upload not completed";
+    label(uploadTitle, title, 18, ink, true);
+    std::string context = "Draft: " + uploadSourceTarget;
+    context.append(" · ").append(serverDisplayName(model, uploadSource));
+    label(uploadContext, context, 12, muted);
+
+    std::string progress;
+    if (sending && uploadProgress.total && uploadProgress.sent >= uploadProgress.total)
+        progress = "Waiting for the host to confirm the upload…";
+    else if (sending && uploadProgress.total && uploadProgress.sent)
+        progress = uploadSize(uploadProgress.sent) + " of " + uploadSize(uploadProgress.total) +
+                   " transferred";
+    else if (sending)
+        progress = "Preparing to send…";
+    const std::string_view notice = !uploadMessage.empty() ? std::string_view(uploadMessage)
+                                    : choosing ? "Select a file in the desktop file chooser."
+                                    : reading  ? "Getting the selected text or image."
+                                    : editing  ? "Review your text before sending it to the host."
+                                    : sending  ? std::string_view(progress)
+                                               : std::string_view{};
+    label(uploadNotice, notice, 13, failed ? on(surface, "error") : ink);
+    label(uploadResult, complete ? std::string_view(uploadUrl) : std::string_view{}, 13,
+          on(surface, "primary"));
+
+    const bool showFile = hasFile && (reviewing || failed || sending);
+    uploadSummary->setVisible(showFile);
+    label(uploadItem, showFile ? std::string_view(uploadFile.name) : std::string_view{}, 14, ink,
+          true);
+    std::string detail;
+    if (showFile && !sending) {
+        detail = uploadFile.mime.empty() ? "File" : uploadFile.mime;
+        detail += " · " + uploadSize(uploadFile.size);
         if (textReview)
-            caption += "\nReviewed text below; editing requires review again.";
-        else if (!uploadFile.path.empty())
-            caption += "\nLocal image preview when supported; otherwise file metadata only.";
-    } else if (uploadStage == UploadStage::Uploading)
-        caption += "\nUploading " + std::to_string(uploadProgress.sent) + " / " +
-                   std::to_string(uploadProgress.total) + " bytes";
-    else if (uploadStage == UploadStage::Complete)
-        caption += "\n" + uploadUrl;
-    if (!uploadMessage.empty())
-        caption += "\n" + uploadMessage;
-    uploadCaption->setText(caption);
-    uploadCaption->setTooltip(caption);
-    uploadCaption->setFontFamily(themeUiFont().family);
-    uploadCaption->setFontWeight(themeUiFont().weight);
-    uploadCaption->setFontSize(12 * scale);
-    uploadCaption->setColor(themeForegroundColor("on_surface"));
-    uploadButtons[0]->setText(uploadStage == UploadStage::Error ? "Retry upload" : "Upload");
-    uploadButtons[1]->setText("Insert");
+            detail += "\nEditing the text requires a new review.";
+    }
+    label(uploadDetail, detail, 12, muted);
+
+    const bool trusted = uploadTrustCurrent();
+    const bool canChangeHost = editing || reviewing || (failed && trusted && uploadFileIdentity);
+    const bool showConsent = hasFile && (reviewing || failed) && uploadFileIdentity && trusted &&
+                             !uploadHostAuthority.empty();
+    const auto provider = uploadConfig.provider;
+    uploadHost->setVisible(canChangeHost || sending || showConsent);
+    std::string host = "Host: ";
+    host.append(uploadProviderLabel(provider));
+    label(uploadHostTitle, host, 13, hostInk, true);
+    label(uploadHostAddress, uploadHostAuthority, 12, hostMuted);
+
+    std::string visibility;
+    std::string_view credentials;
+    if (showConsent) {
+        visibility = provider == UploadProvider::Custom ||
+                             (provider == UploadProvider::CrafterBin && uploadConfig.secret)
+                         ? "Visibility: Requests an unlisted link, not private access."
+                         : "Visibility: Anyone with the link can access this upload.";
+        visibility += " The host controls retention.";
+        if (provider == UploadProvider::Litterbox)
+            visibility += " Requested retention: " + uploadConfig.litterboxExpiry + ".";
+        else if (provider == UploadProvider::CrafterBin && !uploadConfig.expiryHours.empty())
+            visibility += " Requested retention: " + uploadConfig.expiryHours + " hours.";
+        if (provider == UploadProvider::Soju)
+            credentials = "This host receives your soju account username and password via HTTPS.";
+        else if (provider == UploadProvider::Custom && !uploadConfig.username.empty())
+            credentials =
+                uploadConfig.password.empty()
+                    ? "This host receives your HTTP Basic username via HTTPS."
+                    : "This host receives your HTTP Basic username and password. The same "
+                      "password is included as the upload password. Both use HTTPS.";
+        else if (provider == UploadProvider::Custom && !uploadConfig.password.empty())
+            credentials = "This host receives your upload password via HTTPS.";
+    }
+    label(uploadVisibility, visibility, 12, hostInk);
+    label(uploadCredentials, credentials, 12, hostInk, true);
+
+    uploadButtons[0]->setText(failed ? "Retry upload" : "Upload");
+    uploadButtons[1]->setText("Insert into draft");
     uploadButtons[2]->setText("Copy");
-    uploadButtons[3]->setText(
-        uploadStage == UploadStage::Uploading || uploadStage == UploadStage::Choosing ? "Cancel"
-                                                                                      : "Close");
+    uploadButtons[3]->setText(sending || choosing || reading ? "Cancel" : "Close");
     uploadButtons[4]->setText("Review text");
     uploadButtons[5]->setText("Make default");
     uploadButtons[6]->setText("Choose host…");
-    const std::array<bool, 7> shown = {
-        (uploadStage == UploadStage::Review || uploadStage == UploadStage::Error) &&
-            !uploadFile.path.empty() && uploadFile.size <= uploadConfig.maxBytes &&
-            uploadTrustCurrent() && (!textReview || !uploadText->composing()),
-        uploadStage == UploadStage::Complete,
-        uploadStage == UploadStage::Complete,
-        true,
-        editing,
-        uploadStage != UploadStage::Uploading && uploadTrustCurrent() &&
-            uploadConfig.provider != model.settings.uploads.provider,
-        editing || uploadStage == UploadStage::Review || uploadStage == UploadStage::Error};
+    const std::array<bool, 7> shown = {showConsent && uploadFile.size <= uploadConfig.maxBytes &&
+                                           (!textReview || !uploadText->composing()),
+                                       complete,
+                                       complete,
+                                       true,
+                                       editing,
+                                       canChangeHost && trusted &&
+                                           provider != model.settings.uploads.provider,
+                                       canChangeHost};
     for (std::size_t i = 0; i < uploadButtons.size(); ++i) {
         auto *button = uploadButtons[i];
         if (!shown[i] && button->visible())
@@ -2915,27 +3103,25 @@ void Ui::Impl::syncUploadPanel() {
         button->setVisible(shown[i]);
         button->setExcludeSubtreeFromTabOrder(!shown[i]);
         button->setFontSize(12 * scale);
-        button->label()->setFontWeight(themeUiFont().weight);
+        button->setControlHeight(32 * scale);
+        button->setRadius(themeCornerRadius());
+        button->label()->setFontFamily(font.family);
+        button->label()->setFontWeight(font.weight);
     }
-    uploadContent->setGap(6 * scale);
-    uploadContent->setPadding(8 * scale);
-    uploadPanel->setFill(themeSurfaceColor("surface_container_high"));
+    uploadHostActions->setVisible(canChangeHost);
+    uploadHostActions->setGap(6 * scale);
+    uploadActions->setGap(6 * scale);
+    uploadHost->setGap(5 * scale);
+    uploadHost->setPadding(10 * scale);
+    uploadHost->setRadius(themeCornerRadius());
+    uploadHost->setFill(hostSurface);
+    uploadContent->setGap(10 * scale);
+    uploadContent->setPadding(14 * scale);
+    uploadPanel->setFill(surface);
+    uploadPanel->setBorder(themeForegroundColor("outline_variant"), 1);
     uploadPanel->setRadius(themeCornerRadius());
-    const float margin =
-        std::min(8 * scale, std::min(conversationRect.width, conversationRect.height) * .05f);
-    const float panelWidth =
-        std::min(540 * scale, std::max(1.f, conversationRect.width - 2 * margin));
-    const bool previewing = showText || uploadPreview->visible();
-    const float panelHeight = std::min(previewing ? 420 * scale : 230 * scale,
-                                       std::max(1.f, conversationRect.height - 2 * margin));
-    uploadText->setSize(std::max(1.f, panelWidth - 16 * scale),
-                        std::max(96 * scale, std::min(180 * scale, panelHeight * .55f)));
-    uploadPreview->setSize(std::max(1.f, panelWidth - 16 * scale), 160 * scale);
-    place(*uploadPanel, conversationRect.x + (conversationRect.width - panelWidth) / 2,
-          conversationRect.y + conversationRect.height - panelHeight - margin, panelWidth,
-          panelHeight);
-    uploadScroll->setContentScale(scale);
-    place(*uploadScroll, 0, 0, panelWidth, panelHeight);
+    uploadPanel->scroll->setContentScale(scale);
+    uploadPanel->fit(conversationRect, scale);
 }
 
 void Ui::Impl::createPalette() {
@@ -4781,6 +4967,8 @@ bool Ui::Impl::repairFocus() {
         target = dialogs;
     else if (topicSource)
         target = topicPopover;
+    else if (uploadPanel->visible() && withinNode(area, uploadPanel))
+        target = uploadText->visible() ? static_cast<Node *>(uploadText) : uploadButtons[3];
     else if (const auto view = views.find(workspace.focused);
              view != views.end() && view->second->visible()) {
         if (view->second->composer->visible())

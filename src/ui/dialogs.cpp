@@ -2618,10 +2618,18 @@ struct Dialogs::Impl {
 
     void chat() {
         auto *uploads = section("chat.uploads", "Uploads");
+        const auto uploadGroup = [this, uploads](std::string_view title) -> Flex & {
+            auto body = column(8);
+            auto &fields = *body;
+            label(fields, title, true);
+            uploads->addChild(std::move(body));
+            return fields;
+        };
+        auto &defaults = uploadGroup("Defaults");
         std::vector<std::string> providers;
         for (int i = 0; i <= int(UploadProvider::Soju); ++i)
             providers.emplace_back(uploadProviderLabel(UploadProvider(i)));
-        select(*uploads, "Default file host", providers,
+        select(defaults, "Default file host", providers,
                std::string(uploadProviderLabel(model.settings.uploads.provider)),
                [this](std::size_t index, std::string_view) {
                    model.settings.uploads.provider = UploadProvider(index);
@@ -2630,14 +2638,18 @@ struct Dialogs::Impl {
                                 uploadProviderLimit(model.settings.uploads.provider));
                    rebuildPage();
                });
-        integer(*uploads, "Upload size limit (MiB)", int(model.settings.uploads.maxBytes / 1048576),
+        integer(defaults, "Upload size limit (MiB)", int(model.settings.uploads.maxBytes / 1048576),
                 1, int(uploadProviderLimit(model.settings.uploads.provider) / 1048576),
                 [this](int value) { model.settings.uploads.maxBytes = uint64_t(value) * 1048576; });
+        label(defaults, "Files leave this device only after you confirm the upload. "
+                        "Links are never sent automatically.")
+            ->setColor(colorSpecFromRole(ColorRole::OnSurface));
         const auto provider = model.settings.uploads.provider;
         if (provider == UploadProvider::CrafterBin || provider == UploadProvider::Custom) {
-            toggle(*uploads, "Secret / unlisted upload", model.settings.uploads.secret,
+            auto &policy = uploadGroup("Visibility & retention");
+            toggle(policy, "Secret / unlisted upload", model.settings.uploads.secret,
                    [this](bool value) { model.settings.uploads.secret = value; });
-            auto *expiry = text(*uploads, "Expiry hours (empty means host default)",
+            auto *expiry = text(policy, "Expiry hours (empty means host default)",
                                 model.settings.uploads.expiryHours, {});
             expiry->setOnChange([this, expiry](const std::string &value) {
                 auto next = model.settings.uploads;
@@ -2650,21 +2662,45 @@ struct Dialogs::Impl {
                 } else
                     invalidFields.insert(expiry);
             });
-        }
-        if (provider == UploadProvider::Litterbox)
-            select(*uploads, "Litterbox retention", {"1h", "12h", "24h", "72h"},
+            const auto description =
+                provider == UploadProvider::Custom
+                    ? "Custom uploads always request an unlisted link. Secret and expiry are "
+                      "compatibility fields; your endpoint decides whether to honor them."
+                    : "Unlisted is not private. Anyone with the link may be able to open it. "
+                      "Host retention is separate from local chat history.";
+            label(policy, description)->setColor(colorSpecFromRole(ColorRole::OnSurface));
+        } else if (provider == UploadProvider::Litterbox) {
+            auto &policy = uploadGroup("Visibility & retention");
+            select(policy, "Litterbox retention", {"1h", "12h", "24h", "72h"},
                    model.settings.uploads.litterboxExpiry,
                    [this](std::size_t, std::string_view value) {
                        model.settings.uploads.litterboxExpiry = value;
                    });
+            label(policy, "Anyone with the link may be able to open it. The retention setting "
+                          "applies to the host, not local chat history.")
+                ->setColor(colorSpecFromRole(ColorRole::OnSurface));
+        } else if (provider == UploadProvider::Soju) {
+            label(uploadGroup("Account file host"),
+                  "Uses the conversation’s authenticated soju FILEHOST. The account’s trusted "
+                  "hostname can allow a separate host; there is no public-host fallback. "
+                  "The host receives your soju credentials over HTTPS and controls link access "
+                  "and retention.")
+                ->setColor(colorSpecFromRole(ColorRole::OnSurface));
+        } else {
+            label(uploadGroup("Visibility & retention"),
+                  "Anyone with the link may be able to open it. The host controls retention "
+                  "independently of local chat history.")
+                ->setColor(colorSpecFromRole(ColorRole::OnSurface));
+        }
         if (provider == UploadProvider::Custom) {
-            auto *endpoint =
-                text(*uploads, "Custom HTTPS endpoint", model.settings.uploads.customEndpoint, {});
+            auto &connection = uploadGroup("Endpoint & authentication");
+            auto *endpoint = text(connection, "Custom HTTPS endpoint",
+                                  model.settings.uploads.customEndpoint, {});
             auto *username =
-                text(*uploads, "Custom HTTP username", model.settings.uploads.username,
+                text(connection, "Custom HTTP username", model.settings.uploads.username,
                      [this](const std::string &value) { model.settings.uploads.username = value; });
             auto *password = text(
-                *uploads, "Custom upload password", model.settings.uploads.password,
+                connection, "Custom upload password", model.settings.uploads.password,
                 [this](const std::string &value) { model.settings.uploads.password = value; },
                 true);
             endpoint->setOnChange([this, endpoint, username, password](const std::string &value) {
@@ -2685,17 +2721,11 @@ struct Dialogs::Impl {
                 } else
                     invalidFields.insert(endpoint);
             });
-            label(*uploads,
-                  "Changing the HTTPS host or port clears saved credentials; "
-                  "passwords are stored in plain text in your private configuration file.");
+            label(connection, "Changing the HTTPS host or port clears saved credentials. "
+                              "Upload passwords are stored in plain text in your private "
+                              "configuration file.")
+                ->setColor(colorSpecFromRole(ColorRole::Error));
         }
-        label(*uploads,
-              provider == UploadProvider::Soju
-                  ? "Uses the conversation's authenticated soju FILEHOST with any extra "
-                    "trusted hostname set on that account, never a public-host fallback."
-                  : "Uploads leave this device, public or secret links are not access control, "
-                    "host retention is separate from local history, and completed links are "
-                    "never sent automatically; review before uploading.");
         auto *presence = section("chat.typing", "Typing & events");
         const char *modes[] = {"All", "Smart", "Hidden"};
         select(*presence, "Join, quit & nickname changes", {"All", "Smart", "Hidden"},

@@ -221,6 +221,12 @@ int main() {
     assert(!safeUploadUrl("https://example.org/%0a"));
     assert(!safeUploadUrl("http://example.org/a"));
     assert(safeUploadUrl("http://example.org/a", false));
+    assert(uploadAuthority("https:///example.org:8443/path?token=hidden") ==
+           "https://example.org:8443");
+    assert(uploadAuthority("https://[::1]:443/path") == "https://[::1]");
+    assert(!safeUploadUrl("https://[fe80::1%25eth0]/path"));
+    assert(uploadAuthority("https://[fe80::1%25eth0]/path").empty());
+    assert(uploadAuthority("https://user:secret@example.org/a").empty());
     assert(trustedSojuUploadEndpoint("https://files.example.org/x", "example.org"));
     assert(!trustedSojuUploadEndpoint("https://notexample.org/x", "example.org"));
     assert(!trustedSojuUploadEndpoint("https://example.org.evil/x", "example.org"));

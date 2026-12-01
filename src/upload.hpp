@@ -24,6 +24,7 @@ std::uint64_t uploadProviderLimit(UploadProvider provider);
 // Returns a secret-free diagnostic, or empty when valid.
 std::string validateUploadConfig(const UploadConfig &config);
 bool safeUploadUrl(std::string_view url, bool httpsOnly = true);
+std::string uploadAuthority(std::string_view httpsUrl);
 bool sameUploadAuthority(std::string_view first, std::string_view second);
 bool trustedSojuUploadEndpoint(std::string_view endpoint, std::string_view accountHost,
                                std::string_view explicitlyTrustedHost = {});

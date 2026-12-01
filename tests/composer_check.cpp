@@ -5074,7 +5074,7 @@ void runComposerNativeCheck(bool predictionOnly) {
                     transcript = view;
             assert(transcript);
             std::uint32_t pointerSerial = 10;
-            const auto pointerClick = [&](Button &button) {
+            const auto clickHoldingFocus = [&](Button &button, Input &focused) {
                 const auto bounds = sceneBounds(*button.inputArea());
                 const float x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2;
                 assert(dispatcher.inputAreaAt(x, y) == button.inputArea());
@@ -5082,9 +5082,10 @@ void runComposerNativeCheck(bool predictionOnly) {
                     ++pointerSerial;
                     assert(dispatcher.pointerButton(x, y, BTN_LEFT, pressed, pointerSerial,
                                                     pointerSerial * 10, false));
-                    assert(dispatcher.focusedArea() == input->inputArea());
+                    assert(dispatcher.focusedArea() == focused.inputArea());
                 }
             };
+            const auto pointerClick = [&](Button &button) { clickHoldingFocus(button, *input); };
             // Exercise the real source/host/edit/review path without opening a picker or sending.
             if (width > 720 && scale == 1.f) {
                 const auto originalDraft = input->editingState();
@@ -5112,23 +5113,29 @@ void runComposerNativeCheck(bool predictionOnly) {
                                            .hasPreedit = true});
                 const auto sourceIme = input->editingState();
                 frame();
-                auto *review = action(ui.root(), "Review text");
+                auto *review = composerAction(ui.root(), "upload-review-text");
                 auto *makeDefault = action(ui.root(), "Make default");
-                assert(review && nativeVisible(*review) && makeDefault &&
+                assert(review && nativeVisible(*review) && review->label() &&
+                       review->label()->text() == "Review text" &&
+                       review->variant() == ButtonVariant::Primary && makeDefault &&
                        !nativeVisible(*makeDefault));
-                auto *uploadPanel = review->parent()->parent();
-                Input *text = nullptr;
-                for (const auto &child : uploadPanel->children())
-                    if (auto *candidate = dynamic_cast<Input *>(child.get()))
-                        text = candidate;
+                const auto findUploadText = [](auto &&self, Node &node) -> Input * {
+                    if (auto *candidate = dynamic_cast<Input *>(&node);
+                        candidate && candidate->inputArea()->tabFocusKey() == "upload-text")
+                        return candidate;
+                    for (const auto &child : node.children())
+                        if (auto *found = self(self, *child))
+                            return found;
+                    return nullptr;
+                };
+                auto *text = findUploadText(findUploadText, ui.root());
                 assert(text && text != input && nativeVisible(*text) && text->value().empty());
                 assert(text->height() >= 5 * 13.f && text->width() > 240.f);
                 assert(input->composing() && input->editingStateMatches(sourceIme) &&
                        dispatcher.focusedArea() == input->inputArea());
                 input->textInputResetPreedit();
                 frame();
-                assert(dispatcher.focusedArea() == text->inputArea() &&
-                       text->inputArea()->tabFocusKey() == "upload-text");
+                assert(dispatcher.focusedArea() == text->inputArea());
                 // The entry focus is one-shot: ordinary native Tab can leave it and stay away.
                 const auto nativeTab = [&](std::uint32_t modifiers) {
                     const std::uint32_t sym =
@@ -5142,10 +5149,19 @@ void runComposerNativeCheck(bool predictionOnly) {
                 };
                 nativeTab(0);
                 frame();
-                auto *close = action(*uploadPanel, "Close");
-                assert(close && dispatcher.focusedArea() == close->inputArea());
+                auto *host = composerAction(ui.root(), "upload-host");
+                assert(host && nativeVisible(*host) &&
+                       dispatcher.focusedArea() == host->inputArea());
+                nativeTab(0);
+                frame();
+                auto *close = composerAction(ui.root(), "upload-close");
+                assert(close && nativeVisible(*close) &&
+                       dispatcher.focusedArea() == close->inputArea());
                 frame();
                 assert(dispatcher.focusedArea() == close->inputArea());
+                nativeTab(KeyMod::Shift);
+                frame();
+                assert(dispatcher.focusedArea() == host->inputArea());
                 nativeTab(KeyMod::Shift);
                 frame();
                 assert(dispatcher.focusedArea() == text->inputArea());
@@ -5190,10 +5206,10 @@ void runComposerNativeCheck(bool predictionOnly) {
                         assert(model.actions.size() == actionsBeforeUpload);
                         assert(input->value().empty() && buffer.draft.empty());
                     };
-                activate(ui.root(), "Review text");
+                clickHoldingFocus(*review, *text);
                 frame();
                 assertUploadDocument(pasteIme, pasteUndo, pasteRedo);
-                activate(ui.root(), "Choose host…");
+                clickHoldingFocus(*host, *text);
                 frame();
                 assert(!uploadMenu.open);
                 assertUploadDocument(pasteIme, pasteUndo, pasteRedo);
@@ -5221,15 +5237,36 @@ void runComposerNativeCheck(bool predictionOnly) {
                 const auto reviewedText = text->editingState();
                 const auto reviewedUndo = reviewedText.history->undo;
                 const auto reviewedRedo = reviewedText.history->redo;
-                activate(ui.root(), "Review text");
+                dispatcher.setFocus(review->inputArea());
+                for (const bool pressed : {true, false}) {
+                    const InputArea::KeyData key{.sym = XKB_KEY_Return, .pressed = pressed};
+                    if (!ui.handleKey(key))
+                        dispatcher.keyEvent(key.sym, 0, 0, pressed);
+                }
                 frame();
-                auto *upload = action(ui.root(), "Upload");
-                assert(upload && nativeVisible(*upload) && nativeVisible(*text) &&
-                       !nativeVisible(*review) && displays(ui.root(), "Text paste") &&
-                       displays(ui.root(), "text/plain") &&
-                       displays(ui.root(), std::to_string(text->value().size()) + " bytes") &&
-                       displays(ui.root(), "Visibility:") &&
-                       displays(ui.root(), "Reviewed text below"));
+                auto *upload = composerAction(ui.root(), "upload-start");
+                assert(upload && nativeVisible(*upload) && upload->label() &&
+                       upload->label()->text() == "Upload" &&
+                       upload->variant() == ButtonVariant::Primary && nativeVisible(*text) &&
+                       !nativeVisible(*review));
+                const auto visibleLabel = [](auto &&self, Node &node,
+                                             std::string_view text) -> bool {
+                    if (auto *label = dynamic_cast<Label *>(&node);
+                        label && label->text() == text && nativeVisible(*label))
+                        return true;
+                    for (const auto &child : node.children())
+                        if (self(self, *child, text))
+                            return true;
+                    return false;
+                };
+                const auto reviewDisplays = [&](std::string_view label) {
+                    return visibleLabel(visibleLabel, ui.root(), label);
+                };
+                assert(reviewDisplays("Text paste") &&
+                       reviewDisplays("text/plain · " + std::to_string(text->value().size()) +
+                                      " B\nEditing the text requires a new review.") &&
+                       reviewDisplays("Visibility: Anyone with the link can access this upload. "
+                                      "The host controls retention."));
                 assert(text->value() == paste + "\n");
                 assertUploadDocument(reviewedText, reviewedUndo, reviewedRedo);
                 // Starting composition after review must not upload the previous snapshot.
@@ -5246,6 +5283,10 @@ void runComposerNativeCheck(bool predictionOnly) {
                 const auto reviewImeRedo = reviewIme.history->redo;
                 frame();
                 assert(!nativeVisible(*upload));
+                assertUploadDocument(reviewIme, reviewImeUndo, reviewImeRedo);
+                clickHoldingFocus(*paperclip, *text);
+                frame();
+                assert(!uploadMenu.open && nativeVisible(*text) && !nativeVisible(*upload));
                 assertUploadDocument(reviewIme, reviewImeUndo, reviewImeRedo);
                 ui.execute("upload-start");
                 frame();

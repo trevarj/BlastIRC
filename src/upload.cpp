@@ -124,7 +124,7 @@ std::uint64_t uploadProviderLimit(UploadProvider p) {
                                           : 25ULL) *
            1024 * 1024;
 }
-bool safeUploadUrl(std::string_view value, bool httpsOnly) {
+static bool verifyUploadUrl(std::string_view value, bool httpsOnly, std::string *authority) {
     if (value.empty() || !clean(value) || value.find('\\') != value.npos)
         return false;
     // Encoded controls are unsafe when another client decodes an inserted link.
@@ -141,10 +141,27 @@ bool safeUploadUrl(std::string_view value, bool httpsOnly) {
                 return false;
         }
     Url u(value);
-    return u.handle && !u.part(CURLUPART_HOST).empty() && u.part(CURLUPART_USER).empty() &&
-           u.part(CURLUPART_PASSWORD).empty() && value.find('@') == value.npos &&
-           (u.part(CURLUPART_SCHEME) == "https" ||
-            (!httpsOnly && u.part(CURLUPART_SCHEME) == "http"));
+    const auto host = u.part(CURLUPART_HOST);
+    const auto scheme = u.part(CURLUPART_SCHEME);
+    if (host.empty() || (scheme != "https" && (httpsOnly || scheme != "http")) ||
+        value.find('@') != value.npos || !u.part(CURLUPART_USER).empty() ||
+        !u.part(CURLUPART_PASSWORD).empty() || !u.part(CURLUPART_ZONEID).empty())
+        return false;
+    if (authority) {
+        *authority = scheme + "://" + host;
+        const auto port = u.part(CURLUPART_PORT, CURLU_NO_DEFAULT_PORT);
+        if (!port.empty())
+            authority->append(":").append(port);
+    }
+    return true;
+}
+bool safeUploadUrl(std::string_view value, bool httpsOnly) {
+    return verifyUploadUrl(value, httpsOnly, nullptr);
+}
+std::string uploadAuthority(std::string_view value) {
+    std::string authority;
+    verifyUploadUrl(value, true, &authority);
+    return authority;
 }
 bool sameUploadAuthority(std::string_view a, std::string_view b) {
     if (!safeUploadUrl(a) || !safeUploadUrl(b))

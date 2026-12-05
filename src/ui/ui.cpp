@@ -902,11 +902,7 @@ struct Ui::Impl {
     std::optional<float> widthDragSceneX;
     bool widthDragChanged = false;
     SidebarMode widthDragMode = SidebarMode::Expanded;
-    AnimationManager::Id panelAnimation = 0;
-    std::array<float, 3> panelExtent{}, panelTarget{};
-    std::array<SidebarMode, 2> panelPresentation{SidebarMode::Hidden, SidebarMode::Hidden};
-    bool panelGeometryReady = false, animatePanelToggle = false, snapPanelMotion = false;
-    bool panelFramePending = false;
+    bool animatePanelToggle = false;
     JumpOverlay *jump = nullptr;
     emoji::Picker *reactionPicker = nullptr;
     TopicPopover *topicPopover = nullptr;
@@ -916,7 +912,7 @@ struct Ui::Impl {
     std::uint32_t reactionActivationKey = 0;
     std::vector<std::string_view> jumpCandidates;
     std::string jumpPrefix, jumpServer, jumpCancelBinding, jumpCancelChord;
-    WorkspaceRect panelArea, conversationRect;
+    WorkspaceRect conversationRect;
     int savedUnread = -1;
     Node *palette = nullptr;
     Box *palettePanel = nullptr;
@@ -1084,8 +1080,6 @@ struct Ui::Impl {
         });
         ui_logic::fillDefaultBindings(model.settings.bindings);
         scene->beforeChildrenLayout = [this](Renderer &renderer) {
-            if (panelFramePending)
-                layoutPanels(false);
             const float naturalWidth =
                 renderer
                     .measureText(title->text(), title->fontSize(), title->font(), 0, 1,
@@ -1257,8 +1251,6 @@ struct Ui::Impl {
                                       : "Resize channel sidebar · Left/Right adjusts width");
             handle->setOnPress([this, i](const InputArea::PointerData &event) {
                 if (event.pressed) {
-                    snapPanelMotion = true;
-                    refresh();
                     widthDrag = i;
                     widthDragX = event.sceneX;
                     widthDragStart = (i == 0 ? rail->width() : sidebar->width()) / scale;
@@ -1291,8 +1283,6 @@ struct Ui::Impl {
                     (event.sym == XKB_KEY_Left || event.sym == XKB_KEY_Right)) {
                     if (widthDrag)
                         retirePointerCapture();
-                    snapPanelMotion = true;
-                    refresh();
                     const float current = (i == 0 ? rail->width() : sidebar->width()) / scale;
                     if (resizePanel(i, current + (event.sym == XKB_KEY_Right ? 8.f : -8.f)))
                         queue(model, "save");
@@ -1385,8 +1375,8 @@ struct Ui::Impl {
     bool synchronizeKeyInput(std::uint32_t sym);
     bool synchronizePointerInput(float x, float y, bool targetInput, bool pendingReplay = true);
     void updateRegularPanelModes();
-    void updatePanelMotion(std::array<float, 3> target);
-    void layoutPanels(bool syncModel, bool panelResize = false);
+    void layoutPanels(WorkspaceRect area, float railWidth, float navigationWidth, float peopleWidth,
+                      bool panelResize);
     bool hasUnread() const {
         return std::any_of(model.buffers.begin(), model.buffers.end(), [](const auto &entry) {
             return entry.second.kind != "search" && !entry.second.muted && entry.second.unread > 0;
@@ -1550,7 +1540,8 @@ struct Ui::Impl {
     }
     void pruneViews();
     void syncViews();
-    void refresh(bool panelResize = false);
+    enum class ShellResize { None, Panel, Viewport };
+    void refresh(ShellResize resize = ShellResize::None);
     void observeLocalResets();
     bool repairFocus();
     bool key(const InputArea::KeyData &, std::uint32_t physicalKey);
@@ -2015,49 +2006,6 @@ void Ui::Impl::shutdownMedia() {
     media->invalidate();
     media.reset();
 }
-void Ui::Impl::updatePanelMotion(std::array<float, 3> target) {
-    auto *manager = scene->animationManager();
-    const bool changed = target != panelTarget;
-    const bool snap = !panelGeometryReady || snapPanelMotion || !motionEnabled() || !manager ||
-                      !MotionService::instance().enabled() || (changed && !animatePanelToggle);
-    const std::array modes{navigationMode, peopleMode};
-    if (snap || changed) {
-        if (manager && panelAnimation)
-            manager->cancel(panelAnimation);
-        panelAnimation = 0;
-        panelTarget = target;
-        if (snap) {
-            panelExtent = target;
-            panelPresentation = modes;
-        } else {
-            const auto from = panelExtent;
-            if (target[2] > 0 && from[2] == 0)
-                rail->setVisible(true);
-            for (std::size_t i = 0; i < modes.size(); ++i)
-                if (modes[i] != SidebarMode::Hidden &&
-                    (panelPresentation[i] != SidebarMode::Expanded || from[i] == 0))
-                    panelPresentation[i] = modes[i];
-            panelAnimation = manager->animate(
-                0.f, 1.f, 180.f, Easing::EaseOutCubic,
-                [this, from, target](float progress) {
-                    for (std::size_t i = 0; i < target.size(); ++i)
-                        panelExtent[i] = from[i] + (target[i] - from[i]) * progress;
-                    panelFramePending = true;
-                    scene->markLayoutDirty();
-                },
-                [this] {
-                    panelAnimation = 0;
-                    panelFramePending = true;
-                    scene->markLayoutDirty();
-                },
-                scene.get());
-        }
-    }
-    if (!panelAnimation)
-        panelPresentation = modes;
-    panelGeometryReady = true;
-    snapPanelMotion = animatePanelToggle = false;
-}
 void Ui::Impl::updateRegularPanelModes() {
     const float currentScale = ui_logic::userScale(model.settings.scale);
     const float outer = shellOuterPadding(width, height, currentScale);
@@ -2083,7 +2031,6 @@ void Ui::Impl::updateRegularPanelModes() {
 bool Ui::Impl::resizePanel(std::size_t panel, float logicalWidth) {
     if (!std::isfinite(logicalWidth) || jumpOpen || paletteOpen || dialogs->active())
         return false;
-    snapPanelMotion = true;
     const float minimumChat =
         std::max(360 * scale, EditorStore::minimumComposerWidth(scale) + 2 * panePaddingX * scale);
     const float current = (panel == 0 ? rail->width() : sidebar->width()) / scale;
@@ -2106,7 +2053,7 @@ bool Ui::Impl::resizePanel(std::size_t panel, float logicalWidth) {
         return false;
     if (widthDrag)
         widthDragChanged = true;
-    refresh(true);
+    refresh(ShellResize::Panel);
     return true;
 }
 void Ui::Impl::applyWidthDrag(float sceneX) {
@@ -3207,7 +3154,6 @@ void Ui::Impl::dismissPalette() {
 void Ui::Impl::startJump() {
     if (jumpOpen || reactionTarget || dialogs->active() || editors.composing())
         return;
-    snapPanelMotion = true;
     if (dispatcher)
         if (auto *input = dispatcher->focusedArea(); input && input->textInputClient())
             if (const auto *native = dynamic_cast<Input *>(input->textInputClient());
@@ -3309,7 +3255,6 @@ void Ui::Impl::finishJump(bool committed, std::string buffer) {
         suppressedPointer[source] |= pressedPointer[source];
     cancelPointerCapture();
     jumpOpen = false;
-    snapPanelMotion = true;
     resetPanelOpacity(*jump);
     jumpRestoreAfterLayout = false;
     jumpActivationKey = 0;
@@ -4449,20 +4394,15 @@ void Ui::Impl::syncViews() {
     for (const auto &[id, view] : views)
         view->sync(conversationRect, id == workspace.focused);
 }
-void Ui::Impl::layoutPanels(bool syncModel, bool panelResize) {
-    const auto previousPresentation = panelPresentation;
-    if (!syncModel && panelAnimation && (!motionEnabled() || !MotionService::instance().enabled()))
-        updatePanelMotion(panelTarget);
-    panelFramePending = false;
-    if (!panelAnimation)
-        panelPresentation = {navigationMode, peopleMode};
-    const auto [outer, top, shellWidth, contentHeight] = panelArea;
-    const float navigationGap = std::min(outer, panelExtent[0]);
-    const float peopleGap = std::min(outer, panelExtent[1]);
-    const float railGap = std::min(outer, panelExtent[2]);
-    const float railWidth = panelExtent[2] - railGap;
-    const float navigationWidth = panelExtent[0] - navigationGap;
-    const float peopleWidth = panelExtent[1] - peopleGap;
+void Ui::Impl::layoutPanels(WorkspaceRect area, float railWidth, float navigationWidth,
+                            float peopleWidth, bool panelResize) {
+    const auto [outer, top, shellWidth, contentHeight] = area;
+    const bool railVisible = workspace.serverRailVisible;
+    const bool navigationVisible = navigationMode != SidebarMode::Hidden;
+    const bool peopleVisible = peopleMode != SidebarMode::Hidden;
+    const float railGap = railVisible ? outer : 0.f;
+    const float navigationGap = navigationVisible ? outer : 0.f;
+    const float peopleGap = peopleVisible ? outer : 0.f;
     if (panelResize && (rail->width() != railWidth || sidebar->width() != navigationWidth)) {
         // Only moving effective geometry retires content; the handle keeps its capture.
         for (auto *node :
@@ -4479,77 +4419,58 @@ void Ui::Impl::layoutPanels(bool syncModel, bool panelResize) {
                 replacement = input;
         retirePanel(control, replacement, true);
     };
-    const bool syncRail = syncModel || rail->width() != railWidth;
     place(*rail, outer, top, railWidth, contentHeight);
-    if (syncRail && railWidth > 0)
+    if (railWidth > 0)
         rail->sync(selectedServer, railWidth, contentHeight, scale);
-    rail->setVisible(panelExtent[2] > 0);
-    rail->setHitTestVisible(workspace.serverRailVisible);
-    rail->setExcludeSubtreeFromTabOrder(!workspace.serverRailVisible);
-    const float left = outer + panelExtent[2];
-    const bool syncSidebar = syncModel || sidebar->width() != navigationWidth ||
-                             previousPresentation[0] != panelPresentation[0];
+    rail->setVisible(railVisible);
+    rail->setHitTestVisible(railVisible);
+    rail->setExcludeSubtreeFromTabOrder(!railVisible);
+    const float left = outer + (railWidth + railGap);
     place(*sidebar, left, top, navigationWidth, contentHeight);
-    if (syncSidebar) {
-        sidebar->sync(selectedServer, lastBuffer, navigationWidth, contentHeight, scale,
-                      panelPresentation[0]);
-        sidebar->setInteractionMode(navigationMode, retireExpandedControl);
-        sidebar->setHitTestVisible(navigationMode != SidebarMode::Hidden);
-        sidebar->setExcludeSubtreeFromTabOrder(navigationMode == SidebarMode::Hidden);
-    }
+    sidebar->sync(selectedServer, lastBuffer, navigationWidth, contentHeight, scale,
+                  navigationMode);
+    sidebar->setInteractionMode(navigationMode, retireExpandedControl);
+    sidebar->setHitTestVisible(navigationVisible);
+    sidebar->setExcludeSubtreeFromTabOrder(!navigationVisible);
     const float dividerX = outer + railWidth + (railGap - 1.f) / 2;
     place(*navigationDividers[0], dividerX, top, 1.f, contentHeight);
-    navigationDividers[0]->setVisible(panelExtent[2] > 0);
-    place(*navigationDividers[1], left + navigationWidth + (navigationGap - 1.f) / 2, top,
-          1.f, contentHeight);
-    navigationDividers[1]->setVisible(panelExtent[0] > 0);
-    if (syncModel) {
-        const auto dividerColor =
-            withAlpha(themeColor("outline_variant"), .18f * themeSurfaceAlpha());
-        for (std::size_t i = 0; i < navigationDividers.size(); ++i)
-            navigationDividers[i]->setFill(
-                widthHandles[i]->focused() ? themeForegroundColor("secondary") : dividerColor);
-        const bool railHandleVisible =
-            workspace.serverRailVisible && !jumpOpen && !paletteOpen && !dialogs->active();
-        if (!railHandleVisible && widthHandles[0]->visible())
-            retirePanel(*widthHandles[0], networksButton, true);
-        widthHandles[0]->setVisible(railHandleVisible);
-        widthHandles[0]->setExcludeSubtreeFromTabOrder(!railHandleVisible);
-        widthHandles[1]->setVisible(navigationMode != SidebarMode::Hidden && !jumpOpen &&
-                                    !paletteOpen && !dialogs->active());
-    }
+    navigationDividers[0]->setVisible(railVisible);
+    place(*navigationDividers[1], left + navigationWidth + (navigationGap - 1.f) / 2, top, 1.f,
+          contentHeight);
+    navigationDividers[1]->setVisible(navigationVisible);
+    const auto dividerColor = withAlpha(themeColor("outline_variant"), .18f * themeSurfaceAlpha());
+    for (std::size_t i = 0; i < navigationDividers.size(); ++i)
+        navigationDividers[i]->setFill(
+            widthHandles[i]->focused() ? themeForegroundColor("secondary") : dividerColor);
+    const bool handlesAvailable = !jumpOpen && !paletteOpen && !dialogs->active();
+    const bool railHandleVisible = railVisible && handlesAvailable;
+    if (!railHandleVisible && widthHandles[0]->visible())
+        retirePanel(*widthHandles[0], networksButton, true);
+    widthHandles[0]->setVisible(railHandleVisible);
+    widthHandles[0]->setExcludeSubtreeFromTabOrder(!railHandleVisible);
+    widthHandles[1]->setVisible(navigationVisible && handlesAvailable);
     const float handleWidth = 8 * scale;
     place(*widthHandles[0], dividerX - handleWidth / 2, top, handleWidth, contentHeight);
     place(*widthHandles[1], left + navigationWidth + navigationGap / 2 - handleWidth / 2, top,
           handleWidth, contentHeight);
-    const float chatLeft = left + panelExtent[0];
-    const float right = outer + shellWidth - panelExtent[1];
+    const float chatLeft = left + (navigationWidth + navigationGap);
+    const float right = outer + shellWidth - (peopleWidth + peopleGap);
     const float chatWidth = std::max(1.f, right - chatLeft);
     if (conversationRect.x != chatLeft || conversationRect.y != top ||
         conversationRect.width != chatWidth || conversationRect.height != contentHeight) {
         inputGeometryPending = true;
         conversationRect = {chatLeft, top, chatWidth, contentHeight};
-        if (!syncModel)
-            if (const auto view = views.find(workspace.focused); view != views.end())
-                place(*view->second, conversationRect);
     }
-    const bool syncPeople = syncModel || people->width() != peopleWidth ||
-                            previousPresentation[1] != panelPresentation[1];
     const WorkspaceRect peopleRect{right + peopleGap, top, peopleWidth, contentHeight};
     place(*people, peopleRect);
-    if (syncPeople) {
-        people->sync(lastBuffer, peopleWidth, contentHeight, scale, panelPresentation[1]);
-        people->setInteractionMode(peopleMode, retireExpandedControl);
-        people->setHitTestVisible(peopleMode != SidebarMode::Hidden);
-        people->setExcludeSubtreeFromTabOrder(peopleMode == SidebarMode::Hidden);
-    }
-    peopleMaterial->setVisible(panelExtent[1] > 0);
-    if (panelExtent[1] > 0)
+    people->sync(lastBuffer, peopleWidth, contentHeight, scale, peopleMode);
+    people->setInteractionMode(peopleMode, retireExpandedControl);
+    people->setHitTestVisible(peopleVisible);
+    people->setExcludeSubtreeFromTabOrder(!peopleVisible);
+    peopleMaterial->setVisible(peopleVisible);
+    if (peopleVisible)
         place(*peopleMaterial, peopleRect);
-    if (syncModel)
-        peopleMaterial->sync();
-    if (!syncModel && !panelAnimation && windowActive)
-        repairFocus();
+    peopleMaterial->sync();
 }
 
 void Ui::Impl::drainPending() {
@@ -4568,7 +4489,6 @@ void Ui::Impl::observeLocalResets() {
         selectedServer.clear();
         lastServerBuffer.clear();
         shellDirty = true;
-        snapPanelMotion = true;
     }
     if (std::exchange(draftResetRevision, model.draftResetRevision) != model.draftResetRevision) {
         closeUploadMenu();
@@ -4586,7 +4506,7 @@ void Ui::Impl::observeLocalResets() {
     }
 }
 
-void Ui::Impl::refresh(bool panelResize) {
+void Ui::Impl::refresh(ShellResize resize) {
     observeLocalResets();
     std::string externalActive;
     if (!motionEnabled()) {
@@ -4606,11 +4526,11 @@ void Ui::Impl::refresh(bool panelResize) {
         focus(workspace.open(externalActive), !paletteOpen);
     }
     const float nextScale = ui_logic::userScale(model.settings.scale);
-    if (scale != nextScale) {
+    const bool scaleChanged = scale != nextScale;
+    if (scaleChanged) {
         if (widthDrag)
             retirePointerCapture();
         inputGeometryPending = true;
-        snapPanelMotion = true;
     }
     scale = nextScale;
     place(*scene, 0, 0, width, height);
@@ -4622,7 +4542,6 @@ void Ui::Impl::refresh(bool panelResize) {
     const bool compact = height < 600 * scale || width < 1000 * scale;
     const bool tight = height < 360 * scale;
     const float outer = shellOuterPadding(width, height, scale);
-    const float boundary = outer;
     const float preferredRailWidth = fittedRailWidth(workspace, width, outer, scale);
     const auto avatarBox = serverAvatarBox(76.f * scale, scale);
     const float logoExtent = avatarBox.width;
@@ -4762,10 +4681,11 @@ void Ui::Impl::refresh(bool panelResize) {
     const float expandedPeopleWidth = peopleExpandedExtent * scale;
     const float chatMinimum =
         std::max(360 * scale, EditorStore::minimumComposerWidth(scale) + 2 * panePaddingX * scale);
-    const float targetRail = workspace.serverRailVisible ? preferredRailWidth + boundary : 0.f;
-    const float remaining = std::max(1.f, width - 2 * outer - targetRail);
+    const float railWidth = workspace.serverRailVisible ? preferredRailWidth : 0.f;
+    const float railExtent = workspace.serverRailVisible ? railWidth + outer : 0.f;
+    const float remaining = std::max(1.f, width - 2 * outer - railExtent);
     const auto regularModes =
-        fitSidebarModes(navigationRegularMode, peopleRegularMode, remaining, boundary, scale,
+        fitSidebarModes(navigationRegularMode, peopleRegularMode, remaining, outer, scale,
                         chatMinimum, expandedWidth, compactNavigationWidth);
     navigationRegularMode = regularModes.first;
     peopleRegularMode = regularModes.second;
@@ -4778,28 +4698,39 @@ void Ui::Impl::refresh(bool panelResize) {
                          ? SidebarMode::Compact
                          : navigationRegularMode;
     peopleMode = peopleRegularMode;
-    if (widthDrag && (previousNavigation != navigationMode || previousPeople != peopleMode))
-        retirePointerCapture();
     if (navigationMode != navigationRegularMode)
-        peopleMode = fitSidebarModes(navigationMode, peopleRegularMode, remaining, boundary, scale,
+        peopleMode = fitSidebarModes(navigationMode, peopleRegularMode, remaining, outer, scale,
                                      chatMinimum, expandedWidth, compactNavigationWidth)
                          .second;
-    const float targetNavigation =
-        panelWidth(navigationMode, expandedWidth, compactNavigationWidth);
-    const float targetPeople = panelWidth(peopleMode, expandedPeopleWidth, compactWidth);
-    updatePanelMotion({targetNavigation + (navigationMode != SidebarMode::Hidden ? boundary : 0.f),
-                       targetPeople + (peopleMode != SidebarMode::Hidden ? boundary : 0.f),
-                       targetRail});
-    if (previousNavigation != navigationMode)
+    const bool navigationChanged = previousNavigation != navigationMode;
+    const bool peopleChanged = previousPeople != peopleMode;
+    if (widthDrag && (navigationChanged || peopleChanged))
+        retirePointerCapture();
+    if (navigationChanged)
         retirePanel(*sidebar, windowButtons[0], navigationMode == SidebarMode::Hidden);
-    if (previousPeople != peopleMode) {
+    if (peopleChanged) {
         InputArea *replacement = nullptr;
         if (const auto view = views.find(workspace.focused); dispatcher && view != views.end())
             replacement = dispatcher->firstTabFocusUnder(view->second->titleLine);
         retirePanel(*people, replacement, peopleMode == SidebarMode::Hidden);
     }
-    panelArea = {outer, contentTop, width - 2 * outer, contentHeight};
-    layoutPanels(true, panelResize);
+    const bool settlePanels = resize != ShellResize::None || scaleChanged || jumpOpen ||
+                              !motionEnabled() || !MotionService::instance().enabled();
+    const bool fadePanels = std::exchange(animatePanelToggle, false) && !settlePanels;
+    // Only opacity animates; panels and the transcript get their final geometry this refresh.
+    const auto transition = [&](Node &panel, bool changed, bool visible) {
+        if (changed && visible && fadePanels)
+            openPanel(panel);
+        else if (changed || (settlePanels && panel.opacity() != 1.f))
+            resetPanelOpacity(panel);
+    };
+    transition(*rail, workspace.serverRailVisible != rail->visible(), workspace.serverRailVisible);
+    transition(*sidebar, navigationChanged, navigationMode != SidebarMode::Hidden);
+    transition(*people, peopleChanged, peopleMode != SidebarMode::Hidden);
+    const float navigationWidth = panelWidth(navigationMode, expandedWidth, compactNavigationWidth);
+    const float peopleWidth = panelWidth(peopleMode, expandedPeopleWidth, compactWidth);
+    layoutPanels({outer, contentTop, width - 2 * outer, contentHeight}, railWidth, navigationWidth,
+                 peopleWidth, resize == ShellResize::Panel);
     const auto navigationBinding = model.settings.bindings.find("toggle-navigation");
     const std::string_view navigationValue = navigationBinding == model.settings.bindings.end()
                                                  ? std::string_view{}
@@ -5527,18 +5458,18 @@ void Ui::setWindowActive(bool active) {
 void Ui::update(float width, float height, float nativeRenderScale) {
     width = std::max(1.f, width);
     height = std::max(1.f, height);
-    if (impl_->width != width || impl_->height != height) {
+    const bool viewportResized = impl_->width != width || impl_->height != height;
+    if (viewportResized) {
         if (impl_->widthDrag)
             impl_->retirePointerCapture();
         impl_->inputGeometryPending = true;
-        impl_->snapPanelMotion = true;
     }
     impl_->width = width;
     impl_->height = height;
     (void)nativeRenderScale; // Output density is exclusively renderer-owned.
     impl_->observeLocalResets();
     impl_->pollUpload();
-    impl_->refresh();
+    impl_->refresh(viewportResized ? Impl::ShellResize::Viewport : Impl::ShellResize::None);
 }
 void Ui::applyPendingResize() {
     if (impl_->widthDragSceneX)

@@ -535,7 +535,7 @@ void shellMotionCheck() {
     pointerButton(dispatcher, pointerPoint(*searchArea), BTN_LEFT, true);
     ui.execute("toggle-navigation");
     assert(model.settings.workspace.at("native_navigation_mode") == "compact");
-    assert(sidebar->width() == expanded);
+    assert(sidebar->width() == compact && sidebar->opacity() == .6f);
     assert(dispatcher.focusedArea() == composer->inputArea() && !dispatcher.pointerCaptured());
     assert(search->value() == filterValue && composer->value() == draftValue);
     assert(!dispatcher.firstTabFocusUnder(search));
@@ -545,34 +545,41 @@ void shellMotionCheck() {
                 return false;
         return true;
     };
-    assert(visible(*search) && !interactive(searchArea));
-    advance(60);
-    const float halfway = sidebar->width();
-    assert(halfway > compact && halfway < expanded);
+    assert(!interactive(searchArea));
+    const auto sidebarGeometry = [&] {
+        return std::array{sidebar->x(), sidebar->width(), pane->x(), pane->width()};
+    };
+    frame();
     assert(pane->x() < chatLeft && pane->width() >= 360);
+    const auto compactGeometry = sidebarGeometry();
+    ui.root().clearDirty();
+    g_usleep(60000);
+    animations.tick(0);
+    assert(sidebar->opacity() > .6f && sidebar->opacity() < 1.f);
+    assert(ui.root().paintDirty() && !ui.root().layoutDirty());
+    assert(sidebarGeometry() == compactGeometry);
     auto *handle = areaWithKey(ui.root(), "channel-sidebar-resize");
     float handleX = 0, handleY = 0;
     assert(handle);
     Node::mapToScene(handle, handle->width() / 2, handle->height() / 2, handleX, handleY);
     assert(std::abs(handleX - (sidebar->x() + sidebar->width() + pane->x()) / 2) < .1f);
     ui.execute("toggle-navigation");
-    assert(sidebar->width() == halfway);
-    assert(sidebar->visible() && !sidebar->hitTestVisible() &&
+    assert(sidebar->width() == 0 && !visible(*sidebar) && !sidebar->hitTestVisible() &&
            sidebar->excludeSubtreeFromTabOrder());
     assert(!dispatcher.firstTabFocusUnder(sidebar));
     ui.execute("toggle-navigation");
-    assert(sidebar->width() == halfway && sidebar->hitTestVisible());
+    assert(sidebar->width() == expanded && sidebar->hitTestVisible());
+    ui.root().layout(renderer);
     assert(interactive(searchArea) && dispatcher.firstTabFocusUnder(search) == searchArea);
     assert(search->value() == filterValue && composer->value() == draftValue);
     advance(800);
-    assert(sidebar->width() == expanded);
+    assert(sidebar->width() == expanded && sidebar->opacity() == 1.f);
     ui.execute("toggle-people");
+    assert(people->width() == peopleExpanded && people->opacity() == .6f && pane->width() >= 360);
     advance(60);
-    assert(people->width() > 0 && people->width() < peopleExpanded && pane->width() >= 360);
-    const float peopleHalfway = people->width();
+    assert(people->width() == peopleExpanded && people->opacity() > .6f && people->opacity() < 1.f);
     ui.execute("toggle-people");
-    assert(people->width() == peopleHalfway);
-    advance(800);
+    frame();
     assert(people->width() == peopleCompact);
     auto *person = memberRow(ui.root(), "Person");
     assert(person && visible(*person));
@@ -580,20 +587,17 @@ void shellMotionCheck() {
     pointerButton(dispatcher, pointerPoint(*person), BTN_LEFT, true);
     ui.execute("toggle-people");
     assert(!dispatcher.pointerCaptured() && dispatcher.focusedArea() != person);
-    assert(people->visible() && !people->hitTestVisible() && people->excludeSubtreeFromTabOrder());
-    advance(800);
-    assert(!people->visible());
+    assert(people->width() == 0 && !visible(*people) && !people->hitTestVisible() &&
+           people->excludeSubtreeFromTabOrder());
     ui.execute("toggle-navigation");
-    advance(60);
     dispatcher.setFocus(handle);
     nativeKey(ui, dispatcher, XKB_KEY_Right);
     frame();
     const float resizedCompact = sidebar->width();
-    assert(resizedCompact > compact && resizedCompact < halfway);
+    assert(resizedCompact > compact && resizedCompact < expanded);
     advance(800);
     assert(sidebar->width() == resizedCompact);
     ui.execute("toggle-navigation");
-    advance(60);
     frame(720);
     const float resized = sidebar->width();
     advance(800);
@@ -601,25 +605,24 @@ void shellMotionCheck() {
     frame();
     model.settings.reducedMotion = true;
     ui.execute("toggle-navigation");
-    assert(sidebar->width() == expanded);
+    assert(sidebar->width() == expanded && sidebar->opacity() == 1.f);
     model.settings.reducedMotion = false;
     ui.execute("toggle-navigation");
     advance(60);
     model.settings.fx = FxLevel::Off;
     frame();
-    assert(sidebar->width() == resizedCompact);
+    assert(sidebar->width() == resizedCompact && sidebar->opacity() == 1.f);
     advance(800);
     assert(sidebar->width() == resizedCompact);
     model.settings.fx = FxLevel::Full;
     ui.execute("toggle-navigation");
-    advance(60);
-    motion.setEnabled(false);
-    ui.root().layout(renderer);
-    assert(!sidebar->visible() && sidebar->width() == 0);
-    motion.setEnabled(true);
+    assert(!visible(*sidebar) && sidebar->width() == 0);
     ui.execute("toggle-navigation");
-    advance(800);
-    assert(sidebar->width() == expanded);
+    assert(sidebar->width() == expanded && sidebar->opacity() == .6f);
+    motion.setEnabled(false);
+    frame();
+    assert(sidebar->width() == expanded && sidebar->opacity() == 1.f);
+    motion.setEnabled(true);
     ServerRail *serverRail = nullptr;
     for (const auto &child : ui.root().children())
         if (auto *panel = dynamic_cast<ServerRail *>(child.get()))
@@ -628,23 +631,19 @@ void shellMotionCheck() {
     const float fullRailWidth = serverRail->width();
     const auto navigationPreference = model.settings.workspace.at("native_navigation_mode");
     ui.execute("toggle-networks");
-    assert(serverRail->width() == fullRailWidth && visible(*serverRail));
-    assert(!serverRail->hitTestVisible() && serverRail->excludeSubtreeFromTabOrder());
+    assert(serverRail->width() == 0 && !visible(*serverRail) && !serverRail->hitTestVisible() &&
+           serverRail->excludeSubtreeFromTabOrder());
     assert(dispatcher.firstTabFocusUnder(serverRail) == nullptr);
-    advance(60);
-    assert(serverRail->width() > 0 && serverRail->width() < fullRailWidth);
-    const auto halfwayRailWidth = serverRail->width();
     ui.execute("toggle-networks");
-    assert(serverRail->width() == halfwayRailWidth && serverRail->hitTestVisible());
-    advance(800);
-    assert(serverRail->width() == fullRailWidth);
-    ui.execute("toggle-networks");
+    assert(serverRail->width() == fullRailWidth && serverRail->hitTestVisible() &&
+           serverRail->opacity() == .6f);
     advance(60);
+    assert(serverRail->width() == fullRailWidth && serverRail->opacity() > .6f &&
+           serverRail->opacity() < 1.f);
     model.settings.reducedMotion = true;
     frame();
-    assert(!visible(*serverRail) && serverRail->width() == 0);
-    ui.execute("toggle-networks");
-    assert(visible(*serverRail) && serverRail->width() == fullRailWidth);
+    assert(visible(*serverRail) && serverRail->width() == fullRailWidth &&
+           serverRail->opacity() == 1.f);
     assert(model.settings.workspace.at("native_navigation_mode") == navigationPreference);
     model.settings.reducedMotion = false;
     dispatcher.setFocus(composer->inputArea());

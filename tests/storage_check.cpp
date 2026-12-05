@@ -1251,6 +1251,7 @@ static void conversationBindingPreferences(const fs::path &config) {
         defaults = model.settings.bindings;
         assert(defaults.at("conversation-back") == "C-o");
         assert(defaults.at("conversation-forward") == "C-i");
+        assert(defaults.at("switch-buffer") == "C-x b");
         assert(defaults.at("next-activity") == "C-x C-SPC");
         assert(defaults.at("set-mark") == "C-SPC");
         assert(defaults.at("/join").empty() && defaults.at("mark-read").empty());
@@ -1261,6 +1262,17 @@ static void conversationBindingPreferences(const fs::path &config) {
     };
     const Case cases[] = {
         {"", "C-o", "C-i", {}},
+        {"switch-chats = 'C-x b'\n", "C-o", "C-i", {}},
+        {"switch-buffer = ''\nswitch-chats = 'C-x b'\n", "C-o", "C-i", {}},
+        {"switch-buffer = 'M-F11'\nswitch-chats = 'C-x b'\n",
+         "C-o",
+         "C-i",
+         {{"switch-buffer", "M-F11"}}},
+        {"switch-chats = 'C-x j'\n",
+         "C-o",
+         "C-i",
+         {{"switch-buffer", "C-x j"}, {"jump-channel", ""}}},
+        {"switch-chats = ''\n", "C-o", "C-i", {{"switch-buffer", ""}}},
         {"toggle-navigation = 'C-o'\n", "", "C-i", {{"toggle-navigation", "C-o"}}},
         {"toggle-navigation = ' c-O '\n", "", "C-i", {{"toggle-navigation", " c-O "}}},
         {"toggle-navigation = ' c-O   X '\n", "", "C-i", {{"toggle-navigation", " c-O   X "}}},

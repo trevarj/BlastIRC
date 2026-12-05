@@ -1064,8 +1064,16 @@ void parseSettings(const toml::table &document, Settings &settings) {
                entry.first.starts_with("close-tab:");
     });
     const auto *savedBindings = table(document, "bindings");
+    auto legacySwitch = settings.bindings.extract("switch-chats");
+    auto &switchBinding = settings.bindings.at("switch-buffer");
+    const bool migratedSwitch =
+        savedBindings && !legacySwitch.empty() &&
+        (switchBinding.empty() || !savedBindings->contains("switch-buffer"));
+    if (migratedSwitch)
+        switchBinding = std::move(legacySwitch.mapped());
     const auto hasSavedBinding = [&](std::string_view name) {
-        return savedBindings && savedBindings->contains(name);
+        return (migratedSwitch && name == "switch-buffer") ||
+               (savedBindings && savedBindings->contains(name));
     };
     // Explicit chords take precedence over stock chords, even for unknown commands.
     // Clear shadowed defaults first so they cannot block a legacy migration.

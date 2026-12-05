@@ -14,6 +14,7 @@
 
 #include <core/input/key_modifiers.h>
 #include <core/input/keybind_matcher.h>
+#include <core/log.h>
 #include <fontconfig/fontconfig.h>
 #include <render/animation/animation_manager.h>
 #include <render/scene/input_dispatcher.h>
@@ -5130,6 +5131,8 @@ struct Dialogs::Impl {
                 setFeedback(result.success ? data->result : result.error, !result.success);
             } else if (saveFeedbackActive) {
                 saveFeedbackActive = false;
+                logInfo("Settings save {} {}", result.requestId,
+                        result.success ? "completed" : "failed");
                 if (result.success && close)
                     dismiss();
                 else

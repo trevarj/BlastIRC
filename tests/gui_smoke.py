@@ -2463,7 +2463,6 @@ def settings_field(window, value, destination, label):
 
 def save_settings_footer(window, *, saved_path, destination=None, label="settings-save"):
     """Save from empty-query category navigation, or Search with any query."""
-    before = saved_path.stat()
     preferences = Path(SESSION.env["XDG_CONFIG_HOME"]) / "blastirc/settings.toml"
     scale = tomllib.loads(preferences.read_text())["appearance"]["scale"]
     compact = compact_settings(window, scale)
@@ -2471,22 +2470,21 @@ def save_settings_footer(window, *, saved_path, destination=None, label="setting
     footer_stops = (2 if (compact and (search is None or search["text"].strip())) or
                     (not compact and search is not None) else 3)
     framed_keys(window, *(["shift+Tab"] * footer_stops))
-    framed_keys(window, "Return")
+    offset = framed_keys(window, "Return")
+    proc, trace, _ = GUI_DEBUG[window]
 
-    def written():
-        if GUI_DEBUG[window][0].poll() is not None:
-            raise AssertionError("GUI exited while saving the native Settings form")
-        try:
-            actual = saved_path.stat()
-            if (actual.st_ino, actual.st_mtime_ns) == (before.st_ino, before.st_mtime_ns):
-                return False
-            return tomllib.loads(saved_path.read_text())
-        except (FileNotFoundError, tomllib.TOMLDecodeError):
+    def completed():
+        assert proc.poll() is None, "GUI exited while saving the native Settings form"
+        with trace.open("rb") as log:
+            log.seek(offset)
+            result = re.search(rb" Settings save (\d+) (completed|failed)\n", log.read())
+        if result is None:
             return False
+        assert result[2] == b"completed", f"Native Settings save {int(result[1])} failed"
+        return True
 
-    saved = SESSION.until("native Save now completed a fresh private-file write", written)
-    # This later native input/root paint follows the synchronous Core disk write,
-    # rather than treating the queued request or old global status as success.
+    SESSION.until("native Save now acknowledged successful persistence", completed)
+    saved = tomllib.loads(saved_path.read_text())
     framed_keys(window, *(["Tab"] * footer_stops))
     if destination is not None:
         capture_window(window, destination, label)

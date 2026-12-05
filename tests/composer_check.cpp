@@ -5093,14 +5093,28 @@ void runComposerNativeCheck(bool predictionOnly) {
                 model.settings.uploads.provider = UploadProvider::X0At;
                 model.settings.uploads.maxBytes = 100ULL * 1024 * 1024;
                 input->setValue("");
+                dispatcher.setFocus(input->inputArea());
                 frame();
+                const auto &toolbar = input->parent()->children();
+                const auto plate = std::ranges::find_if(
+                    toolbar, [](const auto &child) { return child->type() == NodeType::Rect; });
+                assert(plate != toolbar.end());
+                const auto &outline = static_cast<const RectNode &>(**plate);
+                const auto focusedOutline = outline.style();
+                assert(focusedOutline.border == themeForegroundColor("primary"));
+                for (const bool pressed : {true, false}) {
+                    assert(ui.handleKey({.sym = XKB_KEY_Escape, .pressed = pressed}, KEY_ESC));
+                    assert(dispatcher.focusedArea() == input->inputArea() &&
+                           input->value().empty() &&
+                           outline.style().border == focusedOutline.border &&
+                           outline.style().borderWidth == focusedOutline.borderWidth);
+                }
                 auto *paperclip = composerAction(*composer, "upload");
                 assert(paperclip && nativeVisible(*paperclip));
                 MessageMenuHost uploadMenu;
                 auto *previousHost = ui.root().popupContext();
                 ui.root().setPopupContext(&uploadMenu);
                 const auto actionsBeforeUpload = model.actions.size();
-                dispatcher.setFocus(input->inputArea());
                 pointerClick(*paperclip);
                 assert(uploadMenu.open && uploadMenu.entry("Text / paste…"));
                 uploadMenu.select("Text / paste…"); // Native dismissal happens before selection.

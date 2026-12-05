@@ -4948,6 +4948,8 @@ struct Dialogs::Impl {
             hideConfirmation();
             return;
         }
+        if (mode.empty())
+            return;
         if (pendingData || (setupOpen() && pendingSaveRequest))
             return;
         if (setupOpen()) {

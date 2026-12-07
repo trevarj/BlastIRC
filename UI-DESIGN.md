@@ -398,9 +398,9 @@ Default Meson and Nix builds compile only the app, not the regression executable
 
 The Nix release source contains the app, packaging, and installed assets. Documentation, screenshot, and regression-only edits do not invalidate its cached package. The separate regression derivation adds Meson's C++ test sources.
 
-Use `tests/gui_smoke.py` against its private IRC servers and owned headless Sway compositor for actual native interaction, real-wire routing, SQLite/draft persistence, sidebar modes/resizing, per-channel message styles, and restart. `tests/dpi_smoke.py` exercises one native window through compositor density changes. Read each script's current help for scopes; obsolete split/dock/drag probes are not acceptance for this layout.
+After building the native client, enter `nix develop .#smoke` for the system smoke tests. `tests/gui_smoke.py` uses private IRC servers and a private headless Sway compositor for actual native interaction, real-wire routing, SQLite/draft persistence, sidebar modes/resizing, per-channel message styles, and restart. `tests/dpi_smoke.py` exercises one native window through compositor density changes. Read each script's current help for scopes; obsolete split/dock/drag probes are not acceptance for this layout.
 
-After building the native client, regenerate the README screenshots with `nix develop -c python3 tests/capture_readme.py`. The capture uses Iosevka, fictional conversations, and a private headless Wayland session.
+Regenerate the README screenshots with `nix develop .#smoke -c python3 tests/capture_readme.py`. The capture uses Iosevka, fictional conversations, and a private headless Wayland session.
 
 Focused targets include `application`, `network`, `storage`, `effects_envelopes`, `upload`, `clipboard_check`, `preview`, `media_player`, `native_settings_check`, `native_composer_check`, `native_transcript_check`, and `native_shell_check`. Use `tests/interface_refresh_smoke.py` for its isolated native refresh fixture; these are runnable targets/workflows, not assertions of completed checks. Review actual captures for typing stability, fool reveal/privacy, wrapping/chips, unread/rail actions, upload review/recovery, slash ghosts/origin replies, half-viewport paging, and viewer/player lifecycle.
 

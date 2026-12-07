@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real portal/HTTPS/soju consumer smoke; run inside nix develop, never on the host bus."""
+"""Real portal/HTTPS/soju consumer smoke; run inside nix develop .#smoke, never on the host bus."""
 import argparse
 import base64
 from contextlib import ExitStack
@@ -1293,12 +1293,12 @@ def run():
     parser.add_argument("--portal-backend", type=Path, default=os.environ.get("BLASTIRC_PORTAL_BACKEND"))
     args = parser.parse_args()
     if args.portal is None or args.portal_backend is None:
-        parser.error("use pinned nix develop BLASTIRC_PORTAL/BLASTIRC_PORTAL_BACKEND or explicit --portal/--portal-backend")
+        parser.error("use nix develop .#smoke or explicit --portal/--portal-backend")
     binary = args.binary.resolve()
     for executable in ("sway", "swaymsg", "wtype", "wl-copy", "wl-paste", "grim", "pkg-config",
                        "dbus-daemon", "gdbus", "tesseract", str(binary), str(args.portal), str(args.portal_backend)):
         if shutil.which(executable) is None:
-            parser.error(f"{executable!r} unavailable; invoke inside nix develop")
+            parser.error(f"{executable!r} unavailable; invoke inside nix develop .#smoke")
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     output.chmod(0o700)

@@ -260,12 +260,13 @@ struct Statement {
             return false;
         fail("database query: " + string(sqlite3_errmsg(db)));
     }
-    string text(int index) const {
+    std::string_view textView(int index) const {
         const auto *data = sqlite3_column_text(statement, index);
-        return data ? string(reinterpret_cast<const char *>(data),
-                             sqlite3_column_bytes(statement, index))
-                    : string{};
+        return data ? std::string_view(reinterpret_cast<const char *>(data),
+                                       sqlite3_column_bytes(statement, index))
+                    : std::string_view{};
     }
+    string text(int index) const { return string(textView(index)); }
     int64_t integer(int index) const { return sqlite3_column_int64(statement, index); }
 };
 std::optional<int64_t> localSequence(const string &id) {
@@ -3072,6 +3073,22 @@ vector<Message> Storage::history(const string &buffer, int limit, const string &
         messages.push_back(storedMessage(impl->db, query));
     std::reverse(messages.begin(), messages.end());
     return messages;
+}
+void Storage::visitRecentSpeakers(const string &buffer, int limit,
+                                  const std::function<void(std::string_view, int64_t)> &visit) {
+    // Match the bounded history window before discarding rows that cannot seed SMART.
+    Statement query(
+        impl->db,
+        "SELECT nick,timestamp FROM ("
+        "SELECT nick,timestamp,presence,deleted FROM messages WHERE buffer=?1 "
+        "AND ((presence=0 AND NOT(own=1 AND local_echo=1)) OR NOT EXISTS ("
+        "SELECT 1 FROM buffers WHERE id=?1 AND kind IN ('channel','query') AND target<>'*server*')) "
+        "ORDER BY sort_time DESC,server_nanoseconds(time) DESC,tie_order DESC,seq DESC LIMIT ?2) "
+        "WHERE presence=0 AND deleted=0 AND timestamp>0 AND nick<>''");
+    query.bind(1, buffer);
+    query.bind(2, static_cast<int64_t>(std::min(limit, impl->maxMessages)));
+    while (query.step())
+        visit(query.textView(0), query.integer(1));
 }
 void Storage::read(const string &buffer, const string &marker) {
     Statement write(

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real local Ergo/soju/ZNC fixtures; import LocalTopology for GUI verification.
 
-Run from the Nix development shell, after building blastirc-network-probe:
+Run inside nix develop .#smoke, after building blastirc-network-probe:
   python3 tests/integration/run.py --probe build/blastirc-network-probe
 The default idle window is 610 seconds. --idle-seconds explicitly shortens it.
 No daemon, account, certificate, database or listener survives the context.
@@ -402,7 +402,7 @@ LoadModule = saslplainauth
     def __enter__(self):
         for program in ("openssl", "ergo", "soju", "sojuctl", "znc"):
             if not shutil.which(program):
-                raise RuntimeError(program + " unavailable; run inside `nix develop`")
+                raise RuntimeError(program + " unavailable; run inside `nix develop .#smoke`")
         self._temporary = tempfile.TemporaryDirectory(prefix="blastirc-integration-")
         self.root = Path(self._temporary.name)
         self.root.chmod(0o700)

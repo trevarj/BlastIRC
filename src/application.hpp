@@ -6,6 +6,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 namespace blast {
 // Sensitive, source-bound upload authorization; never persist or log this value.
@@ -162,7 +163,7 @@ class Application {
     void cancelSearchJump();
     double sourceJumpProtectedUntil_ = -1;
     double lastSave_ = 0, lastPrune_ = -30;
-    string fold(const string &server, const string &value) const;
+    string fold(const string &server, std::string_view value) const;
     bool channel(const string &server, const string &target) const;
     bool visible(const Buffer &) const;
     Buffer &buffer(const string &server, const string &target, const string &kind = "");
@@ -211,6 +212,7 @@ class Application {
     bool failSends(const Event &, const string &);
     void effect(Event, const Buffer &);
     void activity(const Buffer &, const Message &);
+    void activity(const Buffer &, std::string_view nick, int64_t timestamp);
     PresenceMode presenceMode(const Buffer &) const;
     bool presenceVisible(const Buffer &, const Event &) const;
     void presence(Buffer &, Event, const string &text, bool emit = true);

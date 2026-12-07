@@ -6,16 +6,6 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      # Match the headers required by the pinned upstream lib/meson.build.
-      stbHeaders = pkgs.stb.overrideAttrs (_: {
-        version = "unstable-2025-10-26";
-        src = pkgs.fetchFromGitHub {
-          owner = "nothings";
-          repo = "stb";
-          rev = "f1c79c02822848a9bed4315b12c8c8f3761e1296";
-          hash = "sha256-BlyXJtAI7WqXCTT3ylww8zoG0hBxaojJnQDvdQOXJPE=";
-        };
-      });
       wordfreqSource = pkgs.python3Packages.wordfreq.src;
       wordfreqDataLicense = pkgs.fetchurl {
         url = "https://creativecommons.org/licenses/by-sa/4.0/legalcode.txt";
@@ -68,37 +58,36 @@
             BlastIRC application code remains MIT; the data is a separate aggregate.
             NOTICE
           '';
-      uiDependencies =
-        (with pkgs; [
-          wayland
-          wayland-protocols
-          libglvnd
-          freetype
-          fontconfig
-          cairo
-          pango
-          harfbuzz
-          libxkbcommon
-          glib
-          nlohmann_json
-          librsvg
-          libwebp
-          libjxl
-        ])
-        ++ [ stbHeaders ];
-      dependencies =
-        uiDependencies
-        ++ (with pkgs; [
-          sdl3
-          sdl3-mixer
-          openssl
-          curl
-          sqlite
-          tomlplusplus
-          libxml2
-          mpv-unwrapped
-          hunspell
-        ]);
+      uiDependencies = with pkgs; [
+        wayland
+        libglvnd
+        freetype
+        fontconfig
+        cairo
+        pango
+        harfbuzz
+        libxkbcommon
+        glib
+        nlohmann_json
+        librsvg
+        libwebp
+        libjxl
+      ];
+      uiBuildInputs = [
+        pkgs.wayland-protocols
+        pkgs.stb
+      ];
+      appDependencies = with pkgs; [
+        sdl3
+        sdl3-mixer
+        openssl
+        curl
+        sqlite
+        tomlplusplus
+        libxml2
+        mpv-unwrapped
+        hunspell
+      ];
       fallbackFonts = pkgs.makeFontsConf {
         includes = [ "${pkgs.fontconfig.out}/etc/fonts/conf.d" ];
         impureFontDirectories = [ ];
@@ -119,7 +108,6 @@
         meson
         ninja
         pkg-config
-        wayland-scanner
       ];
       releaseStdenv = pkgs.clangStdenv;
       noctaliaUiSdk = releaseStdenv.mkDerivation {
@@ -137,8 +125,9 @@
             ./vendor/noctalia/assets/emoji.json
           ];
         };
-        nativeBuildInputs = nativeTools;
-        buildInputs = uiDependencies;
+        nativeBuildInputs = nativeTools ++ [ pkgs.wayland-scanner ];
+        buildInputs = uiBuildInputs;
+        propagatedBuildInputs = uiDependencies;
         mesonBuildType = "release";
         mesonFlags = [
           "-Dlibrary_only=true"
@@ -179,7 +168,7 @@
             makeWrapper
             autoAddDriverRunpath
           ]);
-        buildInputs = dependencies ++ [ noctaliaUiSdk ];
+        buildInputs = appDependencies ++ [ noctaliaUiSdk ];
         mesonBuildType = "release";
         mesonFlags = [
           "-Dexternal_noctalia_ui=true"
@@ -224,7 +213,8 @@
                 echo "Run this command from the BlastIRC checkout." >&2
                 exit 1
               fi
-              nix develop -c bash packaging/run-dev.sh --build-only
+              mkdir -p .cache
+              nix develop --profile .cache/blastirc-dev-env -c bash packaging/run-dev.sh --build-only
 
               applications="''${XDG_DATA_HOME:-$HOME/.local/share}/applications"
               mkdir -p -- "$applications"
@@ -239,7 +229,7 @@
               [Desktop Entry]
               Type=Application
               Name=BlastIRC (Dev)
-              Exec=nix develop -c bash packaging/run-dev.sh
+              Exec=nix develop ./.cache/blastirc-dev-env -c bash packaging/run-dev.sh
               TryExec=nix
               Path=$checkout
               Icon=$checkout/assets/icon.png
@@ -280,52 +270,61 @@
           ];
         };
         default = pkgs.mkShell {
+          buildInputs = appDependencies ++ uiDependencies ++ uiBuildInputs;
           packages =
-            dependencies
-            ++ nativeTools
+            nativeTools
             ++ (with pkgs; [
-              gcc
+              wayland-scanner
               gdb
               clang-tools
               nixfmt
-              desktop-file-utils
-              soju
-              znc
-              ergochat
-              (python3.withPackages (ps: [ ps.pillow ]))
-              imagemagick
-              tesseract
               libnotify
               procps
               nodejs
               ffmpeg
-              sway
-              wtype
-              wl-clipboard
-              wlrctl
-              grim
-              dbus
-              xdg-desktop-portal
-              xdg-desktop-portal-gtk
-              nerd-fonts.jetbrains-mono
-              noto-fonts-color-emoji
             ]);
           BLASTIRC_FONT_DIR = "${pkgs.nerd-fonts.jetbrains-mono}/share/fonts";
           BLASTIRC_EMOJI_DIR = "${pkgs.noto-fonts-color-emoji}/share/fonts";
-          BLASTIRC_SCREENSHOT_FONTCONFIG = "${screenshotFonts}";
           BLASTIRC_SPELL_DICT_DIR = "${pkgs.hunspellDicts.en_US}/share/hunspell";
           BLASTIRC_WORDLIST_FILE = "${completionWordlist}/share/dict/wordfreq-en-small.tsv";
-          BLASTIRC_PORTAL = "${pkgs.xdg-desktop-portal}/libexec/xdg-desktop-portal";
-          BLASTIRC_PORTAL_BACKEND = "${pkgs.xdg-desktop-portal-gtk}/libexec/xdg-desktop-portal-gtk";
-          BLASTIRC_PORTAL_BACKEND_DIR = "${pkgs.xdg-desktop-portal-gtk}/share/xdg-desktop-portal/portals";
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.libheif ];
           shellHook = ''
             printf '%s\n' \
               'Configure: meson setup build-native --wrap-mode=nodownload -Dfont_dir="$BLASTIRC_FONT_DIR" -Demoji_dir="$BLASTIRC_EMOJI_DIR" -Ddictionary_dir="$BLASTIRC_SPELL_DICT_DIR" -Dwordlist_file="$BLASTIRC_WORDLIST_FILE"' \
               'Build: meson compile -C build-native' \
               'Checks: nix flake check (or meson setup --reconfigure build-native -Dtests=true before meson test)' \
-              'Package: nix build path:.#default'
+              'Package: nix build .#default' \
+              'System smoke tests: nix develop .#smoke'
           '';
+        };
+        smoke = pkgs.mkShellNoCC {
+          packages = with pkgs; [
+            pkg-config
+            wayland
+            libxkbcommon
+            glib
+            openssl
+            fontconfig
+            soju
+            znc
+            ergochat
+            (python3.withPackages (ps: [ ps.pillow ]))
+            tesseract
+            ffmpeg
+            sway
+            wtype
+            wl-clipboard
+            grim
+            dbus
+            libnotify
+            xdg-desktop-portal
+            xdg-desktop-portal-gtk
+          ];
+          BLASTIRC_SCREENSHOT_FONTCONFIG = "${screenshotFonts}";
+          BLASTIRC_PORTAL = "${pkgs.xdg-desktop-portal}/libexec/xdg-desktop-portal";
+          BLASTIRC_PORTAL_BACKEND = "${pkgs.xdg-desktop-portal-gtk}/libexec/xdg-desktop-portal-gtk";
+          BLASTIRC_PORTAL_BACKEND_DIR = "${pkgs.xdg-desktop-portal-gtk}/share/xdg-desktop-portal/portals";
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.libheif ];
         };
       };
     };

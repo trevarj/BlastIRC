@@ -1,8 +1,10 @@
 #pragma once
 #include "model.hpp"
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace blast {
@@ -92,6 +94,10 @@ class Storage {
     // Positive channel/query windows exclude presence and provisional own local echoes.
     // limit=-1 returns every retained row, for validated source jumps.
     vector<Message> history(const string &buffer, int limit = 200, const string &before = "");
+    // Visit eligible SMART speakers from the positive history window.
+    // Each nick view is valid only during the callback.
+    void visitRecentSpeakers(const string &buffer, int limit,
+                             const std::function<void(std::string_view, int64_t)> &visit);
     // Indexed exact lookup, including rows outside the in-memory history tail.
     std::optional<Message> message(const string &buffer, const string &id);
     std::optional<Message> historyReplay(const string &buffer, const Message &);

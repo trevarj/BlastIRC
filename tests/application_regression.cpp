@@ -4410,6 +4410,73 @@ struct ApplicationRegression {
                    !app.namesInProgress_.contains(channel.id));
         }
     }
+    static void smartPresenceAfterRestart() {
+        Buffer room;
+        room.id = "smart-restart/#room";
+        room.server = "smart-restart";
+        room.target = room.title = "#room";
+        room.kind = "channel";
+        // Startup drops activity older than seven days relative to the wall clock.
+        const auto at = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+        {
+            Storage storage;
+            Model cached;
+            storage.load(cached);
+            cached.settings.retentionDays = 0;
+            cached.settings.presence = PresenceMode::Smart;
+            storage.saveSettings(cached.settings);
+            storage.prune(cached.settings);
+            auto write = storage.historyWrite();
+            Message row;
+            row.text = "chat";
+            for (int i = 0; i < 5; ++i) {
+                row.id = "steady-" + std::to_string(i);
+                row.nick = i % 2 ? "Steady[" : "STEADY{";
+                row.timestamp = at - 900 - i;
+                storage.append(room.id, row, {}, 0, false, &room);
+            }
+            row.nick = "Filler";
+            row.timestamp = at - 600;
+            for (int i = 0; i < 200; ++i) {
+                row.id = "filler-" + std::to_string(i);
+                storage.append(room.id, row);
+            }
+            row.timestamp = at - 1;
+            row.id = row.nick = "Redacted";
+            row.deleted = true;
+            storage.append(room.id, row);
+            row.deleted = false;
+            row.id = row.nick = "PresenceOnly";
+            row.presence = true;
+            storage.append(room.id, row);
+            row.presence = false;
+            row.id = row.nick = "Provisional";
+            row.own = row.pending = true;
+            storage.append(room.id, row);
+            write.commit();
+        }
+
+        Application app;
+        app.savingAllowed_ = false;
+        const auto &transcript = app.model.buffers.at(room.id).messages;
+        assert(std::none_of(transcript.begin(), transcript.end(),
+                            [](const auto &row) { return row.id.starts_with("steady-"); }));
+        Event join;
+        join.type = "join";
+        join.server = room.server;
+        join.target = room.target;
+        join.timestamp = at;
+        for (const char *nick : {"Redacted", "PresenceOnly", "Provisional", "sTeAdY{"}) {
+            join.nick = nick;
+            join.id = "join-" + join.nick;
+            app.reduce(join);
+        }
+        assert(app.model.effects.size() == 1 && app.model.effects.front().id == join.id &&
+               app.model.effects.front().type == "join");
+        app.storage_.clearLocalData(LocalData::All);
+    }
     static void globalRead() {
         RenameDrainPeer peer;
         Application app;
@@ -7746,6 +7813,7 @@ struct ApplicationRegression {
     }
 
     static void run() {
+        smartPresenceAfterRestart();
         onboardingAndLocalData();
         sojuCertificateApproval();
         localHistorySkipsProvisionalWindowEdge();

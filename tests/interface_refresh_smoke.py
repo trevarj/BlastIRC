@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Focused real native refresh consumers on disposable Sway/IRC/TLS fixtures.
 
-Run inside nix develop: python tests/interface_refresh_smoke.py BINARY --scope NAME.
+Run inside nix develop .#smoke: python tests/interface_refresh_smoke.py BINARY --scope NAME.
 Each scope owns a fresh private compositor/profile; no desktop or production profile
 is reused. BLASTIRC_SMOKE_SCREENSHOT selects the artifact basename.
 The startup-history-sync scope holds genuine private Ergo history on the wire,
@@ -589,7 +589,7 @@ def run_upload(ctx):
     import json
     import os
     portal, backend = os.environ.get('BLASTIRC_PORTAL'), os.environ.get('BLASTIRC_PORTAL_BACKEND')
-    assert portal and backend, 'uploads requires pinned nix develop BLASTIRC_PORTAL/BLASTIRC_PORTAL_BACKEND'
+    assert portal and backend, 'uploads requires the portal paths from nix develop .#smoke'
     output = Path(ctx['destination']).with_name('refresh-private-upload-portals')
     output.mkdir(mode=0o700, exist_ok=True)
     previous_env = dict(ctx['env'])

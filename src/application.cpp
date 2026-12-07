@@ -293,9 +293,9 @@ Application::Application(bool exclusiveWriter) : storage_(exclusiveWriter) {
             m.history = true;
         // Only the five most recent timestamps per nick are needed for SMART.
         try {
-            for (const auto &m :
-                 storage_.history(id, std::clamp(model.settings.maxMessages, 1, 100000)))
-                activity(b, m);
+            storage_.visitRecentSpeakers(
+                id, std::clamp(model.settings.maxMessages, 1, 100000),
+                [this, &b](std::string_view nick, int64_t timestamp) { activity(b, nick, timestamp); });
         } catch (const std::exception &e) {
             report(e.what(), b.server);
         }
@@ -354,9 +354,10 @@ Application::~Application() noexcept {
     } catch (...) {
     } // Destruction must not mask an earlier shutdown failure.
 }
-string Application::fold(const string &server, const string &value) const {
+string Application::fold(const string &server, std::string_view value) const {
     auto mapping = caseMapping_.find(server);
-    return irc::casefold(value, mapping == caseMapping_.end() ? "rfc1459" : mapping->second);
+    return mapping == caseMapping_.end() ? irc::casefold(value)
+                                         : irc::casefold(value, mapping->second);
 }
 bool Application::channel(const string &server, const string &target) const {
     auto types = channelTypes_.find(server);
@@ -1340,9 +1341,14 @@ void Application::effect(Event e, const Buffer &b) {
 void Application::activity(const Buffer &b, const Message &m) {
     if (m.presence || m.deleted || m.timestamp <= 0 || m.nick.empty())
         return;
-    auto &times = activity_[b.id + "\n" + fold(b.server, m.nick)];
-    auto p = std::upper_bound(times.begin(), times.end(), m.timestamp);
-    times.insert(p, m.timestamp);
+    activity(b, m.nick, m.timestamp);
+}
+void Application::activity(const Buffer &b, std::string_view nick, int64_t timestamp) {
+    auto &times = activity_[b.id + "\n" + fold(b.server, nick)];
+    if (times.size() == 5 && timestamp <= times.front())
+        return;
+    auto p = std::upper_bound(times.begin(), times.end(), timestamp);
+    times.insert(p, timestamp);
     while (times.size() > 5)
         times.pop_front();
 }

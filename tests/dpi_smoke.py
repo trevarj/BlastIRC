@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise native Noctalia window geometry on a private Sway session.
 
-Run inside the project's nix develop shell, for example:
+Run inside nix develop .#smoke, for example:
   python3 tests/dpi_smoke.py \
     --output-dir /tmp/blastirc-dpi \
     -- build-native/blastirc --frames 1800
@@ -293,7 +293,7 @@ def main():
         parser.error("--zoom must be finite and between .7 and 2")
     for binary in ("sway", "swaymsg", "grim", command[0]):
         if shutil.which(binary) is None:
-            parser.error(f"{binary!r} is missing; invoke inside nix develop after fetching its dependencies")
+            parser.error(f"{binary!r} is missing; build the client and invoke inside nix develop .#smoke")
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
     original_env = os.environ.copy()

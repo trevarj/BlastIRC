@@ -6648,7 +6648,7 @@ def run(*, allow_focused_geometry=False):
     binary = args.binary.resolve()
     for executable in ("sway", "swaymsg", "wtype", "wl-copy", "wl-paste", "grim", "pkg-config", "tesseract", str(binary)):
         if shutil.which(executable) is None:
-            parser.error(f"{executable!r} is missing; invoke inside nix develop")
+            parser.error(f"{executable!r} is missing; invoke inside nix develop .#smoke")
     with fixtures.LocalTopology() as lab, tempfile.TemporaryDirectory(prefix="blastirc-gui-") as temporary, ExitStack() as cleanup:
         tmp = Path(temporary)
         endpoint = lab.endpoints["direct"]

@@ -16,7 +16,7 @@ nix run .
 
 To build separately, use `nix build .#default` and run `./result/bin/blastirc`; for development setup, see [Development and design](UI-DESIGN.md#verification-contract).
 
-Run `nix run .#install-dev` from the checkout root to build the current source and install **BlastIRC (Dev)** in your app launcher. If the build fails, the launcher is left untouched. Opening it later rebuilds only what changed, including uncommitted edits. It shares your BlastIRC settings and history; close the stable instance first. No NixOS rebuild is needed.
+Run `nix run .#install-dev` from the checkout root to build the current source and install **BlastIRC (Dev)** in your app launcher. If the build fails, the launcher is left untouched. Opening it later rebuilds only what changed, including uncommitted edits, using the development environment cached at installation. Rerun the installer after changing the flake or its lockfile. It shares your BlastIRC settings and history; close the stable instance first. No NixOS rebuild is needed.
 
 On the welcome screen, choose a server and nickname, add any auto-join channels, and select **Save and connect**. TLS is on by default. For a plaintext listener, turn off **TLS** under **Advanced options** and use the listener's port. Plaintext exposes messages and passwords to the network.
 

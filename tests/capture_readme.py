@@ -127,7 +127,7 @@ def main():
         font = subprocess.check_output(["fc-match", "-f", "%{family}", "Iosevka"],
                                        env=env, text=True, timeout=5)
         if "Iosevka" not in font.split(","):
-            parser.error("Iosevka is required; run the capture with nix develop")
+            parser.error("Iosevka is required; run the capture with nix develop .#smoke")
         config = tmp / "config/blastirc"
         config.mkdir(mode=0o700)
         server = cleanup.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), DemoIRC))

@@ -83,21 +83,38 @@ bool historyMessageLess(const Message &a, const Message &b) {
         return aFraction < bFraction;
     return historyTieLess(a, b);
 }
-using ReadPosition = std::tuple<int64_t, int, size_t>;
-std::optional<ReadPosition> mergedReadPosition(const Buffer &b, const string &marker) {
-    if (marker.empty())
-        return {};
+using ReadPosition = std::pair<Storage::ReadPosition, size_t>;
+constexpr auto lastReadOrder = std::numeric_limits<int64_t>::max();
+constexpr auto lastReadIndex = std::numeric_limits<size_t>::max();
+ReadPosition timestampReadPosition(irc::Timestamp time) {
+    return {{time.seconds, time.nanoseconds, lastReadOrder, lastReadOrder}, lastReadIndex};
+}
+int64_t readRowTime(const Message &row) {
+    const auto time = orderingTime(row);
+    return time > 0 ? time : markerTime(row.time);
+}
+ReadPosition readRowPosition(const Message &row, size_t index) {
+    return {{readRowTime(row), markerFraction(row.time), historyRank(row),
+             row.storageSequence > 0 ? row.storageSequence : lastReadOrder},
+            index};
+}
+bool afterReadPosition(const Message &row, size_t index, const ReadPosition &position) {
+    const auto time = readRowTime(row);
+    const auto boundary = std::get<0>(position.first);
+    return time != boundary ? time > boundary : readRowPosition(row, index) > position;
+}
+std::optional<ReadPosition> loadedReadPosition(const Buffer &b, std::string_view marker) {
     if (const auto time = irc::parseTimestampParts(marker))
-        return ReadPosition{time->seconds, time->nanoseconds, std::numeric_limits<size_t>::max()};
-    auto id = std::string_view(marker);
-    if (id.starts_with("local:"))
-        id.remove_prefix(6);
-    const auto row = std::find_if(b.messages.begin(), b.messages.end(),
-                                  [&](const auto &m) { return m.id == marker || m.id == id; });
+        return timestampReadPosition(*time);
+    auto find = [&](std::string_view id) {
+        return std::ranges::find(b.messages, id, &Message::id);
+    };
+    auto row = find(marker);
+    if (row == b.messages.end() && marker.starts_with("local:"))
+        row = find(marker.substr(6));
     if (row == b.messages.end())
         return {};
-    return ReadPosition{orderingTime(*row), markerFraction(row->time),
-                        static_cast<size_t>(row - b.messages.begin())};
+    return readRowPosition(*row, static_cast<size_t>(row - b.messages.begin()));
 }
 string eventBody(const Event &e) {
     if (tag(e, "command") == "324" &&
@@ -694,8 +711,8 @@ void Application::renameBuffer(string oldId, string target) {
         } else if (b.readMarker.empty()) {
             b.readMarker = std::move(source.readMarker);
         } else if (!source.readMarker.empty() && b.readMarker != source.readMarker) {
-            const auto current = mergedReadPosition(b, b.readMarker);
-            const auto candidate = mergedReadPosition(b, source.readMarker);
+            const auto current = loadedReadPosition(b, b.readMarker);
+            const auto candidate = loadedReadPosition(b, source.readMarker);
             if (candidate && (!current || *candidate > *current))
                 b.readMarker = std::move(source.readMarker);
         }
@@ -1559,28 +1576,24 @@ bool Application::insert(Buffer &b, Message m, bool persist, const string &compl
     recount(b);
     return stored;
 }
+std::optional<Application::ReadPosition> Application::readPosition(const Buffer &b) {
+    if (b.readMarker.empty())
+        return {};
+    if (auto loaded = loadedReadPosition(b, b.readMarker))
+        return loaded;
+    if (savingAllowed_)
+        if (const auto stored = storage_.readPosition(b.id, b.readMarker))
+            return ReadPosition{*stored, lastReadIndex};
+    return {};
+}
 void Application::recount(Buffer &b) {
     b.unread = 0;
-    if (b.kind == "search")
+    if (b.kind == "search" || b.messages.empty())
         return;
-    const auto time = markerTime(b.readMarker);
-    bool after = b.readMarker.empty();
-    if (!time && !after) {
-        const string id =
-            b.readMarker.starts_with("local:") ? b.readMarker.substr(6) : b.readMarker;
-        after = std::none_of(b.messages.begin(), b.messages.end(),
-                             [&](const auto &m) { return m.id == id || m.id == b.readMarker; });
-    }
-    for (const auto &m : b.messages) {
-        if (!time && (m.id == b.readMarker || "local:" + m.id == b.readMarker)) {
-            after = true;
-            continue;
-        }
-        const bool newer =
-            time ? (m.timestamp > time ||
-                    (m.timestamp == time && markerFraction(m.time) > markerFraction(b.readMarker)))
-                 : after;
-        if (newer && !m.own && !m.presence &&
+    const auto position = readPosition(b);
+    for (size_t i = 0; i < b.messages.size(); ++i) {
+        const auto &m = b.messages[i];
+        if (!m.own && !m.presence && (!position || afterReadPosition(m, i, *position)) &&
             (model.settings.foolUnread || !isFool(model, b.server, m.nick)))
             ++b.unread;
     }
@@ -2955,12 +2968,14 @@ void Application::reduce(const Event &input) {
         return;
     }
     if (e.type == "read") {
-        if (b.kind == "search" || e.text.empty())
+        if (b.kind == "search")
             return;
-        const auto incoming = markerTime(e.text), current = markerTime(b.readMarker);
-        if (!b.readMarker.empty() &&
-            (incoming < current ||
-             (incoming == current && markerFraction(e.text) < markerFraction(b.readMarker))))
+        const auto incoming = irc::parseTimestampParts(e.text);
+        if (!incoming)
+            return;
+        if (const auto current = readPosition(b);
+            current && std::tie(incoming->seconds, incoming->nanoseconds) <=
+                           std::tie(std::get<0>(current->first), std::get<1>(current->first)))
             return;
         b.readMarker = e.text;
         recount(b);
@@ -3077,31 +3092,53 @@ void Application::reduce(const Event &input) {
         insert(b, std::move(m));
     }
 }
-bool Application::markRead(Buffer &b) {
+bool Application::markRead(Buffer &b, bool includeStored) {
     if (b.kind == "search" || b.kind == "mentions")
         return true;
-    const auto last = std::find_if(b.messages.rbegin(), b.messages.rend(),
-                                   [](const auto &m) { return !m.pending && !m.presence; });
-    const string marker = last == b.messages.rend() ? b.readMarker
-                          : last->time.empty()      ? "local:" + last->id
-                                                    : last->time;
-    if (marker == b.readMarker && !b.unread)
-        return true;
+    string marker;
     try {
+        auto position = readPosition(b);
+        const Message *newest = nullptr;
+        for (size_t n = b.messages.size(); n > 0; --n) {
+            const auto &row = b.messages[n - 1];
+            if (!row.pending && !row.presence &&
+                (!position || afterReadPosition(row, n - 1, *position))) {
+                position = readRowPosition(row, n - 1);
+                newest = &row;
+            }
+        }
+        marker = b.readMarker;
+        if (newest) {
+            if (const auto time = irc::parseTimestampParts(newest->time);
+                time && time->seconds == std::get<0>(position->first)) {
+                position = timestampReadPosition(*time);
+                marker = newest->time;
+            } else {
+                marker = "local:" + newest->id;
+            }
+        }
+        if (includeStored && savingAllowed_)
+            if (auto stored = storage_.latestReadBoundary(b.id);
+                stored && (!position || stored->position > position->first))
+                marker = std::move(stored->marker);
+        if (marker == b.readMarker && !b.unread)
+            return true;
         if (savingAllowed_)
             storage_.read(b.id, marker);
     } catch (const std::exception &e) {
         report(e.what(), b.server);
         return false;
     }
-    b.readMarker = marker;
+    const bool advanced = marker != b.readMarker;
+    b.readMarker = std::move(marker);
     b.unread = 0;
     const auto network = model.networks.find(b.server);
-    if (last != b.messages.rend() && !last->time.empty() && network != model.networks.end() &&
+    if (advanced && (b.kind == "channel" || b.kind == "query") &&
+        irc::parseTimestampParts(b.readMarker) && network != model.networks.end() &&
         network->second.state == "Ready")
         try {
             if (auto c = client(b.server))
-                c->markRead(b.target, last->time);
+                c->markRead(b.target, b.readMarker);
         } catch (const std::exception &e) {
             report(e.what(), b.server);
             return false;
@@ -4400,7 +4437,7 @@ void Application::action(const Action &a) {
         bool success = true;
         for (auto &[id, buffer] : model.buffers)
             if (buffer.kind != "search" && buffer.kind != "mentions")
-                success = markRead(buffer) && success;
+                success = markRead(buffer, true) && success;
         if (success)
             model.status = "All buffers marked as read";
         return;

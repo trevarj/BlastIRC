@@ -4618,6 +4618,60 @@ struct ApplicationRegression {
         app.storage_.load(disconnectedReload);
         assert(disconnectedReload.buffers.at(room.id).readMarker == room.readMarker);
     }
+    static void durableGlobalRead() {
+        Application app;
+        app.model = Model{};
+        app.model.settings.retentionDays = 0;
+        app.storage_.prune(app.model.settings);
+        auto &room = app.buffer("durable-global-read", "#room");
+        Event message;
+        message.type = "message";
+        message.server = room.server;
+        message.target = room.target;
+        message.nick = "Peer";
+        message.id = "loaded-before";
+        message.time = "2026-11-05T00:00:00.900Z";
+        message.timestamp = *irc::parseTimestamp(message.time);
+        message.text = "older loaded island";
+        app.reduce(message);
+        assert(room.unread == 1);
+
+        Message stored;
+        stored.id = "stored-latest";
+        stored.nick = message.nick;
+        stored.text = "newer retained message outside the loaded window";
+        stored.timestamp = message.timestamp + 2;
+        app.storage_.append(room.id, stored, {}, 0, false, &room);
+        app.action({"read-all", {}, {}, {}});
+        assert(room.unread == 0 && room.readMarker == "local:stored-latest" &&
+               room.messages.back().id == message.id);
+
+        Event remoteRead = message;
+        remoteRead.type = "read";
+        remoteRead.text = "2026-11-05T00:00:01.000Z";
+        app.reduce(remoteRead);
+        message.id = "old-replay";
+        message.time = remoteRead.text;
+        ++message.timestamp;
+        message.text = "caught up behind the read boundary";
+        message.history = true;
+        app.reduce(message);
+        app.action({"read", room.id, {}, {}});
+        assert(room.unread == 0 && room.readMarker == "local:stored-latest");
+
+        message.id = "newer-live";
+        message.time.clear();
+        message.timestamp = stored.timestamp;
+        message.text = "arrived after Mark all read in the same second";
+        message.history = false;
+        app.reduce(message);
+        assert(room.unread == 1 && app.save());
+
+        Application restored;
+        const auto &reopened = restored.model.buffers.at(room.id);
+        assert(reopened.readMarker == "local:stored-latest" && reopened.unread == 1);
+    }
+
     static void queryRenameReadMarker() {
         Application app;
         app.model = Model{};
@@ -7871,6 +7925,7 @@ struct ApplicationRegression {
         networkStatusErrors();
         sojuHierarchy();
         globalRead();
+        durableGlobalRead();
         queryRenameReadMarker();
         historyReadyWithoutIsupport();
         zncReconnectPlaybackCursor();

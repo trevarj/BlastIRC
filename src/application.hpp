@@ -227,8 +227,10 @@ class Application {
     void presence(Buffer &, Event, const string &text, bool emit = true);
     void groupPresence(Event, bool joins, bool explicitBatch);
     void flushPresence(PresenceGroup &, bool aggregate);
+    using ReadPosition = std::pair<Storage::ReadPosition, size_t>;
+    std::optional<ReadPosition> readPosition(const Buffer &);
     void recount(Buffer &);
-    bool markRead(Buffer &);
+    bool markRead(Buffer &, bool includeStored = false);
     string historyCursor(const Buffer &, const string &) const;
     bool historyUsesMsgid(const string &server, const string &id) const;
     bool zncPlayback(const string &server) const;

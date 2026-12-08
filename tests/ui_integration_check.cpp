@@ -3023,6 +3023,7 @@ void topbarReadAllCheck() {
     serverLog.id = "other/*server*";
     serverLog.server = "other";
     serverLog.kind = "server";
+    serverLog.unread = 4;
     auto &feed = model.buffers[GlobalMentionsBufferId];
     feed.id = GlobalMentionsBufferId;
     feed.kind = "mentions";
@@ -3049,6 +3050,8 @@ void topbarReadAllCheck() {
     auto *application = areaWithKey(ui.root(), "topbar-application");
     assert(readAll && application && !visible(*readAll));
     assert(dispatcher.firstTabFocusUnder(readAll) == nullptr);
+    auto *title = visibleLabelContaining(ui.root(), "BlastIRC ▾");
+    assert(title && title->text() == "BlastIRC ▾");
     const auto menuHasReadAll = [&] {
         click(dispatcher, *application);
         frame(currentWidth);
@@ -3063,7 +3066,9 @@ void topbarReadAllCheck() {
         menu.closeSelectDropdown();
         return found;
     };
-    assert(!menuHasReadAll()); // Search-result unread is not eligible.
+    frame(759);
+    assert(!menuHasReadAll());
+    frame();
     auto *mentions = areaWithKey(ui.root(), "topbar-mentions");
     auto *composer = inputWithText(ui.root(), edgeDrafts[0]);
     assert(mentions && visible(*mentions) && composer);
@@ -3077,7 +3082,9 @@ void topbarReadAllCheck() {
     frame();
     assert(inputWithText(ui.root(), edgeDrafts[0]) == composer &&
            composer->editingStateMatches(document));
-    serverLog.unread = 1;
+    auto &chat = model.buffers.at(edgeBuffers[1]);
+    chat.archived = true;
+    chat.unread = 1;
     for (const float scale : {1.f, 1.5f, 2.f}) {
         model.settings.scale = scale;
         frame(760 * scale);
@@ -3090,6 +3097,8 @@ void topbarReadAllCheck() {
     }
     model.settings.scale = 1;
     frame();
+    title = visibleLabelContaining(ui.root(), "BlastIRC ▾");
+    assert(title && title->text() == "BlastIRC ▾ · 1 unread");
     for (const auto key : {XKB_KEY_Return, XKB_KEY_space}) {
         dispatcher.setFocus(readAll);
         const auto before = model.actions.size();
@@ -3107,12 +3116,12 @@ void topbarReadAllCheck() {
             ui.beginPointerInteraction(point[0], point[1]);
             assert(!ui.handlePointerButton(BTN_LEFT, true, point[0], point[1], touch));
             dispatcher.pointerButton(point[0], point[1], BTN_LEFT, true, 201, 2010, touch);
-            serverLog.muted = !fold;
+            chat.muted = !fold;
             frame(fold ? 759 : 1600);
             assert(!visible(*readAll) && !dispatcher.pointerCaptured());
             assert(dispatcher.focusedArea() != readAll &&
                    dispatcher.firstTabFocusUnder(readAll) == nullptr);
-            serverLog.muted = false;
+            chat.muted = false;
             frame();
             assert(ui.handlePointerButton(BTN_LEFT, false, point[0], point[1], touch));
             frame();
@@ -3128,7 +3137,7 @@ void topbarReadAllCheck() {
     frame(759);
     assert(std::count_if(model.actions.begin(), model.actions.end(),
                          [](const Action &action) { return action.type == "read-all"; }) == 1);
-    serverLog.unread = 0;
+    chat.unread = 0;
     frame(759);
     assert(!menuHasReadAll());
     dispatcher.setSceneRoot(nullptr);

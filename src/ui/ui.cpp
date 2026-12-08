@@ -1195,7 +1195,7 @@ struct Ui::Impl {
             std::vector<std::string> commands;
             std::vector<ContextMenuEntry> entries;
             entries.push_back(menuLeaf(commands, "Add network", "plus", "add-server"));
-            if (foldReadAll && hasUnread())
+            if (foldReadAll && hasUnreadChat())
                 entries.push_back(
                     menuLeaf(commands, "Mark all read", "check-check", "mark-all-read"));
             menu(*applicationMenu, std::move(entries), std::move(commands), {});
@@ -1379,9 +1379,13 @@ struct Ui::Impl {
     void updateRegularPanelModes();
     void layoutPanels(WorkspaceRect area, float railWidth, float navigationWidth, float peopleWidth,
                       bool panelResize);
-    bool hasUnread() const {
+    static bool isUnreadChat(const Buffer &buffer) {
+        return buffer.unread > 0 && !buffer.muted &&
+               (buffer.kind == "channel" || buffer.kind == "query");
+    }
+    bool hasUnreadChat() const {
         return std::any_of(model.buffers.begin(), model.buffers.end(), [](const auto &entry) {
-            return entry.second.kind != "search" && !entry.second.muted && entry.second.unread > 0;
+            return isUnreadChat(entry.second);
         });
     }
     bool motionEnabled() const {
@@ -4559,7 +4563,11 @@ void Ui::Impl::refresh(ShellResize resize) {
     const auto chromeDivider = withAlpha(themeColor("outline_variant"), .25f * themeSurfaceAlpha());
     topbarDivider->setFill(chromeDivider);
     foldReadAll = width < 760 * scale;
-    const bool showReadAll = !foldReadAll && hasUnread();
+    int unread = 0;
+    for (const auto &[id, buffer] : model.buffers)
+        if (isUnreadChat(buffer))
+            unread += buffer.unread;
+    const bool showReadAll = !foldReadAll && unread > 0;
     const std::size_t controlCount = windowButtons.size() + 2 + (showReadAll ? 1 : 0);
     const float controls = controlCount * extent + (controlCount - 1) * gap;
     const float controlsLeft = width - outer - controls;
@@ -4584,10 +4592,6 @@ void Ui::Impl::refresh(ShellResize resize) {
         themeForegroundColor("background"),
         themeForegroundColor(
             applicationMenu->focused() || applicationMenu->hovered() ? "secondary" : "primary")));
-    int unread = 0;
-    for (const auto &[id, b] : model.buffers)
-        if (!b.muted)
-            unread += b.unread;
     if (savedUnread != unread) {
         title->setText("BlastIRC ▾" + (unread ? " · " + std::to_string(unread) + " unread" : ""));
         savedUnread = unread;

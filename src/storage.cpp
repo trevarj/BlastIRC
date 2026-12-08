@@ -239,11 +239,11 @@ struct Statement {
     ~Statement() { sqlite3_finalize(statement); }
     Statement(const Statement &) = delete;
     Statement &operator=(const Statement &) = delete;
-    void bind(int index, const string &value) {
+    void bind(int index, std::string_view value) {
         if (value.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
             fail("database value is too large");
         databaseCheck(db,
-                      sqlite3_bind_text(statement, index, value.data(),
+                      sqlite3_bind_text(statement, index, value.empty() ? "" : value.data(),
                                         static_cast<int>(value.size()), SQLITE_TRANSIENT),
                       "bind text");
     }
@@ -269,7 +269,7 @@ struct Statement {
     string text(int index) const { return string(textView(index)); }
     int64_t integer(int index) const { return sqlite3_column_int64(statement, index); }
 };
-std::optional<int64_t> localSequence(const string &id) {
+std::optional<int64_t> localSequence(std::string_view id) {
     if (!id.starts_with("local:"))
         return {};
     int64_t sequence = 0;
@@ -279,6 +279,16 @@ std::optional<int64_t> localSequence(const string &id) {
     if (parsed.ec != std::errc{} || parsed.ptr != end || sequence <= 0)
         return {};
     return sequence;
+}
+Storage::ReadPosition storedReadPosition(const Statement &row) {
+    return {row.integer(0), row.integer(1), row.integer(2), row.integer(3)};
+}
+std::optional<Storage::ReadPosition> timestampReadPosition(std::string_view marker) {
+    if (const auto time = irc::parseTimestampParts(marker)) {
+        constexpr auto max = std::numeric_limits<int64_t>::max();
+        return Storage::ReadPosition{time->seconds, time->nanoseconds, max, max};
+    }
+    return {};
 }
 Message storedMessage(sqlite3 *db, const Statement &query) {
     Message message;
@@ -2649,6 +2659,50 @@ std::optional<std::pair<int64_t, int64_t>> Storage::messagePosition(const string
     }
     return {};
 }
+std::optional<Storage::ReadPosition> Storage::readPosition(const string &buffer,
+                                                           std::string_view marker) {
+    if (marker.empty())
+        return {};
+    auto rowPosition = [&](std::string_view id) -> std::optional<ReadPosition> {
+        Statement row(impl->db,
+                      "SELECT sort_time,server_nanoseconds(time),tie_order,seq FROM messages "
+                      "WHERE buffer=? AND id=?");
+        row.bind(1, buffer);
+        row.bind(2, id);
+        if (row.step())
+            return storedReadPosition(row);
+        if (const auto local = localSequence(id)) {
+            Statement anonymous(
+                impl->db, "SELECT sort_time,server_nanoseconds(time),tie_order,seq FROM messages "
+                          "WHERE seq=? AND buffer=? AND id IS NULL");
+            anonymous.bind(1, *local);
+            anonymous.bind(2, buffer);
+            if (anonymous.step())
+                return storedReadPosition(anonymous);
+        }
+        return {};
+    };
+    if (const auto position = rowPosition(marker))
+        return position;
+    if (marker.starts_with("local:"))
+        if (const auto position = rowPosition(marker.substr(6)))
+            return position;
+    return timestampReadPosition(marker);
+}
+std::optional<Storage::ReadBoundary> Storage::latestReadBoundary(const string &buffer) {
+    Statement row(
+        impl->db,
+        "SELECT sort_time,server_nanoseconds(time),tie_order,seq,COALESCE(id,'local:' || seq),time "
+        "FROM messages WHERE buffer=? AND presence=0 AND pending=0 AND NOT(own=1 AND local_echo=1) "
+        "ORDER BY sort_time DESC,server_nanoseconds(time) DESC,tie_order DESC,seq DESC LIMIT 1");
+    row.bind(1, buffer);
+    if (!row.step())
+        return {};
+    if (const auto position = timestampReadPosition(row.textView(5));
+        position && std::get<0>(*position) == row.integer(0))
+        return ReadBoundary{*position, row.text(5)};
+    return ReadBoundary{storedReadPosition(row), "local:" + row.text(4)};
+}
 std::optional<HistoryCursor> Storage::latestHistoryBoundary(const string &buffer) {
     return latestStoredHistoryBoundary(impl->db, buffer);
 }
@@ -2758,41 +2812,8 @@ string Storage::renameBuffer(const string &oldId, const string &newId) {
         remove.bind(1, oldId);
         remove.step();
     }
-    using Position = std::tuple<int64_t, int64_t, int64_t, int64_t>;
-    auto rowPosition = [&](const string &buffer, const string &id) -> std::optional<Position> {
-        Statement row(impl->db,
-                      "SELECT sort_time,server_nanoseconds(time),tie_order,seq FROM messages "
-                      "WHERE buffer=? AND id=?");
-        row.bind(1, buffer);
-        row.bind(2, id);
-        if (row.step())
-            return Position{row.integer(0), row.integer(1), row.integer(2), row.integer(3)};
-        if (const auto local = localSequence(id)) {
-            Statement anonymous(
-                impl->db, "SELECT sort_time,server_nanoseconds(time),tie_order,seq FROM messages "
-                          "WHERE seq=? AND buffer=? AND id IS NULL");
-            anonymous.bind(1, *local);
-            anonymous.bind(2, buffer);
-            if (anonymous.step())
-                return Position{anonymous.integer(0), anonymous.integer(1), anonymous.integer(2),
-                                anonymous.integer(3)};
-        }
-        return {};
-    };
-    auto positionFor = [&](const string &buffer, const string &marker) -> std::optional<Position> {
-        if (const auto position = rowPosition(buffer, marker))
-            return position;
-        if (marker.starts_with("local:"))
-            if (const auto position = rowPosition(buffer, marker.substr(6)))
-                return position;
-        if (const auto timestamp = irc::parseTimestampParts(marker))
-            return Position{timestamp->seconds, timestamp->nanoseconds,
-                            std::numeric_limits<int64_t>::max(),
-                            std::numeric_limits<int64_t>::max()};
-        return {};
-    };
     string marker;
-    std::optional<Position> markerPosition;
+    std::optional<ReadPosition> markerPosition;
     {
         Statement markers(
             impl->db, "SELECT id,read_marker FROM buffers WHERE id IN (?,?) ORDER BY (id=?) DESC");
@@ -2800,10 +2821,10 @@ string Storage::renameBuffer(const string &oldId, const string &newId) {
         markers.bind(2, newId);
         markers.bind(3, newId);
         while (markers.step()) {
-            const string candidate = markers.text(1);
+            const auto candidate = markers.textView(1);
             if (candidate.empty())
                 continue;
-            const auto position = positionFor(markers.text(0), candidate);
+            const auto position = readPosition(markers.text(0), candidate);
             if (marker.empty() || (position && (!markerPosition || *position > *markerPosition))) {
                 marker = candidate;
                 markerPosition = position;
@@ -2937,7 +2958,7 @@ string Storage::renameBuffer(const string &oldId, const string &newId) {
         active.step();
     }
     // Resolve an ID marker again after duplicate rows have been consolidated.
-    if (const auto position = positionFor(newId, marker)) {
+    if (const auto position = readPosition(newId, marker)) {
         Statement unread(impl->db,
                          "UPDATE buffers SET unread=(SELECT COUNT(*) FROM messages WHERE buffer=? "
                          "AND (sort_time,server_nanoseconds(time),tie_order,seq)>(?,?,?,?) "

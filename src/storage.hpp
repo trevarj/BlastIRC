@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace blast {
@@ -104,6 +105,13 @@ class Storage {
     // Immutable identity and durable tie rank only; never loads message bodies/reactions.
     std::optional<std::pair<int64_t, int64_t>> messagePosition(const string &buffer,
                                                                const string &id);
+    using ReadPosition = std::tuple<int64_t, int64_t, int64_t, int64_t>;
+    struct ReadBoundary {
+        ReadPosition position;
+        string marker;
+    };
+    std::optional<ReadPosition> readPosition(const string &buffer, std::string_view marker);
+    std::optional<ReadBoundary> latestReadBoundary(const string &buffer);
     // Latest retained content selector, including hidden/redacted rows outside RAM, never presence.
     std::optional<HistoryCursor> latestHistoryBoundary(const string &buffer);
     // Changes whenever durable state changes; callers can cache retained mention views.

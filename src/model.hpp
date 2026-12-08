@@ -175,8 +175,6 @@ struct Message {
     string id, nick, text, time, reply, label, activityTarget;
     string sourceBuffer, sourceId, sourceServer, sourceTarget;
     string mentionNick;
-    // Unmodified payload of a search result; presentation text is not source identity.
-    string sourceText, sourceReply;
     int64_t storageSequence = 0;
     int64_t orderingTimestamp = 0;
     // Durable tie ordering within one server timestamp; never an activity/identity sequence.

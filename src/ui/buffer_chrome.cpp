@@ -148,7 +148,7 @@ struct BufferTitleLine::Impl {
     float networkNaturalWidth = 0, minimumNetworkWidth = 0;
     SidebarMode cachedPeoplePreferred = SidebarMode::Hidden;
     SidebarMode cachedPeopleEffective = SidebarMode::Hidden;
-    std::string cachedBuffer, cachedTitle, cachedNetwork, cachedTopic, tooltip;
+    std::string cachedBuffer, cachedTitle, cachedNetwork, cachedSearchOrigin, cachedTopic, tooltip;
     std::string avatarSource, loadedAvatarSource;
     int loadedAvatarSize = 0;
     std::map<std::string, std::string> bindings;
@@ -290,20 +290,39 @@ struct BufferTitleLine::Impl {
         const std::string_view server = mentions ? std::string_view("All networks")
                                         : buffer ? serverDisplayName(model, buffer->server)
                                                  : "";
+        std::string_view searchOrigin;
+        if (search && !buffer->searchSource.empty()) {
+            if (const auto source = model.buffers.find(buffer->searchSource);
+                source != model.buffers.end() && source->second.server == buffer->server) {
+                if (source->second.kind == "server")
+                    searchOrigin = "Server log";
+                else if (source->second.kind == "channel" || source->second.kind == "query")
+                    searchOrigin = source->second.target;
+            }
+        }
         const std::string_view description =
             nextChannel ? std::string_view(buffer->topic) : std::string_view{};
         const bool changedIdentity = cachedTitle != name || cachedNetwork != server ||
+                                     cachedSearchOrigin != searchOrigin ||
                                      cachedTopic != description || changedSource;
         if (changedIdentity) {
             cachedTitle = name;
             cachedNetwork = server;
+            cachedSearchOrigin = searchOrigin;
             cachedTopic = description;
             measuredScale = 0;
             title->setText(name);
-            network->setText(server.empty() ? "" : "· " + cachedNetwork);
+            std::string context;
+            if (!cachedSearchOrigin.empty())
+                context.append("· ").append(cachedSearchOrigin);
+            if (!cachedNetwork.empty())
+                context.append(context.empty() ? "· " : " · ").append(cachedNetwork);
+            network->setText(context);
             avatarInitials->setText(nativeAvatarInitials(cachedTitle, channel));
             owner.markLayoutDirty();
             tooltip = cachedTitle;
+            if (!cachedSearchOrigin.empty())
+                tooltip.append("\n").append(cachedSearchOrigin);
             if (!cachedNetwork.empty())
                 tooltip += "\n" + cachedNetwork;
             if (!cachedTopic.empty())
@@ -454,8 +473,10 @@ struct BufferTitleLine::Impl {
             const float textBudget = identityBudget - titleX;
             const float titleWidth = std::min(titleNaturalWidth, textBudget);
             placeLabel(*title, renderer, titleX, 0, titleWidth, chromeHeight);
+            const float networkLimit = cachedSearchOrigin.empty() ? 120 * scale
+                                                                 : networkNaturalWidth;
             const float networkWidth = std::min(
-                {120 * scale, networkNaturalWidth, std::max(0.f, textBudget - titleWidth - gap)});
+                {networkLimit, networkNaturalWidth, std::max(0.f, textBudget - titleWidth - gap)});
             const bool showNetwork = networkWidth > 0 && networkWidth >= minimumNetworkWidth;
             network->setVisible(showNetwork);
             if (showNetwork)

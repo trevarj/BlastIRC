@@ -10141,7 +10141,13 @@ def run_soju_search_context(ctx):
     gui.POINTER.scroll(-3)
     gui.await_native_frame(window, scroll_offset,
         re.compile(r'wl_pointer[@#]\d+\.axis\(\d+,\s*0,'))
-    boxes = [_policy_wait_box(ctx, color) for color in colors]
+
+    def source_boxes():
+        frame = gui.native_rgb_capture(window)
+        found = [_policy_box(ctx, color, image=frame) for color in colors]
+        return found if all(found) else None
+
+    boxes = gui.SESSION.until('all three search context rows in one frame', source_boxes)
     assert all(a[3] < b[1] for a, b in zip(boxes, boxes[1:])), boxes
     source = gui.save_state(proc, ctx['preferences'], ctx['database_path'])
     assert source[1] == (identity,), ('Result click selected wrong source', source)

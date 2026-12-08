@@ -1347,7 +1347,7 @@ void Application::effect(Event e, const Buffer &b) {
     model.effects.push_back(std::move(e));
 }
 void Application::activity(const Buffer &b, const Message &m) {
-    if (m.presence || m.deleted || m.timestamp <= 0 || m.nick.empty())
+    if (b.kind == "search" || m.presence || m.deleted || m.timestamp <= 0 || m.nick.empty())
         return;
     activity(b, m.nick, m.timestamp);
 }
@@ -1560,6 +1560,9 @@ bool Application::insert(Buffer &b, Message m, bool persist, const string &compl
     return stored;
 }
 void Application::recount(Buffer &b) {
+    b.unread = 0;
+    if (b.kind == "search")
+        return;
     const auto time = markerTime(b.readMarker);
     bool after = b.readMarker.empty();
     if (!time && !after) {
@@ -1568,7 +1571,6 @@ void Application::recount(Buffer &b) {
         after = std::none_of(b.messages.begin(), b.messages.end(),
                              [&](const auto &m) { return m.id == id || m.id == b.readMarker; });
     }
-    b.unread = 0;
     for (const auto &m : b.messages) {
         if (!time && (m.id == b.readMarker || "local:" + m.id == b.readMarker)) {
             after = true;
@@ -1589,7 +1591,8 @@ void Application::receive(Event e) {
         return;
     if (flag(e, "search")) {
         const auto request = searchRequests_.find(e.server);
-        if (request == searchRequests_.end() || request->second.label != historyOwner(e) ||
+        if (flag(e, "pending") || request == searchRequests_.end() ||
+            request->second.label != historyOwner(e) ||
             request->second.session != network.sessionGeneration)
             return;
         const auto *source = findBuffer(request->second.source);
@@ -1603,22 +1606,19 @@ void Application::receive(Event e) {
         auto &results = buffer(e.server, "*search*", "search");
         Message m;
         m.id = e.id.empty() ? localId() : "search:" + fold(e.server, e.target) + ":" + e.id;
-        m.nick = e.nick;
-        m.text = "[" + e.target + "] " + e.nick + ": " + e.text;
-        m.time = e.time;
+        m.nick = std::move(e.nick);
+        m.text = std::move(e.text);
+        m.time = std::move(e.time);
         m.timestamp = e.timestamp;
         m.sourceBuffer = source->id;
         m.sourceId = e.id;
         m.sourceServer = source->server;
         m.sourceTarget = source->target;
-        m.sourceText = e.text;
-        m.sourceReply = e.reply;
-        m.reply = e.reply;
+        m.reply = std::move(e.reply);
         m.action = e.type == "action";
         m.own = e.own;
         m.arrival = model.now;
         m.history = true;
-        m.presence = true;
         insert(results, std::move(m), false);
         return;
     }
@@ -2126,8 +2126,8 @@ void Application::reduce(const Event &input) {
         const auto &row = jump.row;
         if ((e.type == "message" || e.type == "action" || e.type == "notice") &&
             (row.sourceId.empty() || row.sourceId == e.id) && e.nick == row.nick &&
-            e.text == row.sourceText && e.reply == row.sourceReply &&
-            (e.type == "action") == row.action && e.time == row.time) {
+            e.text == row.text && e.reply == row.reply && (e.type == "action") == row.action &&
+            e.time == row.time) {
             if (e.id.empty())
                 e.id = localId();
             jump.matchedId = e.id;
@@ -2780,19 +2780,24 @@ void Application::reduce(const Event &input) {
             const bool rowPresent =
                 search && std::any_of(search->messages.begin(), search->messages.end(),
                                       [&](const Message &row) {
-                                          return row.id == jump.row.id &&
+                                          return row.id == jump.row.id && !row.deleted &&
+                                                 !row.presence && !row.pending &&
                                                  row.sourceBuffer == jump.sourceBuffer &&
+                                                 row.sourceServer == jump.server &&
+                                                 row.sourceTarget == jump.target &&
                                                  row.sourceId == jump.row.sourceId &&
-                                                 row.sourceText == jump.row.sourceText &&
-                                                 row.sourceReply == jump.row.sourceReply &&
+                                                 row.text == jump.row.text &&
+                                                 row.reply == jump.row.reply &&
                                                  row.nick == jump.row.nick &&
-                                                 row.time == jump.row.time;
+                                                 row.time == jump.row.time &&
+                                                 row.action == jump.row.action;
                                       });
             if (tag(e, "error").empty() && !flag(e, "cancelled") && jump.matches == 1 && source &&
                 source->server == jump.server && source->target == jump.target &&
                 n.sessionGeneration == jump.session && model.activeBuffer == jump.searchBuffer &&
-                rowPresent && original && original->nick == jump.row.nick &&
-                original->text == jump.row.sourceText && original->reply == jump.row.sourceReply &&
+                rowPresent && original && !original->deleted && !original->presence &&
+                !original->pending && original->nick == jump.row.nick &&
+                original->text == jump.row.text && original->reply == jump.row.reply &&
                 original->time == jump.row.time && original->action == jump.row.action) {
                 jumpSource(jump.sourceBuffer, jump.matchedId);
             } else if (tag(e, "error").empty() && !flag(e, "cancelled")) {
@@ -2950,7 +2955,7 @@ void Application::reduce(const Event &input) {
         return;
     }
     if (e.type == "read") {
-        if (e.text.empty())
+        if (b.kind == "search" || e.text.empty())
             return;
         const auto incoming = markerTime(e.text), current = markerTime(b.readMarker);
         if (!b.readMarker.empty() &&
@@ -3073,7 +3078,7 @@ void Application::reduce(const Event &input) {
     }
 }
 bool Application::markRead(Buffer &b) {
-    if (b.kind == "mentions")
+    if (b.kind == "search" || b.kind == "mentions")
         return true;
     const auto last = std::find_if(b.messages.rbegin(), b.messages.rend(),
                                    [](const auto &m) { return !m.pending && !m.presence; });
@@ -4493,7 +4498,7 @@ void Application::action(const Action &a) {
         return;
     }
     if (a.type == "react" || a.type == "redact") {
-        if (!c || a.extra.empty())
+        if (b->kind == "search" || !c || a.extra.empty())
             return;
         if (a.extra.starts_with("local:")) {
             report("This message has no server ID for remote interaction", b->server);
@@ -4503,9 +4508,8 @@ void Application::action(const Action &a) {
             const auto network = model.networks.find(b->server);
             const auto message = std::find_if(b->messages.begin(), b->messages.end(),
                                               [&](const auto &m) { return m.id == a.extra; });
-            if (network == model.networks.end() || b->kind == "search" ||
-                message == b->messages.end() || message->deleted || message->presence ||
-                message->pending || unsafeLine(a.extra) ||
+            if (network == model.networks.end() || message == b->messages.end() ||
+                message->deleted || message->presence || message->pending || unsafeLine(a.extra) ||
                 a.extra.find_first_of(" \t") != string::npos)
                 return;
             const auto &net = network->second;
@@ -4614,22 +4618,17 @@ void Application::action(const Action &a) {
                 if (m.deleted || !seen.insert(m.id).second ||
                     lower(m.text).find(query) == string::npos || results.messages.size() >= limit)
                     return;
-                Message row = m;
                 if (m.presence || m.pending)
                     return;
+                Message row = m;
                 row.id = "search:" + fold(name, b->target) + ":" + m.id;
                 row.sourceBuffer = source;
                 row.sourceId = m.id;
                 row.sourceServer = name;
                 row.sourceTarget = b->target;
-                row.sourceText = m.text;
-                row.sourceReply = m.reply;
-                row.pending = false;
                 row.sendStatus = SendStatus::None;
-                row.presence = true;
                 row.activity = ActivityKind::None;
                 row.history = true;
-                row.text = "[" + b->target + "] " + m.nick + ": " + m.text;
                 results.messages.push_back(std::move(row));
             };
             for (const auto &m : messages)
@@ -4990,8 +4989,8 @@ void Application::jumpSearch(const string &searchId, const string &rowId) {
     }
     if (!source || source->server != search->server || source->server != row.sourceServer ||
         source->target != row.sourceTarget ||
-        (source->kind != "channel" && source->kind != "query") || row.deleted || row.pending ||
-        row.nick.empty())
+        (source->kind != "channel" && source->kind != "query") || row.deleted || row.presence ||
+        row.pending || row.nick.empty())
         return;
     if (isFool(model, source->server, row.nick) &&
         effectiveFoolDisplay(model.settings, source->id, source->target) == FoolDisplay::Hidden)
@@ -5023,8 +5022,8 @@ void Application::jumpSearch(const string &searchId, const string &rowId) {
     }
     if (original) {
         if (!original->deleted && !original->presence && !original->pending &&
-            original->nick == row.nick && original->text == row.sourceText &&
-            original->reply == row.sourceReply && original->action == row.action)
+            original->nick == row.nick && original->text == row.text &&
+            original->reply == row.reply && original->action == row.action)
             jumpSource(source->id, row.sourceId);
         else
             report("Original message no longer matches search result", source->server);

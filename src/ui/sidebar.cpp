@@ -1984,7 +1984,8 @@ struct Sidebar::Impl {
                 conversation.pinRank = pinRank;
                 target.orderDirty = true;
             }
-            const std::string_view caption = buffer.target;
+            const auto caption = buffer.kind == "search" ? std::string_view("Search")
+                                                         : std::string_view(buffer.target);
             const bool isTarget = buffer.kind == "channel" || buffer.kind == "query";
             const bool filterMatch =
                 !hintsActive && buffer.server == selected && (expanded || isTarget) &&

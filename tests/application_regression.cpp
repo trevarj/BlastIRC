@@ -204,16 +204,28 @@ struct ApplicationRegression {
         Application app;
         app.model = Model{};
         app.savingAllowed_ = false;
+        app.model.settings.retentionDays = 0;
         auto &first = app.buffer("repeat-one", "#source");
         auto &second = app.buffer("repeat-two", "#source");
         Message message;
         message.id = "same-message-id";
         message.nick = "Peer";
         message.reply = "parent-id";
+        message.time = "2026-11-01T12:00:00Z";
+        message.timestamp = 1793534400;
+        message.action = true;
         message.text = "first alpha beta";
         app.insert(first, message, false);
         message.text = "second alpha beta";
         app.insert(second, message, false);
+        auto excluded = message;
+        excluded.id = "presence-hit";
+        excluded.presence = true;
+        app.insert(first, excluded, false);
+        excluded.id = "pending-hit";
+        excluded.presence = false;
+        excluded.pending = true;
+        app.insert(first, excluded, false);
         const string firstId = first.id, secondId = second.id;
         app.action({"search", firstId, "alpha", {}});
         auto &firstResults = app.buffer(first.server, "*search*", "search");
@@ -221,8 +233,10 @@ struct ApplicationRegression {
         const auto searchRow = firstResults.messages.front();
         assert(searchRow.sourceBuffer == firstId && searchRow.sourceServer == first.server &&
                searchRow.sourceTarget == first.target && searchRow.sourceId == message.id &&
-               searchRow.sourceText == "first alpha beta" &&
-               searchRow.sourceReply == message.reply);
+               searchRow.text == "first alpha beta" && searchRow.nick == message.nick &&
+               searchRow.reply == message.reply && searchRow.time == message.time &&
+               searchRow.timestamp == message.timestamp && searchRow.action &&
+               !searchRow.presence && !searchRow.pending && firstResults.unread == 0);
         first.draft = "draft survives navigation";
         const auto beforeJump = app.model.pendingSourceJump.revision;
         app.action({"search-jump", firstResults.id, searchRow.id, {}});
@@ -231,7 +245,7 @@ struct ApplicationRegression {
                app.model.pendingSourceJump.buffer == firstId &&
                app.model.pendingSourceJump.message == message.id);
         app.model.activeBuffer = firstResults.id;
-        firstResults.messages.front().sourceText = "forged payload";
+        firstResults.messages.front().text = "forged payload";
         const auto beforeForged = app.model.pendingSourceJump.revision;
         app.action({"search-jump", firstResults.id, searchRow.id, {}});
         assert(app.model.activeBuffer == firstResults.id &&
@@ -249,8 +263,8 @@ struct ApplicationRegression {
         // Dialogs capture the active result ID when the user reopens Search.
         app.action({"search", firstResults.id, "beta", {}});
         assert(app.model.activeBuffer == firstResults.id && firstResults.messages.size() == 1 &&
-               firstResults.messages.front().text.find("first alpha beta") != string::npos &&
-               secondResults.messages.front().text.find("second alpha beta") != string::npos);
+               firstResults.messages.front().text == "first alpha beta" &&
+               secondResults.messages.front().text == "second alpha beta");
         app.action({"search", firstResults.id, "no matching text", {}});
         assert(firstResults.messages.empty() && !firstResults.loading);
         app.renameBuffer(firstId, "#renamed");
@@ -258,7 +272,9 @@ struct ApplicationRegression {
         assert(firstResults.searchSource == renamed);
         app.action({"search", firstResults.id, "alpha", {}});
         assert(firstResults.messages.size() == 1 &&
-               firstResults.messages.front().text.starts_with("[#renamed]"));
+               firstResults.messages.front().text == "first alpha beta" &&
+               firstResults.messages.front().sourceBuffer == renamed &&
+               firstResults.messages.front().sourceTarget == "#renamed");
         app.clear(app.findBuffer(renamed));
         app.action({"search", firstResults.id, "alpha", {}});
         assert(firstResults.messages.empty() && firstResults.searchSource == renamed);
@@ -319,18 +335,18 @@ struct ApplicationRegression {
         auto &source = app.buffer("search-history", "#source");
         source.draft = "pending draft";
         auto &results = app.buffer(source.server, "*search*", "search");
-        Message row;
-        row.id = "result-row";
-        row.nick = "Peer";
-        row.text = "[#source] Peer: remote hit";
-        row.sourceBuffer = source.id;
-        row.sourceServer = source.server;
-        row.sourceTarget = source.target;
-        row.sourceId = "remote-id";
-        row.sourceText = "remote hit";
-        row.time = "2026-11-01T12:00:00Z";
-        row.presence = row.history = true;
-        results.messages.push_back(row);
+        Event remote;
+        remote.type = "action";
+        remote.server = source.server;
+        remote.target = source.target;
+        remote.nick = "Peer";
+        remote.id = "remote-id";
+        remote.text = "remote hit";
+        remote.reply = "remote-parent";
+        remote.time = "2026-11-01T12:00:00Z";
+        remote.timestamp = 1793534400;
+        remote.history = true;
+        remote.tags["search"] = "1";
         app.model.activeBuffer = results.id;
         app.searchRequests_[source.server] = {"old-search", source.id, source.server, source.target,
                                               app.model.networks[source.server].sessionGeneration};
@@ -342,6 +358,24 @@ struct ApplicationRegression {
         searchBegin.tags["direction"] = "search";
         app.reduce(searchBegin);
         assert(results.loading);
+        remote.label = "unrelated-search";
+        app.reduce(remote);
+        remote.label = searchBegin.label;
+        remote.target = "#unrelated";
+        app.reduce(remote);
+        remote.target = source.target;
+        remote.tags["pending"] = "1";
+        app.reduce(remote);
+        remote.tags.erase("pending");
+        assert(results.messages.empty() && source.messages.empty());
+        app.reduce(remote);
+        assert(results.messages.size() == 1 && results.unread == 0 && source.messages.empty());
+        const auto row = results.messages.front();
+        assert(row.sourceBuffer == source.id && row.sourceServer == source.server &&
+               row.sourceTarget == source.target && row.sourceId == remote.id &&
+               row.nick == remote.nick && row.text == remote.text && row.reply == remote.reply &&
+               row.time == remote.time && row.timestamp == remote.timestamp && row.history &&
+               row.action && !row.presence && !row.pending);
         app.action({"search", source.id, "", {}});
         assert(!results.loading && results.messages.empty());
         searchBegin.type = "history_end";
@@ -400,16 +434,9 @@ struct ApplicationRegression {
         app.action(jump);
         assert(app.searchJump_ && source.loading);
         const auto retired = app.searchJump_->label;
-        Event original;
-        original.type = "message";
-        original.server = source.server;
-        original.target = source.target;
+        Event original = remote;
+        original.tags.erase("search");
         original.label = retired;
-        original.id = row.sourceId;
-        original.nick = row.nick;
-        original.text = row.sourceText;
-        original.time = row.time;
-        original.history = true;
         app.reduce(original);
         assert(app.historyPages_.at(retired).events.size() == 1);
         app.action(jump);
@@ -592,7 +619,7 @@ struct ApplicationRegression {
             [&] {
                 return std::any_of(
                     results.messages.begin(), results.messages.end(),
-                    [&](const auto &m) { return m.text.find(marker) != string::npos; });
+                    [&](const auto &m) { return m.text == marker && !m.presence; });
             },
             "Remote-only marker did not reach Core-visible *search* rows");
         require(source.messages.empty(), "SEARCH polluted source history");
@@ -607,7 +634,7 @@ struct ApplicationRegression {
             [&] {
                 return std::any_of(
                     results.messages.begin(), results.messages.end(),
-                    [&](const auto &m) { return m.text.find(secondMarker) != string::npos; });
+                    [&](const auto &m) { return m.text == secondMarker && !m.presence; });
             },
             "Repeat search from active *search* did not reach original conversation");
         wait([&] { return searchEnds == 2 && !results.loading; }, "Repeat search did not complete");
@@ -626,7 +653,7 @@ struct ApplicationRegression {
         wait([&] { return searchEnds == 4 && !results.loading; },
              "Context search did not complete");
         const auto selected = std::find_if(results.messages.begin(), results.messages.end(),
-                                           [&](const auto &m) { return m.sourceText == marker; });
+                                           [&](const auto &m) { return m.text == marker; });
         require(selected != results.messages.end() && source.messages.empty(),
                 "Context search did not produce a remote-only result");
         const auto revision = app.model.pendingSourceJump.revision;
@@ -4522,6 +4549,15 @@ struct ApplicationRegression {
         room.messages.push_back(row);
         room.unread = 3;
         room.draft = "keep this draft";
+        search.messages.push_back(row);
+        app.action({"read", search.id, {}, {}});
+        Event remoteRead;
+        remoteRead.type = "read";
+        remoteRead.server = search.server;
+        remoteRead.target = search.target;
+        remoteRead.text = row.time;
+        app.reduce(remoteRead);
+        assert(search.readMarker.empty() && !app.storage_.sourceBuffer(search.id));
         row.id = "local:global-read";
         row.time.clear();
         offline.messages.push_back(row);
@@ -4531,7 +4567,6 @@ struct ApplicationRegression {
         row.pending = false;
         row.presence = true;
         room.messages.push_back(row);
-        search.messages.push_back(row);
         search.unread = 9;
         app.model.activeBuffer = room.id;
         app.action({"read-all", {}, {}, {}});
@@ -4779,7 +4814,9 @@ struct ApplicationRegression {
         app.reduce(result);
         const auto &results = app.model.buffers.at(config.name + "/*search*");
         assert(results.messages.size() == 1 && results.messages.front().sourceId == result.id &&
-               row("parent")->reactions.empty());
+               results.messages.front().text == result.text &&
+               results.messages.front().reply == result.reply &&
+               !results.messages.front().presence && row("parent")->reactions.empty());
         peer.send(":server BATCH +reaction-search soju.im/search Peer");
         peer.send("@batch=reaction-search;+reply=parent;+draft/react=+1 "
                   ":Peer!u@host TAGMSG Me");

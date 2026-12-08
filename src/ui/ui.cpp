@@ -1887,7 +1887,7 @@ struct Ui::Impl::PaneView final : Node {
         userScale = ui.scale;
         const auto found = ui.model.buffers.find(pane.buffer);
         const bool exists = found != ui.model.buffers.end();
-        const bool search =
+        const bool readOnly =
             exists && (found->second.kind == "search" || found->second.kind == "mentions");
         const auto *setup = onboardingProfile();
         const bool guide = setup || !exists;
@@ -1897,15 +1897,15 @@ struct Ui::Impl::PaneView final : Node {
         if (guide && transcript->visible())
             ui.retireSubtreePointerCapture(*transcript);
         transcript->setVisible(exists && !guide);
-        transcript->setReadEligible(!guide && ui.windowActive && ui.conversationFocus == pane.id &&
-                                    ui.workspace.focused == pane.id && selected &&
-                                    !ui.paletteOpen && !ui.jumpOpen && !ui.reactionTarget &&
-                                    !ui.dialogs->active());
+        transcript->setReadEligible(!guide && !readOnly && ui.windowActive &&
+                                    ui.conversationFocus == pane.id &&
+                                    ui.workspace.focused == pane.id && selected && !ui.paletteOpen &&
+                                    !ui.jumpOpen && !ui.reactionTarget && !ui.dialogs->active());
         if (ui.paletteOpen || ui.jumpOpen || ui.reactionTarget || ui.dialogs->active() ||
             ui.topicSource || ui.uploadStage != UploadStage::Closed || ui.media->active())
             transcript->cancelAutoscroll();
         transcript->sync();
-        composer->setVisible(exists && !search && !guide);
+        composer->setVisible(exists && !readOnly && !guide);
         if (!guide && welcomeScroll->visible())
             ui.retireSubtreePointerCapture(*welcomeScroll);
         welcomeScroll->setVisible(guide);

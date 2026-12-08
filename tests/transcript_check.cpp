@@ -8993,25 +8993,35 @@ void searchSourceConsumers(TranscriptTestRenderer &renderer) {
     source.server = "network";
     source.target = "#source";
     source.kind = "channel";
+    model.settings.messageLayouts[source.id] = blast::MessageLayout::Bubbles;
     auto &results = model.buffers["network/*search*"];
     results.id = "network/*search*";
     results.server = source.server;
     results.kind = "search";
+    results.searchSource = source.id;
     blast::Message row;
     row.id = "search-row";
     row.nick = "Peer";
-    row.text = "[#source] Peer: SearchBody unique text";
-    row.presence = row.history = true;
+    row.text = "SearchBody unique text";
+    row.timestamp = 1700000000;
+    row.history = true;
     row.sourceBuffer = source.id;
     row.sourceServer = source.server;
     row.sourceTarget = source.target;
     row.sourceId = "original-id";
-    row.sourceText = "SearchBody unique text";
     results.messages.push_back(row);
     blast::Message original;
     original.id = row.sourceId;
     original.nick = row.nick;
-    original.text = row.sourceText;
+    original.text = row.text;
+    source.messages.push_back(original);
+    auto other = row;
+    other.id = "second-search-row";
+    other.sourceId = "second-original";
+    other.text = "AnotherMatch";
+    results.messages.push_back(other);
+    original.id = other.sourceId;
+    original.text = other.text;
     source.messages.push_back(original);
     blast::PaneState pane{.id = 1, .buffer = results.id, .reply = {}};
     Clipboard clipboard;
@@ -9028,13 +9038,19 @@ void searchSourceConsumers(TranscriptTestRenderer &renderer) {
     };
     arrange();
     const auto rendered = body(view, "SearchBody");
+    assert(find<blast::MaterialNode>(rendered.content)->visible());
+    assert(plainText(rendered.row, "Peer"));
+    assert(plainText(body(view, "AnotherMatch").row, "Peer"));
+    const auto expectJump = [&] {
+        assert(model.actions.size() == 1 && model.actions.back().type == "search-jump" &&
+               model.actions.back().buffer == results.id && model.actions.back().text == row.id);
+        model.actions.clear();
+    };
     float x, y;
     Node::mapToScene(&rendered.fragment, 2, rendered.fragment.height() * .5f, x, y);
     dispatcher.pointerButton(x, y, BTN_LEFT, true, 101, 1010, false);
     dispatcher.pointerButton(x, y, BTN_LEFT, false, 102, 1020, false);
-    assert(model.actions.size() == 1 && model.actions.back().type == "search-jump" &&
-           model.actions.back().buffer == results.id && model.actions.back().text == row.id);
-    model.actions.clear();
+    expectJump();
     dispatcher.pointerButton(x, y, BTN_LEFT, true, 103, 1030, false);
     dispatcher.pointerMotion(x + 30, y, 104);
     dispatcher.pointerButton(x + 30, y, BTN_LEFT, false, 105, 1050, false);
@@ -9042,11 +9058,21 @@ void searchSourceConsumers(TranscriptTestRenderer &renderer) {
     dispatcher.setFocus(&rendered.row);
     dispatcher.keyEvent(XKB_KEY_Menu, 0, 0, true);
     dispatcher.keyEvent(XKB_KEY_Menu, 0, 0, false);
-    assert(host.open && !host.contains("Reply") && !host.contains("React") &&
-           !host.contains("Delete message"));
+    assert(host.open && host.contains("Open original") && !host.contains("Reply") &&
+           !host.contains("React") && !host.contains("Delete message"));
+    host.select("Copy text");
+    assert(clipboard.clipboardText() == row.text);
+    dispatcher.keyEvent(XKB_KEY_Return, 0, 0, true);
+    dispatcher.keyEvent(XKB_KEY_Return, 0, 0, false);
+    expectJump();
     const auto selected = view.selectedMessage();
     assert(selected && !selected->canReply && !selected->canReact);
     assert(!view.replyToMessage(*selected) && !view.reactToMessage(*selected, "👍"));
+    model.settings.messageLayouts[source.id] = blast::MessageLayout::Stacked;
+    arrange();
+    const auto stacked = body(view, "SearchBody");
+    assert(!find<blast::MaterialNode>(stacked.content)->visible());
+    assert(plainText(stacked.row, "Peer"));
     source.messages.front().deleted = true;
     ++source.participationRevision;
     assert(!view.messageReadable("message:" + row.id) && !view.resolveMessage(*selected));

@@ -1251,7 +1251,7 @@ struct TranscriptView::Impl {
         const auto index = identityIndex(identity);
         if (found == model.buffers.end() || index >= found->second.messages.size())
             return;
-        if (found->second.kind == "mentions") {
+        if (found->second.kind == "mentions" || found->second.kind == "search") {
             openOriginal(buffer, cache->rows[index].key);
             return;
         }
@@ -1736,6 +1736,21 @@ struct TranscriptView::Impl {
     Buffer *current() {
         const auto found = model.buffers.find(pane.buffer);
         return found == model.buffers.end() ? nullptr : &found->second;
+    }
+    const Buffer &presentationBuffer(const Buffer &buffer) const {
+        if (buffer.kind != "search")
+            return buffer;
+        const auto valid = [&](const Buffer &source) {
+            return source.server == buffer.server &&
+                   (source.kind == "channel" || source.kind == "query");
+        };
+        if (const auto source = model.buffers.find(buffer.searchSource);
+            source != model.buffers.end() && valid(source->second))
+            return source->second;
+        if (const auto source = model.mentionSources.find(buffer.searchSource);
+            source != model.mentionSources.end() && valid(source->second))
+            return source->second;
+        return buffer;
     }
     const Buffer *sourceContext(const Buffer &buffer, const Message &entry) const {
         const bool metadata = !entry.sourceBuffer.empty() || !entry.sourceId.empty() ||
@@ -3227,7 +3242,7 @@ struct TranscriptView::Impl {
             });
             entries.push_back(actionEntry("download"));
         }
-        if (found->second.kind == "mentions") {
+        if (found->second.kind == "mentions" || found->second.kind == "search") {
             actions.emplace_back("Open original",
                                  [this, bufferId, key] { openOriginal(bufferId, key); });
             entries.push_back(actionEntry("arrow-up-right"));
@@ -3313,6 +3328,8 @@ struct TranscriptView::Impl {
         if (!model.settings.timestamps || row.hiddenActivity ||
             (row.activitySummary && !row.activityExpanded))
             return false;
+        if (buffer.kind == "search")
+            return true;
         const auto &g = cache->geometry;
         const bool byMinute = g.groupsByMinute();
         const auto separateActivityClock = [&](const Message &entry) {
@@ -3350,8 +3367,9 @@ struct TranscriptView::Impl {
                                       localDate(buffer.messages[previous].timestamp, "%Y-%m-%d");
         const auto &g = cache->geometry;
         row.grouped = false;
-        if (buffer.kind != "mentions" && previous < buffer.messages.size() && row.gapHeight == 0 &&
-            !row.day && !row.unread && !entry.presence && !entry.action && !entry.deleted) {
+        if (buffer.kind != "mentions" && buffer.kind != "search" &&
+            previous < buffer.messages.size() && row.gapHeight == 0 && !row.day && !row.unread &&
+            !entry.presence && !entry.action && !entry.deleted) {
             const auto &prior = buffer.messages[previous];
             if (!prior.presence && !prior.action && !prior.deleted) {
                 if (g.groupsByMinute()) {
@@ -4545,7 +4563,8 @@ struct TranscriptView::Impl {
         slot.area->setPosition(0, float(c.header + c.heights.prefix(index) + row.gapHeight));
         slot.area->setSize(c.width, float(row.height - row.gapHeight));
         slot.area->setVisible(true);
-        slot.area->setFocusable(readable(buffer, index) || row.activitySummary);
+        const bool rowReadable = readable(buffer, index);
+        slot.area->setFocusable(rowReadable || row.activitySummary);
         const bool foolish = this->foolish(buffer, entry);
         slot.area->setCursorShape(
             row.activitySummary || concealedFool(buffer, index)     ? cursorPointer
@@ -4558,7 +4577,8 @@ struct TranscriptView::Impl {
                                          : "Expand channel activity"
             : foolish && !row.foolOpen && foolPolicy(buffer, entry) == FoolDisplay::Blurred
                 ? "Click to reveal blurred message"
-                : "");
+            : buffer.kind == "search" && rowReadable ? "Open original message"
+                                                     : "");
         const bool rebound = slot.key != row.key || slot.buffer != active;
         const bool focusRebound = slot.buffer != active || slot.focusIdentity != row.focusIdentity;
         std::string_view avatarMapping;
@@ -5725,20 +5745,28 @@ struct TranscriptView::Impl {
 
     bool layoutInputsChanged(const Buffer &buffer, const Renderer &renderer) {
         const auto &settings = model.settings;
+        const auto &presentation = presentationBuffer(buffer);
         const bool hasGaps = !buffer.historyState.gaps.empty();
         uint64_t mentions = 0;
         if (buffer.unread > 0)
             if (const auto feed = model.buffers.find(GlobalMentionsBufferId);
                 feed != model.buffers.end())
                 mentions = feed->second.messagesRevision;
-        const LayoutInputs next{
-            themeRevision(), renderer.textMetricsGeneration(), mentions, renderer.renderScale(),
-            themeScale(), messageTextSize(settings, buffer), messageLayout(settings, buffer),
-            effectivePresenceMode(settings, buffer.id, buffer.target), settings.messageWrapColumns,
-            settings.timestamps, settings.avatars, settings.foolUnread,
-            !settings.reducedMotion && settings.fx != FxLevel::Off,
-            hasGaps && historyReady(model, buffer),
-            (hasGaps || cache->historyDemandActive) && historyPending(buffer)};
+        const LayoutInputs next{themeRevision(),
+                                renderer.textMetricsGeneration(),
+                                mentions,
+                                renderer.renderScale(),
+                                themeScale(),
+                                messageTextSize(settings, presentation),
+                                messageLayout(settings, presentation),
+                                effectivePresenceMode(settings, buffer.id, buffer.target),
+                                settings.messageWrapColumns,
+                                settings.timestamps,
+                                settings.avatars,
+                                settings.foolUnread,
+                                !settings.reducedMotion && settings.fx != FxLevel::Off,
+                                hasGaps && historyReady(model, buffer),
+                                (hasGaps || cache->historyDemandActive) && historyPending(buffer)};
         auto gaps = gapState(buffer);
         const bool namesChanged = !std::ranges::equal(buffer.nicks, lastNickNames,
                                                      {}, &Nick::name);
@@ -5999,7 +6027,8 @@ struct TranscriptView::Impl {
         }
         scroll->setContentScale(themeScale());
         const float bodyWidth = std::max(1.f, width - scroll->scrollbarGutter());
-        const auto g = geometry(renderer, *buffer, model, bodyWidth, height, width);
+        const auto g =
+            geometry(renderer, presentationBuffer(*buffer), model, bodyWidth, height, width);
         const bool reflow = c.width != bodyWidth || c.geometry.key != g.key;
         rebuild(*buffer, g, bodyWidth);
         if (selectedText) {
@@ -6284,6 +6313,12 @@ struct TranscriptView::Impl {
                     toggleActivity(slot.focusIdentity);
                     return;
                 }
+                if (key.pressed && !key.preedit && !key.modifiers && key.sym == XKB_KEY_Return &&
+                    !slot.area->excludeSubtreeFromTabOrder())
+                    if (const auto *buffer = current(); buffer && buffer->kind == "search") {
+                        openOriginal(slot.buffer, slot.key);
+                        return;
+                    }
                 if (contextKey(key) && !slots[slotIndex].area->excludeSubtreeFromTabOrder())
                     menu(*slots[slotIndex].area, active, slots[slotIndex].key);
             });

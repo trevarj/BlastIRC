@@ -2651,7 +2651,7 @@ void checkComposerColors(Renderer &renderer) {
                 const auto *family = pango_attr_iterator_get(styles, PANGO_ATTR_FAMILY);
                 assert(family &&
                        std::string_view(reinterpret_cast<const PangoAttrString *>(family)->value) ==
-                           "monospace");
+                           "JetBrains Mono");
                 checkedStyle = true;
             }
         } while (pango_attr_iterator_next(styles));

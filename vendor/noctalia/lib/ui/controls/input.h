@@ -140,6 +140,7 @@ public:
   /// height layout assigns (explicit height or flex-grown) instead of forcing
   /// the single-line control height. Mutually exclusive with password mode.
   void setMultiline(bool enabled);
+  void setCenterSingleLineVertically(bool enabled);
   void setInvalid(bool invalid);
   void setFrameVisible(bool visible);
   /// When the frame is hidden, treat the field as sitting on a solid Primary fill (e.g. segmented control center).
@@ -274,6 +275,7 @@ private:
   // (m_stopRect, parallel to m_stopByte) instead of the 1-D x array.
   bool multilineStopsValid() const noexcept;
   std::size_t stopIndexForByte(std::size_t bytePos) const;
+  float multilineTextOriginY() const noexcept;
   std::size_t pointToByteOffset(float localX, float localY) const;
   std::size_t lineStartForByte(std::size_t bytePos) const;
   std::size_t lineEndForByte(std::size_t bytePos) const;
@@ -409,6 +411,7 @@ private:
   bool m_passwordMode = false;
   bool m_passwordRevealed = false;
   bool m_multiline = false;
+  bool m_centerSingleLineVertically = false;
   bool m_invalid = false;
   bool m_frameVisible = true;
   bool m_embeddedOnSolidPrimary = false;

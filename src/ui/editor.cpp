@@ -2948,6 +2948,7 @@ EditorStore::Impl::Composer::Composer(Impl &impl, PaneState &state)
     input->inputArea()->setTabFocusKey(focusKey("input"));
     input->setOnContextMenu([this](const auto *pointer) { contextMenu(pointer); });
     input->setMultiline(true);
+    input->setCenterSingleLineVertically(true);
     input->setSubmitOnEnter(true);
     // One rounded composer surface contains native editing and its action controls.
     input->setFrameVisible(false);
@@ -3110,7 +3111,7 @@ EditorStore::Impl::Composer::Composer(Impl &impl, PaneState &state)
     addChild(std::move(panel));
     auto toolbar = row();
     tools = toolbar.get();
-    toolbar->setAlign(FlexAlign::Start);
+    toolbar->setAlign(FlexAlign::Center);
     input->setFlexGrow(1);
     toolbar->addChild(std::move(field));
     uploadButton = iconButton(*toolbar, "paperclip", "Upload file",
@@ -3404,7 +3405,8 @@ void EditorStore::Impl::Composer::doArrange(Renderer &renderer, const LayoutRect
     if (uploadButton->visible()) {
         const float target = std::max(32.f, 32 * scale);
         uploadButton->arrange(renderer, {input->x() + std::max(0.f, input->width() - target),
-                                         input->y(), std::min(target, input->width()), target});
+                                         input->y() + std::max(0.f, input->height() - target) * .5f,
+                                         std::min(target, input->width()), target});
     }
     float x = 0, y = 0;
     Node::absolutePosition(input, x, y);

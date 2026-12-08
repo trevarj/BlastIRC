@@ -440,7 +440,7 @@ Input::Input() {
       m_primaryPointerSelecting = data.button == BTN_LEFT;
       const float textStartX = m_horizontalPadding + kTextInnerInset;
       std::size_t offset = m_multiline
-          ? pointToByteOffset(data.localX - textStartX, data.localY - kMultilinePadV + m_scrollOffsetY)
+          ? pointToByteOffset(data.localX - textStartX, data.localY + m_scrollOffsetY)
           : xToByteOffset(data.localX - textStartX + m_scrollOffset - m_contentLeadSlack);
       // Hit the painted composition first, then map its replaced range back to the base.
       if (m_preeditBase || m_preeditLen > 0) {
@@ -521,7 +521,7 @@ Input::Input() {
         }
         clampScrollOffsetY();
         const std::size_t offset =
-            pointToByteOffset(data.localX - textStartX, data.localY - kMultilinePadV + m_scrollOffsetY);
+            pointToByteOffset(data.localX - textStartX, data.localY + m_scrollOffsetY);
         extendPointerSelectionToByteOffset(offset);
         updateInteractiveGeometry();
         updateCursorVisibility();
@@ -1134,6 +1134,13 @@ void Input::setMultiline(bool enabled) {
   markTextContentChanged();
 }
 
+void Input::setCenterSingleLineVertically(bool enabled) {
+  if (m_centerSingleLineVertically != enabled) {
+    m_centerSingleLineVertically = enabled;
+    markLayoutDirty();
+  }
+}
+
 void Input::setInvalid(bool invalid) {
   if (m_invalid == invalid) {
     return;
@@ -1718,10 +1725,16 @@ void Input::doLayout(Renderer& renderer) {
     m_scrollOffset = restingScrollOffset();
   }
 
+  const bool centerLine = m_multiline
+      && m_centerSingleLineVertically
+      && multilineStopsValid()
+      && m_stopRect.back().lineIndex == 0
+      && contentTextHeight() <= textViewportHeight();
   if (m_multiline) {
     m_label->setMaxWidth(textViewportWidth());
+    m_label->setMaxLines(m_centerSingleLineVertically && m_value.empty() ? 1 : 0);
     m_label->measure(renderer);
-    m_cachedLabelY = kMultilinePadV;
+    m_cachedLabelY = centerLine ? (h - m_label->height()) * 0.5F : kMultilinePadV;
   } else if (!showPasswordGlyphs) {
     if (m_value.empty() && !m_placeholder.empty()) {
       m_label->measure(renderer);
@@ -1734,10 +1747,15 @@ void Input::doLayout(Renderer& renderer) {
     }
   }
   if (!showPasswordGlyphs) {
-    m_projectedOriginY = m_value.empty()
-        ? (m_multiline ? kMultilinePadV : std::round((h - m_logicalStrut) * 0.5F))
-        : m_cachedLabelY + m_label->baselineOffset() -
-            std::floor(m_projectedLayoutBaseline * m_cursorRenderScale) / m_cursorRenderScale;
+    const bool empty = m_value.empty() || (centerLine && displayProjected() && m_displayProjection.text.empty());
+    if (empty) {
+      const float centeredStrutY = (h - m_logicalStrut) * 0.5F;
+      m_projectedOriginY = m_multiline ? (centerLine ? centeredStrutY : kMultilinePadV) : std::round(centeredStrutY);
+    } else {
+      m_projectedOriginY = m_cachedLabelY
+          + m_label->baselineOffset()
+          - std::floor(m_projectedLayoutBaseline * m_cursorRenderScale) / m_cursorRenderScale;
+    }
   }
 
   std::size_t charCount = 0;
@@ -2424,11 +2442,12 @@ LayoutRect Input::caretViewport() const {
 }
 
 void Input::applyCaretStyle(Color color) {
+  const bool box = m_caretShape == CaretShape::Box;
   RoundedRectStyle style{
       .fill = color,
       .fillMode = FillMode::Solid,
-      .radius = 0.0F,
-      .noAa = true,
+      .radius = box ? 1.5F * m_fontSize / Style::fontSizeBody : 0.0F,
+      .noAa = !box,
   };
   m_cursor->setStyle(style);
   if (m_caretTrailNode != nullptr) m_caretTrailNode->color = color;
@@ -2610,8 +2629,7 @@ void Input::updateInteractiveGeometry() {
     if (multilineStopsValid()) {
       stop = m_stopRect[stopIndexForByte(m_cursorPos)];
     }
-    placeCursor(stop.x, stop.y + (displayProjected() ? m_projectedOriginY : kMultilinePadV) -
-                    m_scrollOffsetY, std::max(1.0F, stop.height));
+    placeCursor(stop.x, stop.y + multilineTextOriginY() - m_scrollOffsetY, std::max(1.0F, stop.height));
 
     m_selectionRect->setVisible(false);
     if (displayProjected()) updateProjectedSelection();
@@ -3288,12 +3306,16 @@ std::size_t Input::xToByteOffset(float localX) const {
   return m_stopByte[best];
 }
 
+float Input::multilineTextOriginY() const noexcept {
+  return displayProjected() ? m_projectedOriginY : m_cachedLabelY;
+}
+
 std::size_t Input::pointToByteOffset(float localX, float localY) const {
   if (!multilineStopsValid()) {
     return 0;
   }
 
-  if (displayProjected()) localY += kMultilinePadV - m_projectedOriginY;
+  localY -= multilineTextOriginY();
   // Find the visual line containing localY (clamped to first/last line).
   std::size_t lineFirst = 0;
   std::size_t lineLast = 0;
@@ -3441,7 +3463,7 @@ void Input::updateMultilineSelection() {
   for (std::size_t i = 0; i < lines.size(); ++i) {
     const LineSpan& span = lines[i];
     RectNode* rect = m_selectionLineRects[i];
-    rect->setPosition(span.x0, span.y + kMultilinePadV - m_scrollOffsetY);
+    rect->setPosition(span.x0, span.y + multilineTextOriginY() - m_scrollOffsetY);
     rect->setFrameSize(std::max(1.0F, span.x1 - span.x0), std::max(1.0F, span.h));
     rect->setVisible(true);
   }

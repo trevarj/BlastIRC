@@ -151,9 +151,8 @@ RectNode *nativeCaret(Input &input) {
     for (const auto &viewport : input.children())
         if (viewport->clipChildren())
             for (const auto &node : viewport->children())
-                // Native carets are pixel-aligned; rounded selection rectangles are not.
                 if (node->zIndex() == 1 && node->type() == NodeType::Rect &&
-                    static_cast<RectNode *>(node.get())->style().noAa)
+                    !node->hitTestVisible())
                     return static_cast<RectNode *>(node.get());
     return nullptr;
 }
@@ -488,6 +487,10 @@ void checkIndependentMessageScales(Renderer &renderer) {
     }
 
     model.settings.messageScale = 1;
+    model.settings.scale = 1.65f;
+    auto *format = composerAction(*pane, ":plus");
+    auto *upload = composerAction(*pane, ":upload");
+    assert(format && upload);
     for (const auto *family : {"Inter", "JetBrains Mono", "DejaVu Serif"}) {
         model.settings.messageFont = family;
         input->setValue("");
@@ -495,6 +498,27 @@ void checkIndependentMessageScales(Renderer &renderer) {
         dispatcher.setFocus(input->inputArea());
         frame();
         const auto empty = sceneBounds(*input);
+        const float center = empty.y + empty.height * .5f;
+        const auto checkActions = [&] {
+            for (const auto *button : {format, send, upload})
+                if (nativeVisible(*button)) {
+                    const auto hit = sceneBounds(*button->inputArea());
+                    assert(std::abs(hit.y + hit.height * .5f - center) <= .75f);
+                }
+        };
+        const auto checkText = [&](std::string_view fragment) {
+            const auto *text = contextText(*input, fragment);
+            assert(text && nativeVisible(*text));
+            const auto fontMetrics = renderer.measureFont(text->fontSize(), text->font());
+            assert(fontMetrics.capHeight > 0);
+            assert(std::abs(sceneBounds(*text).y - fontMetrics.capHeight * .5f - center) <= 1.f);
+        };
+        assert(nativeVisible(*upload));
+        checkActions();
+        checkText("Message #room");
+        const auto caret = input->textInputState();
+        assert(caret.cursorRectHeight > 0 &&
+               std::abs(caret.cursorRectY + caret.cursorRectHeight * .5f - center) <= 1.f);
         for (const auto *text : {"A", "猫", "😀"}) {
             assert(input->insertText(text));
             frame();
@@ -504,6 +528,8 @@ void checkIndependentMessageScales(Renderer &renderer) {
                              family, text, empty.height, typed.height);
             assert(std::abs(typed.height - empty.height) <= .02f &&
                    std::abs(typed.y - empty.y) <= .02f);
+            checkActions();
+            checkText("A");
         }
         assert(input->insertText("\nSecond line"));
         frame();
@@ -3185,6 +3211,10 @@ void runComposerCheck() {
     for (const auto *shape : {"line", "underline", "box"}) {
         model.settings.cursorShape = shape;
         editors.sync();
+        const bool block = std::string_view(shape) == "box";
+        const auto &radius = caret->style().radius;
+        assert(radius == Radii{radius.tl} && (radius.tl > 0) == block &&
+               caret->style().noAa != block);
         assert(input->editingStateMatches(originalDraft));
         const auto ime = input->textInputState();
         assert(ime.cursor == originalIme.cursor && ime.anchor == originalIme.anchor &&

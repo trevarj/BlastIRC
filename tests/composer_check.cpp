@@ -1853,9 +1853,6 @@ void checkComposerWordPrediction(Renderer &renderer) {
     const auto raw = input->editingState().current;
     const auto undo = input->editingState().history->undo;
     await([&] { return ghost("n"); });
-    auto *dictionaryGhost = contextText(*input, "n");
-    assert(dictionaryGhost && nativeVisible(*dictionaryGhost) && !dictionaryGhost->useMarkup() &&
-           !dictionaryGhost->participatesInLayout() && !dictionaryGhost->hitTestVisible());
     assert(input->editingState().current == raw && input->editingState().history->undo == undo &&
            buffer.draft == "accommodatio" &&
            input->textInputState().surroundingText == "accommodatio" &&

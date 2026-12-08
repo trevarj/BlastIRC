@@ -255,6 +255,23 @@ LayoutRect sceneBounds(const Node &node) {
     Node::absolutePosition(&node, result.x, result.y);
     return result;
 }
+Box *conversationCard(Node &pane, const Node &composer) {
+    const auto allocated = sceneBounds(composer);
+    Box *card = nullptr;
+    for (const auto &child : pane.children())
+        if (auto *surface = dynamic_cast<Box *>(child.get());
+            surface && nativeVisible(*surface) && surface->style().fill.a > 0) {
+            const auto painted = sceneBounds(*surface);
+            if (painted.x <= allocated.x && painted.y <= allocated.y &&
+                painted.x + painted.width >= allocated.x + allocated.width &&
+                painted.y + painted.height >= allocated.y + allocated.height) {
+                assert(!card);
+                card = surface;
+            }
+        }
+    assert(card);
+    return card;
+}
 LayoutRect paintedClip(const Node &node, const Node &container) {
     auto clip = sceneBounds(container);
     for (auto *ancestor = node.parent(); ancestor; ancestor = ancestor->parent()) {
@@ -5450,20 +5467,7 @@ void runComposerNativeCheck(bool predictionOnly) {
                 assert(input->value() == originalDraft.current.value &&
                        buffer.draft == originalDraft.current.value);
             }
-            // The attached conversation material is the actual painted control boundary.
-            MaterialNode *card = nullptr;
-            for (const auto &child : pane->children())
-                if (auto *material = dynamic_cast<MaterialNode *>(child.get());
-                    material && nativeVisible(*material)) {
-                    const auto painted = sceneBounds(*material), allocated = sceneBounds(*composer);
-                    if (painted.x <= allocated.x && painted.y <= allocated.y &&
-                        painted.x + painted.width >= allocated.x + allocated.width &&
-                        painted.y + painted.height >= allocated.y + allocated.height) {
-                        assert(!card);
-                        card = material;
-                    }
-                }
-            assert(card);
+            auto *card = conversationCard(*pane, *composer);
             auto *send = tooltipAction(*composer, "Send message");
             auto *actions = tooltipAction(*composer, "Formatting toolbar");
             assert(send && actions);
@@ -7284,22 +7288,10 @@ void runComposerNativeCheck(bool predictionOnly) {
             auto *composer = input.parent();
             while (composer->parent() != pane)
                 composer = composer->parent();
-            Node *card = nullptr;
-            const auto allocated = sceneBounds(*composer);
-            for (const auto &child : pane->children())
-                if (auto *material = dynamic_cast<MaterialNode *>(child.get());
-                    material && nativeVisible(*material)) {
-                    const auto painted = sceneBounds(*material);
-                    if (painted.x <= allocated.x && painted.y <= allocated.y &&
-                        painted.x + painted.width >= allocated.x + allocated.width &&
-                        painted.y + painted.height >= allocated.y + allocated.height) {
-                        assert(!card);
-                        card = material;
-                    }
-                }
+            auto *card = conversationCard(*pane, *composer);
             auto *actions = tooltipAction(*composer, "Formatting toolbar");
             auto *send = tooltipAction(*composer, "Send message");
-            assert(card && actions && send);
+            assert(actions && send);
             return NativeComposer{&input, pane, composer, card, actions, send};
         };
         const auto disjoint = [](const Node &first, const Node &second) {

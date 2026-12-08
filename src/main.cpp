@@ -24,7 +24,9 @@
 #include <render/scene/input_dispatcher.h>
 #include <render/scene/node.h>
 #include <render/text/font_registry.h>
+#include <ui/controls/flex.h>
 #include <ui/controls/input.h>
+#include <ui/controls/label.h>
 #include <ui/controls/select_dropdown_popup.h>
 #include <wayland-client.h>
 #include <wayland/text_input_service.h>
@@ -39,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <gio/gio.h>
 #include <iostream>
 #include <map>
@@ -305,13 +308,13 @@ struct SceneBindings {
     blast::Window &window;
     InputDispatcher &input;
     SelectDropdownPopup &dropdown;
-    Node &root;
+    Node *&root;
     ~SceneBindings() {
         connection.setPointerEventCallback({});
         connection.setKeyboardEventCallback({});
         connection.setKeyboardModifiersCallback({});
         dropdown.closeSelectDropdown();
-        root.setPopupContext(nullptr);
+        root->setPopupContext(nullptr);
         input.pointerLeave();
         input.setFocus(nullptr);
         input.setTextInputContext(nullptr, nullptr);
@@ -342,6 +345,7 @@ int main(int argc, char **argv) {
         blast::configureNativeControlBindings();
         codecs::installImageDecoder();
 
+        std::future<std::unique_ptr<blast::Application>> startup;
         // The registered IME service outlives connection teardown.
         TextInputService ime;
         WaylandConnection connection;
@@ -355,9 +359,9 @@ int main(int argc, char **argv) {
         registerFonts();
         RenderContext render;
         render.initialize(shared);
-        blast::Application app(true);
+        startup = std::async(std::launch::async, &blast::Application::restoreDesktopSession);
+        std::unique_ptr<blast::Application> app;
         blast::Theme theme;
-        theme.update(app.model);
         std::string fontFamily = blast::themeUiFont().family;
         auto uiFontWeight = blast::themeUiFont().weight;
         render.setTextFontFamily(fontFamily);
@@ -388,20 +392,20 @@ int main(int argc, char **argv) {
         syncMinimumHeight();
         InputDispatcher input;
         SelectDropdownPopup dropdown(connection, render);
-        blast::Ui ui(app.model, clipboard);
-        ui.setInputDispatcher(input);
-        auto &root = ui.root();
-        root.setAnimationManager(&animations);
-        root.setPopupContext(&dropdown);
-        window.setSceneRoot(&root);
-        input.setSceneRoot(&root);
-        Input::setTextClipboard(&clipboard);
+        std::optional<blast::Ui> view;
+        Flex loading;
+        loading.setFill(blast::themeColor("surface"));
+        loading.setJustify(FlexJustify::Center);
+        auto loadingLabel = std::make_unique<Label>();
+        loadingLabel->setText("Loading saved conversations…");
+        loading.addChild(std::move(loadingLabel));
+        Node *root = &loading;
+        window.setSceneRoot(root);
         blast::Effects effects;
-        effects.attach(root);
         blast::Capture capture(window, !opts.screenshot.empty());
         window.setOverlayNode(&capture);
         SceneBindings bindings{connection, window, input, dropdown, root};
-        const auto start = Clock::now();
+        auto start = Clock::now();
         auto nextTick = start;
         std::uint64_t frame = 0;
         bool laidOutBeforeEffects = false, animationsAtLayout = false;
@@ -417,27 +421,29 @@ int main(int argc, char **argv) {
         };
         Notifications notifications;
         std::optional<blast::Tray> tray;
-        if (!opts.frames)
-            tray.emplace(app.model, activateWindow, [&] { app.model.quit = true; });
+        const auto quitting = [&] { return stopping || (app && app->model.quit); };
         window.setClosedCallback(closeWindow);
         window.setRenderedCallback([&] {
             windowRendered = true;
+            if (!app)
+                return;
             ++frame;
             if (opts.frames && frame >= static_cast<std::uint64_t>(opts.frames))
-                app.model.quit = true;
+                app->model.quit = true;
             else if (opts.frames)
                 window.requestRedraw();
         });
         window.setConfigureCallback([&](std::uint32_t, std::uint32_t) {
             nextTick = Clock::now();
-            if (root.width() != static_cast<float>(window.width()) ||
-                root.height() != static_cast<float>(window.height()))
-                ui.invalidateInputGeometry();
+            if (view && (root->width() != static_cast<float>(window.width()) ||
+                         root->height() != static_cast<float>(window.height())))
+                view->invalidateInputGeometry();
             window.requestLayout();
         });
         window.setScaleChangedCallback([&](float) {
             nextTick = Clock::now();
-            ui.invalidateInputGeometry();
+            if (view)
+                view->invalidateInputGeometry();
             window.requestLayout();
         });
         const auto layoutScene = [&] {
@@ -447,8 +453,8 @@ int main(int argc, char **argv) {
             if (!render.makeCurrent(window.renderTarget()))
                 return false;
             UiPhaseScope phase(UiPhase::Layout);
-            root.setSize(static_cast<float>(window.width()), static_cast<float>(window.height()));
-            root.layout(window.renderTarget().renderer());
+            root->setSize(static_cast<float>(window.width()), static_cast<float>(window.height()));
+            root->layout(window.renderTarget().renderer());
             capture.setSize(static_cast<float>(window.width()),
                             static_cast<float>(window.height()));
             input.syncPointerHover();
@@ -458,7 +464,7 @@ int main(int argc, char **argv) {
                     ime.notifyClientStateChanged(client, TextInputChangeCause::Other);
             return true;
         };
-        ui.setWindowActions({
+        blast::WindowActions windowActions{
             .minimize = [&] { window.minimize(); },
             .toggleMaximize = [&] { window.toggleMaximize(); },
             .close = closeWindow,
@@ -472,32 +478,35 @@ int main(int argc, char **argv) {
                 [&] {
                     if (currentUiPhase() == UiPhase::Layout || currentUiPhase() == UiPhase::Render)
                         return false;
-                    ui.update(static_cast<float>(window.width()),
-                              static_cast<float>(window.height()), window.effectiveBufferScale());
+                    view->update(static_cast<float>(window.width()),
+                                 static_cast<float>(window.height()),
+                                 window.effectiveBufferScale());
                     // Input can mutate the scene after this barrier; the frame still needs its
                     // pass.
                     return layoutScene();
                 },
             .requestFrame = [&] { window.requestFrameTick(); },
             .makePreviewContextCurrent = [&] { return render.makeCurrent(window.renderTarget()); },
-        });
+        };
         window.setPrepareFrameCallback([&](bool, bool needsLayout) {
             // Native animation ticks run after the core update and may change geometry again.
             if (needsLayout && (!laidOutBeforeEffects || animationsAtLayout))
                 layoutScene();
         });
         window.setFrameTickCallback([&](float) {
-            ui.applyPendingResize();
+            if (view)
+                view->applyPendingResize();
             // Finish the frame's changed input geometry before another captured event.
-            if (root.layoutDirty())
+            if (root->layoutDirty())
                 layoutScene();
         });
         input.setCursorShapeCallback([&](std::uint32_t serial, std::uint32_t shape) {
             connection.setCursorShape(serial, shape);
         });
         connection.setPointerEventCallback([&](const PointerEvent &event) {
-            if (!window.isRunning())
+            if (!view || !window.isRunning())
                 return;
+            auto &ui = *view;
             if (event.touch) {
                 if (event.type == PointerEvent::Type::Enter ||
                     (event.type == PointerEvent::Type::Button && event.pressed)) {
@@ -563,8 +572,9 @@ int main(int argc, char **argv) {
         });
         std::uint32_t popupOpeningKey = 0;
         connection.setKeyboardEventCallback([&](const KeyboardEvent &event) {
-            if (!window.isRunning())
+            if (!view || !window.isRunning())
                 return;
+            auto &ui = *view;
             if (event.pressed && !event.repeat)
                 clipboard.setInputSerial(connection.lastInputSerial());
             if (popupOpeningKey && event.key == popupOpeningKey) {
@@ -585,7 +595,7 @@ int main(int argc, char **argv) {
             if (dropdown.isSelectDropdownOpen()) {
                 if (event.pressed && !event.preedit && event.modifiers == KeyMod::Ctrl &&
                     event.sym == XKB_KEY_g)
-                    app.model.status.clear();
+                    app->model.status.clear();
                 auto menuKey = event;
                 const int step = blast::emacsListStep(event.sym, event.modifiers);
                 if (!event.preedit &&
@@ -623,9 +633,12 @@ int main(int argc, char **argv) {
         });
 
         const auto syncBackgroundBlur = [&] {
-            app.model.backgroundBlurSupported = window.supportsBackgroundBlur();
-            window.setBackgroundBlur(app.model.backgroundBlurSupported &&
-                                     app.model.settings.backgroundBlur &&
+            if (!app)
+                return;
+            auto &model = app->model;
+            model.backgroundBlurSupported = window.supportsBackgroundBlur();
+            window.setBackgroundBlur(model.backgroundBlurSupported &&
+                                     model.settings.backgroundBlur &&
                                      blast::themeSurfaceAlpha() < 1.f);
         };
         const auto showWindow = [&] {
@@ -636,7 +649,8 @@ int main(int argc, char **argv) {
             dropdown.setParent(window.xdgSurface(), window.wlSurface(),
                                connection.outputForSurface(window.wlSurface()));
             input.setTextInputContext(window.wlSurface(), &ime);
-            ui.invalidateInputGeometry();
+            if (view)
+                view->invalidateInputGeometry();
             window.requestUpdate();
         };
         const auto hideWindow = [&] {
@@ -651,33 +665,54 @@ int main(int argc, char **argv) {
         };
         showWindow();
         const auto persist = [&] {
-            ui.flush();
+            if (!view)
+                return;
+            view->flush();
             // A close can precede the next core tick. Admit submitted actions, then retain
             // any buffer or selection that their final dispatch creates before saving.
-            if (!app.model.actions.empty()) {
-                app.tick(std::chrono::duration<double>(Clock::now() - start).count());
-                ui.flush();
+            if (!app->model.actions.empty()) {
+                app->tick(std::chrono::duration<double>(Clock::now() - start).count());
+                view->flush();
             }
-            app.save();
+            app->save();
         };
         std::vector<pollfd> fds;
         fds.reserve(8);
         try {
-            while (!app.model.quit && !stopping) {
+            while (!quitting()) {
                 laidOutBeforeEffects = false;
                 for (auto &callback : DeferredCall::takePending())
                     callback();
                 for (int i = 0; i < 16 && g_main_context_iteration(nullptr, false); ++i) {
                 }
-                if (app.model.quit || stopping)
+                if (quitting())
                     break;
-                if (auto destination = notifications.takeActivation()) {
-                    app.model.actions.push_back({"source-jump",
-                                                 std::move(destination->buffer),
-                                                 std::move(destination->message),
-                                                 {}});
-                    activateWindow(std::move(destination->token));
+                if (!app && startup.wait_for(Clock::duration{}) == std::future_status::ready) {
+                    app = startup.get();
+                    theme.update(app->model);
+                    view.emplace(app->model, clipboard);
+                    view->setInputDispatcher(input);
+                    view->setWindowActions(std::move(windowActions));
+                    root = &view->root();
+                    root->setAnimationManager(&animations);
+                    root->setPopupContext(&dropdown);
+                    window.setSceneRoot(root);
+                    input.setSceneRoot(root);
+                    Input::setTextClipboard(&clipboard);
+                    effects.attach(*root);
+                    if (!opts.frames)
+                        tray.emplace(app->model, activateWindow, [&] { app->model.quit = true; });
+                    nextTick = start = Clock::now();
+                    window.requestUpdate();
                 }
+                if (app)
+                    if (auto destination = notifications.takeActivation()) {
+                        app->model.actions.push_back({"source-jump",
+                                                      std::move(destination->buffer),
+                                                      std::move(destination->message),
+                                                      {}});
+                        activateWindow(std::move(destination->token));
+                    }
                 if (!window.isRunning() && (restoreRequested || (tray && !tray->available())))
                     showWindow();
                 restoreRequested = false;
@@ -751,52 +786,56 @@ int main(int argc, char **argv) {
                 const bool active = window.isRunning() &&
                                     connection.lastKeyboardSurface() == window.wlSurface() &&
                                     window.activated() && !window.suspended();
-                ui.setWindowActive(active);
+                if (view)
+                    view->setWindowActive(active);
                 if (active)
                     notifications.clear();
                 clipboard.dispatchPoll(fds);
                 connection.repeatTick();
                 TimerManager::instance().tick();
                 const auto now = Clock::now();
-                if (now >= nextTick && !app.model.quit && !stopping) {
+                const bool tickDue = now >= nextTick;
+                if (tickDue)
                     nextTick = now + std::chrono::milliseconds(16);
+                if (tickDue && app && !quitting()) {
                     UiPhaseScope phase(UiPhase::Update);
-                    app.tick(std::chrono::duration<double>(now - start).count());
+                    app->tick(std::chrono::duration<double>(now - start).count());
                     if (tray)
                         tray->update();
                     if (frame != 0)
-                        app.preloadScrollback();
-                    if (!app.model.quit && !stopping)
-                        notifications.update(app.model, active, Clock::now());
+                        app->preloadScrollback();
+                    if (!quitting())
+                        notifications.update(app->model, active, Clock::now());
                     const auto revision = blast::themeRevision();
-                    theme.update(app.model);
+                    theme.update(app->model);
                     syncBackgroundBlur();
                     if (revision != blast::themeRevision())
-                        root.markPaintDirty();
+                        root->markPaintDirty();
                     if (fontFamily != blast::themeUiFont().family) {
                         fontFamily = blast::themeUiFont().family;
                         render.setTextFontFamily(fontFamily);
-                        root.markLayoutDirty();
+                        root->markLayoutDirty();
                     }
                     if (uiFontWeight != blast::themeUiFont().weight) {
                         uiFontWeight = blast::themeUiFont().weight;
-                        root.markLayoutDirty();
+                        root->markLayoutDirty();
                     }
                     syncMinimumHeight();
-                    ui.update(static_cast<float>(window.width()),
-                              static_cast<float>(window.height()), window.effectiveBufferScale());
-                    if (window.isRunning() && root.layoutDirty()) {
+                    view->update(static_cast<float>(window.width()),
+                                 static_cast<float>(window.height()),
+                                 window.effectiveBufferScale());
+                    if (window.isRunning() && root->layoutDirty()) {
                         laidOutBeforeEffects = layoutScene();
                         animationsAtLayout = animations.hasActive();
                     }
-                    effects.draw(app.model);
+                    effects.draw(app->model);
                 }
-                if (!app.model.quit && !stopping) {
+                if (!quitting()) {
                     // The SDK suppresses node callbacks during Update/Layout; schedule their
                     // accumulated work now.
-                    if (root.layoutDirty())
+                    if (root->layoutDirty())
                         window.requestLayout();
-                    else if (root.paintDirty())
+                    else if (root->paintDirty())
                         window.requestRedraw();
                     Surface::drainPendingFrameWork();
                     Surface::drainPendingRenders();

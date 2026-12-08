@@ -7005,6 +7005,7 @@ struct ApplicationRegression {
         Application app;
         app.model = Model{};
         app.model.settings.retentionDays = 0;
+        app.storage_.prune(app.model.settings);
         Identity identity;
         identity.nick = "Me";
         ServerConfig server;

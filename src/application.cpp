@@ -329,6 +329,11 @@ Application::Application(bool exclusiveWriter) : storage_(exclusiveWriter) {
             connect(name);
     }
 }
+std::unique_ptr<Application> Application::restoreDesktopSession() {
+    auto app = std::make_unique<Application>(true);
+    app->refreshMentions();
+    return app;
+}
 Application::~Application() noexcept {
     shuttingDown_ = true;
     for (auto &[name, c] : clients_) {
@@ -337,7 +342,7 @@ Application::~Application() noexcept {
         } catch (...) {
         }
     }
-    drainClients();
+    drainClients(EventClock::time_point::max());
     for (const auto &[server, c] : clients_) {
         Event failed;
         failed.server = server;
@@ -1087,21 +1092,24 @@ void Application::connect(string name, string origin) {
     }
 }
 void Application::stopClient(string server) {
-    cancelHistorySession(server);
-    if (auto *c = client(server)) {
+    auto *c = client(server);
+    if (c)
         c->stop();
-        for (const auto &e : c->poll())
-            try {
-                reduce(e);
-            } catch (const std::exception &error) {
-                report(error.what(), server);
-            }
-        Event failed;
-        failed.server = server;
-        failed.tags["unconfirmed"] = "1";
-        failed.tags["queued-unconfirmed"] = "1";
-        failSends(failed, "Connection closed before the send reached pending history");
+    cancelHistorySession(server);
+    if (auto batch = clientEvents_.extract(server)) {
+        auto &pending = batch.mapped();
+        for (; pending.next < pending.events.size(); ++pending.next)
+            reduceClientEvent(pending.events[pending.next]);
     }
+    if (!c)
+        return;
+    for (const auto &event : c->poll())
+        reduceClientEvent(event);
+    Event failed;
+    failed.server = server;
+    failed.tags["unconfirmed"] = "1";
+    failed.tags["queued-unconfirmed"] = "1";
+    failSends(failed, "Connection closed before the send reached pending history");
 }
 void Application::clearActivityStatus(const string &buffer) {
     if (activityStatusBuffer_ != buffer)
@@ -3096,6 +3104,12 @@ bool Application::markRead(Buffer &b) {
     return true;
 }
 void Application::clear(Buffer *b) {
+    if (!clientEvents_.empty()) {
+        const auto id = b ? b->id : string{};
+        drainClients(EventClock::time_point::max());
+        if (!id.empty() && !(b = findBuffer(id)))
+            return;
+    }
     if (savingAllowed_)
         try {
             if (b)
@@ -3968,6 +3982,8 @@ void Application::clearLocalData(const Action &a) {
             !(localResetInProgress_ && scope == "all"))
             throw std::runtime_error("Local data cannot be changed while configuration saving is "
                                      "blocked. Check the configuration and restart BlastIRC.");
+        if (scope == "history" || scope == "logs" || scope == "drafts")
+            drainClients(EventClock::time_point::max());
         if (scope == "connections" || scope == "all") {
             if (scope == "all")
                 storage_.preflightLocalReset();
@@ -5332,19 +5348,35 @@ bool Application::save() {
         return false;
     }
 }
-void Application::drainClients() {
-    vector<Event> events;
-    for (auto &[server, connection] : clients_) {
-        auto incoming = connection->poll();
-        events.insert(events.end(), std::make_move_iterator(incoming.begin()),
-                      std::make_move_iterator(incoming.end()));
+void Application::reduceClientEvent(const Event &event) {
+    try {
+        reduce(event);
+    } catch (const std::exception &error) {
+        report(error.what(), event.server);
     }
-    for (const auto &event : events)
-        try {
-            reduce(event);
-        } catch (const std::exception &error) {
-            report(error.what(), event.server);
+}
+void Application::drainClients(EventClock::time_point deadline) {
+    bool polled = false;
+    while (EventClock::now() < deadline) {
+        if (clientEvents_.empty()) {
+            if (polled)
+                return;
+            polled = true;
+            for (const auto &[server, connection] : clients_) {
+                auto incoming = connection->poll();
+                if (!incoming.empty())
+                    clientEvents_.emplace(server, ClientEvents{std::move(incoming)});
+            }
+            if (clientEvents_.empty())
+                return;
         }
+        auto current = clientEvents_.begin();
+        auto &batch = current->second;
+        Event event = std::move(batch.events[batch.next++]);
+        if (batch.next == batch.events.size())
+            clientEvents_.erase(current);
+        reduceClientEvent(event);
+    }
 }
 void Application::tick(double now) {
     model.effects.clear();
@@ -5401,7 +5433,8 @@ void Application::tick(double now) {
         if (timedOut)
             report("History: request timed out", server);
     }
-    drainClients();
+    const auto eventDeadline = EventClock::now() + std::chrono::milliseconds(4);
+    drainClients(eventDeadline);
     dispatchActions();
     if (localResetInProgress_)
         return;
@@ -5412,7 +5445,7 @@ void Application::tick(double now) {
             network.firstChannel.clear();
         }
     // Drain local echoes already produced by the worker; later ticks collect the rest.
-    drainClients();
+    drainClients(eventDeadline);
     scheduleHistory();
     updateAvatars();
     for (auto i = pending_.begin(); i != pending_.end();) {

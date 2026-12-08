@@ -3,6 +3,7 @@
 #include "irc/network.hpp"
 #include "model.hpp"
 #include "storage.hpp"
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -24,6 +25,7 @@ class Application {
   public:
     Model model;
     explicit Application(bool exclusiveWriter = false);
+    static std::unique_ptr<Application> restoreDesktopSession();
     ~Application() noexcept;
     // Frame order: tick, Theme::update, Ui::update, Effects::draw.
     void tick(double now);
@@ -140,7 +142,14 @@ class Application {
     map<string, std::pair<string, string>> sojuMutations_;
     set<string> sojuSuspended_, sojuRetired_;
     bool shuttingDown_ = false;
-    void drainClients();
+    using EventClock = std::chrono::steady_clock;
+    struct ClientEvents {
+        vector<Event> events;
+        size_t next = 0;
+    };
+    map<string, ClientEvents> clientEvents_;
+    void drainClients(EventClock::time_point deadline);
+    void reduceClientEvent(const Event &);
     void adoptSojuProfiles();
     void synchronizeSoju(const string &parent);
     void retireSoju(const string &parent, const string &id);

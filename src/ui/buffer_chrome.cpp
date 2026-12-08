@@ -30,11 +30,12 @@ void place(Node &node, float x, float y, float width, float height) {
 }
 float hitExtent(float scale) { return std::max(32.f, 32 * scale); }
 void labelStyle(Label &label, float size, Color ink, FontWeight minimum = FontWeight::Thin) {
-    if (label.font().family != themeUiFont().family)
-        label.setFontFamily(themeUiFont().family);
-    if (label.font().features != themeUiFont().features)
-        label.setFontFeatures(themeUiFont().features);
-    const auto weight = std::max(themeUiFont().weight, minimum);
+    const auto &font = themeMessageFont();
+    if (label.font().family != font.family)
+        label.setFontFamily(font.family);
+    if (label.font().features != font.features)
+        label.setFontFeatures(font.features);
+    const auto weight = std::max(font.weight, minimum);
     if (label.font().weight != weight)
         label.setFontWeight(weight);
     label.setFontSize(size);
@@ -362,11 +363,11 @@ struct BufferTitleLine::Impl {
         const float chromeHeight = owner.height();
         if (measuredScale != scale || measuredRenderScale != renderer.renderScale() ||
             measuredGeneration != renderer.textMetricsGeneration() ||
-            measuredFont != title->font()) {
+            measuredFont != themeMessageFont()) {
             measuredScale = scale;
             measuredRenderScale = renderer.renderScale();
             measuredGeneration = renderer.textMetricsGeneration();
-            measuredFont = title->font();
+            measuredFont = themeMessageFont();
             titleNaturalWidth =
                 std::ceil(renderer.measureText(cachedTitle, 14 * scale, title->font()).width);
             // Use the existing fallback title as a readable-name budget, not a viewport breakpoint.
@@ -614,7 +615,7 @@ struct TopicPopover::Impl {
         title->setMaxWidth(std::max(0.f, w - 3 * pad - extent));
         close->sync(scale, backdrop);
         place(*close, std::max(0.f, w - pad - extent), pad, extent, extent);
-        const auto &font = themeUiFont();
+        const auto &font = themeMessageFont();
         if (appliedFamily != font.family) {
             appliedFamily = font.family;
             text->setFontFamily(appliedFamily);

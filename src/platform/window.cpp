@@ -10,6 +10,9 @@
 #include <wlr-foreign-toplevel-management-unstable-v1-client-protocol.h>
 #include <xdg-activation-v1-client-protocol.h>
 #include <xdg-shell-client-protocol.h>
+#ifdef BLASTIRC_HAVE_BACKGROUND_EFFECT
+#include <ext-background-effect-v1-client-protocol.h>
+#endif
 
 namespace blast {
 namespace {
@@ -147,6 +150,48 @@ class WindowActivation final : public WaylandExtension {
     bool focusPending_ = false;
     std::unordered_map<zwlr_foreign_toplevel_handle_v1 *, Toplevel> toplevels_;
 };
+
+#ifdef BLASTIRC_HAVE_BACKGROUND_EFFECT
+class BackgroundEffectGlobals final : public WaylandExtension {
+  public:
+    explicit BackgroundEffectGlobals(WaylandConnection &) {}
+
+    ext_background_effect_manager_v1 *blurManager() const { return blurSupported_ ? manager_ : nullptr; }
+
+    void onGlobal(wl_registry *registry, std::uint32_t name, std::string_view interface,
+                  std::uint32_t) override {
+        if (manager_ || interface != ext_background_effect_manager_v1_interface.name)
+            return;
+        static const ext_background_effect_manager_v1_listener listener = {
+            .capabilities =
+                [](void *data, ext_background_effect_manager_v1 *, std::uint32_t flags) {
+                    // The corrected wire flag is 1; wayland-protocols 1.45 generated zero.
+                    static_cast<BackgroundEffectGlobals *>(data)->blurSupported_ = (flags & 1u) != 0;
+                },
+        };
+        managerName_ = name;
+        manager_ = static_cast<ext_background_effect_manager_v1 *>(
+            wl_registry_bind(registry, name, &ext_background_effect_manager_v1_interface, 1));
+        ext_background_effect_manager_v1_add_listener(manager_, &listener, this);
+    }
+
+    void onGlobalRemove(std::uint32_t name) override {
+        if (name == managerName_)
+            releaseGlobals();
+    }
+
+    void releaseGlobals() override {
+        if (manager_)
+            ext_background_effect_manager_v1_destroy(std::exchange(manager_, nullptr));
+        blurSupported_ = false;
+    }
+
+  private:
+    ext_background_effect_manager_v1 *manager_ = nullptr;
+    std::uint32_t managerName_ = 0;
+    bool blurSupported_ = false;
+};
+#endif
 } // namespace
 
 Window::Window(WaylandConnection &connection, std::uint32_t width, std::uint32_t height)
@@ -154,6 +199,9 @@ Window::Window(WaylandConnection &connection, std::uint32_t width, std::uint32_t
       normalHeight_(height_) {
     setDebugName("BlastIRC");
     connection.extension<WindowActivation>();
+#ifdef BLASTIRC_HAVE_BACKGROUND_EFFECT
+    connection.extension<BackgroundEffectGlobals>();
+#endif
 }
 
 Window::~Window() { hide(); }
@@ -162,6 +210,9 @@ void Window::hide() {
     if (m_surface)
         m_connection.extension<WindowActivation>().cancelFocus();
     m_connection.unregisterSurface(m_surface);
+#ifdef BLASTIRC_HAVE_BACKGROUND_EFFECT
+    clearBackgroundBlur();
+#endif
     destroyRole();
     destroySurface();
 }
@@ -219,6 +270,52 @@ void Window::setMinimumHeight(std::uint32_t height) {
         wl_display_flush(m_connection.display());
     }
 }
+
+bool Window::supportsBackgroundBlur() const {
+#ifdef BLASTIRC_HAVE_BACKGROUND_EFFECT
+    return m_connection.extension<BackgroundEffectGlobals>().blurManager() != nullptr;
+#else
+    return false;
+#endif
+}
+
+void Window::setBackgroundBlur(bool enabled) {
+    if (std::exchange(backgroundBlur_, enabled) != enabled)
+        requestRedraw();
+}
+
+#ifdef BLASTIRC_HAVE_BACKGROUND_EFFECT
+void Window::updateBackgroundBlur() {
+    if (!backgroundBlur_) {
+        clearBackgroundBlur();
+        return;
+    }
+    const auto size = std::pair(width(), height());
+    if (blurSize_ == size)
+        return;
+    if (!backgroundEffect_) {
+        auto *manager = m_connection.extension<BackgroundEffectGlobals>().blurManager();
+        if (!manager)
+            return;
+        backgroundEffect_ = ext_background_effect_manager_v1_get_background_effect(manager, m_surface);
+        if (!backgroundEffect_)
+            return;
+    }
+    auto *region = wl_compositor_create_region(m_connection.compositor());
+    if (!region)
+        return;
+    wl_region_add(region, 0, 0, width(), height());
+    ext_background_effect_surface_v1_set_blur_region(backgroundEffect_, region);
+    wl_region_destroy(region);
+    blurSize_ = size;
+}
+
+void Window::clearBackgroundBlur() {
+    if (backgroundEffect_)
+        ext_background_effect_surface_v1_destroy(std::exchange(backgroundEffect_, nullptr));
+    blurSize_ = {};
+}
+#endif
 
 void Window::minimize() {
     if (toplevel_)
@@ -324,6 +421,10 @@ void Window::capabilities(void *, xdg_toplevel *, wl_array *) {}
 void Window::render() {
     if (!renderContext() || !renderTarget().isReady())
         return;
+#ifdef BLASTIRC_HAVE_BACKGROUND_EFFECT
+    // The following EGL swap commits the blur and matching buffer together.
+    updateBackgroundBlur();
+#endif
     Surface::render();
     if (rendered_)
         rendered_();

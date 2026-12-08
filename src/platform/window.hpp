@@ -9,9 +9,12 @@
 struct xdg_surface;
 struct xdg_toplevel;
 struct wl_array;
+#ifdef BLASTIRC_HAVE_BACKGROUND_EFFECT
+struct ext_background_effect_surface_v1;
+#endif
 
 namespace blast {
-// The SDK Surface owns scaling, EGL and scheduling; this class owns only its xdg-shell role.
+// The SDK Surface owns scaling, EGL and scheduling; Window owns its role and effects.
 class Window final : public Surface {
   public:
     explicit Window(WaylandConnection &, std::uint32_t width = 1440, std::uint32_t height = 940);
@@ -21,6 +24,8 @@ class Window final : public Surface {
     void activate(const std::string &token);
     // Native logical height; never below 480. Compositor configure sizes remain authoritative.
     void setMinimumHeight(std::uint32_t height);
+    bool supportsBackgroundBlur() const;
+    void setBackgroundBlur(bool enabled);
     void minimize();
     void toggleMaximize();
     void beginMove(std::uint32_t serial);
@@ -36,6 +41,13 @@ class Window final : public Surface {
   private:
     void render() override;
     void destroyRole();
+#ifdef BLASTIRC_HAVE_BACKGROUND_EFFECT
+    void updateBackgroundBlur();
+    void clearBackgroundBlur();
+    ext_background_effect_surface_v1 *backgroundEffect_ = nullptr;
+    std::pair<std::uint32_t, std::uint32_t> blurSize_{};
+#endif
+    bool backgroundBlur_ = false;
     static void configure(void *, xdg_surface *, std::uint32_t);
     static void configureToplevel(void *, xdg_toplevel *, std::int32_t, std::int32_t, wl_array *);
     static void closeToplevel(void *, xdg_toplevel *);

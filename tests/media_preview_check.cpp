@@ -1,5 +1,6 @@
 #include "../src/model.hpp"
 #include "../src/preview.hpp"
+#include "../src/theme/theme.hpp"
 #include "../src/ui/media_preview.hpp"
 #include "preview_fixture.hpp"
 
@@ -688,6 +689,10 @@ void captionConsumers(Certificate &certificate, const std::string &body) {
     model.settings.previewMaxHeight = 120;
     model.settings.linkPreviews = model.settings.imagePreviews = model.settings.mediaPreviews =
         PreviewMode::Automatic;
+    model.settings.uiFont = "sans-serif";
+    model.settings.messageFont = "monospace";
+    Theme theme;
+    theme.update(model);
     RenderContext context;
     PreviewImageRenderer renderer(context);
     Node root;
@@ -726,11 +731,15 @@ void captionConsumers(Certificate &certificate, const std::string &body) {
             auto *title = visibleLabelWithText(*view, "Real image page title");
             auto *action = firstArea(*view);
             assert(site && title && action && site->y() >= image->height());
+            assert(site->font() == themeMessageFont() && title->font() == themeMessageFont());
             assert(title->y() >= site->y() + site->height());
             assert(title->y() + title->height() <= action->height());
         }
     }
     root.removeChild(view);
+    model.settings.uiFont.clear();
+    model.settings.messageFont.clear();
+    theme.update(model);
 }
 void htmlThumbnailConsumers(Certificate &certificate, const std::string &body) {
     // Container preflight accepts this PNG; its empty IDAT cannot decode into pixels.

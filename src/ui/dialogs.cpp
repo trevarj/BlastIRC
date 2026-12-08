@@ -479,7 +479,7 @@ struct Dialogs::Impl {
 
     bool setupOpen() const { return mode == "first-run" || mode == "add-connection"; }
     SetupDraft &currentSetup() { return setup[setupSoju ? 2 : setupCustom ? 1 : 0]; }
-    Label *themeStatus = nullptr;
+    Label *themeStatus = nullptr, *backgroundBlurStatus = nullptr;
     Select *networkPicker = nullptr;
     Select *identityPicker = nullptr;
     Select *networkIdentityPicker = nullptr;
@@ -1507,8 +1507,8 @@ struct Dialogs::Impl {
         treeEntries.clear();
         compactEntries.clear();
         selectedSection.clear();
-        feedback = themeStatus = applicationStatus = motionStatus = soundStatus = cursorStatus =
-            identityScope = connectionStatus = nullptr;
+        feedback = themeStatus = backgroundBlurStatus = applicationStatus = motionStatus =
+            soundStatus = cursorStatus = identityScope = connectionStatus = nullptr;
         connectButton = saveButton = nullptr;
         certificateReview = nullptr;
         certificatePort = nullptr;
@@ -1838,8 +1838,8 @@ struct Dialogs::Impl {
         bindingControls.clear();
         bindingConflicts = nullptr;
         detach(page, *scroll->content());
-        themeStatus = applicationStatus = motionStatus = soundStatus = cursorStatus =
-            identityScope = connectionStatus = nullptr;
+        themeStatus = backgroundBlurStatus = applicationStatus = motionStatus = soundStatus =
+            cursorStatus = identityScope = connectionStatus = nullptr;
         connectButton = nullptr;
         certificateReview = nullptr;
         certificatePort = nullptr;
@@ -1971,6 +1971,12 @@ struct Dialogs::Impl {
             focusFirst();
     }
 
+    std::string_view backgroundBlurHelp() const {
+        return model.backgroundBlurSupported
+                   ? "Blur only applies with transparency enabled and surface opacity below 100%."
+                   : "Background blur is unavailable on this Wayland session. Transparency still works.";
+    }
+
     void appearance() {
         auto *theme = section("appearance.theme", "Theme & size");
         static constexpr const char *sourceIds[] = {"auto", "builtin", "noctalia"};
@@ -1996,6 +2002,9 @@ struct Dialogs::Impl {
                [this](float value) { model.settings.opacity = value; });
         label(*theme,
               "Opacity changes backgrounds, not text; desktop transparency needs a compositor.");
+        toggle(*theme, "Blur window background", model.settings.backgroundBlur,
+               [this](bool value) { model.settings.backgroundBlur = value; });
+        backgroundBlurStatus = label(*theme, backgroundBlurHelp());
         slider(*theme, "Interface scale", model.settings.scale, .7, 2, .01,
                [this](float value) { model.settings.scale = value; });
         slider(*theme, "Message text scale", model.settings.messageScale, .7, 2, .01,
@@ -5120,6 +5129,8 @@ struct Dialogs::Impl {
             themeStatus->setText("Active palette: " + lastThemeSource +
                                  " · Reduced motion / Effects Off disables transitions");
         }
+        if (backgroundBlurStatus)
+            backgroundBlurStatus->setText(backgroundBlurHelp());
         if (applicationStatus && lastApplicationStatus != model.status) {
             lastApplicationStatus = model.status;
             applicationStatus->setText(

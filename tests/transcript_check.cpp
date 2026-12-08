@@ -938,6 +938,8 @@ void traditionalDecorations(TranscriptTestRenderer &renderer, float zoom) {
             auto *nick = plainText(rendered.content, buffer.messages[i].nick);
             assert(nick && nick->visible());
             assert(nick->font().weight == FontWeight::SemiBold);
+            assert(nick->font().family == blast::themeMessageFont().family);
+            assert(nick->font().features == blast::themeMessageFont().features);
             assert(rendered.text.font().weight ==
                    static_cast<FontWeight>(model.settings.messageFontWeight));
             auto *hit = dynamic_cast<InputArea *>(nick->parent()->parent());
@@ -1009,6 +1011,7 @@ void traditionalDecorations(TranscriptTestRenderer &renderer, float zoom) {
                         assert(plate->style().border == accent);
                     auto *initial = plainText(rendered.content, i == 1 ? "M" : i == 2 ? "P" : "א");
                     assert(initial && initial->visible());
+                    assert(initial->font() == blast::themeMessageFont());
                 } else {
                     auto *image = dynamic_cast<Image *>(picture);
                     assert(image && image->hasImage());
@@ -1237,6 +1240,14 @@ void traditionalClocks(TranscriptTestRenderer &renderer, float zoom) {
             auto *nick = plainText(rendered.content,
                                    token == std::string_view("ClockMinute") ? "Other" : "Peer");
             assert(time && nick);
+            auto nickFont = blast::themeMessageFont();
+            nickFont.weight = FontWeight::SemiBold;
+            assert(nick->font() == nickFont);
+            assert(time->font().family == blast::themeMessageFont().family);
+            assert(time->font().weight == blast::themeMessageFont().weight);
+            assert(time->font().features.ends_with("tnum=1"));
+            near(renderer.measureText("11:11", time->fontSize(), time->font()).width,
+                 renderer.measureText("88:88", time->fontSize(), time->font()).width);
             const auto timeBounds = nativeTextInk(renderer, *time);
             const auto nickBounds = sceneBounds(*nick->parent());
             const auto bodyBounds = sceneBounds(rendered.body);
@@ -1247,9 +1258,6 @@ void traditionalClocks(TranscriptTestRenderer &renderer, float zoom) {
             if (stacked) {
                 near(nickBounds.x, bodyBounds.x);
                 near(time->fontSize(), 12 * model.settings.messageScale);
-                assert(time->font().family == blast::themeUiFont().family);
-                near(renderer.measureText("11:11", time->fontSize(), time->font()).width,
-                     renderer.measureText("88:88", time->fontSize(), time->font()).width);
                 float clusterRight = nickBounds.x + nickBounds.width;
                 if (auto *badge = find<GlyphNode>(*nick->parent()->parent())) {
                     assert(dynamic_cast<Glyph *>(badge->parent()));
@@ -2469,6 +2477,9 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
     model.settings.avatars = false;
     model.settings.reducedMotion = true;
     model.settings.nickColors["Alice"] = "#70c0ff";
+    model.settings.uiFont = "sans-serif";
+    model.settings.messageFont = "serif";
+    model.settings.messageFontWeight = 300;
     model.settings.nickColors["Me"] = "#e6b86a";
     model.settings.themeSource = "builtin";
     blast::Theme theme;
@@ -2538,7 +2549,9 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
         auto *chip = label ? dynamic_cast<InputArea *>(label->parent()) : nullptr;
         assert(chip && !chip->focusable());
         near(day->fontSize(), 12 * zoom);
-        assert(day->fontWeight() == FontWeight::Medium);
+        auto dateFont = blast::themeMessageFont();
+        dateFont.weight = FontWeight::Medium;
+        assert(day->font() == dateFont);
         float x, y;
         Node::absolutePosition(chip, x, y);
         near(x + chip->width() * .5f, view.x() + view.width() * .5f);
@@ -2549,6 +2562,10 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
     };
     {
         auto *chip = dayChip();
+        const auto *date = find<TextNode>(*chip);
+        assert(date);
+        near(chip->width(), renderer.measureText(date->text(), date->fontSize(), date->font()).width +
+                                16 * zoom);
         float x, y;
         Node::mapToScene(chip, chip->width() * .5f, chip->height() * .5f, x, y);
         InputDispatcher pointer;
@@ -2579,7 +2596,12 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
         auto *footer = bubbleFooter(rendered.content, zoom);
         assert(footer && footer->fontSize() < chip->fontSize() &&
                chip->fontSize() < rendered.text.fontSize());
-        assert(chip->fontWeight() == FontWeight::SemiBold);
+        auto authorFont = blast::themeMessageFont();
+        authorFont.weight = FontWeight::SemiBold;
+        assert(chip->font() == authorFont);
+        assert(footer->font().family == blast::themeMessageFont().family);
+        assert(footer->font().weight == blast::themeMessageFont().weight);
+        assert(footer->font().features.ends_with("tnum=1"));
         near(chip->fontSize(), 14 * zoom);
         near(footer->fontSize(), 12 * zoom);
         const auto foreground = readableTextColorForBackground(expected);
@@ -3645,6 +3667,7 @@ void focusRevealIntents(TranscriptTestRenderer &renderer) {
     containedBounds(firstInk, nativeHistoryClip(view));
     auto *olderLabel = plainText(view, "Load older messages");
     assert(olderLabel && !buffer.loading);
+    assert(olderLabel->font() == blast::themeMessageFont());
     auto *older = olderLabel->parent();
     while (older && !dynamic_cast<Button *>(older))
         older = older->parent();
@@ -4542,6 +4565,9 @@ void channelActivity(TranscriptTestRenderer &renderer, float zoom, float message
     model.settings.scale = zoom;
     model.settings.messageScale = messageZoom;
     model.settings.timestamps = true;
+    model.settings.uiFont = "monospace";
+    model.settings.messageFont = "serif";
+    model.settings.messageFontWeight = 300;
     model.settings.presence = blast::PresenceMode::Smart;
     model.settings.reducedMotion = true;
     model.settings.foolDisplay = blast::FoolDisplay::Blurred;
@@ -4629,8 +4655,11 @@ void channelActivity(TranscriptTestRenderer &renderer, float zoom, float message
         near(rendered.text.fontSize(),
              kinds[index] == blast::ActivityKind::None ? 16 * messageZoom : 12 * messageZoom);
         if (kinds[index] != blast::ActivityKind::None) {
-            assert(rendered.text.font().family == "monospace");
-            assert(plainText(rendered.content, "· 12:34"));
+            assert(rendered.text.font() == blast::themeMessageFont());
+            auto *clock = plainText(rendered.content, "· 12:34");
+            assert(clock && clock->font().family == blast::themeMessageFont().family &&
+                   clock->font().weight == blast::themeMessageFont().weight &&
+                   clock->font().features.ends_with("tnum=1"));
         }
     };
     const auto toggle = [&](InputArea &control, std::uint32_t key) {
@@ -7064,7 +7093,7 @@ void bubbleNickBoundaries(TranscriptTestRenderer &renderer) {
         blast::TranscriptView view(
             model, pane, clipboard, [&](auto value) { command = value; }, [](auto) {});
         for (const char *family : {"sans-serif", "serif", "monospace"}) {
-            model.settings.uiFont = family;
+            model.settings.messageFont = family;
             theme.update(model);
             for (const std::string nick :
                  {"Wi", "trev", "WWWW", "Alice", "i_l", "WWWWW", "morganw", "primary", "gpqy",
@@ -7327,7 +7356,8 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     assert(buffer.readMarker == prior.id && buffer.unread == 3 && pane.unseen == 1);
     view.setWindowActive(false);
     arrange();
-    assert(plainText(body(view, "RemoteArrival").row, "New messages"));
+    auto *unread = plainText(body(view, "RemoteArrival").row, "New messages");
+    assert(unread && unread->font() == blast::themeMessageFont());
     assert(buffer.readMarker == prior.id && buffer.unread == 3 && pane.unseen == 1);
     assert(model.actions.empty());
     buffer.unread = 0;
@@ -8159,6 +8189,7 @@ void typingFooterGeometry(TranscriptTestRenderer &renderer) {
                         moreLabel ? dynamic_cast<Button *>(moreLabel->parent()) : nullptr;
                     assert(moreLabel && moreLabel->visible());
                     assert(moreButton && moreButton->visible() && moreButton->enabled());
+                    assert(more->font() == blast::themeMessageFont());
                     const auto moreBounds = sceneBounds(*moreLabel);
                     const auto moreInk = nativeTextInk(renderer, *more);
                     assert(moreBounds.x >= previousNameRight - .02f);
@@ -8513,8 +8544,12 @@ void typingFooterGeometry(TranscriptTestRenderer &renderer) {
                     break;
                 }
             assert(list && list != scroll);
-            for (const auto &nick : eligible)
-                assert(plainText(*list, nick));
+            auto *title = plainText(view, "Typing now");
+            assert(title && title->font() == blast::themeMessageFont());
+            for (const auto &nick : eligible) {
+                auto *name = plainText(*list, nick);
+                assert(name && name->font() == blast::themeMessageFont());
+            }
             assert(!plainText(view, "Expired") && !plainText(view, "Muted"));
             near(scroll->scrollOffset(), popupOffset);
             near(scroll->maxScrollOffset(), popupMaximum);
@@ -8721,6 +8756,8 @@ void transcriptPointerCursors(TranscriptTestRenderer &renderer) {
 void sourceMentionConsumers(TranscriptTestRenderer &renderer) {
     blast::Model model;
     model.settings.timestamps = model.settings.avatars = false;
+    model.settings.uiFont = "monospace";
+    model.settings.messageFont = "serif";
     model.settings.reducedMotion = true;
     model.settings.foolDisplay = blast::FoolDisplay::Hidden;
     model.settings.fools.insert("MutedPeer");
@@ -8834,12 +8871,14 @@ void sourceMentionConsumers(TranscriptTestRenderer &renderer) {
            feed.messages.front().sourceTarget == source.target &&
            feed.messages.front().sourceId == original.id);
     auto *actor = actorInk();
-    assert(actor && actor->font().weight == FontWeight::Bold);
+    auto actorFont = blast::themeMessageFont();
+    actorFont.weight = FontWeight::Bold;
+    assert(actor && actor->font() == actorFont);
     assert(actor->color() ==
            blast::nickTextColor(model, original.nick, source.server,
                                 blast::themeSurfaceColor("surface_container_low")));
     auto *origin = plainText(view, "Renamed network / " + source.target);
-    assert(origin);
+    assert(origin && origin->font() == blast::themeMessageFont());
     const auto actorBounds = sceneBounds(*actor);
     const auto originBounds = sceneBounds(*origin);
     assert(actorBounds.x + actorBounds.width <= originBounds.x + .02f);
@@ -9110,7 +9149,8 @@ void retainedMentionFooter(TranscriptTestRenderer &renderer) {
     };
     auto *older = control(":mention-older"), *newer = control(":mention-newer");
     auto *markRead = control(":mention-read");
-    assert(plainText(*markRead, "3") && !plainText(view, "@3"));
+    auto *count = plainText(*markRead, "3");
+    assert(count && count->font() == blast::themeMessageFont() && !plainText(view, "@3"));
     assert(older->x() == markRead->x() && newer->x() == markRead->x() &&
            older->y() < markRead->y() && markRead->y() < newer->y());
     assert(older->enabled() && !newer->enabled());
@@ -10501,6 +10541,8 @@ void replyCardNativeGeometry(TranscriptTestRenderer &renderer) {
         blast::Model model;
         model.settings.channelMessageLayout = blast::MessageLayout::Bubbles;
         model.settings.timestamps = model.settings.avatars = false;
+        model.settings.uiFont = "monospace";
+        model.settings.messageFont = "serif";
         model.settings.reducedMotion = true;
         blast::Theme theme;
         theme.update(model);
@@ -10599,6 +10641,7 @@ void replyCardNativeGeometry(TranscriptTestRenderer &renderer) {
                                     cardBounds);
                     if (text->useMarkup()) {
                         ++excerpts;
+                        assert(text->font() == blast::themeMessageFont());
                         const auto plain = decodedMarkup(text->text());
                         assert(plain == excerptPlain);
                         auto expectedDocument = blast::parseIrcFormatting(parent.text, {}, {});
@@ -10615,7 +10658,9 @@ void replyCardNativeGeometry(TranscriptTestRenderer &renderer) {
                     } else {
                         ++authors;
                         assert(text->text() == parent.nick && metrics.lineCount == 1);
-                        assert(text->fontWeight() == FontWeight::Bold);
+                        auto authorFont = blast::themeMessageFont();
+                        authorFont.weight = FontWeight::Bold;
+                        assert(text->font() == authorFont);
                     }
                 }
                 for (const auto &child : node.children())
@@ -11195,6 +11240,7 @@ void nativeReactionRow(TranscriptTestRenderer &renderer) {
             model.settings.channelMessageLayout = blast::MessageLayout::Bubbles;
             model.settings.scale = model.settings.messageScale = scale;
             model.settings.uiFont = "DejaVu Serif";
+            model.settings.messageFont = "sans-serif";
             model.settings.uiFontWeight = 700;
             model.settings.messageFontWeight = 300;
             model.settings.timestamps = false;
@@ -11278,7 +11324,7 @@ void nativeReactionRow(TranscriptTestRenderer &renderer) {
                 for (const auto &[emoji, users] : entry.reactions) {
                     const auto label = emoji + " " + std::to_string(users.size());
                     const float chipWidth =
-                        renderer.measureText(label, 14 * scale, blast::themeUiFont()).width +
+                        renderer.measureText(label, 14 * scale, blast::themeMessageFont()).width +
                         18 * scale;
                     const float x = count ? extent + 5 * scale : 0;
                     if (x + chipWidth > budget)
@@ -11287,7 +11333,7 @@ void nativeReactionRow(TranscriptTestRenderer &renderer) {
                     auto *button = actual[count];
                     assert(button->label()->text() == label &&
                            !button->inputArea()->tabFocusKey().empty());
-                    assert(button->label()->font() == blast::themeUiFont());
+                    assert(button->label()->font() == blast::themeMessageFont());
                     const auto painted = sceneBounds(*button);
                     const auto hit = sceneBounds(*button->inputArea());
                     near(painted.x, bodyBounds.x + x);
@@ -11325,14 +11371,16 @@ void nativeReactionRow(TranscriptTestRenderer &renderer) {
             const auto wide = checkRow(entry);
             assert(wide > 1);
             checkRow(buffer.messages.back());
-            for (const int uiWeight : {400, 700, 400}) {
+            for (const auto &[uiWeight, messageFamily] :
+                 {std::pair{400, "sans-serif"}, std::pair{400, "monospace"},
+                  std::pair{700, "monospace"}, std::pair{700, "sans-serif"}}) {
                 model.settings.uiFontWeight = uiWeight;
+                model.settings.messageFont = messageFamily;
                 theme.update(model);
                 arrange();
                 checkRow(entry);
                 checkRow(buffer.messages.back());
                 unchanged(buffer, before);
-                assert(model.settings.messageFontWeight == 300);
             }
             pane.focusComposer = false;
             const std::string firstKey(buttons(entry).front()->inputArea()->tabFocusKey());

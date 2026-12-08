@@ -372,7 +372,7 @@ struct EditorStore::Impl {
         float messageSize = 0, lineHeightFactor = 1;
         bool readingLayout = false;
         std::string lineHeightMarkup;
-        TextFont font, labelFont;
+        TextFont font;
         LayoutRect arrangedInput;
         std::shared_ptr<int> menuAlive = std::make_shared<int>(0);
         std::uint64_t menuGeneration = 0;
@@ -1562,7 +1562,7 @@ Input::DisplayProjection EditorStore::Impl::Composer::project(std::string_view r
                     break;
                 }
                 if (begin < commandEnd) {
-                    style.bold = style.monospace = true;
+                    style.bold = true;
                     if (!style.foreground)
                         style.foreground =
                             themePairedForeground(style.background.value_or(projectionBackground),
@@ -2343,7 +2343,7 @@ void EditorStore::Impl::Composer::placeCompletion() {
         Node::mapFromScene(owner.overlayHost, right, bottom, endX, endY);
         owner.commandPopup->setAnchor(
             {x, y, std::max(0.f, endX - x), std::max(0.f, endY - y)},
-            {0, 0, owner.overlayHost->width(), owner.overlayHost->height()}, scale, labelFont);
+            {0, 0, owner.overlayHost->width(), owner.overlayHost->height()}, scale, font);
     }
     if (owner.emojiOwner != this || !owner.emojiPopup || !owner.overlayHost)
         return;
@@ -2354,7 +2354,7 @@ void EditorStore::Impl::Composer::placeCompletion() {
     Node::mapFromScene(owner.overlayHost, right, bottom, endX, endY);
     owner.emojiPopup->setAnchor({x, y, std::max(0.f, endX - x), std::max(0.f, endY - y)},
                                 {0, 0, owner.overlayHost->width(), owner.overlayHost->height()},
-                                scale, labelFont);
+                                scale, font);
 }
 void EditorStore::Impl::Composer::openLiteralCompletion() {
     owner.capture(*this);
@@ -3204,8 +3204,8 @@ void EditorStore::Impl::Composer::measureActions(Renderer &renderer) {
     float strut = 0;
     const std::array controls{pasteButtons[0], pasteButtons[1], pasteButtons[2], replyCancelButton};
     for (const auto *control : controls) {
-        const auto metrics =
-            renderer.measureText(control->label()->text(), 14 * scale, labelFont, 0, 1);
+        const auto &label = *control->label();
+        const auto metrics = renderer.measureText(label.text(), label.fontSize(), label.font(), 0, 1);
         strut = std::max(strut, metrics.layoutHeight);
     }
     const float actionHeight = std::max(32.f, std::ceil(strut) + 4);
@@ -3549,12 +3549,10 @@ void EditorStore::Impl::Composer::sync() {
     const float nextSize = activeBuffer == owner.model.buffers.end()
                                ? messageTextSize(owner.model.settings, Buffer{})
                                : messageTextSize(owner.model.settings, activeBuffer->second);
-    if (scale != nextScale || messageSize != nextSize || font != nextFont ||
-        labelFont != themeUiFont()) {
+    if (scale != nextScale || messageSize != nextSize || font != nextFont) {
         scale = nextScale;
         font = nextFont;
         messageSize = nextSize;
-        labelFont = themeUiFont();
         actionMetricsDirty = true;
         const float target = std::max(32.f, 32 * scale);
         setGap(4 * scale);
@@ -3580,9 +3578,9 @@ void EditorStore::Impl::Composer::sync() {
             row->setGap(4 * scale);
         for (auto *label : formatLabels) {
             label->setFontSize(14 * scale);
-            label->setFontFamily(labelFont.family);
-            label->setFontFeatures(labelFont.features);
-            label->setFontWeight(labelFont.weight);
+            label->setFontFamily(font.family);
+            label->setFontFeatures(font.features);
+            label->setFontWeight(font.weight);
         }
         replyRow->setGap(4 * scale);
         replyRow->setPadding(6 * scale, 8 * scale);
@@ -3596,16 +3594,16 @@ void EditorStore::Impl::Composer::sync() {
             b->setRadius(themeCornerRadius());
             b->setFontSize(14 * scale);
             if (auto *label = b->label()) {
-                label->setFontFamily(labelFont.family);
-                label->setFontFeatures(labelFont.features);
-                label->setFontWeight(labelFont.weight);
+                label->setFontFamily(font.family);
+                label->setFontFeatures(font.features);
+                label->setFontWeight(font.weight);
             }
         }
-        for (auto *label : {replyHeading, replyLabel, pasteLabel, pasteContext}) {
+        for (auto *label : {pasteLabel, pasteContext}) {
             label->setFontSize(14 * scale);
-            label->setFontFamily(labelFont.family);
-            label->setFontFeatures(labelFont.features);
-            label->setFontWeight(labelFont.weight);
+            label->setFontFamily(font.family);
+            label->setFontFeatures(font.features);
+            label->setFontWeight(font.weight);
         }
         for (auto *label : {replyHeading, replyLabel}) {
             label->setFontSize(messageSize);

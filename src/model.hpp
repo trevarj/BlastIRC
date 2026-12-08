@@ -122,6 +122,7 @@ struct Settings {
           drag = 1.f, shake = 1.f;
     bool reducedMotion = false, sound = true, typingSend = true, typingReceive = true;
     bool timestamps = true, avatars = true, transparency = false;
+    bool backgroundBlur = false;
     int retentionDays = 30, maxMessages = 100000;
     string uiFont, messageFont, nickPalette = "THEME", avatarStyle = "sprite";
     int uiFontWeight = 400, messageFontWeight = 400;
@@ -426,6 +427,7 @@ struct Model {
     map<string, Network> networks;
     string activeBuffer, status;
     bool firstRun = true, quit = false;
+    bool backgroundBlurSupported = false;
     std::optional<ConnectionSetup> connectionSetup;
     string onboardingNetwork;
     uint64_t draftResetRevision = 0, preferencesResetRevision = 0, cacheResetRevision = 0;

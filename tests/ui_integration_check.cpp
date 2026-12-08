@@ -7149,6 +7149,8 @@ void tightSearchFocusCheck() {
         buffer.nicks.push_back(std::move(bob));
         model.activeBuffer = origin;
         model.settings.workspace["native_navigation_mode"] = "compact";
+        model.settings.messageFont = "monospace";
+        model.settings.uiFont = "sans-serif";
         Clipboard clipboard;
         Theme theme;
         theme.update(model);
@@ -7183,6 +7185,9 @@ void tightSearchFocusCheck() {
         assert(visible(*header) && visible(*tool) && visible(*more));
         auto *title = labelWithText(*header, target);
         assert(title && visible(*title));
+        assert(title->font().family == model.settings.messageFont);
+        auto *appTitle = visibleLabelContaining(ui.root(), "BlastIRC ▾");
+        assert(appTitle && appTitle->font().family == model.settings.uiFont);
         const auto titleWidth = [&] {
             return static_cast<Renderer &>(renderer)
                 .measureText(target, title->fontSize(), title->font())

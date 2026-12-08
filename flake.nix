@@ -185,7 +185,10 @@
             autoAddDriverRunpath
             wayland-scanner
           ]);
-        buildInputs = appDependencies ++ [ noctaliaUiSdk ];
+        buildInputs = appDependencies ++ [
+          noctaliaUiSdk
+          pkgs.wayland-protocols
+        ];
         mesonBuildType = "release";
         mesonFlags = [
           "-Dexternal_noctalia_ui=true"

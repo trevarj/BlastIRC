@@ -2117,10 +2117,30 @@ void runSettingsCheck() {
     assert(model.settings.previewAllowLocal);
     named<Select>(dialogs, "Theme source")->setSelectedIndex(1);
     assert(model.settings.themeSource == "builtin");
-    assert(!model.settings.transparency);
-    activate(dispatcher, *named<Toggle>(dialogs, "Enable transparency"));
-    named<Slider>(dialogs, "Surface opacity")->setValue(.64);
-    assert(model.settings.transparency && std::abs(model.settings.opacity - .64f) < .001f);
+    auto *transparency = named<Toggle>(dialogs, "Enable transparency");
+    auto *backgroundBlur = named<Toggle>(dialogs, "Blur window background");
+    auto *surfaceOpacity = named<Slider>(dialogs, "Surface opacity");
+    assert(!model.settings.transparency && !backgroundBlur->checked());
+    assert(find<Label>(dialogs, [](const Label &label) {
+        return label.text().starts_with("Background blur is unavailable");
+    }));
+    activate(dispatcher, *backgroundBlur);
+    assert(model.settings.backgroundBlur && !model.settings.transparency &&
+           model.settings.opacity == 1.f);
+    activate(dispatcher, *transparency);
+    assert(model.settings.backgroundBlur && model.settings.opacity == 1.f);
+    surfaceOpacity->setValue(.64);
+    theme.update(model);
+    assert(std::abs(themeSurfaceAlpha() - .64f) < .001f);
+    activate(dispatcher, *backgroundBlur);
+    theme.update(model);
+    assert(!model.settings.backgroundBlur && model.settings.transparency &&
+           std::abs(themeSurfaceAlpha() - .64f) < .001f);
+    activate(dispatcher, *backgroundBlur);
+    activate(dispatcher, *transparency);
+    assert(model.settings.backgroundBlur && !model.settings.transparency &&
+           std::abs(model.settings.opacity - .64f) < .001f);
+    activate(dispatcher, *transparency);
     auto *interfaceScale = named<Slider>(dialogs, "Interface scale");
     auto *messageScale = named<Slider>(dialogs, "Message text scale");
     const float previousInterfaceScale = model.settings.scale;
@@ -2713,7 +2733,8 @@ void runSettingsCheck() {
            loaded.identities[1].nick == "OnlyOtherNick" &&
            loaded.identities[0].name == " Office " && loaded.identities[1].name == "Home" &&
            loaded.servers[0].identity == " Office " && loaded.servers[1].identity == "Home");
-    assert(loaded.settings.transparency && std::abs(loaded.settings.opacity - .64f) < .001f &&
+    assert(loaded.settings.transparency && loaded.settings.backgroundBlur &&
+           std::abs(loaded.settings.opacity - .64f) < .001f &&
            loaded.servers[0].alias == "Friendly alpha" &&
            loaded.servers[0].avatar == "/tmp/alpha avatar.png");
     assert(loaded.settings.uploads.provider == UploadProvider::Custom &&

@@ -914,6 +914,7 @@ void parseSettings(const toml::table &document, Settings &settings) {
         exactField(*row, "message_wrap_columns", settings.messageWrapColumns);
         field(*row, "opacity", settings.opacity);
         field(*row, "transparency", settings.transparency);
+        field(*row, "background_blur", settings.backgroundBlur);
         field(*row, "scale", settings.scale);
         field(*row, "message_scale", settings.messageScale);
         field(*row, "ui_font", settings.uiFont);
@@ -1237,6 +1238,7 @@ toml::table settingsDocument(const Settings &settings) {
                                    {"message_wrap_columns", settings.messageWrapColumns},
                                    {"opacity", settings.opacity},
                                    {"transparency", settings.transparency},
+                                   {"background_blur", settings.backgroundBlur},
                                    {"scale", settings.scale},
                                    {"message_scale", settings.messageScale},
                                    {"ui_font", settings.uiFont},

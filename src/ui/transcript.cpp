@@ -694,17 +694,31 @@ void remapMessageFocusKeys(Node &node, std::string_view oldPrefix, std::string_v
 }
 
 TextFont messagePrefixFont(bool action) {
-    auto font = action ? themeMessageFont() : themeUiFont();
+    auto font = themeMessageFont();
     font.weight = action ? FontWeight::Normal : FontWeight::SemiBold;
     return font;
 }
 
+void setTextFont(auto &node, const TextFont &font) {
+    if (node.font().family != font.family)
+        node.setFontFamily(font.family);
+    if (node.font().features != font.features)
+        node.setFontFeatures(font.features);
+    if (node.font().weight != font.weight)
+        node.setFontWeight(font.weight);
+}
+
+void setMessageButtonFont(Button &button, float size) {
+    button.setFontSize(size);
+    setTextFont(*button.label(), themeMessageFont());
+}
+
 struct Geometry {
     PresentationMetrics metrics{};
-    float scale = 1, font = 16, uiFont = 14, metadataFont = 14, activityFont = 12, timeFont = 11,
+    float scale = 1, font = 16, controlFont = 14, metadataFont = 14, activityFont = 12, timeFont = 11,
           timeGutter = 0, nickGutter = 0, clockWidth = 0, chatWidth = 0, cornerRadius = 0;
     float activityClockWidth = 0;
-    TextFont nickStyle, activityStyle, timeStyle;
+    TextFont nickStyle, timeStyle;
     float header = 20, footer = 14, quote = 24, reaction = 29, day = 36, unread = 30;
     float bodyLine = 0, nickLine = 0, nickHeader = 0, activityLine = 0, metadataHeader = 0;
     float verticalPadding = 0, proseWidth = std::numeric_limits<float>::infinity();
@@ -841,10 +855,8 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     // Native layout leading can exceed the font's clipping-only extent.
     const float messageScale = result.font / (result.reading ? 16.f : 15.f);
     result.activityFont = 12 * messageScale;
-    result.activityStyle = themeMessageFont();
-    result.activityStyle.family = "monospace";
     const auto activityStrut =
-        renderer.measureText("Mg", result.activityFont, result.activityStyle, 0, 1);
+        renderer.measureText("Mg", result.activityFont, themeMessageFont(), 0, 1);
     result.activityLine = std::max(1.f, activityStrut.bottom - activityStrut.top);
     const auto bodyStrut = renderer.measureText("Mg", result.font, themeMessageFont(), 0, 1);
     result.bodyLine =
@@ -856,7 +868,7 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
         if (average > 0)
             result.proseWidth = average * model.settings.messageWrapColumns * .875f;
     }
-    result.uiFont = 14 * result.scale;
+    result.controlFont = 14 * result.scale;
     result.metadataFont = 14 * messageScale;
     if (result.bubbles) {
         result.nickStyle = messagePrefixFont(false);
@@ -866,7 +878,7 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
         result.nickHeader = result.nickLine + 2 * result.chipPaddingY() + 3 * result.scale;
     }
     result.timeFont = 12 * messageScale;
-    result.timeStyle = themeUiFont();
+    result.timeStyle = themeMessageFont();
     if (!result.timeStyle.features.empty())
         result.timeStyle.features += ',';
     result.timeStyle.features += "tnum=1";
@@ -887,7 +899,7 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
                 std::max(result.activityClockWidth,
                          std::ceil(renderer
                                        .measureText("· " + text, result.activityClockFont(),
-                                                    result.activityStyle)
+                                                    result.timeStyle)
                                        .width));
             result.clockWidth = std::max(
                 result.clockWidth,
@@ -896,10 +908,10 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
                 {result.timeGutter, 44 * result.scale, result.clockWidth + 8 * result.scale});
         }
     result.header = std::max((result.dense() ? 18 : result.metrics.headerHeight) * result.scale,
-                             renderer.fontRowExtent(result.uiFont, themeUiFont()));
+                             renderer.fontRowExtent(result.controlFont, themeMessageFont()));
     result.metadataHeader =
         std::max((result.dense() ? 18 : result.metrics.headerHeight) * result.scale,
-                 renderer.fontRowExtent(result.metadataFont, themeUiFont()));
+                 renderer.fontRowExtent(result.metadataFont, themeMessageFont()));
     if (result.tight) {
         // Keep body and footer fonts intact; decorative padding yields on short viewports.
         const float paddingBudget = height - 2 * result.bodyLine - result.nickHeader -
@@ -941,9 +953,8 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
         result.metrics.groupedGap -= 1;
     }
     result.key = buffer.kind + "|" + themeMessageFont().family + "|" + themeMessageFont().features +
-                 "|" + std::to_string(int(themeMessageFont().weight)) + "|" + themeUiFont().family +
-                 "|" + themeUiFont().features + "|" + std::to_string(int(themeUiFont().weight)) +
-                 "|" + std::to_string(result.scale) + "|" + std::to_string(result.bubbles) + "|" +
+                 "|" + std::to_string(int(themeMessageFont().weight)) + "|" +
+                 std::to_string(result.scale) + "|" + std::to_string(result.bubbles) + "|" +
                  std::to_string(result.reading) + "|" + std::to_string(result.font) + "|" +
                  std::to_string(result.avatars) + "|" + std::to_string(result.timestamps) + "|" +
                  std::to_string(result.tight) + "|" + std::to_string(result.verticalPadding) + "|" +
@@ -1213,7 +1224,7 @@ struct TranscriptView::Impl {
     };
     std::optional<LayoutInputs> lastLayoutInputs;
     std::string lastAvatarStyle, lastNickPalette, lastGapState;
-    TextFont lastUiFont, lastMessageFont;
+    TextFont lastMessageFont;
     decltype(Settings::nickColors) lastNickColors;
     std::vector<std::string> lastNickNames;
     std::optional<std::pair<float, float>> composerOrigin;
@@ -1478,7 +1489,8 @@ struct TranscriptView::Impl {
         typingReveal->addChild(std::move(paint));
         for (auto &avatar : typingAvatars) {
             avatar.background = rectangle(*typingPaint, 0, 0, 1, 1, {}, 0);
-            avatar.initial = label(*typingPaint, "", 0, 0, 1, 12 * themeScale(), {}, themeUiFont());
+            avatar.initial =
+                label(*typingPaint, "", 0, 0, 1, 12 * themeScale(), {}, themeMessageFont());
             avatar.initial->setHitTestVisible(false);
             auto image = std::make_unique<Image>();
             avatar.image = image.get();
@@ -1521,7 +1533,7 @@ struct TranscriptView::Impl {
             rectangle(*typingList, 0, 0, 1, 1, themeSurfaceColor("surface_container_high"),
                       Style::radiusLg * themeScale());
         typingListTitle = label(*typingList, "Typing now", 0, 0, 1, 14 * themeScale(),
-                                themeForegroundColor("on_surface"), themeUiFont());
+                                themeForegroundColor("on_surface"), themeMessageFont());
         typingListTitle->setHitTestVisible(false);
         auto listScroll = std::make_unique<ScrollView>();
         typingListScroll = listScroll.get();
@@ -2890,7 +2902,7 @@ struct TranscriptView::Impl {
             auto *name = label(*row, nick, 0, 0, 1, 14 * themeScale(),
                                nickTextColor(model, nick, current()->server,
                                              themeSurfaceColor("surface_container_high")),
-                               themeUiFont());
+                               themeMessageFont());
             name->setHitTestVisible(false);
             content.addChild(std::move(row));
         }
@@ -4057,8 +4069,8 @@ struct TranscriptView::Impl {
         const float textWidth = entry.presence ? bodyMax : std::min(bodyMax, g.proseWidth);
         auto layout =
             wrap(renderer, document, notice ? g.activityFont : g.font, textWidth,
-                 notice ? g.activityStyle : themeMessageFont(),
-                 notice ? g.activityLine : g.bodyLine, model.settings.messageWrapColumns, model,
+                 themeMessageFont(), notice ? g.activityLine : g.bodyLine,
+                 model.settings.messageWrapColumns, model,
                  sourceContext(buffer, entry) ? *sourceContext(buffer, entry) : buffer, entry.nick,
                  entry.mentionNick, row.mentionHighlight, row.backdrop, normal);
         const auto previewLinks = detectLinks(document);
@@ -4133,7 +4145,8 @@ struct TranscriptView::Impl {
             for (const auto &[emoji, nicks] : entry.reactions) {
                 const auto label = emoji + " " + std::to_string(nicks.size());
                 const float width =
-                    renderer.measureText(label, g.metadataFont, themeUiFont()).width + 18 * g.scale;
+                    renderer.measureText(label, g.metadataFont, themeMessageFont()).width +
+                    18 * g.scale;
                 const float rx = row.reactions.empty() ? 0 : reactionWidth + 5 * g.scale;
                 // Keep only complete chips in the first row; hidden chips have no native target.
                 if (rx + width > reactionLimit)
@@ -4154,11 +4167,11 @@ struct TranscriptView::Impl {
             if (!row.grouped && !emote)
                 minimum = std::max(minimum, row.authorWidth + g.authorAvatarInset());
             if (!row.quoteAuthor.empty()) {
-                auto authorFont = themeUiFont();
+                auto authorFont = themeMessageFont();
                 authorFont.weight = FontWeight::Bold;
                 const float excerptWidth =
                     renderer
-                        .measureText(row.quoteMarkup, g.metadataFont, themeUiFont(),
+                        .measureText(row.quoteMarkup, g.metadataFont, themeMessageFont(),
                                      std::max(1.f, bodyMax - 24 * g.scale), 2, TextAlign::Start,
                                      TextEllipsize::End, true)
                         .width;
@@ -4198,14 +4211,14 @@ struct TranscriptView::Impl {
                            (row.activitySummary ? g.activityChevron() : 0);
         if (!row.quoteAuthor.empty()) {
             const float quoteWidth = std::max(1.f, row.contentWidth - 24 * g.scale);
-            auto authorFont = themeUiFont();
+            auto authorFont = themeMessageFont();
             authorFont.weight = FontWeight::Bold;
             row.quoteAuthorHeight =
                 renderer.measureText(row.quoteAuthor, g.metadataFont, authorFont, quoteWidth, 1)
                     .layoutHeight;
             row.quoteExcerptHeight =
                 renderer
-                    .measureText(row.quoteMarkup, g.metadataFont, themeUiFont(), quoteWidth, 2,
+                    .measureText(row.quoteMarkup, g.metadataFont, themeMessageFont(), quoteWidth, 2,
                                  TextAlign::Start, TextEllipsize::End, true)
                     .layoutHeight;
             row.quoteHeight = row.quoteAuthorHeight + row.quoteExcerptHeight + 16 * g.scale;
@@ -4219,9 +4232,7 @@ struct TranscriptView::Impl {
              (entry.presence && row.showClock))) {
             float descent = 0, nickInkCenter = 0;
             auto include = [&](std::string_view text, float width, TextAlign align, bool nick) {
-                const auto font = nick     ? messagePrefixFont(emote)
-                                  : notice ? g.activityStyle
-                                           : g.timeStyle;
+                const auto font = nick ? messagePrefixFont(emote) : g.timeStyle;
                 const float size = nick     ? (emote ? g.font : g.metadataFont)
                                    : notice ? g.activityClockFont()
                                             : g.timeFont;
@@ -4401,9 +4412,7 @@ struct TranscriptView::Impl {
         node->setFocusOnPointerPress(false);
         node->setText(text);
         node->setFontSize(size);
-        node->setFontFamily(font.family);
-        node->setFontFeatures(font.features);
-        node->setFontWeight(font.weight);
+        setTextFont(*node, font);
         node->setMaxLines(1);
         node->setMaxWidth(std::max(1.f, width));
         if (role)
@@ -4496,14 +4505,12 @@ struct TranscriptView::Impl {
                                      ? std::string("?")
                                      : entry.nick.substr(0, ui_logic::next(entry.nick, 0));
             const float fontSize = size * .55f;
-            const auto metrics = renderer.measureText(initial, fontSize, themeUiFont(), 0, 1);
+            const auto metrics = renderer.measureText(initial, fontSize, themeMessageFont(), 0, 1);
             auto text = std::make_unique<TextNode>();
             slot.avatarInitial = text.get();
             text->setText(initial);
             text->setFontSize(fontSize);
-            text->setFontFamily(themeUiFont().family);
-            text->setFontFeatures(themeUiFont().features);
-            text->setFontWeight(themeUiFont().weight);
+            setTextFont(*text, themeMessageFont());
             text->setColor(color);
             text->setMaxLines(1);
             text->setPosition(x + size * .5f - (metrics.inkLeft + metrics.inkRight) * .5f +
@@ -4690,7 +4697,7 @@ struct TranscriptView::Impl {
         if (row.day) {
             const auto date =
                 entry.timestamp ? localDate(entry.timestamp, "%A, %B %e, %Y") : "Undated history";
-            auto font = themeUiFont();
+            auto font = themeMessageFont();
             font.weight = FontWeight::Medium;
             const float fontSize = 12 * g.scale;
             const auto metrics = renderer.measureText(date, fontSize, font, 0, 1);
@@ -4728,9 +4735,9 @@ struct TranscriptView::Impl {
                 "primary");
             label(
                 *slot.decorations, "New messages", 12 * g.scale, separatorY + 3 * g.scale,
-                c.width - 24 * g.scale, g.uiFont,
+                c.width - 24 * g.scale, g.controlFont,
                 themePairedForeground(themeConversationBackdrop(), themeForegroundColor("primary")),
-                themeUiFont());
+                themeMessageFont());
         }
         const float x = surfaceX + padding + row.prefixWidth;
         slot.bodyX = x;
@@ -4861,10 +4868,7 @@ struct TranscriptView::Impl {
                     slot.channelTime = node.get();
                     node->setText(std::move(text));
                     node->setFontSize(notice ? g.activityClockFont() : g.timeFont);
-                    const auto &font = notice ? g.activityStyle : g.timeStyle;
-                    node->setFontFamily(font.family);
-                    node->setFontFeatures(font.features);
-                    node->setFontWeight(font.weight);
+                    setTextFont(*node, g.timeStyle);
                     node->setMaxWidth(std::max(1.f, width));
                     node->setMaxLines(1);
                     node->setEllipsize(TextEllipsize::End);
@@ -4983,7 +4987,7 @@ struct TranscriptView::Impl {
             float contextX = x;
             float contextWidth = row.contentWidth;
             if (!g.bubbles && readable(buffer, index)) {
-                auto actorFont = themeUiFont();
+                auto actorFont = themeMessageFont();
                 actorFont.weight = FontWeight::Bold;
                 const float actorWidth =
                     std::min(renderer.measureText(entry.nick, g.metadataFont, actorFont).width,
@@ -5013,7 +5017,7 @@ struct TranscriptView::Impl {
                     std::max(1.f, row.contentWidth - actorWidth - friendExtent - 8 * g.scale);
             }
             auto *origin = label(*slot.content, context, contextX, y, contextWidth, g.metadataFont,
-                                 row.metadataInk[0], themeUiFont(), context);
+                                 row.metadataInk[0], themeMessageFont(), context);
             slot.labelInk.emplace_back(origin, row.metadataInk);
             origin->setHitTestVisible(true);
             origin->setFocusable(readable(buffer, index));
@@ -5047,7 +5051,7 @@ struct TranscriptView::Impl {
             rectangle(*reference, 5 * g.scale, 6 * g.scale, 2 * g.scale,
                       std::max(1.f, height - 12 * g.scale), withAlpha(row.quoteColor, .6f),
                       g.scale);
-            auto authorFont = themeUiFont();
+            auto authorFont = themeMessageFont();
             authorFont.weight = FontWeight::Bold;
             const auto *parent = quotedMessage(buffer, entry);
             std::array<Color, 2> authorInk, excerptInk;
@@ -5067,7 +5071,7 @@ struct TranscriptView::Impl {
             auto *excerpt = label(*reference, row.quoteMarkup, 12 * g.scale,
                                   6 * g.scale + row.quoteAuthorHeight,
                                   std::max(1.f, row.contentWidth - 24 * g.scale), g.metadataFont,
-                                  excerptInk[0], themeUiFont());
+                                  excerptInk[0], themeMessageFont());
             excerpt->setUseMarkup(true);
             excerpt->setMaxLines(2);
             author->setHitTestVisible(false);
@@ -5188,9 +5192,7 @@ struct TranscriptView::Impl {
             text->setText(fragment.text);
             text->setUseMarkup(true);
             text->setFontSize(notice ? g.activityFont : g.font);
-            text->setFontFamily(fragment.font.family);
-            text->setFontFeatures(fragment.font.features);
-            text->setFontWeight(fragment.font.weight);
+            setTextFont(*text, fragment.font);
             text->setMaxLines(1);
             text->setPosition(fragment.inset, fragment.baseline);
             text->setSize(fragment.width - 2 * fragment.inset, fragment.height);
@@ -5218,10 +5220,7 @@ struct TranscriptView::Impl {
             button->inputArea()->setFocusOnPointerPress(false);
             button->inputArea()->setTabFocusKey(slot.actionFocusKey("reaction", reaction.emoji));
             button->setText(reaction.label);
-            button->setFontSize(g.metadataFont);
-            button->label()->setFontFamily(themeUiFont().family);
-            button->label()->setFontFeatures(themeUiFont().features);
-            button->label()->setFontWeight(themeUiFont().weight);
+            setMessageButtonFont(*button, g.metadataFont);
             button->setVariant(ButtonVariant::Secondary);
             button->setPosition(x + reaction.x, reaction.y + 3 * g.scale);
             button->setSize(reaction.width, g.reaction - 5 * g.scale);
@@ -5243,9 +5242,7 @@ struct TranscriptView::Impl {
             slot.bubbleTime = time.get();
             time->setText(row.footerText);
             time->setFontSize(g.timeFont);
-            time->setFontFamily(g.timeStyle.family);
-            time->setFontFeatures(g.timeStyle.features);
-            time->setFontWeight(g.timeStyle.weight);
+            setTextFont(*time, g.timeStyle);
             time->setMaxLines(0);
             time->setMaxWidth(row.clockWidth);
             time->setTextAlign(TextAlign::End);
@@ -5752,15 +5749,13 @@ struct TranscriptView::Impl {
         const bool changed =
             lastLayoutInputs != next || namesChanged || lastGapState != gaps ||
             lastNickColors != settings.nickColors || lastNickPalette != settings.nickPalette ||
-            lastAvatarStyle != settings.avatarStyle || lastUiFont != themeUiFont() ||
-            lastMessageFont != themeMessageFont();
+            lastAvatarStyle != settings.avatarStyle || lastMessageFont != themeMessageFont();
         if (changed) {
             lastLayoutInputs = next;
             lastGapState = std::move(gaps);
             lastNickColors = settings.nickColors;
             lastNickPalette = settings.nickPalette;
             lastAvatarStyle = settings.avatarStyle;
-            lastUiFont = themeUiFont();
             lastMessageFont = themeMessageFont();
         }
         return changed;
@@ -5853,6 +5848,7 @@ struct TranscriptView::Impl {
                 control.button->setVisible(false);
             empty->setVisible(true);
             empty->setText("Select a conversation to see its messages.");
+            setTextFont(*empty, themeMessageFont());
             typing->setVisible(false);
             showAffordance(*mentionFooter, false);
             showAffordance(*unseen, false);
@@ -5965,6 +5961,7 @@ struct TranscriptView::Impl {
         const float occlusion = 0;
         scroll->setSize(width, height);
         if (!buffer || !cache) {
+            setTextFont(*empty, themeMessageFont());
             cancelFocusReveal();
             canvas->setSize(width, height);
             empty->setPosition(12, 40);
@@ -6027,11 +6024,12 @@ struct TranscriptView::Impl {
         for (const auto &gap : c.gaps)
             if (gap.row == absent)
                 c.header += gapExtent;
-        history->setFontSize(g.uiFont);
+        setMessageButtonFont(*history, g.controlFont);
         history->setControlHeight(gapExtent);
         history->setPosition(0, 0);
         history->setSize(bodyWidth, olderExtent);
-        empty->setFontSize(g.uiFont);
+        empty->setFontSize(g.controlFont);
+        setTextFont(*empty, themeMessageFont());
         empty->setPosition(12 * g.scale, c.header + 12 * g.scale);
         empty->setMaxWidth(std::max(1.f, bodyWidth - 24 * g.scale));
         double desired = oldScroll;
@@ -6380,7 +6378,7 @@ struct TranscriptView::Impl {
             button->setTooltip(gap.unavailable
                                    ? "The server could not supply this missing history"
                                    : "Missing history loads when this interval is visible");
-            button->setFontSize(g.uiFont);
+            setMessageButtonFont(*button, g.controlFont);
             button->setControlHeight(gapExtent);
             if (control.source != buffer->id || control.id != gap.id) {
                 control.source = buffer->id;
@@ -6460,9 +6458,12 @@ struct TranscriptView::Impl {
         const auto mentionText = std::to_string(mentions.size());
         const float pillWidth =
             std::max(44 * g.scale,
-                     std::ceil(renderer.measureText(mentionText, g.uiFont, themeUiFont()).width) +
+                     std::ceil(renderer.measureText(mentionText, g.controlFont, themeMessageFont())
+                                   .width) +
                          24 * g.scale);
-        const float controlHeight = 28 * g.scale;
+        const float controlHeight =
+            std::max(28 * g.scale,
+                     renderer.fontRowExtent(g.controlFont, themeMessageFont()) + 4 * g.scale);
         const float navigatorHeight = 3 * controlHeight;
         const float jumpExtent = 36 * g.scale;
         const float jumpTop = std::max(0.f, height - occlusion - jumpExtent - 8 * g.scale);
@@ -6480,17 +6481,19 @@ struct TranscriptView::Impl {
         olderMention->setPosition(0, 0);
         olderMention->setSize(pillWidth, controlHeight);
         olderMention->setControlHeight(controlHeight);
+        setTextFont(*olderMention->label(), themeMessageFont());
         olderMention->setEnabled(!mentions.empty() && position > 0);
         newerMention->setPosition(0, 2 * controlHeight);
         newerMention->setSize(pillWidth, controlHeight);
         newerMention->setControlHeight(controlHeight);
+        setTextFont(*newerMention->label(), themeMessageFont());
         newerMention->setEnabled(!mentions.empty() && position < mentions.size() - 1);
         mentionCount->setText(mentionText);
         mentionSurface->setSize(pillWidth, navigatorHeight);
         auto pillStyle = mentionSurface->style();
         pillStyle.fill = themeSurfaceColor("surface_container_high");
         mentionSurface->setStyle(pillStyle);
-        mentionCount->setFontSize(g.uiFont);
+        setMessageButtonFont(*mentionCount, g.controlFont);
         mentionCount->setPosition(0, controlHeight);
         mentionCount->setSize(pillWidth, controlHeight);
         mentionCount->setControlHeight(controlHeight);
@@ -6510,13 +6513,21 @@ struct TranscriptView::Impl {
                                      typingTop >= desired - .01 &&
                                      typingTop + footerHeight <= desired + height + .01);
         typingPhrase->setText(typingParticipants.size() == 1 ? "is typing" : "are typing");
-        typingPhrase->setFontFamily(themeMessageFont().family);
-        typingPhrase->setFontFeatures(themeMessageFont().features);
-        typingPhrase->setFontWeight(themeMessageFont().weight);
+        setTextFont(*typingPhrase, themeMessageFont());
         const float typingFont = g.metadataFont;
         const float dotScale = typingFont / 14.f;
         const float textGap = 5 * dotScale;
-        const float overflowWidth = 40 * g.scale;
+        const float overflowPadding = 2 * g.scale;
+        float overflowWidth = 40 * g.scale;
+        for (size_t shown = 0; shown <= typingNicks.size() && shown < typingParticipants.size();
+             ++shown) {
+            const auto metrics =
+                renderer.measureText("+" + std::to_string(typingParticipants.size() - shown),
+                                     typingFont, themeMessageFont());
+            overflowWidth = std::max(overflowWidth,
+                                     std::ceil(std::max(metrics.width, metrics.inkRight)) +
+                                         2 * overflowPadding);
+        }
         typingPhrase->setFontSize(typingFont);
         typingPhrase->setColor(themePairedForeground(themeConversationBackdrop(),
                                                      themeForegroundColor("on_surface_variant")));
@@ -6585,8 +6596,7 @@ struct TranscriptView::Impl {
                 avatar.image->setRadius(style.radius.tl);
             } else {
                 avatar.initial->setColor(color);
-                avatar.initial->setFontFamily(themeUiFont().family);
-                avatar.initial->setFontFeatures(themeUiFont().features);
+                setTextFont(*avatar.initial, themeMessageFont());
                 avatar.initial->setFontSize(avatarSize * .55f);
                 avatar.placement.place(*avatar.initial, renderer, x, y, avatarSize, avatarSize);
             }
@@ -6621,9 +6631,7 @@ struct TranscriptView::Impl {
                 name->setVisible(visible);
                 if (!visible)
                     continue;
-                name->setFontFamily(themeMessageFont().family);
-                name->setFontFeatures(themeMessageFont().features);
-                name->setFontWeight(themeMessageFont().weight);
+                setTextFont(*name, themeMessageFont());
                 name->setFontSize(typingFont);
                 name->setColor(typingNickColors[i]);
                 name->setMaxWidth(available);
@@ -6665,7 +6673,8 @@ struct TranscriptView::Impl {
         }
         typingOverflow->setVisible(remaining > 0);
         typingOverflow->setExcludeSubtreeFromTabOrder(remaining == 0 || !typingOverflowInteractive);
-        typingOverflow->setFontSize(typingFont);
+        setMessageButtonFont(*typingOverflow, typingFont);
+        typingOverflow->setPadding(0, overflowPadding);
         typingOverflow->setPosition(typingX, textY);
         const float overflowExtent =
             std::min(overflowWidth, std::max(0.f, trayWidth - typingX - phraseReserve - textGap));
@@ -6683,7 +6692,10 @@ struct TranscriptView::Impl {
         typingPhrase->setVisible(phraseWidth > 0);
         typingPhrase->measure(renderer);
         typingPhrase->setPosition(typingX, textY);
-        typingX += phraseWidth;
+        const auto paintedPhrase =
+            renderer.measureText(typingPhrase->text(), typingFont, themeMessageFont(),
+                                 typingPhrase->textWrapWidth(), 1);
+        typingX += std::max(phraseWidth, paintedPhrase.inkRight - 5 * dotScale);
         for (size_t i = 0; i < typingDots.size(); ++i) {
             typingDots[i]->setPosition(typingX + (5 + i * 7) * dotScale, textY + nameHeight * .65f);
             typingDots[i]->setSize(std::min(3 * dotScale, trayWidth), 3 * dotScale);
@@ -6694,8 +6706,9 @@ struct TranscriptView::Impl {
             typingList->setSize(width, height);
             typingDismiss->setSize(width, height);
             const float listWidth = std::max(0.f, std::min(280 * g.scale, width - 16 * g.scale));
+            const float listHeader = std::max(32 * g.scale, controlHeight + 4 * g.scale);
             const float listHeight =
-                std::min((typingParticipants.size() * 28 + 40) * g.scale,
+                std::min(listHeader + typingParticipants.size() * controlHeight + 8 * g.scale,
                          std::max(0.f, typingTop - float(desired) - 8 * g.scale));
             const float listX =
                 std::clamp(typing->x() + textStart, 0.f, std::max(0.f, width - listWidth));
@@ -6711,23 +6724,23 @@ struct TranscriptView::Impl {
             typingListTitle->setColor(
                 themePairedForeground(listBackdrop, themeForegroundColor("on_surface")));
             typingListTitle->setPosition(listX + 8 * g.scale, listY + 4 * g.scale);
-            typingListTitle->setFontSize(14 * g.scale);
+            typingListTitle->setFontSize(g.controlFont);
+            setTextFont(*typingListTitle, themeMessageFont());
             typingListTitle->setMaxWidth(std::max(1.f, listWidth - 16 * g.scale));
-            typingListScroll->setPosition(listX, listY + 32 * g.scale);
-            typingListScroll->setSize(listWidth, std::max(0.f, listHeight - 32 * g.scale));
+            typingListScroll->setPosition(listX, listY + listHeader);
+            typingListScroll->setSize(listWidth, std::max(0.f, listHeight - listHeader));
             typingListScroll->setContentScale(g.scale);
             typingListScroll->content()->setGap(0);
             for (size_t i = 0; i < typingListScroll->content()->children().size(); ++i) {
                 auto &row = *static_cast<Flex *>(typingListScroll->content()->children()[i].get());
                 auto *name = static_cast<Label *>(row.children().front().get());
-                name->setFontSize(14 * g.scale);
-                name->setFontFamily(themeUiFont().family);
-                name->setFontFeatures(themeUiFont().features);
+                name->setFontSize(g.controlFont);
+                setTextFont(*name, themeMessageFont());
                 name->setColor(
                     nickTextColor(model, typingParticipants[i], buffer->server, listBackdrop));
                 name->setMaxWidth(std::max(1.f, listWidth - 24 * g.scale));
-                row.setMinHeight(28 * g.scale);
-                row.setMaxHeight(28 * g.scale);
+                row.setMinHeight(controlHeight);
+                row.setMaxHeight(controlHeight);
                 row.setPadding(0, 8 * g.scale);
             }
             typingList->layout(renderer);

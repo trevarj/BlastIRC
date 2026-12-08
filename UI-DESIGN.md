@@ -83,9 +83,13 @@ Honor Noctalia's resolved `pure_black_dark` surface ramp: black backdrop/surface
 
 Transparency is explicitly off by default. The saved opacity is an intensity used only when transparency is enabled. Apply transparency to background fills across shell panels, bubbles, composer controls, menus, and dialogs; text, icons, and focus marks remain opaque. Do not use whole-node/window opacity. Account for stacked background layers rather than claiming equal final transparency from identical alpha values. No desktop capture. Compositor support is required; low opacity cannot guarantee contrast over arbitrary wallpaper.
 
+Background blur is off by default. It requires transparency, surface opacity below 100%, and a compositor that supports Wayland background effects. If blur is unavailable, the window stays transparent without blur. Blur strength is controlled by the compositor.
+
 Unread badges show a count on an opaque primary plate; mentions use an `@` count on a distinct error plate. Selection uses a separate shape cue. Repair paired foregrounds against their plates for readable contrast independent of surface transparency.
 
 Interface scale `I` and Message text scale `M` are independent, each 0.7–2.0 with default 1.0, preserving existing UI/message font choices. Chrome uses `I`; message body and metadata use `M`. Stacked and bubble messages use `16 × M`, aligned IRC and utility rows use `15 × M`, and the composer matches the active buffer. Output density does not affect logical font size. Native shaping preserves platform glyph and color-emoji fallback.
+
+The message typeface covers the whole conversation pane, including sender names, timestamps, replies, inline previews, and the composer. Navigation, settings, and app-wide popups keep the UI typeface. Explicit IRC formatting still takes precedence.
 
 UI and message typeface weights are independent saved settings (`appearance.ui_font_weight`, `appearance.message_font_weight`), both default 400, with Light 300, Regular 400, Medium 500, Semibold 600 and Bold 700 choices in Appearance → Fonts. Refresh native controls, popup options, measurement and reflow live without altering families, scales, drafts, selection, emoji or explicit emphasis. The composer follows message weight. Native popup requests carry the complete `TextFont` through sizing, painting and submenus; omitted fonts retain the library's normal defaults without BlastIRC settings dependencies.
 

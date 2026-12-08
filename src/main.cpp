@@ -622,10 +622,17 @@ int main(int argc, char **argv) {
                 popupOpeningKey = event.key;
         });
 
+        const auto syncBackgroundBlur = [&] {
+            app.model.backgroundBlurSupported = window.supportsBackgroundBlur();
+            window.setBackgroundBlur(app.model.backgroundBlurSupported &&
+                                     app.model.settings.backgroundBlur &&
+                                     blast::themeSurfaceAlpha() < 1.f);
+        };
         const auto showWindow = [&] {
             windowRendered = false;
             if (!window.initialize())
                 throw std::runtime_error("Cannot create BlastIRC native Wayland window");
+            syncBackgroundBlur();
             dropdown.setParent(window.xdgSurface(), window.wlSurface(),
                                connection.outputForSurface(window.wlSurface()));
             input.setTextInputContext(window.wlSurface(), &ime);
@@ -763,6 +770,7 @@ int main(int argc, char **argv) {
                         notifications.update(app.model, active, Clock::now());
                     const auto revision = blast::themeRevision();
                     theme.update(app.model);
+                    syncBackgroundBlur();
                     if (revision != blast::themeRevision())
                         root.markPaintDirty();
                     if (fontFamily != blast::themeUiFont().family) {

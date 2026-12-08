@@ -165,12 +165,25 @@ foreign_toplevel = 'wlr-foreign-toplevel-management-unstable-v1'
 foreign_toplevel_xml = meson.project_source_root() / 'vendor/noctalia/protocols' / (foreign_toplevel + '.xml')
 # Track the vendored XML without using it as a sandboxed subproject source.
 fs.read(foreign_toplevel_xml)
-foreign_toplevel_sources = []
-foreach protocol_output : [['client-header', '-client-protocol.h'], ['private-code', '-client-protocol.c']]
-  foreign_toplevel_sources += configure_file(
-    output: foreign_toplevel + protocol_output[1],
-    command: [wayland_scanner, protocol_output[0], foreign_toplevel_xml, '@OUTPUT@'],
-  )
+app_protocols = [[foreign_toplevel, foreign_toplevel_xml]]
+app_protocol_cpp_args = []
+wayland_protocols_dep = dependency('wayland-protocols', method: 'pkg-config', required: false)
+if wayland_protocols_dep.found()
+  background_effect = 'ext-background-effect-v1'
+  background_effect_xml = wayland_protocols_dep.get_variable(pkgconfig: 'pkgdatadir') / 'staging' / 'ext-background-effect' / (background_effect + '.xml')
+  if fs.is_file(background_effect_xml)
+    app_protocols += [[background_effect, background_effect_xml]]
+    app_protocol_cpp_args += ['-DBLASTIRC_HAVE_BACKGROUND_EFFECT']
+  endif
+endif
+app_protocol_sources = []
+foreach protocol : app_protocols
+  foreach protocol_output : [['client-header', '-client-protocol.h'], ['private-code', '-client-protocol.c']]
+    app_protocol_sources += configure_file(
+      output: protocol[0] + protocol_output[1],
+      command: [wayland_scanner, protocol_output[0], protocol[1], '@OUTPUT@'],
+    )
+  endforeach
 endforeach
 
 executable('blastirc',
@@ -178,11 +191,11 @@ executable('blastirc',
   'src/platform/window.cpp',
   'src/platform/tray.cpp',
   'src/platform/capture.cpp',
-  foreign_toplevel_sources,
+  app_protocol_sources,
   include_directories: src_inc,
   dependencies: app_deps + [gio_dep],
   link_whole: app_core,
-  cpp_args: app_cpp_args,
+  cpp_args: app_cpp_args + app_protocol_cpp_args,
   install: true,
 )
 

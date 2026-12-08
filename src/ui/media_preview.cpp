@@ -91,8 +91,7 @@ std::string hostOf(std::string_view url) {
     auto host = url.substr(start + 3);
     return std::string(host.substr(0, host.find_first_of("/?#")));
 }
-void labelStyle(Label &label, float size, int lines = 1) {
-    const auto &font = themeUiFont();
+void labelStyle(Label &label, float size, const TextFont &font, int lines = 1) {
     label.setUseMarkup(false);
     label.setMaxLines(lines);
     label.setFontFamily(font.family);
@@ -413,7 +412,7 @@ struct MediaPreviewController::Impl {
             background->setRadius(themeCornerRadius());
             const float pad = std::min(12 * scale, w / 8), inner = std::max(0.f, w - 2 * pad);
             for (auto *label : {title, status}) {
-                labelStyle(*label, Style::fontSizeCaption * scale);
+                labelStyle(*label, Style::fontSizeCaption * scale, themeUiFont());
                 label->setColor(ink);
                 label->setMaxWidth(inner);
             }
@@ -531,7 +530,8 @@ struct MediaPreviewController::Impl {
     static float prepareCaption(Renderer &renderer, Label &caption, Label &site, const Entry &entry,
                                 float width, float scale) {
         const float inner = std::max(1.f, width - 16 * scale);
-        labelStyle(caption, Style::fontSizeCaption * scale, entry.confirmedLink ? 2 : 1);
+        labelStyle(caption, Style::fontSizeCaption * scale, themeMessageFont(),
+                   entry.confirmedLink ? 2 : 1);
         caption.setMaxWidth(inner);
         caption.setText(entry.title.empty() ? (entry.confirmedLink ? entry.host : entry.original)
                                             : entry.title);
@@ -540,7 +540,7 @@ struct MediaPreviewController::Impl {
             const bool showSite = !entry.title.empty() && entry.title != entry.host;
             site.setVisible(showSite);
             if (showSite) {
-                labelStyle(site, Style::fontSizeMini * scale);
+                labelStyle(site, Style::fontSizeMini * scale, themeMessageFont());
                 site.setMaxWidth(inner);
                 site.setText(entry.host);
                 site.measure(renderer);
@@ -1474,7 +1474,7 @@ void MediaPreviewCard::doLayout(Renderer &renderer) {
         Node::doLayout(renderer);
         return;
     }
-    labelStyle(*s.status, Style::fontSizeCaption * scale, 4);
+    labelStyle(*s.status, Style::fontSizeCaption * scale, themeMessageFont(), 4);
     s.status->setMaxWidth(std::max(0.f, w - 16 * scale));
     s.status->setPosition(8 * scale, 8 * scale);
     const bool contentTile = !thumb && replacing;

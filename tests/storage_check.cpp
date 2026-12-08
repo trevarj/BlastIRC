@@ -3022,7 +3022,7 @@ int main() {
                    expected.settings.cursorSmoothBlinkMs == 1500);
             assert(expected.settings.peopleMode == SidebarMode::Hidden);
             assert(expected.settings.opacity == 1.f && !expected.settings.transparency &&
-                   expected.settings.messageLayouts.empty());
+                   !expected.settings.backgroundBlur && expected.settings.messageLayouts.empty());
             assert(expected.settings.channelMessageLayout == MessageLayout::Stacked &&
                    expected.settings.directMessageLayout == MessageLayout::Bubbles);
             storage.save(expected); // Closing an unfinished wizard preserves preferences only.
@@ -3047,6 +3047,7 @@ int main() {
             s.presence = PresenceMode::Hidden;
             s.opacity = .63f;
             s.transparency = true;
+            s.backgroundBlur = true;
             s.scale = 1.25f;
             s.messageScale = 1.6f;
             s.sendMotion = SendMotion::Rise;
@@ -3190,8 +3191,8 @@ int main() {
             assert(a.pinnedBuffers == e.pinnedBuffers);
             assert(a.fx == e.fx && a.presence == e.presence && a.opacity == e.opacity &&
                    a.scale == e.scale && a.masterVolume == e.masterVolume);
-            assert(a.transparency == e.transparency && a.messageLayouts == e.messageLayouts &&
-                   !a.messageLayouts.contains("Libera/#b"));
+            assert(a.transparency == e.transparency && a.backgroundBlur == e.backgroundBlur &&
+                   a.messageLayouts == e.messageLayouts && !a.messageLayouts.contains("Libera/#b"));
             assert(a.gravity == e.gravity && a.drag == e.drag && a.shake == e.shake &&
                    a.reducedMotion == e.reducedMotion && a.sound == e.sound);
             assert(a.typingSend == e.typingSend && a.typingReceive == e.typingReceive &&
@@ -3479,7 +3480,8 @@ int main() {
             Storage storage;
             storage.load(legacy);
             assert(!legacy.firstRun && legacy.settings.opacity == .5f);
-            assert(!legacy.settings.transparency && legacy.settings.messageLayouts.empty());
+            assert(!legacy.settings.transparency && !legacy.settings.backgroundBlur &&
+                   legacy.settings.messageLayouts.empty());
             assert(legacy.settings.channelMessageLayout == MessageLayout::Stacked &&
                    legacy.settings.directMessageLayout == MessageLayout::Bubbles);
             assert(legacy.settings.scale == 1.f && legacy.settings.messageScale == 1.f);
@@ -4408,6 +4410,7 @@ int main() {
             {"[appearance]\nfx = false\n", "fx"},
             {"[presence]\nmode = 'global'\n", "presence.mode"},
             {"[appearance]\ntransparency = 'yes'\n", "transparency"},
+            {"[appearance]\nbackground_blur = 'yes'\n", "background_blur"},
             {"cursor = 'line'\n", "cursor"},
             {"[cursor]\nshape = 'block'\n", "cursor.shape"},
             {"[cursor]\neffect = 'particles'\n", "cursor.effect"},

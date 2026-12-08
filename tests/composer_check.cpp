@@ -4519,6 +4519,9 @@ void runComposerNativeCheck(bool predictionOnly) {
         // Real composer consumers: command completion, native projection and contextual ghost.
         {
             Model model;
+            model.settings.uiFont = "monospace";
+            model.settings.messageFont = "sans-serif";
+            model.settings.messageFontWeight = 500;
             auto &buffer = model.buffers["test/#room"];
             buffer.id = "test/#room";
             buffer.server = "test";
@@ -4557,12 +4560,23 @@ void runComposerNativeCheck(bool predictionOnly) {
             };
             // Native input dispatch prepares layout before typing can anchor a popup.
             frame();
+            auto *placeholder = contextText(*input, "Message #room");
+            assert(placeholder && nativeVisible(*placeholder) &&
+                   placeholder->font() == themeMessageFont());
+            input->setValue("\x11" "fixed");
+            frame();
+            assert(input->displayProjection()->markup.contains("font_family=\"JetBrains Mono\""));
             auto *emojiPopup = completionPopup(root);
             assert(emojiPopup && static_cast<Node *>(emojiPopup) != static_cast<Node *>(popup));
             input->setValue("/ki");
             frame();
             assert(popup->visible());
             assert(!emojiPopup->visible());
+            auto *caption = contextText(*popup, "/kick");
+            auto *description = contextText(*popup, "Remove someone from a channel");
+            assert(caption && description && nativeVisible(*caption) && nativeVisible(*description) &&
+                   caption->font() == themeMessageFont() &&
+                   description->font() == themeMessageFont());
             const auto before = input->editingState();
             const auto undoBefore = before.history->undo.size();
             assert(editors.handleCompletionKey(XKB_KEY_Tab, 0));
@@ -4572,10 +4586,11 @@ void runComposerNativeCheck(bool predictionOnly) {
                    input->editingState().history->undo.back() == before.current);
             const float nativeHeight = input->height();
             auto *ghost = contextText(*input, "nick");
-            assert(ghost && nativeVisible(*ghost));
+            assert(ghost && nativeVisible(*ghost) && ghost->font() == themeMessageFont());
             const auto &projection = *input->displayProjection();
             auto *commandGlyphs = contextText(*input, "/kick");
-            assert(commandGlyphs);
+            assert(commandGlyphs && commandGlyphs->font() == themeMessageFont() &&
+                   !projection.markup.contains("font_family="));
             const auto glyphs = renderer.measureText(
                 projection.markup, commandGlyphs->fontSize(), commandGlyphs->font(), 600, 1,
                 commandGlyphs->textAlign(), commandGlyphs->ellipsize(), true);
@@ -4938,6 +4953,7 @@ void runComposerNativeCheck(bool predictionOnly) {
             Model model;
             model.settings.scale = 1;
             model.settings.uiFont = "monospace";
+            model.settings.messageFont = "sans-serif";
             model.settings.reducedMotion = true;
             model.networks["test"].name = "Network\u2029second";
             auto &buffer = model.buffers["test/#room"];
@@ -4975,7 +4991,8 @@ void runComposerNativeCheck(bool predictionOnly) {
             auto *contextLabel =
                 contextTextNode ? dynamic_cast<Label *>(contextTextNode->parent()) : nullptr;
             assert(contextLabel && contextLabel->fontSize() > 0 &&
-                   contextLabel->font().family == model.settings.uiFont);
+                   contextLabel->font() == themeMessageFont() &&
+                   contextTextNode->font() == themeMessageFont());
             const float unzoomedContextFont = contextLabel->fontSize();
             model.settings.scale = 2;
             theme.update(model);
@@ -4986,7 +5003,7 @@ void runComposerNativeCheck(bool predictionOnly) {
             composer->arrange(renderer, {0, 0, 392, zoomMinimum});
             composer->layout(renderer);
             assert(contextLabel->fontSize() == 2 * unzoomedContextFont &&
-                   contextLabel->font().family == model.settings.uiFont);
+                   contextLabel->font() == themeMessageFont());
             assert(contextLabel && nativeVisible(*contextLabel) &&
                    contextLabel->text().contains("#room second third fourth") &&
                    contextLabel->text().find('\n') == std::string::npos &&
@@ -5003,6 +5020,7 @@ void runComposerNativeCheck(bool predictionOnly) {
                 auto *button = composerAction(*composer, role);
                 assert(button && nativeVisible(*button) && button->inputArea()->width() >= 32 &&
                        button->inputArea()->height() >= 32);
+                assert(button->label()->font() == themeMessageFont());
                 within(*button, *composer);
             }
             assert(input->value() == "draft" && dispatcher.focusedArea() == input->inputArea());

@@ -59,7 +59,6 @@ class Row final : public InputArea {
             label->setMaxLines(1);
             label->setHitTestVisible(false);
         }
-        command->setFontFamily("JetBrains Mono");
         setOnEnter([this](const auto &) { paint(); });
         setOnLeave([this] { paint(); });
         setOnPress([this](const auto &) { paint(); });
@@ -96,9 +95,9 @@ class Row final : public InputArea {
 
     void style(float scale, const TextFont &font) {
         zoom = scale;
-        if (description->font().family != font.family)
-            description->setFontFamily(font.family);
         for (auto *label : {command, description}) {
+            if (label->font().family != font.family)
+                label->setFontFamily(font.family);
             if (label->font().weight != font.weight)
                 label->setFontWeight(font.weight);
             if (label->font().features != font.features)

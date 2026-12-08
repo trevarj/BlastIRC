@@ -2922,8 +2922,9 @@ void Ui::Impl::syncUploadPanel() {
         retireSubtreePointerCapture(*uploadText);
     uploadText->setVisible(showText);
     uploadText->setExcludeSubtreeFromTabOrder(!showText);
-    const auto &font = themeUiFont();
+    const auto &font = themeMessageFont();
     uploadText->setFontFamily(font.family);
+    uploadText->setFontFeatures(font.features);
     uploadText->setFontSize(14 * scale);
     uploadText->setFontWeight(font.weight);
     uploadText->setFrameRadius(themeCornerRadius());
@@ -3055,6 +3056,7 @@ void Ui::Impl::syncUploadPanel() {
         button->setControlHeight(32 * scale);
         button->setRadius(themeCornerRadius());
         button->label()->setFontFamily(font.family);
+        button->label()->setFontFeatures(font.features);
         button->label()->setFontWeight(font.weight);
     }
     uploadHostActions->setVisible(canChangeHost);

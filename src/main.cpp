@@ -39,19 +39,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <glib.h>
+#include <gio/gio.h>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <poll.h>
-#include <spawn.h>
 #include <stdexcept>
 #include <sys/prctl.h>
-#include <sys/wait.h>
-#include <unistd.h>
 #include <utility>
-
-extern char **environ;
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -60,74 +56,176 @@ void stop(int) { stopping = 1; }
 
 class Notifications {
   public:
+    struct Destination {
+        std::string buffer, message, token;
+    };
+
+    ~Notifications() {
+        g_cancellable_cancel(cancel_);
+        g_object_unref(cancel_);
+        if (bus_) {
+            g_dbus_connection_signal_unsubscribe(bus_, signals_);
+            g_dbus_connection_signal_unsubscribe(bus_, ownerChanged_);
+            g_object_unref(bus_);
+        }
+    }
+
     void clear() { pending_.clear(); }
+    std::optional<Destination> takeActivation() { return std::exchange(activation_, {}); }
 
     void update(const blast::Model &model, bool focused, Clock::time_point now) {
-        std::erase_if(children_, [](pid_t pid) {
-            const auto result = waitpid(pid, nullptr, WNOHANG);
-            return result > 0 || (result < 0 && errno == ECHILD);
-        });
         if (focused || !std::getenv("DBUS_SESSION_BUS_ADDRESS"))
             return;
 
-        // Expire before collecting so later mentions start a new window, not a debounce.
-        std::erase_if(pending_, [&](const auto &item) {
-            const auto &burst = item.second;
-            if (burst.deadline > now)
-                return false;
-            if (!stopping && children_.size() < 8)
-                send(burst);
-            return true;
-        });
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            if (it->second.deadline > now) {
+                ++it;
+                continue;
+            }
+            if (!stopping && sending_ < 8)
+                send(it->first, it->second);
+            it = pending_.erase(it);
+        }
         for (const auto &event : model.effects) {
             if (event.type != "notify" || event.history)
                 continue;
-            // DM events already target the sender, not our own nick.
-            const auto network = model.networks.find(event.server);
-            const std::string_view mapping = network == model.networks.end()
-                                                 ? std::string_view{"rfc1459"}
-                                                 : std::string_view{network->second.caseMapping};
-            auto &burst = pending_[{event.server, blast::irc::casefold(event.target, mapping)}];
+            auto &burst = pending_[event.sourceBuffer];
             if (burst.count++ == 0) {
                 burst.deadline = now + std::chrono::milliseconds(700);
                 burst.target = event.target;
                 burst.nick = event.nick;
             }
             burst.text = event.text;
+            burst.message = event.id;
         }
     }
 
   private:
+    static constexpr auto service = "org.freedesktop.Notifications";
+    static constexpr auto path = "/org/freedesktop/Notifications";
+
     struct Burst {
         Clock::time_point deadline;
-        std::string target, nick, text;
+        std::string target, nick, text, message;
         std::size_t count = 0;
     };
+    struct Delivery {
+        Notifications *notifications;
+        GCancellable *cancel;
+        Destination destination;
+    };
 
-    std::map<std::pair<std::string, std::string>, Burst> pending_;
-    std::vector<pid_t> children_;
+    std::map<std::string, Burst> pending_;
+    std::map<std::pair<std::string, guint32>, Destination> delivered_;
+    std::optional<Destination> activation_;
+    GCancellable *cancel_ = g_cancellable_new();
+    GDBusConnection *bus_ = nullptr;
+    guint signals_ = 0, ownerChanged_ = 0;
+    unsigned sending_ = 0;
 
-    void send(const Burst &burst) {
+    bool connectBus() {
+        if (bus_)
+            return true;
+        bus_ = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+        if (!bus_)
+            return false;
+        signals_ =
+            g_dbus_connection_signal_subscribe(bus_, service, service, nullptr, path, nullptr,
+                                               G_DBUS_SIGNAL_FLAGS_NONE, signal, this, nullptr);
+        ownerChanged_ = g_dbus_connection_signal_subscribe(
+            bus_, "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+            "/org/freedesktop/DBus", service, G_DBUS_SIGNAL_FLAGS_NONE, signal, this, nullptr);
+        return true;
+    }
+
+    static void signal(GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
+                       const gchar *member, GVariant *parameters, gpointer data) {
+        auto &self = *static_cast<Notifications *>(data);
+        const std::string_view name(member);
+        if (name == "NameOwnerChanged" &&
+            g_variant_is_of_type(parameters, G_VARIANT_TYPE("(sss)"))) {
+            const char *serviceName, *oldOwner, *newOwner;
+            g_variant_get(parameters, "(&s&s&s)", &serviceName, &oldOwner, &newOwner);
+            if (*oldOwner)
+                std::erase_if(self.delivered_,
+                              [&](const auto &item) { return item.first.first == oldOwner; });
+        } else if (name == "NotificationClosed" &&
+                   g_variant_is_of_type(parameters, G_VARIANT_TYPE("(uu)"))) {
+            guint32 id, reason;
+            g_variant_get(parameters, "(uu)", &id, &reason);
+            self.delivered_.erase({sender, id});
+        } else if ((name == "ActivationToken" || name == "ActionInvoked") &&
+                   g_variant_is_of_type(parameters, G_VARIANT_TYPE("(us)"))) {
+            guint32 id;
+            const char *value;
+            g_variant_get(parameters, "(u&s)", &id, &value);
+            if (auto notice = self.delivered_.find({sender, id}); notice != self.delivered_.end()) {
+                if (name == "ActivationToken")
+                    notice->second.token = value;
+                else if (std::string_view(value) == "default") {
+                    self.activation_ = std::move(notice->second);
+                    self.delivered_.erase(notice);
+                }
+            }
+        }
+    }
+
+    static void sent(GObject *source, GAsyncResult *result, gpointer data) {
+        const std::unique_ptr<Delivery> delivery(static_cast<Delivery *>(data));
+        auto *reply = g_dbus_connection_send_message_with_reply_finish(G_DBUS_CONNECTION(source),
+                                                                       result, nullptr);
+        if (!g_cancellable_is_cancelled(delivery->cancel)) {
+            auto &self = *delivery->notifications;
+            --self.sending_;
+            if (reply &&
+                g_dbus_message_get_message_type(reply) == G_DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+                const auto *sender = g_dbus_message_get_sender(reply);
+                auto *body = g_dbus_message_get_body(reply);
+                if (sender && body && g_variant_is_of_type(body, G_VARIANT_TYPE("(u)"))) {
+                    guint32 id;
+                    g_variant_get(body, "(u)", &id);
+                    self.delivered_.insert_or_assign({sender, id},
+                                                     std::move(delivery->destination));
+                }
+            }
+        }
+        if (reply)
+            g_object_unref(reply);
+        g_object_unref(delivery->cancel);
+    }
+
+    void send(const std::string &buffer, Burst &burst) {
+        static constexpr auto appId = "io.github.trevarj.blastirc";
         static const std::string icon = [] {
             std::error_code error;
-            const auto path = std::filesystem::canonical(paths::assetPath("icon.png"), error);
-            return !error && std::filesystem::is_regular_file(path, error)
-                       ? "--icon=" + path.string()
-                       : std::string("--icon=io.github.trevarj.blastirc");
+            const auto iconPath = std::filesystem::canonical(paths::assetPath("icon.png"), error);
+            return !error && std::filesystem::is_regular_file(iconPath, error) ? iconPath.string()
+                                                                               : std::string(appId);
         }();
         const std::string title =
             burst.count == 1 ? burst.nick + " in " + burst.target
                              : std::to_string(burst.count) + " mentions in " + burst.target;
+        if (!g_utf8_validate(title.c_str(), -1, nullptr) ||
+            !g_utf8_validate(burst.text.c_str(), -1, nullptr) || !connectBus())
+            return;
         gchar *body = g_markup_escape_text(burst.text.c_str(), -1);
-        const char *args[] = {
-            "notify-send", "--app-name=BlastIRC", icon.c_str(), "--category=im.received",
-            "--",          title.c_str(),         body,         nullptr};
-        pid_t pid = 0;
-        const int result = posix_spawnp(&pid, "notify-send", nullptr, nullptr,
-                                        const_cast<char *const *>(args), environ);
+        const char *actions[] = {"default", "Open BlastIRC", nullptr};
+        GVariantBuilder hints;
+        g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
+        g_variant_builder_add(&hints, "{sv}", "category", g_variant_new_string("im.received"));
+        g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string(appId));
+        auto *message = g_dbus_message_new_method_call(service, path, service, "Notify");
+        g_dbus_message_set_body(message,
+                                g_variant_new("(susss^asa{sv}i)", "BlastIRC", 0u, icon.c_str(),
+                                              title.c_str(), body, actions, &hints, -1));
         g_free(body);
-        if (result == 0)
-            children_.push_back(pid);
+        ++sending_;
+        g_dbus_connection_send_message_with_reply(
+            bus_, message, G_DBUS_SEND_MESSAGE_FLAGS_NONE, 5000, nullptr, cancel_, sent,
+            new Delivery{this,
+                         G_CANCELLABLE(g_object_ref(cancel_)),
+                         {buffer, std::move(burst.message), {}}});
+        g_object_unref(message);
     }
 };
 
@@ -310,6 +408,8 @@ int main(int argc, char **argv) {
 
         bool closeRequested = false, restoreRequested = false;
         const auto closeWindow = [&] { closeRequested = true; };
+        bool windowRendered = false;
+        std::optional<std::string> activationToken;
         Notifications notifications;
         std::optional<blast::Tray> tray;
         if (!opts.frames)
@@ -317,6 +417,7 @@ int main(int argc, char **argv) {
                 app.model, [&] { restoreRequested = true; }, [&] { app.model.quit = true; });
         window.setClosedCallback(closeWindow);
         window.setRenderedCallback([&] {
+            windowRendered = true;
             ++frame;
             if (opts.frames && frame >= static_cast<std::uint64_t>(opts.frames))
                 app.model.quit = true;
@@ -518,6 +619,7 @@ int main(int argc, char **argv) {
         });
 
         const auto showWindow = [&] {
+            windowRendered = false;
             if (!window.initialize())
                 throw std::runtime_error("Cannot create BlastIRC native Wayland window");
             dropdown.setParent(window.xdgSurface(), window.wlSurface(),
@@ -552,13 +654,26 @@ int main(int argc, char **argv) {
                 laidOutBeforeEffects = false;
                 for (auto &callback : DeferredCall::takePending())
                     callback();
-                if (tray)
-                    tray->dispatch();
+                for (int i = 0; i < 16 && g_main_context_iteration(nullptr, false); ++i) {
+                }
                 if (app.model.quit || stopping)
                     break;
-                if (tray && !window.isRunning() && (restoreRequested || !tray->available()))
+                if (auto destination = notifications.takeActivation()) {
+                    app.model.actions.push_back({"source-jump",
+                                                 std::move(destination->buffer),
+                                                 std::move(destination->message),
+                                                 {}});
+                    activationToken = std::move(destination->token);
+                    restoreRequested = true;
+                    nextTick = Clock::now();
+                }
+                if (!window.isRunning() && (restoreRequested || (tray && !tray->available())))
                     showWindow();
                 restoreRequested = false;
+                if (windowRendered && activationToken) {
+                    window.activate(*activationToken);
+                    activationToken.reset();
+                }
                 while (wl_display_prepare_read(connection.display()) != 0) {
                     if (wl_display_dispatch_pending(connection.display()) < 0)
                         throw std::runtime_error(connection.describeDisplayError(errno));

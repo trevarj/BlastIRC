@@ -31,7 +31,7 @@ If a TLS server or soju bouncer uses a self-signed certificate, choose **Review 
 - Use keyboard navigation, command and nickname completion, emoji completion and Emacs-style editing. Open **Chats** with `Ctrl+X B`, or cycle through unread channels and DMs with `Ctrl+X Ctrl+Space`.
 - Assign shortcuts in **Settings → Keyboard**. New actions start unbound. IRC command shortcuts fill the composer without sending; Undo restores the previous draft.
 - Exchange native IRCv3 typing indicators, replies, reactions and read markers, and load history when supported by the server or bouncer.
-- Search local history and receive desktop mention alerts grouped by conversation when several arrive together.
+- Search local history and receive desktop mention alerts grouped by conversation when several arrive together. Click an alert to reopen BlastIRC at the message shown in it.
 - With a compatible system tray, closing the window keeps BlastIRC connected. A blue dot shows unread activity in unmuted chats, and a red dot takes over for unread mentions. Hover for mention counts followed by unread channel counts, or choose **Jump to next mention** to open the exact message. The tray menu also lets you reopen or quit (**right-click** on some desktops).
 - Configure independent UI and message fonts and weights, Noctalia colors, scale, transparency, motion and sound.
 - Review uploads before sharing links and load link, image and media previews on click by default.

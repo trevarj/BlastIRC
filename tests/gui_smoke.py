@@ -3963,7 +3963,7 @@ def native_reply_excerpt_region(window, preferences, destination, label):
     result = subprocess.run(["tesseract", str(image), "stdout", "--psm", "11", "tsv"],
                             check=True, capture_output=True, text=True, timeout=20)
     headings = []
-    for row in csv.DictReader(io.StringIO(result.stdout), delimiter="\t"):
+    for row in csv.DictReader(io.StringIO(result.stdout), delimiter="\t", quoting=csv.QUOTE_NONE):
         if row.get("text", "").casefold() != "replying":
             continue
         left, top, glyph_width, glyph_height = (int(row[key]) for key in ("left", "top", "width", "height"))

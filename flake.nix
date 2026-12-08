@@ -187,7 +187,6 @@
         postFixup = ''
           wrapProgram $out/bin/blastirc \
             --run 'if [[ ! -v FONTCONFIG_FILE && ! -v FONTCONFIG_PATH && ! -v FONTCONFIG_SYSROOT && ! -r /etc/fonts/fonts.conf ]]; then export FONTCONFIG_FILE=${fallbackFonts}; fi' \
-            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.libnotify ]} \
             --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath [ pkgs.libheif ]}
           substituteInPlace $out/share/blastirc/noctalia-template/apply.sh \
             --replace-fail 'pkill -USR1' '${pkgs.procps}/bin/pkill -USR1' \
@@ -279,7 +278,6 @@
               gdb
               clang-tools
               nixfmt
-              libnotify
               procps
               nodejs
               ffmpeg
@@ -317,7 +315,6 @@
             wl-clipboard
             grim
             dbus
-            libnotify
             xdg-desktop-portal
             xdg-desktop-portal-gtk
           ];

@@ -10,7 +10,6 @@ class Tray {
   public:
     Tray(Model &model, std::function<void()> restore, std::function<void()> quit);
     ~Tray();
-    void dispatch();
     void update();
     bool available() const;
 

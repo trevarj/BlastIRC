@@ -1966,6 +1966,7 @@ void Application::receive(Event e) {
     if (mention && !foolish && !b.muted && !e.history && !e.own) {
         auto notification = e;
         notification.type = "notify";
+        notification.sourceBuffer = b.id;
         model.effects.push_back(std::move(notification));
     }
     if (!b.muted && !foolish && !e.history && b.unread > previousUnread && !visible(b)) {

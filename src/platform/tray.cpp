@@ -617,11 +617,6 @@ Tray::Tray(Model &model, std::function<void()> restore, std::function<void()> qu
 
 Tray::~Tray() = default;
 
-void Tray::dispatch() {
-    for (int i = 0; i < 16 && g_main_context_iteration(nullptr, false); ++i) {
-    }
-}
-
 void Tray::update() {
     const auto &model = state_->model;
     if (!state_->itemObject || model.now < state_->nextUpdate)

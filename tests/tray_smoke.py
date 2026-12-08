@@ -20,6 +20,7 @@ from threading import Thread
 from capture_readme import DemoIRC, NETWORK, NICK, CHANNEL
 from dpi_smoke import HeadlessSway, capture_png, main_surface_ids, require, stop_group, tree_windows
 from gui_smoke import native_library
+from interface_refresh_smoke import _RefreshNotificationService, _notification_activation
 from upload_soju_smoke import DesktopServices
 
 WATCHER = b"org.kde.StatusNotifierWatcher"
@@ -186,6 +187,7 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
         env = sway.env
         cleanup.enter_context(DesktopServices(env, artifacts, None, None))
         watcher = Watcher(env["DBUS_SESSION_BUS_ADDRESS"], cleanup)
+        notifications = cleanup.enter_context(_RefreshNotificationService(env["DBUS_SESSION_BUS_ADDRESS"]))
         trace = artifacts / "client.log"
         log = cleanup.enter_context(trace.open("wb"))
         client = subprocess.Popen([binary], env=env | {"WAYLAND_DEBUG": "client"},
@@ -371,6 +373,16 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
         sway.until("enabled jump with unread mentions in both channels", lambda: jump_enabled("true"))
         require(not windows(), "unread mentions remapped the hidden native window without a menu click")
 
+        def oldest_notification():
+            notifications.raise_errors()
+            while not notifications.records.empty():
+                item = notifications.records.get_nowait()
+                if item["body"] == f"{NICK}: {oldest}":
+                    return item
+            return None
+
+        notice = sway.until("desktop notification for the first hidden mention", oldest_notification)
+
         def rendered_source(name, expected, *outside):
             screenshot = artifacts / f"{name}.png"
             words = ""
@@ -397,9 +409,33 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
         rendered_source("next-mention", following, oldest, "second elsewhere", later)
         close(jumped)
 
+        token = "blastirc-smoke-notification-hidden"
+        offset = trace.stat().st_size
+        notifications.click(notice, token)
+        notified, = sway.until("notification click to remap the original process", windows)
+        require(notified["id"] not in (initial["id"], jumped["id"]),
+                "notification click did not create a new native toplevel")
+        rendered_source("hidden-notification-source", oldest, following, tail)
+
+        def activated_after_map():
+            wire = trace.read_bytes()[offset:].decode(errors="replace")
+            activate = _notification_activation(token).search(wire)
+            if not activate:
+                return False
+            surface = activate[1]
+            return re.search(
+                rf"\.get_xdg_surface\(new id xdg_surface[@#]\d+, wl_surface[@#]{surface}\).*?"
+                rf"wl_surface[@#]{surface}\.attach\(wl_buffer[@#]\d+,.*?"
+                rf"wl_surface[@#]{surface}\.commit\(", wire[:activate.start()], re.S)
+
+        sway.until("supplied token forwarded after a real buffer commit on the remapped surface",
+                   activated_after_map)
+        close(notified)
+
         click("Open BlastIRC")
         reopened, = sway.until("Open menu action to remap the original process", windows)
-        require(reopened["id"] not in (initial["id"], jumped["id"]), "Open did not create a new native toplevel")
+        require(reopened["id"] not in (initial["id"], jumped["id"], notified["id"]),
+                "Open did not create a new native toplevel")
         close(reopened)
         watcher.stop()
         restored, = sway.until("watcher loss to restore the hidden window", windows)
@@ -410,7 +446,7 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
         require(client.wait(timeout=10) == 0, "Quit menu action did not exit cleanly")
 
     print("Tray smoke passed: native close and remap, unread badge icons and mention-first tooltips, "
-          "successive exact mention jumps, Open, watcher loss, and Quit")
+          "successive exact mention jumps, notification click and activation, Open, watcher loss, and Quit")
 
 
 if __name__ == "__main__":

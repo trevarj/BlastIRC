@@ -4,9 +4,45 @@
 #include <limits>
 #include <wayland-client.h>
 #include <wayland/wayland_connection.h>
+#include <xdg-activation-v1-client-protocol.h>
 #include <xdg-shell-client-protocol.h>
 
 namespace blast {
+namespace {
+class NotificationActivation final : public WaylandExtension {
+  public:
+    explicit NotificationActivation(WaylandConnection &) {}
+
+    void activate(wl_surface *surface, const std::string &token) const {
+        if (activation_)
+            xdg_activation_v1_activate(activation_, token.c_str(), surface);
+    }
+
+    void onGlobal(wl_registry *registry, std::uint32_t name, std::string_view interface,
+                  std::uint32_t) override {
+        if (!activation_ && interface == xdg_activation_v1_interface.name) {
+            name_ = name;
+            activation_ = static_cast<xdg_activation_v1 *>(
+                wl_registry_bind(registry, name, &xdg_activation_v1_interface, 1));
+        }
+    }
+
+    void onGlobalRemove(std::uint32_t name) override {
+        if (name == name_)
+            releaseGlobals();
+    }
+
+    void releaseGlobals() override {
+        if (activation_)
+            xdg_activation_v1_destroy(std::exchange(activation_, nullptr));
+    }
+
+  private:
+    xdg_activation_v1 *activation_ = nullptr;
+    std::uint32_t name_ = 0;
+};
+} // namespace
+
 Window::Window(WaylandConnection &connection, std::uint32_t width, std::uint32_t height)
     : Surface(connection), width_(width), height_(std::max(height, 480u)), normalWidth_(width),
       normalHeight_(height_) {
@@ -19,6 +55,13 @@ void Window::hide() {
     m_connection.unregisterSurface(m_surface);
     destroyRole();
     destroySurface();
+}
+
+void Window::activate(const std::string &token) {
+    if (!token.empty())
+        m_connection.extension<NotificationActivation>().activate(m_surface, token);
+    else if (m_connection.lastInputSerial() && m_connection.seat())
+        m_connection.activateSurface(m_surface);
 }
 
 bool Window::initialize() {

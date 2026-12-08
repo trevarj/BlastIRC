@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <utility>
 #include <wayland/surface.h>
 
@@ -17,6 +18,7 @@ class Window final : public Surface {
     ~Window() override;
     bool initialize() override;
     void hide();
+    void activate(const std::string &token);
     // Native logical height; never below 480. Compositor configure sizes remain authoritative.
     void setMinimumHeight(std::uint32_t height);
     void minimize();

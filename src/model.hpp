@@ -378,6 +378,7 @@ struct Event {
     map<string, string> tags;
     vector<string> params;
     bool silent = false;
+    string sourceBuffer{};
 };
 struct Action {
     string type, buffer, text, extra;

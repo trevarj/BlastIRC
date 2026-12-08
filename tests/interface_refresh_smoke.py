@@ -3676,9 +3676,6 @@ def run_avatar_alignment(ctx):
     return report
 
 
-# Append before the receiving interface_refresh_smoke.py __main__ guard.
-# Dependencies: existing gui/upload helpers and Pillow; stdlib ctypes, hashlib,
-# json, queue, threading, re, pathlib; installed native GIO/GLib/GObject and notify-send.
 import ctypes
 import hashlib
 import json
@@ -3701,6 +3698,7 @@ class _RefreshNotificationService:
       <method name="CloseNotification"><arg type="u" direction="in"/></method>
       <signal name="NotificationClosed"><arg type="u"/><arg type="u"/></signal>
       <signal name="ActionInvoked"><arg type="u"/><arg type="s"/></signal>
+      <signal name="ActivationToken"><arg type="u"/><arg type="s"/></signal>
     </interface></node>'''
 
     def __init__(self, address):
@@ -3733,6 +3731,24 @@ class _RefreshNotificationService:
         self.thread.join(15)
         assert not self.thread.is_alive(), 'Private notification service failed to stop'
         self.raise_errors()
+
+    def sender_pid(self, notification):
+        result = self._bus_call(b'GetConnectionUnixProcessID',
+                                self._tuple(self.v_string(notification['sender'].encode())))
+        try:
+            return self._field(result, 0, self.get_uint)
+        finally:
+            self.v_unref(result)
+
+    def click(self, notification, token):
+        assert notification['actions'] == "['default', 'Open BlastIRC']", notification
+        for member, value in ((b'ActivationToken', token.encode()), (b'ActionInvoked', b'default')):
+            error = ctypes.c_void_p()
+            sent = self.emit(self.connection, notification['sender'].encode(), self.path, self.name,
+                             member, self._tuple(self.v_uint(notification['notification_id']),
+                                                 self.v_string(value)), ctypes.byref(error))
+            self._error(error)
+            assert sent, member
 
     def _serve(self):
         context = connection = node = registration = None
@@ -3903,9 +3919,8 @@ class _RefreshNotificationService:
         try:
             self.methods.append(method.decode())
             if method == b'GetCapabilities':
-                # No body-markup/actions advertised: the service consumes plain synthetic text.
-                capabilities = (ctypes.c_char_p * 1)(b'body')
-                result = self._tuple(self.v_strv(capabilities, 1))
+                capabilities = (ctypes.c_char_p * 3)(b'body', b'actions', b'activation-token')
+                result = self._tuple(self.v_strv(capabilities, len(capabilities)))
             elif method == b'GetServerInformation':
                 result = self._tuple(*(self.v_string(s) for s in
                     (b'BlastIRC private smoke', b'BlastIRC tests', b'1', b'1.2')))
@@ -3946,8 +3961,13 @@ class _RefreshNotificationService:
             self.reply_error(invocation, b'org.freedesktop.DBus.Error.Failed', str(error).encode())
 
 
+def _notification_activation(token, surface=r'\d+'):
+    return re.compile(rf'xdg_activation_v1[@#]\d+\.activate\("{re.escape(token)}",\s*'
+                      rf'wl_surface[@#]({surface})\)')
+
+
 def run_notifications(ctx):
-    """Observe real notify-send Notify traffic without contacting any desktop service."""
+    """Observe actionable native notifications on the owned bus and compositor."""
     output = Path(ctx['destination']).with_name('refresh-private-notifications')
     output.mkdir(mode=0o700, exist_ok=True)
     previous_env = dict(ctx['env'])
@@ -3966,6 +3986,7 @@ def run_notifications(ctx):
     workspace = 'refresh-notification-unfocused'
     assert original_workspace != workspace
     trace = gui.GUI_DEBUG[window][1]
+    surface = gui.GUI_DEBUG[window][2]
     marker = trace.stat().st_size
     gui.SESSION.ipc('command', 'workspace "' + workspace + '"')
     try:
@@ -3978,7 +3999,7 @@ def run_notifications(ctx):
                            for item in gui.SESSION.ipc('get_workspaces'))
             return bool(leave) and selected
         gui.SESSION.until('owned native keyboard leave before actual IRC mention', unfocused)
-        body = (ctx['own_nick'] + ': synthetic notification <b>NOT MARKUP</b> & '
+        body = (ctx['own_nick'] + ': Copper telescope <b>NOT MARKUP</b> & '
                 '<img src="file:///synthetic-not-real"> "quoted" \'single\' café')
         ctx['observer'].send('PRIVMSG ' + ctx['own_nick'] + ' :' + body)
         row = (ctx['query_id'], ctx['query_target'], body, 0, 0)
@@ -3991,7 +4012,7 @@ def run_notifications(ctx):
                 return service.records.get_nowait()
             except queue.Empty:
                 return None
-        notification = gui.SESSION.until('actual notify-send D-Bus Notify', captured)
+        notification = gui.SESSION.until('actual BlastIRC D-Bus Notify', captured)
         assert notification['app_name'] == 'BlastIRC', notification
         expected_body = (body.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
                         .replace('"', '&quot;').replace("'", '&apos;'))
@@ -4017,7 +4038,7 @@ def run_notifications(ctx):
 
         channel, nick = ctx['channel'], ctx['query_target']
         first = ctx['own_nick'] + ': first channel burst excerpt'
-        latest = ctx['own_nick'] + ': latest channel burst excerpt'
+        latest = ctx['own_nick'] + ': Silver compass'
         direct = ctx['own_nick'] + ': separate direct mention'
         other = ctx['other_nick'] + ': separate network mention in the same channel'
         for target, text in ((channel, first), (ctx['own_nick'], direct),
@@ -4027,7 +4048,7 @@ def run_notifications(ctx):
             ctx['expected_messages'].extend(ctx['channel_messages'](text, nick))
         ctx['expected_messages'].append((ctx['query_id'], nick, direct, 0, 0))
         burst_notifications = [
-            gui.SESSION.until('actual notify-send for a separate conversation', captured)
+            gui.SESSION.until('actual BlastIRC Notify for a separate conversation', captured)
             for _ in range(3)
         ]
         assert sorted((item['summary'], item['body']) for item in burst_notifications) == sorted([
@@ -4042,10 +4063,53 @@ def run_notifications(ctx):
             pass
         else:
             raise AssertionError(f'Unexpected extra desktop notification: {duplicate}')
-        evidence = {'transport': 'native notify-send -> owned private D-Bus Notify -> GIO service',
+
+        later = ctx['own_nick'] + ': Later harbor update'
+        ctx['observer'].send(f'PRIVMSG {channel} :{later}')
+        ctx['expected_messages'].extend(ctx['channel_messages'](later, nick))
+        later_notification = gui.SESSION.until('later notification in the grouped channel', captured)
+        assert later_notification['body'] == later, later_notification
+        all_notifications = [notification, *burst_notifications, later_notification]
+        assert len({item['notification_id'] for item in all_notifications}) == len(all_notifications)
+        assert {item['sender'] for item in all_notifications} == {notification['sender']}
+        assert all(item['actions'] == "['default', 'Open BlastIRC']" for item in all_notifications)
+        assert service.sender_pid(notification) == ctx['proc'].pid, notification
+        gui.wait_messages(ctx['proc'], ctx['database_path'], ctx['expected_messages'])
+
+        grouped = next(item for item in burst_notifications if item['body'] == latest)
+        clicks = []
+        for item, phrase, label in ((notification, 'copper telescope', 'direct'),
+                                    (grouped, 'silver compass', 'grouped')):
+            token = 'blastirc-smoke-notification-' + label
+            offset = trace.stat().st_size
+            service.click(item, token)
+            activation = _notification_activation(token, str(surface))
+            gui.SESSION.until('supplied activation token forwarded to the existing toplevel',
+                lambda: activation.search(trace.read_bytes()[offset:].decode(errors='replace')))
+            # The synthetic token is only a trace witness; Sway cannot grant it focus.
+            gui.SESSION.ipc('command', 'workspace ' + json.dumps(original_workspace))
+            gui.await_native_frame(window, offset, activation)
+            # Reply without moving the selection: the excerpt comes from the actual jump target.
+            gui.framed_keys(window, 'ctrl+r')
+            region = _policy_reply_region(ctx, 'notification-' + label)
+            words = upload.visible_words(window, Path(ctx['destination']),
+                                         'notification-' + label + '-selected', region=region, psm=6)
+            excerpt = ' '.join(word['text'].casefold() for word in words)
+            assert phrase in excerpt, (item, excerpt)
+            clicks.append({'notification_id': item['notification_id'], 'activation_token': token,
+                           'surface': surface, 'reply_excerpt': excerpt})
+            gui.cancel_native_reply(window, Path(ctx['destination']),
+                                    label='notification-' + label + '-cancel', expected_text='')
+            if label == 'direct':
+                marker = trace.stat().st_size
+                gui.SESSION.ipc('command', 'workspace ' + json.dumps(workspace))
+                gui.SESSION.until('owned native keyboard leave before the next click', unfocused)
+
+        evidence = {'transport': 'BlastIRC GIO -> owned private D-Bus Notify',
             'service_owned_before_restart': service.owned, 'service_methods': list(service.methods),
             'notification': notification, 'synthetic_body': body,
             'burst_notifications': burst_notifications,
+            'later_notification': later_notification, 'native_clicks': clicks,
             'expected_escaped_body': expected_body, 'body_markup_escaped': True,
             'canonical_icon_path': str(icon), 'repository_icon': str(expected.resolve()),
             'icon_sha256': actual_sha, 'repository_icon_sha256': expected_sha,

@@ -4014,9 +4014,38 @@ def run_notifications(ctx):
             pixels, expected_pixels = actual.convert('RGBA').tobytes(), reference.convert('RGBA').tobytes()
             assert pixels == expected_pixels, 'Captured notification image differs from current logo pixels'
             dimensions = list(actual.size)
+
+        channel, nick = ctx['channel'], ctx['query_target']
+        first = ctx['own_nick'] + ': first channel burst excerpt'
+        latest = ctx['own_nick'] + ': latest channel burst excerpt'
+        direct = ctx['own_nick'] + ': separate direct mention'
+        other = ctx['other_nick'] + ': separate network mention in the same channel'
+        for target, text in ((channel, first), (ctx['own_nick'], direct),
+                             (channel.upper(), latest), (channel, other)):
+            ctx['observer'].send(f'PRIVMSG {target} :{text}')
+        for text in (first, latest, other):
+            ctx['expected_messages'].extend(ctx['channel_messages'](text, nick))
+        ctx['expected_messages'].append((ctx['query_id'], nick, direct, 0, 0))
+        burst_notifications = [
+            gui.SESSION.until('actual notify-send for a separate conversation', captured)
+            for _ in range(3)
+        ]
+        assert sorted((item['summary'], item['body']) for item in burst_notifications) == sorted([
+            (f'2 mentions in {channel}', latest),
+            (f'{nick} in {nick}', direct),
+            (f'{nick} in {channel}', other),
+        ]), burst_notifications
+        gui.wait_messages(ctx['proc'], ctx['database_path'], ctx['expected_messages'])
+        try:
+            duplicate = service.records.get(timeout=1)
+        except queue.Empty:
+            pass
+        else:
+            raise AssertionError(f'Unexpected extra desktop notification: {duplicate}')
         evidence = {'transport': 'native notify-send -> owned private D-Bus Notify -> GIO service',
             'service_owned_before_restart': service.owned, 'service_methods': list(service.methods),
             'notification': notification, 'synthetic_body': body,
+            'burst_notifications': burst_notifications,
             'expected_escaped_body': expected_body, 'body_markup_escaped': True,
             'canonical_icon_path': str(icon), 'repository_icon': str(expected.resolve()),
             'icon_sha256': actual_sha, 'repository_icon_sha256': expected_sha,

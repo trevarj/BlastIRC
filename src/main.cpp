@@ -2,6 +2,7 @@
 #include "fx/effects.hpp"
 #include "platform/capture.hpp"
 #include "platform/clipboard.hpp"
+#include "platform/tray.hpp"
 #include "platform/window.hpp"
 #include "theme/theme.hpp"
 #include "ui/presentation.hpp"
@@ -40,6 +41,8 @@
 #include <filesystem>
 #include <glib.h>
 #include <iostream>
+#include <map>
+#include <optional>
 #include <poll.h>
 #include <spawn.h>
 #include <stdexcept>
@@ -55,14 +58,56 @@ using Clock = std::chrono::steady_clock;
 volatile std::sig_atomic_t stopping = 0;
 void stop(int) { stopping = 1; }
 
-void notifications(const blast::Model &model, bool focused) {
-    static std::vector<pid_t> children;
-    std::erase_if(children, [](pid_t pid) { return waitpid(pid, nullptr, WNOHANG) != 0; });
-    if (focused || !std::getenv("DBUS_SESSION_BUS_ADDRESS"))
-        return;
-    for (const auto &event : model.effects) {
-        if (event.type != "notify" || event.history || children.size() >= 8)
-            continue;
+class Notifications {
+  public:
+    void clear() { pending_.clear(); }
+
+    void update(const blast::Model &model, bool focused, Clock::time_point now) {
+        std::erase_if(children_, [](pid_t pid) {
+            const auto result = waitpid(pid, nullptr, WNOHANG);
+            return result > 0 || (result < 0 && errno == ECHILD);
+        });
+        if (focused || !std::getenv("DBUS_SESSION_BUS_ADDRESS"))
+            return;
+
+        // Expire before collecting so later mentions start a new window, not a debounce.
+        std::erase_if(pending_, [&](const auto &item) {
+            const auto &burst = item.second;
+            if (burst.deadline > now)
+                return false;
+            if (!stopping && children_.size() < 8)
+                send(burst);
+            return true;
+        });
+        for (const auto &event : model.effects) {
+            if (event.type != "notify" || event.history)
+                continue;
+            // DM events already target the sender, not our own nick.
+            const auto network = model.networks.find(event.server);
+            const std::string_view mapping = network == model.networks.end()
+                                                 ? std::string_view{"rfc1459"}
+                                                 : std::string_view{network->second.caseMapping};
+            auto &burst = pending_[{event.server, blast::irc::casefold(event.target, mapping)}];
+            if (burst.count++ == 0) {
+                burst.deadline = now + std::chrono::milliseconds(700);
+                burst.target = event.target;
+                burst.nick = event.nick;
+            }
+            burst.text = event.text;
+        }
+    }
+
+  private:
+    struct Burst {
+        Clock::time_point deadline;
+        std::string target, nick, text;
+        std::size_t count = 0;
+    };
+
+    std::map<std::pair<std::string, std::string>, Burst> pending_;
+    std::vector<pid_t> children_;
+
+    void send(const Burst &burst) {
         static const std::string icon = [] {
             std::error_code error;
             const auto path = std::filesystem::canonical(paths::assetPath("icon.png"), error);
@@ -70,8 +115,10 @@ void notifications(const blast::Model &model, bool focused) {
                        ? "--icon=" + path.string()
                        : std::string("--icon=io.github.trevarj.blastirc");
         }();
-        const std::string title = event.nick + " in " + event.target;
-        gchar *body = g_markup_escape_text(event.text.c_str(), -1);
+        const std::string title =
+            burst.count == 1 ? burst.nick + " in " + burst.target
+                             : std::to_string(burst.count) + " mentions in " + burst.target;
+        gchar *body = g_markup_escape_text(burst.text.c_str(), -1);
         const char *args[] = {
             "notify-send", "--app-name=BlastIRC", icon.c_str(), "--category=im.received",
             "--",          title.c_str(),         body,         nullptr};
@@ -80,9 +127,9 @@ void notifications(const blast::Model &model, bool focused) {
                                         const_cast<char *const *>(args), environ);
         g_free(body);
         if (result == 0)
-            children.push_back(pid);
+            children_.push_back(pid);
     }
-}
+};
 
 struct Options {
     int frames = 0;
@@ -261,7 +308,14 @@ int main(int argc, char **argv) {
         std::uint64_t frame = 0;
         bool laidOutBeforeEffects = false, animationsAtLayout = false;
 
-        window.setClosedCallback([&] { app.model.quit = true; });
+        bool closeRequested = false, restoreRequested = false;
+        const auto closeWindow = [&] { closeRequested = true; };
+        Notifications notifications;
+        std::optional<blast::Tray> tray;
+        if (!opts.frames)
+            tray.emplace(
+                app.model, [&] { restoreRequested = true; }, [&] { app.model.quit = true; });
+        window.setClosedCallback(closeWindow);
         window.setRenderedCallback([&] {
             ++frame;
             if (opts.frames && frame >= static_cast<std::uint64_t>(opts.frames))
@@ -282,7 +336,8 @@ int main(int argc, char **argv) {
             window.requestLayout();
         });
         const auto layoutScene = [&] {
-            if (currentUiPhase() == UiPhase::Layout || currentUiPhase() == UiPhase::Render)
+            if (!window.isRunning() || currentUiPhase() == UiPhase::Layout ||
+                currentUiPhase() == UiPhase::Render)
                 return false;
             if (!render.makeCurrent(window.renderTarget()))
                 return false;
@@ -301,7 +356,7 @@ int main(int argc, char **argv) {
         ui.setWindowActions({
             .minimize = [&] { window.minimize(); },
             .toggleMaximize = [&] { window.toggleMaximize(); },
-            .close = [&] { app.model.quit = true; },
+            .close = closeWindow,
             .beginMove = [&](std::uint32_t serial) { window.beginMove(serial); },
             .beginResize = [&](std::uint32_t serial,
                                std::uint32_t edge) { window.beginResize(serial, edge); },
@@ -336,6 +391,8 @@ int main(int argc, char **argv) {
             connection.setCursorShape(serial, shape);
         });
         connection.setPointerEventCallback([&](const PointerEvent &event) {
+            if (!window.isRunning())
+                return;
             if (event.touch) {
                 if (event.type == PointerEvent::Type::Enter ||
                     (event.type == PointerEvent::Type::Button && event.pressed)) {
@@ -401,6 +458,8 @@ int main(int argc, char **argv) {
         });
         std::uint32_t popupOpeningKey = 0;
         connection.setKeyboardEventCallback([&](const KeyboardEvent &event) {
+            if (!window.isRunning())
+                return;
             if (event.pressed && !event.repeat)
                 clipboard.setInputSerial(connection.lastInputSerial());
             if (popupOpeningKey && event.key == popupOpeningKey) {
@@ -458,13 +517,24 @@ int main(int argc, char **argv) {
                 popupOpeningKey = event.key;
         });
 
-        if (!window.initialize())
-            throw std::runtime_error("Cannot create BlastIRC native Wayland window");
-        dropdown.setParent(window.xdgSurface(), window.wlSurface(),
-                           connection.outputForSurface(window.wlSurface()));
-        // An xdg toplevel enables IME only after the compositor's authoritative enter.
-        input.setTextInputContext(window.wlSurface(), &ime);
-        window.requestUpdate();
+        const auto showWindow = [&] {
+            if (!window.initialize())
+                throw std::runtime_error("Cannot create BlastIRC native Wayland window");
+            dropdown.setParent(window.xdgSurface(), window.wlSurface(),
+                               connection.outputForSurface(window.wlSurface()));
+            input.setTextInputContext(window.wlSurface(), &ime);
+            ui.invalidateInputGeometry();
+            window.requestUpdate();
+        };
+        const auto hideWindow = [&] {
+            dropdown.closeSelectDropdown();
+            dropdown.setParent(static_cast<xdg_surface *>(nullptr), nullptr, nullptr);
+            input.pointerLeave();
+            input.setTextInputContext(nullptr, nullptr);
+            popupOpeningKey = 0;
+            window.hide();
+        };
+        showWindow();
         const auto persist = [&] {
             ui.flush();
             // A close can precede the next core tick. Admit submitted actions, then retain
@@ -482,8 +552,13 @@ int main(int argc, char **argv) {
                 laidOutBeforeEffects = false;
                 for (auto &callback : DeferredCall::takePending())
                     callback();
+                if (tray)
+                    tray->dispatch();
                 if (app.model.quit || stopping)
                     break;
+                if (tray && !window.isRunning() && (restoreRequested || !tray->available()))
+                    showWindow();
+                restoreRequested = false;
                 while (wl_display_prepare_read(connection.display()) != 0) {
                     if (wl_display_dispatch_pending(connection.display()) < 0)
                         throw std::runtime_error(connection.describeDisplayError(errno));
@@ -541,9 +616,18 @@ int main(int argc, char **argv) {
                     throw std::runtime_error(connection.describeDisplayError());
                 if (wakeFd >= 0 && fds[1].revents & POLLIN)
                     DeferredCall::drainWakeFd();
-                const bool active = connection.lastKeyboardSurface() == window.wlSurface() &&
+                if (std::exchange(closeRequested, false)) {
+                    if (tray && tray->available())
+                        hideWindow();
+                    else
+                        break;
+                }
+                const bool active = window.isRunning() &&
+                                    connection.lastKeyboardSurface() == window.wlSurface() &&
                                     window.activated() && !window.suspended();
                 ui.setWindowActive(active);
+                if (active)
+                    notifications.clear();
                 clipboard.dispatchPoll(fds);
                 connection.repeatTick();
                 TimerManager::instance().tick();
@@ -552,9 +636,12 @@ int main(int argc, char **argv) {
                     nextTick = now + std::chrono::milliseconds(16);
                     UiPhaseScope phase(UiPhase::Update);
                     app.tick(std::chrono::duration<double>(now - start).count());
+                    if (tray)
+                        tray->update();
                     if (frame != 0)
                         app.preloadScrollback();
-                    notifications(app.model, active);
+                    if (!app.model.quit && !stopping)
+                        notifications.update(app.model, active, Clock::now());
                     const auto revision = blast::themeRevision();
                     theme.update(app.model);
                     if (revision != blast::themeRevision())
@@ -571,7 +658,7 @@ int main(int argc, char **argv) {
                     syncMinimumHeight();
                     ui.update(static_cast<float>(window.width()),
                               static_cast<float>(window.height()), window.effectiveBufferScale());
-                    if (root.layoutDirty()) {
+                    if (window.isRunning() && root.layoutDirty()) {
                         laidOutBeforeEffects = layoutScene();
                         animationsAtLayout = animations.hasActive();
                     }

@@ -162,9 +162,10 @@ app_core = static_library('blastirc-core', app_core_sources,
 executable('blastirc',
   'src/main.cpp',
   'src/platform/window.cpp',
+  'src/platform/tray.cpp',
   'src/platform/capture.cpp',
   include_directories: src_inc,
-  dependencies: app_deps,
+  dependencies: app_deps + [gio_dep],
   link_whole: app_core,
   cpp_args: app_cpp_args,
   install: true,
@@ -324,7 +325,7 @@ install_subdir(noctalia_fonts, install_dir: asset_dir)
 install_data(noctalia_emoji, install_dir: asset_dir)
 install_subdir('assets/lucide', install_dir: asset_dir)
 install_subdir('assets/sfx', install_dir: asset_dir)
-install_data('assets/icon.png', 'assets/action-star.svg', install_dir: asset_dir)
+install_data('assets/icon.png', 'assets/action-star.svg', 'assets/tray-icon.png', install_dir: asset_dir)
 install_data('assets/foundry/atlas.png', install_dir: asset_dir / 'foundry')
 install_data('assets/icon.png',
   install_dir: get_option('datadir') / 'icons' / 'hicolor' / '512x512' / 'apps',
@@ -354,6 +355,7 @@ foreach bundle_dir : [
   meson.project_source_root() / 'assets' / 'foundry',
   meson.project_source_root() / 'assets' / 'icon.png',
   meson.project_source_root() / 'assets' / 'action-star.svg',
+  meson.project_source_root() / 'assets' / 'tray-icon.png',
 ]
   run_command('ln', '-sfn', bundle_dir, build_assets, check: true)
 endforeach

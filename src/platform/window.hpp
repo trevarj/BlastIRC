@@ -16,6 +16,7 @@ class Window final : public Surface {
     explicit Window(WaylandConnection &, std::uint32_t width = 1440, std::uint32_t height = 940);
     ~Window() override;
     bool initialize() override;
+    void hide();
     // Native logical height; never below 480. Compositor configure sizes remain authoritative.
     void setMinimumHeight(std::uint32_t height);
     void minimize();

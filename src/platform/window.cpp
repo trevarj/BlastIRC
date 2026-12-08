@@ -13,9 +13,12 @@ Window::Window(WaylandConnection &connection, std::uint32_t width, std::uint32_t
     setDebugName("BlastIRC");
 }
 
-Window::~Window() {
+Window::~Window() { hide(); }
+
+void Window::hide() {
     m_connection.unregisterSurface(m_surface);
     destroyRole();
+    destroySurface();
 }
 
 bool Window::initialize() {
@@ -40,6 +43,8 @@ bool Window::initialize() {
     xdg_toplevel_set_title(toplevel_, "BlastIRC");
     xdg_toplevel_set_app_id(toplevel_, "io.github.trevarj.blastirc");
     xdg_toplevel_set_min_size(toplevel_, 720, static_cast<std::int32_t>(minimumHeight_));
+    if (maximized_)
+        xdg_toplevel_set_maximized(toplevel_);
     wl_surface_commit(m_surface);
     wl_display_flush(m_connection.display());
     if (wl_display_roundtrip(m_connection.display()) < 0)
@@ -159,7 +164,6 @@ void Window::configureToplevel(void *data, xdg_toplevel *, std::int32_t width, s
 
 void Window::closeToplevel(void *data, xdg_toplevel *) {
     auto &self = *static_cast<Window *>(data);
-    self.setRunning(false);
     if (self.closed_)
         self.closed_();
 }

@@ -148,6 +148,7 @@
         ./assets/icon.png
         ./assets/lucide
         ./assets/sfx
+        ./assets/tray-icon.png
         ./noctalia-template
         ./packaging/io.github.trevarj.blastirc.desktop
       ];

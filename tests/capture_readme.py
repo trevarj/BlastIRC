@@ -27,28 +27,31 @@ CHATS = (CHANNEL, "#mission-control", "#hardware", "#off-topic", QUERY, "mira", 
 
 
 class DemoIRC(socketserver.StreamRequestHandler):
-    def handle(self):
-        def send(line):
-            self.wfile.write((line + "\r\n").encode())
+    def send(self, line):
+        self.wfile.write((line + "\r\n").encode())
 
+    def join(self, channel):
+        self.send(f":{NICK}!demo@localhost JOIN :{channel}")
+        self.send(f":irc.demo 332 {NICK} {channel} :Night sky sketches and telescope projects")
+        self.send(f":irc.demo 353 {NICK} = {channel} :@nova +mira {NICK} orbitbot")
+        self.send(f":irc.demo 366 {NICK} {channel} :End of names")
+
+    def handle(self):
         for raw in self.rfile:
             command, _, args = raw.decode().strip().partition(" ")
             if command == "CAP" and args.startswith("LS"):
-                send(":irc.demo CAP * LS :message-tags server-time")
+                self.send(":irc.demo CAP * LS :message-tags server-time")
             elif command == "CAP" and args.startswith("REQ"):
-                send(f":irc.demo CAP {NICK} ACK :{args[4:].lstrip(':')}")
+                self.send(f":irc.demo CAP {NICK} ACK :{args[4:].lstrip(':')}")
             elif command == "CAP" and args == "END":
-                send(f":irc.demo 001 {NICK} :Welcome to Moonbase")
-                send(f":irc.demo 005 {NICK} CHANTYPES=# PREFIX=(ov)@+ CASEMAPPING=rfc1459 :supported")
-                send(f":irc.demo 376 {NICK} :End of MOTD")
+                self.send(f":irc.demo 001 {NICK} :Welcome to Moonbase")
+                self.send(f":irc.demo 005 {NICK} CHANTYPES=# PREFIX=(ov)@+ CASEMAPPING=rfc1459 :supported")
+                self.send(f":irc.demo 376 {NICK} :End of MOTD")
             elif command == "JOIN":
                 for channel in args.split(","):
-                    send(f":{NICK}!demo@localhost JOIN :{channel}")
-                    send(f":irc.demo 332 {NICK} {channel} :Night sky sketches and telescope projects")
-                    send(f":irc.demo 353 {NICK} = {channel} :@nova +mira {NICK} orbitbot")
-                    send(f":irc.demo 366 {NICK} {channel} :End of names")
+                    self.join(channel)
             elif command == "PING":
-                send(f":irc.demo PONG irc.demo :{args.lstrip(':')}")
+                self.send(f":irc.demo PONG irc.demo :{args.lstrip(':')}")
 
 
 def seed(database):

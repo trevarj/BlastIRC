@@ -16,7 +16,7 @@ nix run .
 
 To build separately, use `nix build .#default` and run `./result/bin/blastirc`; for development setup, see [Development and design](UI-DESIGN.md#verification-contract).
 
-Run `nix run .#install-dev` from the checkout root to build the current source and install **BlastIRC (Dev)** in your app launcher. If the build fails, the launcher is left untouched. Opening it later rebuilds only what changed, including uncommitted edits, using the development environment cached at installation. Rerun the installer after changing the flake or its lockfile. It shares your BlastIRC settings and history; close the stable instance first. No NixOS rebuild is needed.
+Run `nix run .#install-dev` from the checkout root to build the current source and install **BlastIRC (Dev)** in your app launcher. If the build fails, the launcher is left untouched. Opening it later rebuilds only what changed, including uncommitted edits, using the development environment cached at installation. Rerun the installer after changing the flake or its lockfile. It shares your BlastIRC settings and history; quit the stable instance first. No NixOS rebuild is needed.
 
 On the welcome screen, choose a server and nickname, add any auto-join channels, and select **Save and connect**. TLS is on by default. For a plaintext listener, turn off **TLS** under **Advanced options** and use the listener's port. Plaintext exposes messages and passwords to the network.
 
@@ -31,7 +31,8 @@ If a TLS server or soju bouncer uses a self-signed certificate, choose **Review 
 - Use keyboard navigation, command and nickname completion, emoji completion and Emacs-style editing. Open **Chats** with `Ctrl+X B`, or cycle through unread channels and DMs with `Ctrl+X Ctrl+Space`.
 - Assign shortcuts in **Settings → Keyboard**. New actions start unbound. IRC command shortcuts fill the composer without sending; Undo restores the previous draft.
 - Exchange native IRCv3 typing indicators, replies, reactions and read markers, and load history when supported by the server or bouncer.
-- Search local history and receive desktop mention notifications.
+- Search local history and receive desktop mention alerts grouped by conversation when several arrive together.
+- With a compatible system tray, closing the window keeps BlastIRC connected. A blue dot shows unread activity in unmuted chats, and a red dot takes over for unread mentions. Hover for mention counts followed by unread channel counts, or choose **Jump to next mention** to open the exact message. The tray menu also lets you reopen or quit (**right-click** on some desktops).
 - Configure independent UI and message fonts and weights, Noctalia colors, scale, transparency, motion and sound.
 - Review uploads before sharing links and load link, image and media previews on click by default.
 

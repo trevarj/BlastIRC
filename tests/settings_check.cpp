@@ -35,6 +35,7 @@
 #include <thread>
 #include <tuple>
 #include <typeinfo>
+#include <ui/controls/box.h>
 #include <ui/controls/button.h>
 #include <ui/controls/context_menu.h>
 #include <ui/controls/image.h>
@@ -1206,6 +1207,8 @@ void dialogOpeningMotion() {
     model.firstRun = false;
     model.settings.fx = FxLevel::Full;
     model.settings.reducedMotion = false;
+    model.settings.transparency = true;
+    model.settings.opacity = .3f;
     Theme theme;
     theme.update(model);
     motion.setSpeed(.1f);
@@ -1226,8 +1229,12 @@ void dialogOpeningMotion() {
     };
     dialogs.open("settings");
     frame();
-    auto *panel = find<Node>(dialogs, [](const Node &node) { return node.opacity() < 1.f; });
-    assert(panel && panel->opacity() >= .59f && panel->opacity() <= .61f);
+    auto *plate = find<Box>(dialogs, [](const Box &node) { return node.opacity() < 1.f; });
+    assert(plate && plate->opacity() >= .59f && plate->opacity() <= .61f);
+    assert(plate->style().fill.a == 1.f);
+    auto *scrim = dynamic_cast<Box *>(dialogs.children().front().get());
+    assert(scrim && scrim->style().fill.a > 0.f && scrim->style().fill.a < 1.f);
+    Node *panel = plate;
     auto *focus = dispatcher.focusedArea();
     assert(focus && dialogs.hitTestVisible() && !dialogs.excludeSubtreeFromTabOrder());
     const auto bounds = std::array{panel->x(), panel->y(), panel->width(), panel->height()};

@@ -2772,6 +2772,11 @@ float Input::measuredMultilineHeight() const noexcept {
   return std::max(m_logicalStrut, contentTextHeight()) + kMultilinePadV * 2.0F;
 }
 
+float Input::preferredMultilineHeight(float lineHeight, int maxLines) const noexcept {
+  const int lines = multilineStopsValid() ? m_stopRect.back().lineIndex + 1 : 1;
+  return static_cast<float>(std::min(lines, maxLines)) * lineHeight + kMultilinePadV * 2.0F;
+}
+
 void Input::ensureCursorVisibleY() {
   if (!multilineStopsValid()) {
     m_scrollOffsetY = 0.0F;

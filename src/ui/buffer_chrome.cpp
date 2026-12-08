@@ -555,8 +555,9 @@ struct TopicPopover::Impl {
         text = static_cast<Input *>(panel->addChild(std::make_unique<Input>()));
         text->setMultiline(true);
         text->setDisplayProjector([](std::string_view raw) {
-            auto document = parseIrcFormatting(raw, themeForegroundColor("on_surface"),
-                                               themeSurfaceColor("surface_container_high"));
+            const auto fill = themeForegroundColor("surface_container_high");
+            auto document = parseIrcFormatting(
+                raw, themePairedForeground(fill, themeForegroundColor("on_surface")), fill);
             std::string normal, contrast;
             for (const auto &run : document.runs) {
                 const auto visible =
@@ -602,18 +603,17 @@ struct TopicPopover::Impl {
                          std::max(margin, owner.height() - h - margin)),
               w, h);
         place(*background, 0, 0, w, h);
-        const auto fill = themeSurfaceColor("surface_container_high");
+        const auto fill = themeForegroundColor("surface_container_high");
         background->setFill(fill);
-        const auto backdrop = lerpColor(themeConversationBackdrop(), fill, fill.a);
         background->setBorder(themeForegroundColor("outline_variant"), scale);
         background->setRadius(themeCornerRadius());
         const float pad = std::min(12 * scale, w / 8);
         const float extent = hitExtent(scale);
         labelStyle(*title, 14 * scale,
-                   themePairedForeground(backdrop, themeForegroundColor("on_surface")));
+                   themePairedForeground(fill, themeForegroundColor("on_surface")));
         title->setPosition(pad, pad);
         title->setMaxWidth(std::max(0.f, w - 3 * pad - extent));
-        close->sync(scale, backdrop);
+        close->sync(scale, fill);
         place(*close, std::max(0.f, w - pad - extent), pad, extent, extent);
         const auto &font = themeMessageFont();
         if (appliedFamily != font.family) {

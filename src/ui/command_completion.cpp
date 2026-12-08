@@ -136,16 +136,14 @@ class Row final : public InputArea {
         const bool highlight = active || pressed();
         const bool hover = hovered() && !highlight;
         RoundedRectStyle style{};
-        style.fill = highlight ? themeSurfaceColor("primary_container")
-                     : hover   ? lerpColor(themeSurfaceColor("surface_container_high"),
-                                           themeSurfaceColor("primary_container"), .5f)
+        const auto popup = themeForegroundColor("surface_container_high");
+        const auto selected = themeForegroundColor("primary_container");
+        style.fill = highlight ? selected
+                     : hover   ? lerpColor(popup, selected, .5f)
                                : Color{0, 0, 0, 0};
         style.radius = themeCornerRadius();
         background->setStyle(style);
-        // Resolve the translucent popup over the logical surface, then the row over the popup.
-        const auto popup = themeSurfaceColor("surface_container_high");
-        const auto plate = lerpColor(themeForegroundColor("surface"), popup, popup.a);
-        const auto rowBackground = withAlpha(lerpColor(plate, style.fill, style.fill.a), 1.f);
+        const auto rowBackground = highlight || hover ? style.fill : popup;
         const auto accent = themePairedForeground(
             rowBackground, themeForegroundColor(highlight ? "on_primary_container" : "primary"));
         icon->setColor(withAlpha(accent, 1.f));
@@ -261,7 +259,7 @@ void View::setAnchor(LayoutRect anchor, LayoutRect viewport, float scale, const 
         state.scroll->setContentScale(scale);
         state.scroll->setViewportPaddingH(4 * scale);
         state.scroll->setViewportPaddingV(4 * scale);
-        state.scroll->setFill(themeSurfaceColor("surface_container_high"));
+        state.scroll->setFill(themeForegroundColor("surface_container_high"));
         state.scroll->setBorder(themeForegroundColor("outline_variant"), scale);
         state.scroll->setRadius(themeCornerRadius());
         state.scroll->setScrollbarInsetV(4 * scale);

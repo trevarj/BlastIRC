@@ -41,6 +41,7 @@
 #include <source_location>
 #include <thread>
 #include <tuple>
+#include <ui/controls/box.h>
 #include <ui/controls/button.h>
 #include <ui/controls/flex.h>
 #include <ui/controls/image.h>
@@ -49,6 +50,8 @@
 #include <ui/controls/scroll_view.h>
 #include <ui/controls/scrollbar.h>
 #include <ui/controls/select_popup_context.h>
+#include <ui/popup_chrome.h>
+#include <ui/style.h>
 #include <utility>
 #include <variant>
 #include <wayland-client.h>
@@ -469,14 +472,48 @@ void checkIndependentMessageScales(Renderer &renderer) {
     model.settings.scale = 1;
     for (const float messageScale : {1.f, 2.f}) {
         model.settings.messageScale = messageScale;
+        input->setValue("First line");
+        frame();
+        const float singleLine = input->height();
         input->setValue("First line\nSecond line");
         frame();
         const auto *glyphs = contextText(*input, "First line");
         assert(glyphs && nativeVisible(*glyphs));
         const float native =
             renderer.measureText(" ", glyphs->fontSize(), glyphs->font()).layoutHeight;
-        const float expected = 2 * std::max(native, 23 * messageScale) + 12;
+        const float expected = 2 * (std::max(native, 23 * messageScale) + Style::spaceSm);
         assert(std::abs(input->measuredMultilineHeight() - expected) < .5f);
+        assert(std::abs(input->height() - (2 * singleLine - 2 * Style::spaceSm)) < .5f);
+        assert(input->height() >= input->measuredMultilineHeight());
+    }
+
+    model.settings.messageScale = 1;
+    for (const auto *family : {"Inter", "JetBrains Mono", "DejaVu Serif"}) {
+        model.settings.messageFont = family;
+        input->setValue("");
+        frame();
+        dispatcher.setFocus(input->inputArea());
+        frame();
+        const auto empty = sceneBounds(*input);
+        for (const auto *text : {"A", "猫", "😀"}) {
+            assert(input->insertText(text));
+            frame();
+            const auto typed = sceneBounds(*input);
+            if (std::abs(typed.height - empty.height) > .02f)
+                std::fprintf(stderr, "%s: typing %s changed composer height from %g to %g\n",
+                             family, text, empty.height, typed.height);
+            assert(std::abs(typed.height - empty.height) <= .02f &&
+                   std::abs(typed.y - empty.y) <= .02f);
+        }
+        assert(input->insertText("\nSecond line"));
+        frame();
+        assert(input->height() > empty.height);
+        input->setValue(std::string(130, 'W'));
+        frame();
+        assert(input->height() > empty.height);
+        input->setValue("");
+        frame();
+        assert(std::abs(input->height() - empty.height) <= .02f);
     }
     dispatcher.setSceneRoot(nullptr);
 }
@@ -2704,6 +2741,9 @@ void checkComposerColors(Renderer &renderer) {
         dispatcher.setFocus(nullptr);
         dispatcher.setSceneRoot(nullptr);
 
+        Node menuScene;
+        const auto *menuPlate = popup_chrome::addCardBackground(
+            menuScene, {.contentWidth = 160, .contentHeight = 120}, 1);
         command_completion::View popup;
         const std::array matches{
             command_completion::Match{"kick", "Remove a user"},
@@ -2711,6 +2751,7 @@ void checkComposerColors(Renderer &renderer) {
         TextFont font{};
         font.family = "sans-serif";
         const auto checkRows = [&](std::size_t selected) {
+            assert(sameColor(menuPlate->style().fill, themeForegroundColor("surface_container")));
             popup.setMatches(matches, selected);
             popup.setAnchor({20, 400, 300, 40}, {0, 0, 640, 480}, 1, font);
             popup.setVisible(true);
@@ -2725,7 +2766,7 @@ void checkComposerColors(Renderer &renderer) {
                 if (auto *rect = dynamic_cast<RectNode *>(child.get()))
                     plate = rect;
             assert(plate &&
-                   sameColor(plate->style().fill, themeSurfaceColor("surface_container_high")));
+                   sameColor(plate->style().fill, themeForegroundColor("surface_container_high")));
             std::size_t rows = 0;
             for (const auto &child : scroll->content()->children()) {
                 auto *row = dynamic_cast<InputArea *>(child.get());
@@ -2739,12 +2780,7 @@ void checkComposerColors(Renderer &renderer) {
                             background = rect;
                     assert(background);
                     const auto fill = background->style().fill;
-                    // Resolve the logical popup plate; translucent desktop pixels are unknown.
-                    const auto plateFill = plate->style().fill;
-                    const auto backing = withAlpha(themeColor("surface"), 1);
-                    const auto resolvedPlate =
-                        withAlpha(lerpColor(backing, plateFill, plateFill.a), 1);
-                    const auto effective = withAlpha(lerpColor(resolvedPlate, fill, fill.a), 1);
+                    const auto effective = lerpColor(plate->style().fill, fill, fill.a);
                     std::size_t labels = 0;
                     for (const auto &node : row->children())
                         if (auto *label = dynamic_cast<Label *>(node.get())) {
@@ -2768,7 +2804,8 @@ void checkComposerColors(Renderer &renderer) {
         // Authored light, low-contrast colors and user transparency exercise real theme loading.
         auto *file = std::fopen((config / "noctalia.toml").c_str(), "w");
         assert(file);
-        assert(std::fputs("[colors]\nsurface='#fafafa'\nsurface_container_high='#fefefe'\n"
+        assert(std::fputs("[colors]\nsurface='#fafafa'\nsurface_container='#f5f5f5'\n"
+                          "surface_container_high='#fefefe'\n"
                           "on_surface='#eeeeee'\non_surface_variant='#dddddd'\n"
                           "primary='#eeeeee'\non_primary='#181818'\nprimary_container='#eeeeee55'\n"
                           "on_primary_container='#dddddd'\nhover='#ffffff66'\n"
@@ -4387,12 +4424,12 @@ void runComposerNativeCheck(bool predictionOnly) {
             return;
         }
         checkIndependentMessageScales(renderer);
+        checkComposerColors(renderer);
         checkComposerReplyCard(renderer);
         checkComposerEditingCommands(renderer);
         checkComposerYank(renderer);
         checkComposerSpellcheck(renderer);
         checkComposerWordPrediction(renderer);
-        checkComposerColors(renderer);
         {
             auto &motion = MotionService::instance();
             const bool wasEnabled = motion.enabled();

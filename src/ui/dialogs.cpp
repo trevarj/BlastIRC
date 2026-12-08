@@ -794,6 +794,7 @@ struct Dialogs::Impl {
         auto *ptr = result.get();
         result->setText(text);
         result->setVariant(variant);
+        result->setOpaqueSurface(true);
         result->setOnClick(std::move(callback));
         track(ptr, MetricKind::Button);
         if (&parent != categoryNavigation)
@@ -5121,6 +5122,10 @@ struct Dialogs::Impl {
         retired.clear();
         zoom = std::max(.1f, scale);
         applyMetrics();
+        const auto fill = themeForegroundColor("surface");
+        if (panel)
+            panel->setFill(fill);
+        confirmPanel->setFill(fill);
         owner.setSize(width, height);
         dim->setSize(width, height);
         blocker->setSize(width, height);

@@ -83,10 +83,11 @@ struct ColorSpec {
   std::optional<ColorRole> role;
   Color fixed = clearColor();
   float alpha = 1.0F;
+  bool opaque = false;
 };
 
 constexpr bool operator==(const ColorSpec& a, const ColorSpec& b) noexcept {
-  return a.role == b.role && a.fixed == b.fixed && a.alpha == b.alpha;
+  return a.role == b.role && a.fixed == b.fixed && a.alpha == b.alpha && a.opaque == b.opaque;
 }
 
 constexpr ColorSpec clearColorSpec() noexcept {

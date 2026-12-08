@@ -1,3 +1,5 @@
+#include "../src/model.hpp"
+#include "../src/theme/theme.hpp"
 #include "../src/ui/emoji.hpp"
 #include <algorithm>
 #include <array>
@@ -5,7 +7,9 @@
 #include <glib.h>
 #include <render/core/renderer.h>
 #include <render/scene/input_area.h>
+#include <render/scene/rect_node.h>
 #include <string_view>
+#include <ui/controls/scroll_view.h>
 
 namespace {
 InputArea *suggestionRow(Node &node) {
@@ -64,15 +68,26 @@ void checkEmojiCompletion() {
     for (std::size_t i = 0; i < again.size(); ++i)
         assert(again[i].glyph == stable[i].glyph);
 
+    blast::Model model;
+    model.settings.transparency = true;
+    model.settings.opacity = .3f;
+    blast::Theme theme;
+    theme.update(model);
     CompletionView view;
     view.setMatches(again, 0);
     view.setAnchor({280, 180, 200, 40}, {10, 20, 300, 220}, 1, TextFont{});
     view.setVisible(true);
     assert(view.visible() && view.x() >= 10 && view.y() >= 20);
     assert(view.x() + view.width() <= 310 && view.y() + view.height() <= 240);
+    auto *scroll = dynamic_cast<ScrollView *>(view.children().front().get());
+    assert(scroll);
+    auto *plate = dynamic_cast<RectNode *>(scroll->children().front().get());
+    assert(plate && plate->style().fill.a == 1.f);
     preservesInputFocus(view);
     auto *row = suggestionRow(view);
     assert(row);
+    auto *selected = dynamic_cast<RectNode *>(row->children().front().get());
+    assert(selected && selected->style().fill == blast::themeForegroundColor("primary_container"));
     row->dispatchPress(1, 1, BTN_LEFT, true);
     assert(row->pressed());
     view.setMatches(catalog.matches("+1"), 0);
@@ -80,4 +95,6 @@ void checkEmojiCompletion() {
     row->dispatchPress(1, 1, BTN_LEFT, true);
     view.setVisible(false);
     assert(!view.visible() && !row->pressed());
+    model.settings.transparency = false;
+    theme.update(model);
 }

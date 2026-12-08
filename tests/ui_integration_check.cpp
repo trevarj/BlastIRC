@@ -2727,6 +2727,8 @@ void staleUploadHostMenuCheck() {
              {"typed", "preedit", "switch", "delete", "cancel", "replace"}) {
             auto model = edgeModel();
             model.buffers.at(edgeBuffers[0]).draft.clear();
+            model.settings.transparency = true;
+            model.settings.opacity = .3f;
             Clipboard clipboard;
             Theme theme;
             theme.update(model);
@@ -2783,6 +2785,10 @@ void staleUploadHostMenuCheck() {
                 retainedUpload =
                     editor ? dynamic_cast<Input *>(editor->textInputClient()) : nullptr;
                 assert(retainedUpload && retainedUpload->insertText("retained upload\n猫"));
+                auto *sheet = retainedUpload->parent();
+                while (sheet && !dynamic_cast<Box *>(sheet))
+                    sheet = sheet->parent();
+                assert(sheet && static_cast<Box *>(sheet)->style().fill.a == 1.f);
                 auto *hostChoice = areaWithKey(ui.root(), "upload-host");
                 assert(hostChoice && visible(*hostChoice));
                 ui.execute("upload-host");
@@ -6792,6 +6798,8 @@ void typingOverflowFocusCheck() {
     using namespace blast;
     auto model = edgeModel();
     model.settings.typingReceive = true;
+    model.settings.transparency = true;
+    model.settings.opacity = .3f;
     auto &buffer = model.buffers.at(edgeBuffers[0]);
     for (const auto *nick : {"TypingAlice", "TypingBob", "TypingCarol", "TypingDave"})
         buffer.typing[nick] = model.now;
@@ -6857,6 +6865,11 @@ void typingOverflowFocusCheck() {
         }
     assert(list && labelWithText(*list, "TypingAlice") && labelWithText(*list, "TypingBob") &&
            labelWithText(*list, "TypingCarol"));
+    assert(std::any_of(list->parent()->children().begin(), list->parent()->children().end(),
+                       [](const auto &node) {
+                           auto *plate = dynamic_cast<RectNode *>(node.get());
+                           return plate && plate->style().fill.a == 1.f;
+                       }));
     unchanged();
     click(dispatcher, *overflow);
     frame();
@@ -7314,6 +7327,9 @@ void channelTopicCheck() {
                     "04https://example.invalid/topic\x0f";
     std::string displayedTopic = "猫 — raw topic\nsecond line https://example.invalid/topic";
     model.settings.workspace["native_navigation_mode"] = "hidden";
+    model.settings.transparency = true;
+    model.settings.opacity = .3f;
+    model.settings.themeSource = "built-in";
     struct TopicClipboard final : TextClipboard {
         std::string copied;
         std::optional<std::string> clipboardText() override { return copied; }
@@ -7334,6 +7350,8 @@ void channelTopicCheck() {
         ui.root().layout(renderer);
         auto *composer = inputWithText(ui.root(), edgeDrafts[0]);
         assert(composer);
+        auto *conversation = visibleNode<Box>(*paneFor(*composer));
+        assert(conversation && conversation->style().fill.a == model.settings.opacity);
         auto *people = headerTool(*composer, "People");
         auto *topic = headerTool(*composer, "Channel topic");
         assert(visible(*people) && visible(*topic));
@@ -7345,6 +7363,8 @@ void channelTopicCheck() {
         ui.root().layout(renderer);
         auto *text = inputWithText(ui.root(), channel.topic);
         assert(text && visible(*text) && text->height() > 2 * topic->height());
+        auto *topicPlate = visibleNode<Box>(*text->parent());
+        assert(topicPlate && topicPlate->style().fill.a == 1.f);
         assert(text->displayProjection() && text->displayProjection()->text == displayedTopic);
         text->selectAll();
         const auto selected = text->editingState();
@@ -7379,6 +7399,15 @@ void channelTopicCheck() {
                 : nullptr;
         assert(paletteQuery && paletteQuery != composer && paletteQuery != text &&
                visible(*paletteQuery) && !visible(*text));
+        auto *palettePlate = dynamic_cast<Box *>(paletteQuery->parent()->parent());
+        assert(palettePlate && palettePlate->style().fill.a == 1.f);
+        auto *selectedRow = visibleNode<Button>(*palettePlate);
+        assert(selectedRow);
+        auto *rowPlate = visibleNode<RectNode>(*selectedRow);
+        assert(rowPlate && rowPlate->style().fill.a == 1.f);
+        const float ink = relativeLuminance(selectedRow->foregroundColor());
+        const float fill = relativeLuminance(rowPlate->style().fill);
+        assert((std::max(ink, fill) + .05f) / (std::min(ink, fill) + .05f) >= 4.5f);
         nativeKey(ui, dispatcher, XKB_KEY_Escape);
     }
     channel.kind = "query";
@@ -9766,6 +9795,8 @@ blast::Model messageActionModel() {
 void messageReactionPickerCheck() {
     using namespace blast;
     auto model = messageActionModel();
+    model.settings.transparency = true;
+    model.settings.opacity = .3f;
     const std::string origin = model.activeBuffer, draft = model.buffers.at(origin).draft;
     auto &buffer = model.buffers.at(origin);
     Clipboard clipboard;
@@ -9845,6 +9876,8 @@ void messageReactionPickerCheck() {
                           ? dynamic_cast<Input *>(dispatcher.focusedArea()->textInputClient())
                           : nullptr;
         assert(query && query != input && visible(*query) && query->value().empty());
+        auto *plate = visibleNode<Box>(*query->parent());
+        assert(plate && plate->style().fill.a == 1.f);
         noMessageActions(first);
         unchanged();
         return query;

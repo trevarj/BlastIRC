@@ -133,7 +133,8 @@ struct Picker::Impl {
         panel->setSize(w, h);
         blocker->setSize(owner.width(), owner.height());
         background->setSize(w, h);
-        background->setFill(themeSurfaceColor("surface_container_high"));
+        const auto fill = themeForegroundColor("surface_container_high");
+        background->setFill(fill);
         background->setBorder(themeForegroundColor("outline_variant"), scale);
         background->setRadius(themeCornerRadius());
         const auto &font = themeUiFont();
@@ -142,7 +143,7 @@ struct Picker::Impl {
             label->setFontFeatures(font.features);
             label->setFontWeight(font.weight);
             label->setFontSize(14 * scale);
-            label->setColor(themeForegroundColor("on_surface"));
+            label->setColor(themePairedForeground(fill, themeForegroundColor("on_surface")));
         }
         query->setFontFamily(font.family);
         query->setFontFeatures(font.features);

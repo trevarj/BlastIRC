@@ -25,6 +25,7 @@
 #include <render/text/cairo_text_renderer.h>
 #include <string>
 #include <thread>
+#include <ui/controls/box.h>
 #include <ui/controls/button.h>
 #include <ui/controls/image.h>
 #include <ui/controls/input.h>
@@ -1125,6 +1126,10 @@ void thumbnailConsumers(Certificate &certificate, const std::string &body) {
     Model model;
     model.settings.previewAllowLocal = true;
     model.settings.imagePreviews = model.settings.linkPreviews = PreviewMode::Click;
+    model.settings.transparency = true;
+    model.settings.opacity = .3f;
+    Theme theme;
+    theme.update(model);
     RenderContext context;
     PreviewImageRenderer renderer(context);
     PreviewMenu menu;
@@ -1185,6 +1190,8 @@ void thumbnailConsumers(Certificate &certificate, const std::string &body) {
     auto *overlay = root.children().front().get();
     auto *panel = overlay->children().at(1).get();
     root.layout(renderer);
+    auto *viewerPlate = dynamic_cast<Box *>(panel->children().front().get());
+    assert(viewerPlate && viewerPlate->style().fill.a == 1.f);
     const auto panelX = panel->x(), panelY = panel->y(), panelWidth = panel->width();
     assert(panel->opacity() >= .5f && panel->opacity() < 1 &&
            dispatcher.focusedArea() == info->inputArea());
@@ -1258,6 +1265,8 @@ void thumbnailConsumers(Certificate &certificate, const std::string &body) {
     controller.close();
     view->sync(renderer, 400, 1);
     root.layout(renderer);
+    auto *inlinePlate = dynamic_cast<Box *>(view->children().front().get());
+    assert(inlinePlate && inlinePlate->style().fill.a == model.settings.opacity);
     assert(!buttonWithText(*view, "View image") && !buttonWithText(*view, "Open player"));
     checkCaption(renderer, *view, url, 120);
     auto *thumbnail = previewImage(*view);
@@ -1351,6 +1360,8 @@ void thumbnailConsumers(Certificate &certificate, const std::string &body) {
     assert(!controller.openUrl(url) && server.requests == 2);
     root.removeChild(view);
     Input::setTextClipboard(previousClipboard);
+    model.settings.transparency = false;
+    theme.update(model);
     motion.setSpeed(previousSpeed);
     motion.setEnabled(wasEnabled);
 }

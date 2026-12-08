@@ -359,6 +359,8 @@ struct MediaPreviewController::Impl {
             consent->setVisible(false);
             consent->inputArea()->setTabFocusKey("blastirc.media.load-type");
             consent->setOnClick([this] { state.activate(state.overlayId); });
+            for (auto *button : {dismiss, play, consent})
+                button->setOpaqueSurface(true);
             seek = child<Slider>(*panel);
             seek->setRange(0, 0);
             seek->setOnValueChanged([this](double value) {
@@ -404,11 +406,9 @@ struct MediaPreviewController::Impl {
             panel->setPosition((width() - w) / 2, (height() - h) / 2);
             panel->setSize(w, h);
             background->setSize(w, h);
-            const auto fill = themeSurfaceColor("surface_container_high");
+            const auto fill = themeForegroundColor("surface_container_high");
             background->setFill(fill);
-            const auto ink =
-                themePairedForeground(lerpColor(themeConversationBackdrop(), fill, fill.a),
-                                      themeForegroundColor("on_surface"));
+            const auto ink = themePairedForeground(fill, themeForegroundColor("on_surface"));
             background->setRadius(themeCornerRadius());
             const float pad = std::min(12 * scale, w / 8), inner = std::max(0.f, w - 2 * pad);
             for (auto *label : {title, status}) {

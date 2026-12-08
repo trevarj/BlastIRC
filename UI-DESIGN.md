@@ -81,7 +81,7 @@ Keep authored text colors where they reach 4.5:1. Otherwise use a readable foreg
 
 Honor Noctalia's resolved `pure_black_dark` surface ramp: black backdrop/surface with very-dark elevated containers, not a hardcoded replacement for every color. The live template receives the transformed palette; manual `--theme-json` generation must pass the effective `--pure-black` flag. Preserve authored accents, foregrounds, and hover roles, and never darken the resolved output twice.
 
-Transparency is explicitly off by default. The saved opacity is an intensity used only when transparency is enabled. Apply transparency to background fills across shell panels, bubbles, composer controls, menus, and dialogs; text, icons, and focus marks remain opaque. Do not use whole-node/window opacity. Account for stacked background layers rather than claiming equal final transparency from identical alpha values. No desktop capture. Compositor support is required; low opacity cannot guarantee contrast over arbitrary wallpaper.
+Transparency is off by default. When enabled it applies to the window, shell panels, conversation surfaces, and composer. Menus, completion lists, pickers, popovers, and floating dialogs have opaque backgrounds; their shadows, dimming scrims, and opening transitions remain separate. Text, icons, and focus marks remain opaque. No desktop capture. Compositor support is required.
 
 Background blur is off by default. It requires transparency, surface opacity below 100%, and a compositor that supports Wayland background effects. If blur is unavailable, the window stays transparent without blur. Blur strength is controlled by the compositor.
 

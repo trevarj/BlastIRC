@@ -54,6 +54,7 @@ public:
   void setAnimationManager(AnimationManager* manager) override;
   // Native wrapped logical height plus padding, floored by the same font strut for empty/nonempty text.
   float measuredMultilineHeight() const noexcept;
+  float preferredMultilineHeight(float lineHeight, int maxLines) const noexcept;
 
   struct EditSnapshot {
     std::string value;

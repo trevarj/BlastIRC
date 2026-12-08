@@ -1530,7 +1530,7 @@ struct TranscriptView::Impl {
         dismiss->setOnClick([this](const auto &) { closeTypingList(); });
         typingList->addChild(std::move(dismiss));
         typingListSurface =
-            rectangle(*typingList, 0, 0, 1, 1, themeSurfaceColor("surface_container_high"),
+            rectangle(*typingList, 0, 0, 1, 1, themeForegroundColor("surface_container_high"),
                       Style::radiusLg * themeScale());
         typingListTitle = label(*typingList, "Typing now", 0, 0, 1, 14 * themeScale(),
                                 themeForegroundColor("on_surface"), themeMessageFont());
@@ -1549,13 +1549,14 @@ struct TranscriptView::Impl {
         mentionFooter->setZIndex(11);
         mentionFooter->setVisible(false);
         mentionSurface =
-            rectangle(*mentionFooter, 0, 0, 1, 1, themeSurfaceColor("surface_container_high"),
+            rectangle(*mentionFooter, 0, 0, 1, 1, themeForegroundColor("surface_container_high"),
                       Style::radiusLg * themeScale());
         auto arrow = [&](const char *text, const char *key, int direction) {
             auto button = std::make_unique<Button>();
             auto *result = button.get();
             result->setText(text);
             result->setVariant(ButtonVariant::Secondary);
+            result->setOpaqueSurface(true);
             result->inputArea()->setFocusOnPointerPress(false);
             result->inputArea()->setTabFocusKey("transcript:" + std::to_string(pane.id) + key);
             result->setTooltip(direction < 0 ? "Older mention" : "Newer mention");
@@ -1567,6 +1568,7 @@ struct TranscriptView::Impl {
         auto count = std::make_unique<Button>();
         mentionCount = count.get();
         mentionCount->setVariant(ButtonVariant::Ghost);
+        mentionCount->setOpaqueSurface(true);
         mentionCount->inputArea()->setFocusOnPointerPress(false);
         mentionCount->inputArea()->setTabFocusKey("transcript:" + std::to_string(pane.id) +
                                                   ":mention-read");
@@ -2901,7 +2903,7 @@ struct TranscriptView::Impl {
             row->setHitTestVisible(false);
             auto *name = label(*row, nick, 0, 0, 1, 14 * themeScale(),
                                nickTextColor(model, nick, current()->server,
-                                             themeSurfaceColor("surface_container_high")),
+                                             themeForegroundColor("surface_container_high")),
                                themeMessageFont());
             name->setHitTestVisible(false);
             content.addChild(std::move(row));
@@ -6491,7 +6493,7 @@ struct TranscriptView::Impl {
         mentionCount->setText(mentionText);
         mentionSurface->setSize(pillWidth, navigatorHeight);
         auto pillStyle = mentionSurface->style();
-        pillStyle.fill = themeSurfaceColor("surface_container_high");
+        pillStyle.fill = themeForegroundColor("surface_container_high");
         mentionSurface->setStyle(pillStyle);
         setMessageButtonFont(*mentionCount, g.controlFont);
         mentionCount->setPosition(0, controlHeight);
@@ -6717,12 +6719,11 @@ struct TranscriptView::Impl {
             typingListSurface->setPosition(listX, listY);
             typingListSurface->setSize(listWidth, listHeight);
             auto listStyle = typingListSurface->style();
-            listStyle.fill = themeSurfaceColor("surface_container_high");
+            listStyle.fill = themeForegroundColor("surface_container_high");
             listStyle.radius = std::min({g.cornerRadius, listWidth * .5f, listHeight * .5f});
             typingListSurface->setStyle(listStyle);
-            const auto listBackdrop = over(themeConversationBackdrop(), listStyle.fill);
             typingListTitle->setColor(
-                themePairedForeground(listBackdrop, themeForegroundColor("on_surface")));
+                themePairedForeground(listStyle.fill, themeForegroundColor("on_surface")));
             typingListTitle->setPosition(listX + 8 * g.scale, listY + 4 * g.scale);
             typingListTitle->setFontSize(g.controlFont);
             setTextFont(*typingListTitle, themeMessageFont());
@@ -6737,7 +6738,7 @@ struct TranscriptView::Impl {
                 name->setFontSize(g.controlFont);
                 setTextFont(*name, themeMessageFont());
                 name->setColor(
-                    nickTextColor(model, typingParticipants[i], buffer->server, listBackdrop));
+                    nickTextColor(model, typingParticipants[i], buffer->server, listStyle.fill));
                 name->setMaxWidth(std::max(1.f, listWidth - 24 * g.scale));
                 row.setMinHeight(controlHeight);
                 row.setMaxHeight(controlHeight);

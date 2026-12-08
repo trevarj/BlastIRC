@@ -64,6 +64,7 @@ public:
   void setVariant(ButtonVariant variant);
   void setCustomPalette(ButtonPalette customPalette);
   void setSurfaceOpacity(float opacity);
+  void setOpaqueSurface(bool opaque);
   void setOnClick(std::function<void()> callback);
   void setOnRightClick(std::function<void()> callback);
   void setOnRightClickWithPointer(
@@ -150,6 +151,7 @@ private:
   Color m_targetLabel{};
   ButtonContentAlign m_contentAlign = ButtonContentAlign::Center;
   float m_surfaceOpacity = 1.0F;
+  bool m_opaqueSurface = false;
   bool m_enabled = true;
   bool m_selected = false;
   bool m_keyboardFocusHint = false;

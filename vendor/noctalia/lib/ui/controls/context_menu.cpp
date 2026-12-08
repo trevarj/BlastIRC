@@ -155,7 +155,7 @@ void ContextMenuControl::applyHighlightVisuals() {
       continue;
     }
     const bool highlighted = i == m_highlightedIndex && visual.interactive;
-    const auto background = highlighted ? colorSpecFromRole(ColorRole::Hover) : clearColorSpec();
+    const auto background = highlighted ? ColorSpec{.role = ColorRole::Hover, .opaque = true} : clearColorSpec();
     const auto foreground = highlighted ? colorSpecFromRole(ColorRole::OnHover) : visual.normalForeground;
     if (visual.initialized && background == visual.targetBackground && foreground == visual.targetForeground) {
       continue;

@@ -501,6 +501,13 @@ void Button::setSurfaceOpacity(float opacity) {
   applyVisualState();
 }
 
+void Button::setOpaqueSurface(bool opaque) {
+  if (m_opaqueSurface != opaque) {
+    m_opaqueSurface = opaque;
+    applyVisualState();
+  }
+}
+
 void Button::applyVariant() {
   m_palette = m_customPalette.value_or(paletteForVariant(m_variant));
   setBorder(m_palette.normal.border, effectiveBorderWidth());
@@ -624,7 +631,12 @@ void Button::resolveVisualStateColors(Color& targetBg, Color& targetBorder, Colo
   const auto background = [this](const ColorSpec& spec) {
     Color color = resolveColorSpec(spec);
     // Surface alpha is the host's background ceiling, not an opacity on the control's children.
-    color.a = std::min(color.a, spec.alpha * palette.surface.a) * m_surfaceOpacity;
+    if (m_opaqueSurface && spec.role.has_value()) {
+      color.a = spec.alpha;
+    } else if (!m_opaqueSurface && !spec.opaque) {
+      color.a = std::min(color.a, spec.alpha * palette.surface.a);
+    }
+    color.a *= m_surfaceOpacity;
     return color;
   };
   const bool isKeyboardFocused = m_enabled && m_keyboardFocusHint;

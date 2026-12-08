@@ -3058,6 +3058,7 @@ EditorStore::Impl::Composer::Composer(Impl &impl, PaneState &state)
                 return;
             owner.execute(command, pane);
         });
+        control->setOpaqueSurface(true);
         control->setTooltip(title);
         control->inputArea()->setTabFocusKey(focusKey(command));
         control->inputArea()->setFocusOnPointerPress(false);
@@ -3249,7 +3250,8 @@ float EditorStore::Impl::Composer::measureInputLine(Renderer &renderer) {
         }
         input->refreshDisplayProjection();
     }
-    return target;
+    const float fallbackRow = renderer.measureText("Mg猫😀", messageSize, font).layoutHeight;
+    return std::ceil(std::max(target, fallbackRow * factor));
 }
 float EditorStore::Impl::Composer::measureMinimum(Renderer &renderer, float innerWidth,
                                                   float maxComposerHeight) {
@@ -3283,7 +3285,7 @@ float EditorStore::Impl::Composer::measureMinimum(Renderer &renderer, float inne
             if (compact)
                 control->setMaxWidth(width.maxWidth);
         }
-        const float nativeRow = std::max(target, lineHeight + 12);
+        const float nativeRow = std::max(target, input->preferredMultilineHeight(lineHeight, 1));
         float height = tools->paddingTop() + tools->paddingBottom();
         const float previewHeight = measurePreview(renderer, width);
         if (!paste.empty()) {
@@ -3299,8 +3301,8 @@ float EditorStore::Impl::Composer::measureMinimum(Renderer &renderer, float inne
             LayoutConstraints primaryWidth = width;
             primaryWidth.setExactWidth(std::max(width.maxWidth, primaryMinimumWidth(scale)));
             tools->measure(renderer, primaryWidth);
-            const float preferredInput = std::clamp(input->measuredMultilineHeight(), nativeRow,
-                                                    std::max(nativeRow, 5 * lineHeight + 12));
+            const float preferredInput =
+                std::max(nativeRow, input->preferredMultilineHeight(lineHeight, 5));
             const float protectedInput =
                 formattingOpen ? std::min(preferredInput, std::max(nativeRow, input->height()))
                                : nativeRow;
@@ -3311,8 +3313,7 @@ float EditorStore::Impl::Composer::measureMinimum(Renderer &renderer, float inne
                 formatting->setViewportPaddingV(formatting->viewportPaddingV() - reclaimed / 2);
                 height -= reclaimed;
             }
-            const float maximum =
-                std::max(protectedInput, std::min(5 * lineHeight + 12, maxComposerHeight - height));
+            const float maximum = std::max(protectedInput, maxComposerHeight - height);
             inputHeight = std::clamp(preferredInput, protectedInput, maximum);
         }
         return height + inputHeight;
@@ -3334,7 +3335,7 @@ void EditorStore::Impl::Composer::fit(Renderer &renderer, const LayoutConstraint
     const float target = std::max(32.f, 32 * scale);
     const float padding = tools->paddingTop() + tools->paddingBottom();
     const float lineHeight = measureInputLine(renderer);
-    const float minimum = std::max(target, lineHeight + 12);
+    const float minimum = std::max(target, input->preferredMultilineHeight(lineHeight, 1));
     const float pasteActionsHeight =
         !paste.empty() ? pasteActions->measure(renderer, width).height : 0;
     const float previewHeight = measurePreview(renderer, width);
@@ -3352,9 +3353,9 @@ void EditorStore::Impl::Composer::fit(Renderer &renderer, const LayoutConstraint
     primaryWidth.setExactWidth(std::max(width.maxWidth, primaryMinimumWidth(scale)));
     tools->measure(renderer, primaryWidth);
     const float maximum =
-        std::max(minimum, std::min(5 * lineHeight + 12,
-                                   budget - padding - accessoryMinimum - panelMinimum - panelGap));
-    const float inputHeight = std::clamp(input->measuredMultilineHeight(), minimum, maximum);
+        std::max(minimum, budget - padding - accessoryMinimum - panelMinimum - panelGap);
+    const float inputHeight =
+        std::clamp(input->preferredMultilineHeight(lineHeight, 5), minimum, maximum);
     input->setSize(input->width(), inputHeight);
     if (formattingOpen) {
         formatting->measure(renderer, width);
@@ -3636,7 +3637,7 @@ void EditorStore::Impl::Composer::sync() {
         projectionBackground = background;
         input->refreshDisplayProjection(true);
     }
-    formatting->setFill(composerFill);
+    formatting->setFill(themeForegroundColor("surface_container_high"));
     formatting->setBorder(themeForegroundColor("outline_variant"), std::max(1.f, scale));
     const size_t selectionStart = std::min(input->cursorPosition(), input->selectionAnchor());
     const size_t selectionEnd = std::max(input->cursorPosition(), input->selectionAnchor());

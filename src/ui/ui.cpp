@@ -424,7 +424,7 @@ class UploadPreview final : public Box {
         const float inset = 6 * scale;
         const float height = std::min(heightCap, width * aspectHeight_ + 2 * inset);
         setSize(width, height);
-        setFill(themeSurfaceColor("surface"));
+        setFill(themeForegroundColor("surface"));
         setBorder(themeForegroundColor("outline_variant"), 1);
         setRadius(themeCornerRadius());
         place(*image_, inset, inset, std::max(0.f, width - 2 * inset),
@@ -2422,6 +2422,7 @@ void Ui::Impl::createUploadPanel() {
         button->setVariant(i == 0 || i == 1 || i == 4 ? ButtonVariant::Primary
                            : i == 2 || i == 6         ? ButtonVariant::Outline
                                                       : ButtonVariant::Ghost);
+        button->setOpaqueSurface(true);
         button->setTabStop(true);
         button->inputArea()->setTabFocusKey(std::string(commands[i]));
         button->inputArea()->setFocusOnPointerPress(false);
@@ -2930,8 +2931,8 @@ void Ui::Impl::syncUploadPanel() {
     uploadText->setFrameRadius(themeCornerRadius());
     uploadPreview->showForReview(reviewing || failed);
 
-    const Color surface = themeSurfaceColor("surface_container_high");
-    const Color hostSurface = themeSurfaceColor("surface_container_low");
+    const Color surface = themeForegroundColor("surface_container_high");
+    const Color hostSurface = themeForegroundColor("surface_container_low");
     const auto label = [&](Label *node, std::string_view text, float size, Color foreground,
                            bool strong = false) {
         node->setVisible(!text.empty());
@@ -3482,6 +3483,7 @@ void Ui::Impl::rebuildPaletteRows() {
                                    selected = i;
                                    choose();
                                }});
+        row->setOpaqueSurface(true);
         row->label()->setFontFamily(themeUiFont().family);
         row->label()->setFontFeatures(themeUiFont().features);
         row->label()->setFontWeight(themeUiFont().weight);
@@ -4835,7 +4837,11 @@ void Ui::Impl::refresh(ShellResize resize) {
           paletteHeight);
     for (const auto &content : palettePanel->children())
         place(*content, 0, 0, paletteWidth, paletteHeight);
-    palettePanel->setFill(themeSurfaceColor("surface_container_high"));
+    const auto paletteFill = themeForegroundColor("surface_container_high");
+    palettePanel->setFill(paletteFill);
+    paletteTitle->setColor(themePairedForeground(paletteFill, themeForegroundColor("on_surface")));
+    paletteHelp->setColor(
+        themePairedForeground(paletteFill, themeForegroundColor("on_surface_variant")));
     palettePanel->setRadius(themeCornerRadius());
     paletteQuery->setFrameRadius(themeCornerRadius());
     if (paletteScale != scale || paletteFont != themeUiFont().family ||

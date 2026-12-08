@@ -368,6 +368,7 @@ void checkIndependentMessageScales(Renderer &renderer) {
     model.firstRun = false;
     model.settings.reducedMotion = true;
     model.settings.typingSend = model.settings.spellcheck = false;
+    model.settings.messageFont = "DejaVu Serif";
     model.settings.fx = FxLevel::Off;
     model.identities.emplace_back();
     ServerConfig server;
@@ -439,7 +440,9 @@ void checkIndependentMessageScales(Renderer &renderer) {
                 auto *inputText = contextText(*input, "ScaleInput");
                 assert(body && inputText && nativeVisible(*body) && nativeVisible(*inputText));
                 assert(body->fontSize() == inputText->fontSize() &&
-                       body->fontSize() == messageTextSize(model.settings, buffer));
+                       body->fontSize() == (layout == MessageLayout::Irc ? 15 : 16) * messageScale);
+                assert(body->font().family == "DejaVu Serif" &&
+                       inputText->font().family == body->font().family);
                 const auto bodyGlyph = renderer.measureText("Mg猫", body->fontSize(), body->font());
                 const auto inputGlyph =
                     renderer.measureText("Mg猫", inputText->fontSize(), inputText->font());
@@ -462,6 +465,19 @@ void checkIndependentMessageScales(Renderer &renderer) {
         }
     }
     dispatcher.setFocus(nullptr);
+    model.settings.messageLayouts[buffer.id] = MessageLayout::Stacked;
+    model.settings.scale = 1;
+    for (const float messageScale : {1.f, 2.f}) {
+        model.settings.messageScale = messageScale;
+        input->setValue("First line\nSecond line");
+        frame();
+        const auto *glyphs = contextText(*input, "First line");
+        assert(glyphs && nativeVisible(*glyphs));
+        const float native =
+            renderer.measureText(" ", glyphs->fontSize(), glyphs->font()).layoutHeight;
+        const float expected = 2 * std::max(native, 23 * messageScale) + 12;
+        assert(std::abs(input->measuredMultilineHeight() - expected) < .5f);
+    }
     dispatcher.setSceneRoot(nullptr);
 }
 
@@ -3070,7 +3086,7 @@ void runComposerCheck() {
         const auto &style = decorations.runs.front().style;
         assert(style.bold && style.italic && style.underline && style.strike && style.monospace &&
                decorations.runs.back().style == IrcStyle{} && decorations.finalStyle == IrcStyle{});
-        assert(ircMarkup(decorations).contains("font_family=\"monospace\"") &&
+        assert(ircMarkup(decorations).contains("font_family=\"JetBrains Mono\"") &&
                ircMarkup(decorations).contains("strikethrough=\"true\""));
     }
     for (const auto &[raw, literal] : {std::pair{"\x03"

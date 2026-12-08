@@ -5,6 +5,8 @@ project('blastirc', 'c', 'cpp',
   default_options: ['cpp_std=c++23', 'warning_level=3', 'buildtype=debugoptimized'],
 )
 
+fs = import('fs')
+
 if get_option('external_noctalia_ui')
   noctalia_ui_dep = dependency('noctalia-ui', method: 'pkg-config')
   noctalia_ui_codecs_dep = dependency('noctalia-ui-codecs', method: 'pkg-config')
@@ -20,7 +22,6 @@ else
   noctalia_ui_dep = noctalia.get_variable('noctalia_ui_dep')
   noctalia_ui_codecs_dep = noctalia.get_variable('noctalia_ui_codecs_dep')
   noctalia_ui_assets_dir = noctalia.get_variable('noctalia_ui_assets_dir')
-  fs = import('fs')
   noctalia_source_dir = fs.parent(fs.parent(noctalia_ui_assets_dir))
   noctalia_translations = noctalia_source_dir / 'assets' / 'translations'
   noctalia_fonts = noctalia_ui_assets_dir / 'fonts'
@@ -159,11 +160,25 @@ app_core = static_library('blastirc-core', app_core_sources,
   pic: false,
 )
 
+wayland_scanner = find_program('wayland-scanner', native: true)
+foreign_toplevel = 'wlr-foreign-toplevel-management-unstable-v1'
+foreign_toplevel_xml = meson.project_source_root() / 'vendor/noctalia/protocols' / (foreign_toplevel + '.xml')
+# Track the vendored XML without using it as a sandboxed subproject source.
+fs.read(foreign_toplevel_xml)
+foreign_toplevel_sources = []
+foreach protocol_output : [['client-header', '-client-protocol.h'], ['private-code', '-client-protocol.c']]
+  foreign_toplevel_sources += configure_file(
+    output: foreign_toplevel + protocol_output[1],
+    command: [wayland_scanner, protocol_output[0], foreign_toplevel_xml, '@OUTPUT@'],
+  )
+endforeach
+
 executable('blastirc',
   'src/main.cpp',
   'src/platform/window.cpp',
   'src/platform/tray.cpp',
   'src/platform/capture.cpp',
+  foreign_toplevel_sources,
   include_directories: src_inc,
   dependencies: app_deps + [gio_dep],
   link_whole: app_core,

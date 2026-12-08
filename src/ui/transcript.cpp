@@ -426,9 +426,9 @@ std::vector<NickAnnotation> annotateNicksWithLinks(const Model &model, const Buf
 }
 
 RichLayout wrap(Renderer &renderer, const IrcDocument &document, float size, float width,
-                float minimumLine, int columns, const Model &model, const Buffer &buffer,
-                const std::string &author, std::string_view matchedNick, bool emphasizeMention,
-                const std::array<Color, 2> &backgrounds, Color normal) {
+                const TextFont &baseFont, float minimumLine, int columns, const Model &model,
+                const Buffer &buffer, const std::string &author, std::string_view matchedNick,
+                bool emphasizeMention, const std::array<Color, 2> &backgrounds, Color normal) {
     if (matchedNick.empty())
         emphasizeMention = false;
     RichLayout result;
@@ -459,11 +459,11 @@ RichLayout wrap(Renderer &renderer, const IrcDocument &document, float size, flo
         for (const auto &run : document.runs) {
             size_t at = std::max(begin, run.start);
             const size_t finish = std::min(end, run.end);
-            TextFont font = themeMessageFont();
+            TextFont font = baseFont;
             if (run.style.bold)
                 font.weight = FontWeight::Bold;
             if (run.style.monospace)
-                font.family = "monospace";
+                font.family = "JetBrains Mono";
             const auto weight = font.weight;
             while (at < finish) {
                 size_t next = finish;
@@ -502,6 +502,8 @@ RichLayout wrap(Renderer &renderer, const IrcDocument &document, float size, flo
                                                           TextEllipsize::End, true);
                 const float cellWidth = metrics.width;
                 if (emit) {
+                    const float top = std::min(metrics.top, metrics.inkTop);
+                    const float bottom = std::max(metrics.bottom, metrics.inkBottom);
                     std::array<std::optional<Color>, 2> ink{style.foreground, style.foreground};
                     if (ownMention && !style.foreground && !style.reverse)
                         for (size_t hover = 0; hover < ink.size(); ++hover)
@@ -521,8 +523,8 @@ RichLayout wrap(Renderer &renderer, const IrcDocument &document, float size, flo
                                                 x,
                                                 y,
                                                 cellWidth,
-                                                std::max(minimumLine, metrics.bottom - metrics.top),
-                                                -metrics.top,
+                                                bottom - top,
+                                                -top,
                                                 link ? link->start : absent,
                                                 at,
                                                 next,
@@ -585,11 +587,18 @@ RichLayout wrap(Renderer &renderer, const IrcDocument &document, float size, flo
         }
         const size_t startFragment = result.fragments.size();
         const float lineWidth = pieces(begin, paintedEnd, y, true);
-        float height = minimumLine;
-        for (size_t i = startFragment; i < result.fragments.size(); ++i)
-            height = std::max(height, result.fragments[i].height);
-        for (size_t i = startFragment; i < result.fragments.size(); ++i)
-            result.fragments[i].y += (height - result.fragments[i].height) * .5f;
+        float ascent = 0, descent = 0;
+        for (size_t i = startFragment; i < result.fragments.size(); ++i) {
+            const auto &fragment = result.fragments[i];
+            ascent = std::max(ascent, fragment.baseline);
+            descent = std::max(descent, fragment.height - fragment.baseline);
+        }
+        const float height = std::max(minimumLine, ascent + descent);
+        const float baseline = ascent + (height - ascent - descent) * .5f;
+        for (size_t i = startFragment; i < result.fragments.size(); ++i) {
+            result.fragments[i].baseline = baseline;
+            result.fragments[i].height = height;
+        }
         result.lines.push_back({y, height, startFragment, result.fragments.size(), begin, end});
         result.width = std::max(result.width, lineWidth);
         y += height;
@@ -686,21 +695,20 @@ void remapMessageFocusKeys(Node &node, std::string_view oldPrefix, std::string_v
 
 TextFont messagePrefixFont(bool action) {
     auto font = action ? themeMessageFont() : themeUiFont();
-    font.weight = action ? FontWeight::Normal : FontWeight::Bold;
+    font.weight = action ? FontWeight::Normal : FontWeight::SemiBold;
     return font;
 }
 
 struct Geometry {
     PresentationMetrics metrics{};
-    float scale = 1, font = 16, uiFont = 14, metadataFont = 14, nickFont = 12, activityFont = 12,
-          timeFont = 11, timeGutter = 0, nickGutter = 0, clockWidth = 0, chatWidth = 0,
-          cornerRadius = 0;
+    float scale = 1, font = 16, uiFont = 14, metadataFont = 14, activityFont = 12, timeFont = 11,
+          timeGutter = 0, nickGutter = 0, clockWidth = 0, chatWidth = 0, cornerRadius = 0;
     float activityClockWidth = 0;
-    TextFont nickStyle, activityStyle;
+    TextFont nickStyle, activityStyle, timeStyle;
     float header = 20, footer = 14, quote = 24, reaction = 29, day = 36, unread = 30;
     float bodyLine = 0, nickLine = 0, nickHeader = 0, activityLine = 0, metadataHeader = 0;
-    float verticalPadding = 0;
-    bool conversation = false, channel = false, inlineChannel = false;
+    float verticalPadding = 0, proseWidth = std::numeric_limits<float>::infinity();
+    bool conversation = false, channel = false, inlineChannel = false, reading = false;
     bool bubbles = false, avatars = false, timestamps = false, tight = false;
     std::string key;
     bool groupsByMinute() const { return conversation && !inlineChannel; }
@@ -716,7 +724,7 @@ struct Geometry {
     float paddingY(bool presence) const { return presence ? 0 : verticalPadding * scale; }
     float chipPadding() const { return (tight ? 4 : 6) * scale; }
     float chipPaddingY() const { return scale; }
-    float stackedHeaderGap() const { return 4 * scale; }
+    float stackedHeaderGap() const { return (reading ? 3 : 4) * scale; }
     bool ownNickPill(const Message &entry) const {
         return inlineChannel && entry.own && !entry.action;
     }
@@ -778,7 +786,7 @@ struct Geometry {
                          : 0;
     }
     float leftInset(bool presence) const {
-        return (conversation && !presence ? 12.f : metrics.inset) * scale;
+        return (conversation && !presence ? 18.f : metrics.inset) * scale;
     }
     float sideInsets(bool presence) const { return leftInset(presence) + metrics.inset * scale; }
     float bodyWidth(float width, bool presence) const {
@@ -806,22 +814,20 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     result.metrics = presentationMetrics();
     result.scale = themeScale();
     result.cornerRadius = Style::radiusLg * result.scale;
-    result.bubbles = messageBubbles(model.settings, buffer);
+    const auto layout = messageLayout(model.settings, buffer);
+    result.bubbles = layout == MessageLayout::Bubbles;
     result.conversation = buffer.kind == "channel" || buffer.kind == "query";
+    result.reading = layout != MessageLayout::Irc;
     result.channel = !result.bubbles && result.conversation;
     result.tight = result.bubbles && (width < 400 * result.scale || height < 180 * result.scale);
     if (result.bubbles) {
         result.metrics.padding = 12;
-        result.metrics.rowGap = 14;
-        result.metrics.groupedGap = 6;
         result.metrics.widthFraction = .90f;
     }
     if (result.tight) {
         result.metrics.padding = 2;
         result.metrics.inset = 4;
         result.metrics.headerHeight = 18;
-        result.metrics.rowGap = 10;
-        result.metrics.groupedGap = 4;
         result.metrics.avatarSize = std::min(result.metrics.avatarSize, 24.f);
     }
     if (result.dense()) {
@@ -833,7 +839,7 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     result.verticalPadding = result.tight ? 4 : result.bubbles ? 6 : result.metrics.padding;
     result.font = messageTextSize(model.settings, buffer);
     // Native layout leading can exceed the font's clipping-only extent.
-    const float messageScale = result.font / (result.bubbles ? 14.f : 15.f);
+    const float messageScale = result.font / (result.reading ? 16.f : 15.f);
     result.activityFont = 12 * messageScale;
     result.activityStyle = themeMessageFont();
     result.activityStyle.family = "monospace";
@@ -841,20 +847,32 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
         renderer.measureText("Mg", result.activityFont, result.activityStyle, 0, 1);
     result.activityLine = std::max(1.f, activityStrut.bottom - activityStrut.top);
     const auto bodyStrut = renderer.measureText("Mg", result.font, themeMessageFont(), 0, 1);
-    result.bodyLine = std::max(1.f, bodyStrut.bottom - bodyStrut.top);
+    result.bodyLine =
+        std::max(result.reading ? 23 * messageScale : 1.f, bodyStrut.bottom - bodyStrut.top);
+    if (result.reading && model.settings.messageWrapColumns > 0) {
+        constexpr std::string_view sample = "The quick brown fox jumps over the lazy dog.";
+        const float average = renderer.measureText(sample, result.font, themeMessageFont()).width /
+                              float(sample.size());
+        if (average > 0)
+            result.proseWidth = average * model.settings.messageWrapColumns * .875f;
+    }
     result.uiFont = 14 * result.scale;
     result.metadataFont = 14 * messageScale;
-    result.nickFont = result.font * .82f;
     if (result.bubbles) {
-        result.nickStyle = themeUiFont();
-        result.nickStyle.weight = FontWeight::Bold;
-        const auto nickStrut = renderer.measureText("Mg", result.nickFont, result.nickStyle, 0, 1);
+        result.nickStyle = messagePrefixFont(false);
+        const auto nickStrut =
+            renderer.measureText("Mg", result.metadataFont, result.nickStyle, 0, 1);
         result.nickLine = std::max(1.f, nickStrut.bottom - nickStrut.top);
         result.nickHeader = result.nickLine + 2 * result.chipPaddingY() + 3 * result.scale;
     }
-    result.timeFont = result.font * (result.bubbles ? .72f : .75f);
+    result.timeFont = 12 * messageScale;
+    result.timeStyle = themeUiFont();
+    if (!result.timeStyle.features.empty())
+        result.timeStyle.features += ',';
+    result.timeStyle.features += "tnum=1";
     if (result.bubbles) {
-        const auto footerStrut = renderer.measureText("Mg", result.timeFont, themeUiFont(), 0, 1);
+        const auto footerStrut =
+            renderer.measureText("Mg", result.timeFont, result.timeStyle, 0, 1);
         result.footer = std::max(1.f, footerStrut.bottom - footerStrut.top);
     } else
         result.footer = 0;
@@ -873,11 +891,9 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
                                        .width));
             result.clockWidth = std::max(
                 result.clockWidth,
-                std::ceil(renderer.measureText(text, result.timeFont, themeUiFont()).width));
-            result.timeGutter =
-                std::max({result.timeGutter, 44 * result.scale,
-                          renderer.measureText(text, result.metadataFont, themeUiFont()).width +
-                              8 * result.scale});
+                std::ceil(renderer.measureText(text, result.timeFont, result.timeStyle).width));
+            result.timeGutter = std::max(
+                {result.timeGutter, 44 * result.scale, result.clockWidth + 8 * result.scale});
         }
     result.header = std::max((result.dense() ? 18 : result.metrics.headerHeight) * result.scale,
                              renderer.fontRowExtent(result.uiFont, themeUiFont()));
@@ -898,8 +914,7 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     if (result.channel) {
         const float available = std::max(1.f, width - result.sideInsets(false));
         const float nickAdornment = result.compactAvatarInset() + 2 * result.chipPadding();
-        auto actorFont = themeUiFont();
-        actorFont.weight = FontWeight::Bold;
+        const auto actorFont = messagePrefixFont(false);
         const float preferredNick =
             renderer.measureText("MMMMMMMMM", result.metadataFont, actorFont).width + nickAdornment;
         const float minimumNick =
@@ -909,8 +924,7 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
                      renderer.measureText("MMMMMMMMMMMM", result.font, themeMessageFont()).width);
         const float remaining = available - result.timeGutter - 8 * result.scale - minimumBody;
         const float inlineNick = std::min(preferredNick, remaining);
-        result.inlineChannel = messageLayout(model.settings, buffer) != MessageLayout::Stacked &&
-                               inlineNick >= minimumNick &&
+        result.inlineChannel = layout != MessageLayout::Stacked && inlineNick >= minimumNick &&
                                result.timeGutter + inlineNick + 8 * result.scale <= available / 3;
         if (result.inlineChannel)
             result.nickGutter = inlineNick;
@@ -919,17 +933,20 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
             result.metrics.rowGap += 2;
         }
     }
-    if (result.groupsByMinute()) {
-        result.metrics.rowGap += result.tight ? 1 : 2;
-        result.metrics.groupedGap -= result.tight || result.dense() ? 1 : 2;
+    if (result.reading) {
+        result.metrics.rowGap = 9;
+        result.metrics.groupedGap = 3;
+    } else if (result.groupsByMinute()) {
+        result.metrics.rowGap += 2;
+        result.metrics.groupedGap -= 1;
     }
     result.key = buffer.kind + "|" + themeMessageFont().family + "|" + themeMessageFont().features +
                  "|" + std::to_string(int(themeMessageFont().weight)) + "|" + themeUiFont().family +
                  "|" + themeUiFont().features + "|" + std::to_string(int(themeUiFont().weight)) +
                  "|" + std::to_string(result.scale) + "|" + std::to_string(result.bubbles) + "|" +
-                 std::to_string(result.font) + "|" + std::to_string(result.avatars) +
-                 std::to_string(result.timestamps) + "|" + std::to_string(result.tight) + "|" +
-                 std::to_string(result.verticalPadding) + "|" +
+                 std::to_string(result.reading) + "|" + std::to_string(result.font) + "|" +
+                 std::to_string(result.avatars) + "|" + std::to_string(result.timestamps) + "|" +
+                 std::to_string(result.tight) + "|" + std::to_string(result.verticalPadding) + "|" +
                  std::to_string(result.inlineChannel) + "|" + std::to_string(result.timeGutter) +
                  "|" + std::to_string(result.nickGutter) + "|" +
                  std::to_string(renderer.textMetricsGeneration()) + "|" +
@@ -3368,7 +3385,9 @@ struct TranscriptView::Impl {
         const bool collapsed = row.activitySummary && !row.activityExpanded;
         const float paddingY = notice ? g.activityPaddingY() : g.paddingY(entry.presence);
         row.prefixWidth = notice ? 0 : g.prefixWidth(entry.presence);
-        const float bodyWidth = activityBodyWidth(row, entry, g, width);
+        float bodyWidth = activityBodyWidth(row, entry, g, width);
+        if (!entry.presence)
+            bodyWidth = std::min(bodyWidth, g.proseWidth);
         const auto &text = collapsed ? row.activityLabel : entry.text;
         const float font = notice ? g.activityFont : g.font;
         const float line = notice ? g.activityLine : g.bodyLine;
@@ -4032,14 +4051,13 @@ struct TranscriptView::Impl {
                                            : entry.deleted ? std::string_view("Message deleted")
                                                            : entry.text,
                                            normal, themeForegroundColor("surface_container"));
-        if (notice)
-            for (auto &run : document.runs)
-                run.style.monospace = true;
         if (emote)
             for (auto &run : document.runs)
                 run.style.italic = true;
+        const float textWidth = entry.presence ? bodyMax : std::min(bodyMax, g.proseWidth);
         auto layout =
-            wrap(renderer, document, notice ? g.activityFont : g.font, bodyMax,
+            wrap(renderer, document, notice ? g.activityFont : g.font, textWidth,
+                 notice ? g.activityStyle : themeMessageFont(),
                  notice ? g.activityLine : g.bodyLine, model.settings.messageWrapColumns, model,
                  sourceContext(buffer, entry) ? *sourceContext(buffer, entry) : buffer, entry.nick,
                  entry.mentionNick, row.mentionHighlight, row.backdrop, normal);
@@ -4079,7 +4097,8 @@ struct TranscriptView::Impl {
         row.authorHeader = g.nickHeader;
         row.authorOffset = 0;
         if (g.bubbles && !row.grouped && !entry.presence) {
-            const auto author = renderer.measureText(entry.nick, g.nickFont, g.nickStyle, 0, 1);
+            const auto author =
+                renderer.measureText(entry.nick, g.metadataFont, g.nickStyle, 0, 1);
             // Match the native ink-centered Label's whole-pixel line box.
             row.authorWidth = std::ceil(std::max(author.width, author.inkRight)) +
                               2 * g.chipPadding() + friendExtent;
@@ -4162,7 +4181,7 @@ struct TranscriptView::Impl {
         TextMetrics footerMetrics{};
         if (!row.footerText.empty())
             footerMetrics =
-                renderer.measureText(row.footerText, g.timeFont, themeUiFont(), row.clockWidth, 0,
+                renderer.measureText(row.footerText, g.timeFont, g.timeStyle, row.clockWidth, 0,
                                      TextAlign::End, TextEllipsize::End, false);
         row.footerAscent = -footerMetrics.top;
         row.clockHeight = footerMetrics.bottom - footerMetrics.top;
@@ -4202,13 +4221,10 @@ struct TranscriptView::Impl {
             auto include = [&](std::string_view text, float width, TextAlign align, bool nick) {
                 const auto font = nick     ? messagePrefixFont(emote)
                                   : notice ? g.activityStyle
-                                           : themeUiFont();
-                const float size =
-                    nick     ? (emote ? g.font : g.metadataFont)
-                    : notice ? g.activityClockFont()
-                    : g.channel && !g.inlineChannel && !stackedEmote && !entry.presence
-                        ? g.timeFont
-                        : g.metadataFont;
+                                           : g.timeStyle;
+                const float size = nick     ? (emote ? g.font : g.metadataFont)
+                                   : notice ? g.activityClockFont()
+                                            : g.timeFont;
                 const auto measured = renderer.measureText(text, size, font, std::max(1.f, width),
                                                            1, align, TextEllipsize::End);
                 row.prefixAscent = std::max(row.prefixAscent, -measured.top);
@@ -4288,8 +4304,7 @@ struct TranscriptView::Impl {
                     const float adornments = g.compactAvatarInset() + friendExtent;
                     const float textLimit =
                         std::max(1.f, g.channelNickWidth(row.showClock) - adornments);
-                    auto actorFont = themeUiFont();
-                    actorFont.weight = FontWeight::Bold;
+                    const auto actorFont = messagePrefixFont(false);
                     const float nickWidth = std::ceil(
                         renderer.measureText(entry.nick, g.metadataFont, actorFont).width);
                     metadataWidth = adornments + std::min(textLimit, nickWidth) +
@@ -4634,8 +4649,7 @@ struct TranscriptView::Impl {
             : entry.own && g.bubbles && !entry.action
                 ? c.width - metrics.inset * g.scale - avatarLane - row.surfaceWidth
                 : g.leftInset(entry.presence) + avatarLane;
-        const float surfaceHeight =
-            float(row.height - row.gapHeight) - top - gap;
+        const float surfaceHeight = float(row.height - row.gapHeight) - top - gap;
         auto material = std::make_unique<MaterialNode>(MaterialKind::Message);
         slot.material = material.get();
         slot.material->setPosition(surfaceX, top);
@@ -4643,11 +4657,14 @@ struct TranscriptView::Impl {
         slot.material->setVisible(g.bubbles && !entry.presence && !entry.action);
         slot.material->setHitTestVisible(false);
         slot.content->addChild(std::move(material));
-        if (row.mentionHighlight)
-            rectangle(
-                *slot.content, 2 * g.scale, top, 2 * g.scale, surfaceHeight,
-                themePairedForeground(themeConversationBackdrop(), themeForegroundColor("primary")),
-                g.scale);
+        if (row.mentionHighlight) {
+            const auto ink =
+                themePairedForeground(themeConversationBackdrop(), themeForegroundColor("primary"));
+            rectangle(*slot.content, 2 * g.scale, top, 2 * g.scale, surfaceHeight, ink, g.scale);
+            auto *marker = label(*slot.content, "@", 5 * g.scale, top, 13 * g.scale, 12 * g.scale,
+                                 ink, g.timeStyle);
+            marker->setHitTestVisible(false);
+        }
         slot.dense = nullptr;
         if (!slot.material->visible()) {
             auto dense = std::make_unique<RectNode>();
@@ -4710,8 +4727,8 @@ struct TranscriptView::Impl {
                           g.scale, withAlpha(themeForegroundColor("primary"), .5f)),
                 "primary");
             label(
-                *slot.decorations, "New since your last visit", 12 * g.scale,
-                separatorY + 3 * g.scale, c.width - 24 * g.scale, g.uiFont,
+                *slot.decorations, "New messages", 12 * g.scale, separatorY + 3 * g.scale,
+                c.width - 24 * g.scale, g.uiFont,
                 themePairedForeground(themeConversationBackdrop(), themeForegroundColor("primary")),
                 themeUiFont());
         }
@@ -4843,10 +4860,8 @@ struct TranscriptView::Impl {
                     auto node = std::make_unique<TextNode>();
                     slot.channelTime = node.get();
                     node->setText(std::move(text));
-                    node->setFontSize(notice    ? g.activityClockFont()
-                                      : stacked ? g.timeFont
-                                                : g.metadataFont);
-                    const auto &font = notice ? g.activityStyle : themeUiFont();
+                    node->setFontSize(notice ? g.activityClockFont() : g.timeFont);
+                    const auto &font = notice ? g.activityStyle : g.timeStyle;
                     node->setFontFamily(font.family);
                     node->setFontFeatures(font.features);
                     node->setFontWeight(font.weight);
@@ -4876,7 +4891,7 @@ struct TranscriptView::Impl {
         if (g.dense() && !g.channel && !entry.presence && row.showClock)
             slot.labelInk.emplace_back(label(*slot.content, clockText(entry), surfaceX, y,
                                              std::max(1.f, row.prefixWidth - 4 * g.scale),
-                                             g.metadataFont, row.metadataInk[0], themeUiFont(),
+                                             g.timeFont, row.metadataInk[0], g.timeStyle,
                                              entry.time),
                                        row.metadataInk);
         if (!collapsed && entry.action && !entry.presence && (g.bubbles || stackedEmote)) {
@@ -4929,7 +4944,7 @@ struct TranscriptView::Impl {
                           row.authorHeight + 2 * g.chipPaddingY(), color, g.cornerRadius);
             auto *name =
                 label(*slot.content, author, authorX + g.chipPadding(), y + g.chipPaddingY(),
-                      std::max(1.f, chipWidth - 2 * g.chipPadding() - friendExtent), g.nickFont,
+                      std::max(1.f, chipWidth - 2 * g.chipPadding() - friendExtent), g.metadataFont,
                       readableTextColorForBackground(color), g.nickStyle, author);
             if (row.contentWidth >= row.authorWidth + g.authorAvatarInset())
                 name->setMaxWidth(0);
@@ -5228,9 +5243,9 @@ struct TranscriptView::Impl {
             slot.bubbleTime = time.get();
             time->setText(row.footerText);
             time->setFontSize(g.timeFont);
-            time->setFontFamily(themeUiFont().family);
-            time->setFontFeatures(themeUiFont().features);
-            time->setFontWeight(themeUiFont().weight);
+            time->setFontFamily(g.timeStyle.family);
+            time->setFontFeatures(g.timeStyle.features);
+            time->setFontWeight(g.timeStyle.weight);
             time->setMaxLines(0);
             time->setMaxWidth(row.clockWidth);
             time->setTextAlign(TextAlign::End);
@@ -5474,8 +5489,7 @@ struct TranscriptView::Impl {
             if (slot.channelTime)
                 slot.channelTime->setColor(row.metadataInk[highlighted]);
             if (slot.bubbleTime)
-                slot.bubbleTime->setColor(
-                    entry.own && !entry.action ? normal : row.metadataInk[highlighted]);
+                slot.bubbleTime->setColor(row.metadataInk[highlighted]);
             const auto statusColor =
                 entry.action ? themePairedForeground(row.backdrop[highlighted],
                                                      themeForegroundColor("on_tertiary_container"))
@@ -6455,7 +6469,7 @@ struct TranscriptView::Impl {
         const bool stackedRail = jumpTop >= navigatorHeight + 8 * g.scale;
         const bool railVisible = !mentions.empty() &&
                                  height >= occlusion + navigatorHeight + 8 * g.scale &&
-                                 bodyWidth >= pillWidth + 24 * g.scale;
+                                 bodyWidth >= pillWidth + 260 * g.scale;
         showAffordance(*mentionFooter, railVisible);
         mentionFooter->setPosition(
             std::max(0.f, bodyWidth - pillWidth -
@@ -6499,7 +6513,7 @@ struct TranscriptView::Impl {
         typingPhrase->setFontFamily(themeMessageFont().family);
         typingPhrase->setFontFeatures(themeMessageFont().features);
         typingPhrase->setFontWeight(themeMessageFont().weight);
-        const float typingFont = g.bubbles ? g.nickFont : g.metadataFont;
+        const float typingFont = g.metadataFont;
         const float dotScale = typingFont / 14.f;
         const float textGap = 5 * dotScale;
         const float overflowWidth = 40 * g.scale;

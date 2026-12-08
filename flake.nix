@@ -88,20 +88,34 @@
         mpv-unwrapped
         hunspell
       ];
+      appFonts = pkgs.symlinkJoin {
+        name = "blastirc-fonts";
+        paths = with pkgs; [
+          geist-font
+          inter
+          jetbrains-mono
+          nerd-fonts.jetbrains-mono
+        ];
+      };
       fallbackFonts = pkgs.makeFontsConf {
         includes = [ "${pkgs.fontconfig.out}/etc/fonts/conf.d" ];
         impureFontDirectories = [ ];
         fontDirectories = [
           "${pkgs.dejavu_fonts}/share/fonts"
-          "${pkgs.nerd-fonts.jetbrains-mono}/share/fonts"
+          "${appFonts}/share/fonts"
         ];
       };
       screenshotFonts = pkgs.makeFontsConf {
         includes = [ "${pkgs.fontconfig.out}/etc/fonts/conf.d" ];
         impureFontDirectories = [ ];
-        fontDirectories = [
-          "${pkgs.iosevka-bin}/share/fonts"
-          "${pkgs.noto-fonts-color-emoji}/share/fonts"
+        fontDirectories = with pkgs; [
+          "${dejavu_fonts}/share/fonts"
+          "${appFonts}/share/fonts"
+          "${iosevka-bin}/share/fonts"
+          "${noto-fonts-color-emoji}/share/fonts"
+          "${ibm-plex.sans}/share/fonts"
+          "${source-sans}/share/fonts"
+          "${source-serif}/share/fonts"
         ];
       };
       nativeTools = with pkgs; [
@@ -151,6 +165,7 @@
         ./assets/tray-icon.png
         ./noctalia-template
         ./packaging/io.github.trevarj.blastirc.desktop
+        ./vendor/noctalia/protocols/wlr-foreign-toplevel-management-unstable-v1.xml
       ];
       blastirc = releaseStdenv.mkDerivation {
         pname = "blastirc";
@@ -168,12 +183,13 @@
           ++ (with pkgs; [
             makeWrapper
             autoAddDriverRunpath
+            wayland-scanner
           ]);
         buildInputs = appDependencies ++ [ noctaliaUiSdk ];
         mesonBuildType = "release";
         mesonFlags = [
           "-Dexternal_noctalia_ui=true"
-          "-Dfont_dir=${pkgs.nerd-fonts.jetbrains-mono}/share/fonts"
+          "-Dfont_dir=${appFonts}/share/fonts"
           "-Demoji_dir=${pkgs.noto-fonts-color-emoji}/share/fonts"
           "-Ddictionary_dir=${pkgs.hunspellDicts.en_US}/share/hunspell"
           "-Dwordlist_file=${completionWordlist}/share/dict/wordfreq-en-small.tsv"
@@ -282,7 +298,7 @@
               nodejs
               ffmpeg
             ]);
-          BLASTIRC_FONT_DIR = "${pkgs.nerd-fonts.jetbrains-mono}/share/fonts";
+          BLASTIRC_FONT_DIR = "${appFonts}/share/fonts";
           BLASTIRC_EMOJI_DIR = "${pkgs.noto-fonts-color-emoji}/share/fonts";
           BLASTIRC_SPELL_DICT_DIR = "${pkgs.hunspellDicts.en_US}/share/hunspell";
           BLASTIRC_WORDLIST_FILE = "${completionWordlist}/share/dict/wordfreq-en-small.tsv";

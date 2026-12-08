@@ -11,15 +11,17 @@ const PresentationMetrics &presentationMetrics() {
     return metrics;
 }
 std::uint32_t minimumWindowHeight(Renderer &renderer) {
-    // Keep the established 480px at 1x/default fonts. Compare against that fixed
-    // 15px native font, not today's message size, so larger fonts raise the floor.
-    static const TextFont baselineFont{.family = "sans-serif", .features = {}};
-    const float baseline = renderer.fontRowExtent(15.f, baselineFont);
+    // Measure growth over each role's own default so either default keeps the 480px floor.
+    static const TextFont defaultUi{.family = defaultUiFamily, .features = {}};
+    static const TextFont defaultMessage{.family = defaultMessageFamily, .features = {}};
+    const float baseSize = presentationMetrics().fontSize;
     const float scale = themeScale();
-    const float magnification =
-        std::max({1.f, scale,
-                  renderer.fontRowExtent(15.f * themeMessageScale(), themeMessageFont()) / baseline,
-                  renderer.fontRowExtent(15.f * scale, themeUiFont()) / baseline});
+    const float uiGrowth = renderer.fontRowExtent(baseSize * scale, themeUiFont()) /
+                           renderer.fontRowExtent(baseSize, defaultUi);
+    const float messageGrowth =
+        renderer.fontRowExtent(baseSize * themeMessageScale(), themeMessageFont()) /
+        renderer.fontRowExtent(baseSize, defaultMessage);
+    const float magnification = std::max({1.f, scale, uiGrowth, messageGrowth});
     return static_cast<std::uint32_t>(std::ceil(480.f * magnification));
 }
 float typingIndicatorHeight(Renderer &renderer, float scale, float messageSize) {
@@ -40,6 +42,9 @@ bool messageBubbles(const Settings &settings, const Buffer &buffer) {
 float messageTextSize(const Settings &settings, const Buffer &buffer) {
     const float scale =
         std::isfinite(settings.messageScale) ? std::clamp(settings.messageScale, .7f, 2.f) : 1.f;
-    return (messageBubbles(settings, buffer) ? 14.f : presentationMetrics().fontSize) * scale;
+    const float baseSize = messageLayout(settings, buffer) == MessageLayout::Irc
+                               ? presentationMetrics().fontSize
+                               : 16.f;
+    return baseSize * scale;
 }
 } // namespace blast

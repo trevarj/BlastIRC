@@ -130,7 +130,7 @@ inline void appendMarkup(std::string &out, std::string_view text, const IrcStyle
         if (style.strike)
             out += " strikethrough=\"true\"";
         if (style.monospace)
-            out += " font_family=\"monospace\"";
+            out += " font_family=\"JetBrains Mono\"";
         if (colors && style.foreground)
             out += " foreground=\"" + formatRgbHex(*style.foreground) + "\"";
         if (colors && style.background)

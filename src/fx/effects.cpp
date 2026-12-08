@@ -995,12 +995,10 @@ void Effects::draw(Model &model) {
     p.fontSize = active == model.buffers.end()
                      ? presentationMetrics().fontSize * themeMessageScale()
                      : messageTextSize(model.settings, active->second);
-    const std::string_view family = model.settings.messageFont.empty()
-                                        ? std::string_view("sans-serif")
-                                        : std::string_view(model.settings.messageFont);
-    if (p.font.family != family)
-        p.font.family = family;
-    p.font.weight = themeMessageFont().weight;
+    const auto &font = themeMessageFont();
+    if (p.font.family != font.family)
+        p.font.family = font.family;
+    p.font.weight = font.weight;
     for (const auto &event : model.effects) {
         if (event.history)
             continue;

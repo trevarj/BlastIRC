@@ -53,11 +53,27 @@ template <class T, class... Args> T *child(Node &parent, Args &&...args) {
     return result;
 }
 
-void labelFont(Label &label, float size, bool monospace = false, bool emphasized = false) {
+int countUnreadMentions(const Model &model, const Buffer &buffer) {
+    int count = 0;
+    ui_logic::forEachUnreadMention(model, buffer, buffer, [&](const Message &) {
+        ++count;
+        return true;
+    });
+    return count;
+}
+
+std::string countBadge(int unread, int mentions, int cap) {
+    const int count = mentions ? mentions : unread;
+    if (count <= 0)
+        return {};
+    return (mentions ? "@" : "") +
+           (cap > 0 && count > cap ? std::to_string(cap) + "+" : std::to_string(count));
+}
+
+void labelFont(Label &label, float size, bool emphasized = false) {
     const auto &font = themeUiFont();
-    const std::string_view family = monospace ? std::string_view{"monospace"} : font.family;
-    if (label.font().family != family)
-        label.setFontFamily(std::string(family));
+    if (label.font().family != font.family)
+        label.setFontFamily(font.family);
     const auto weight = emphasized ? FontWeight::SemiBold : font.weight;
     if (label.font().weight != weight)
         label.setFontWeight(weight);
@@ -115,6 +131,7 @@ class Row final : public InputArea {
         for (auto *label : {title, subtitle, badge}) {
             label->setUseMarkup(false);
             label->setMaxLines(1);
+            label->setEllipsize(TextEllipsize::End);
             label->setHitTestVisible(false);
         }
         setOnClick([this](const PointerData &data) {
@@ -147,7 +164,7 @@ class Row final : public InputArea {
     void style(float scale, bool selected = false) {
         zoom = scale;
         active = selected;
-        labelFont(*title, 14 * scale, monospace, active || emphasized);
+        labelFont(*title, 14 * scale, active || emphasized);
         labelFont(*subtitle, 12 * scale);
         labelFont(*badge, (avatarOnly ? 11.f : 12.f) * scale);
         paint();
@@ -201,6 +218,8 @@ class Row final : public InputArea {
     }
 
     void enableIndicators() {
+        selectionMarker = child<RectNode>(*this);
+        selectionMarker->setHitTestVisible(false);
         mutedIcon = child<Glyph>(*this);
         pinIcon = child<Glyph>(*this);
         friendIcon = child<Glyph>(*this);
@@ -223,12 +242,13 @@ class Row final : public InputArea {
     void paint() {
         const Color clear{0, 0, 0, 0};
         RoundedRectStyle style{};
-        const bool primary = active || pressed();
+        const bool primary = pressed() || (active && !selectionMarker);
         const bool hover = hovered() && !primary;
         const bool showAvatar = avatarImage && avatarLaneVisible;
-        style.fill = primary ? themeSurfaceColor("primary_container")
-                     : hover ? themeSurfaceColor("hover")
-                             : clear;
+        style.fill = primary  ? themeSurfaceColor("primary_container")
+                     : hover  ? themeSurfaceColor("hover")
+                     : active ? themeSurfaceColor("surface_container_high")
+                              : clear;
         style.border = focused() ? themeForegroundColor("secondary")
                        : primary ? themeForegroundColor("primary")
                                  : clear;
@@ -238,6 +258,13 @@ class Row final : public InputArea {
         const auto panel =
             nickTitle ? themeConversationBackdrop() : themeForegroundColor("background");
         const auto rowBackdrop = lerpColor(panel, style.fill, style.fill.a);
+        if (selectionMarker) {
+            RoundedRectStyle marker{};
+            marker.fill = themePairedForeground(rowBackdrop, themeForegroundColor("primary"));
+            marker.radius = 1.5f * zoom;
+            selectionMarker->setStyle(marker);
+            selectionMarker->setVisible(active);
+        }
         const auto nickInk = [this](Color backdrop) {
             return titleOverride
                        ? titleColor
@@ -279,16 +306,16 @@ class Row final : public InputArea {
         const Color mutedBadgeFill =
             mutedBadge ? themeForegroundColor("surface_container_highest") : clear;
         if (!badgeBackground) {
-            badge->setColor(rowInk(hover       ? "on_hover"
-                                   : mentioned ? "error"
-                                   : primary   ? "on_primary_container"
-                                               : "primary"));
+            badge->setColor(rowInk(hover      ? "on_hover"
+                                   : mentions ? "error"
+                                   : primary  ? "on_primary_container"
+                                              : "primary"));
         } else {
             RoundedRectStyle badgeStyle{};
             badgeStyle.fill = mutedBadge ? mutedBadgeFill
                               : unreadCountBadge
-                                  ? (mentioned ? ::palette.error : ::palette.primary)
-                                  : themeSurfaceColor(mentioned ? "error" : "primary");
+                                  ? (mentions ? ::palette.error : ::palette.primary)
+                                  : themeSurfaceColor(mentions ? "error" : "primary");
             badgeStyle.radius = 4 * zoom;
             badgeBackground->setStyle(badgeStyle);
             if (mutedBadge)
@@ -297,11 +324,11 @@ class Row final : public InputArea {
                                                     themeForegroundColor("on_surface_variant")),
                               1.f));
             else if (unreadCountBadge)
-                badge->setColor(mentioned ? ::palette.onError : ::palette.onPrimary);
+                badge->setColor(mentions ? ::palette.onError : ::palette.onPrimary);
             else
                 badge->setColor(themePairedForeground(
                     lerpColor(rowBackdrop, badgeStyle.fill, badgeStyle.fill.a),
-                    themeForegroundColor(mentioned ? "on_error" : "on_primary")));
+                    themeForegroundColor(mentions ? "on_error" : "on_primary")));
         }
         if (mutedIcon) {
             const auto ink = rowInk(primary ? "on_primary_container"
@@ -324,8 +351,9 @@ class Row final : public InputArea {
 
     std::string key, context, preview, scratch;
     bool matched = true, draft = false, error = false, nickTitle = false, titleOverride = false;
-    bool inlineSubtitle = false, emphasized = false, monospace = false;
-    bool avatarOnly = false, avatarLaneVisible = true, mentioned = false;
+    bool inlineSubtitle = false, emphasized = false;
+    bool avatarOnly = false, avatarLaneVisible = true;
+    int mentions = 0;
     bool unreadCountBadge = false;
     bool pinnedCurrent = false;
     bool muted = false, pinned = false, friendNick = false;
@@ -338,6 +366,11 @@ class Row final : public InputArea {
   protected:
     void doLayout(Renderer &renderer) override {
         background->setSize(width(), height());
+        if (selectionMarker) {
+            const float markerHeight = std::min(20 * zoom, height());
+            selectionMarker->setPosition(0, (height() - markerHeight) / 2);
+            selectionMarker->setSize(3 * zoom, markerHeight);
+        }
         const float padding = avatarOnly ? 2 * zoom : 9 * zoom;
         const bool showAvatar = avatarImage && avatarLaneVisible;
         const float indicatorSize = (avatarOnly ? 10.f : 12.f) * zoom;
@@ -430,16 +463,19 @@ class Row final : public InputArea {
                 left += iconSize + 7 * zoom;
         }
         badge->setVisible(!badge->text().empty());
-        badge->setMaxWidth(avatarOnly ? 30 * zoom : std::max(0.f, width() * .35f));
+        badge->setMaxWidth(avatarOnly ? std::max(1.f, std::min(30 * zoom, width() - 6 * zoom))
+                                      : std::max(1.f, width() * .35f));
         badge->measure(renderer);
         const float badgeHeight = std::max(16 * zoom, badge->height());
         const float badgeExtent =
-            badgeBackground ? std::max(badgeHeight, badge->width() + 8 * zoom) : badge->width();
+            badgeBackground ? std::max(badgeHeight, badge->width() + (avatarOnly ? 4 : 8) * zoom)
+                            : badge->width();
         const float badgeWidth =
             badge->visible() ? badgeExtent + (badgeBackground ? 6 : 8) * zoom : 0;
         const float indicatorWidth =
             !avatarOnly ? indicatorCount * (indicatorSize + indicatorGap) : 0;
-        float indicatorX = avatarOnly ? padding : width() - padding - badgeWidth - indicatorWidth;
+        float indicatorX = avatarOnly ? padding + (selectionMarker ? 3 * zoom : 0.f)
+                                      : width() - padding - badgeWidth - indicatorWidth;
         float indicatorY =
             avatarOnly ? std::max(badge->visible() ? badgeHeight + 4 * zoom : 0.f,
                                   (height() - (indicatorCount * (indicatorSize + indicatorGap) -
@@ -539,7 +575,7 @@ class Row final : public InputArea {
     };
     FontHeight titleFontHeight, subtitleFontHeight, badgeFontHeight;
     RectNode *background = nullptr, *avatarBackground = nullptr, *draftBackground = nullptr;
-    RectNode *badgeBackground = nullptr;
+    RectNode *badgeBackground = nullptr, *selectionMarker = nullptr;
     Image *avatarImage = nullptr;
     Label *avatarInitials = nullptr;
     LucideIcon *icon = nullptr;
@@ -749,16 +785,16 @@ class Avatar final : public InputArea {
 
     void sync(std::string_view caption, std::string_view path, const Network *network,
               Color backdrop, bool selected, float scale, bool account = false,
-              bool collapsed = false, bool hiddenSelected = false, int unread = 0,
-              bool mentioned = false, std::string_view childStatus = {}, bool childError = false) {
+              bool collapsed = false, bool hiddenSelected = false, int unread = 0, int mentions = 0,
+              std::string_view childStatus = {}, bool childError = false) {
         zoom = scale;
         backdrop_ = backdrop;
         setFocusOnPointerPress(!account);
         active = selected;
         activeChild = hiddenSelected;
-        unreadMention = mentioned;
+        unreadMention = mentions > 0;
         hiddenError = childError;
-        unreadBadge->setText(unread > 99 ? "99+" : unread > 0 ? std::to_string(unread) : "");
+        unreadBadge->setText(countBadge(unread, mentions, 99));
         unreadBadge->setVisible(unread > 0);
         if (alias->text() != caption) {
             alias->setText(caption);
@@ -789,15 +825,15 @@ class Avatar final : public InputArea {
             scratch.append("\nCurrent conversation is in this collapsed account");
         if (unread > 0)
             scratch.append("\nUnread: ").append(std::to_string(unread));
-        if (mentioned)
-            scratch.append("\nUnread mention");
+        if (mentions)
+            scratch.append("\nUnread mentions: ").append(std::to_string(mentions));
         scratch.append(childStatus);
         if (tooltipText != scratch) {
             tooltipText = scratch;
             setTooltip(tooltipText);
         }
         labelFont(*alias, 11 * scale);
-        labelFont(*unreadBadge, 10 * scale, false, true);
+        labelFont(*unreadBadge, 10 * scale, true);
         paint();
     }
 
@@ -949,8 +985,8 @@ struct ServerRail::Impl {
     struct Entry {
         Avatar *avatar = nullptr;
         RectNode *capsule = nullptr;
-        int unread = 0;
-        bool mentioned = false, account = false;
+        int unread = 0, mentions = 0;
+        bool account = false;
         std::uint64_t seen = 0, placed = 0;
     };
     ServerRail &owner;
@@ -1005,7 +1041,7 @@ struct ServerRail::Impl {
                                                   : std::string_view(activeBuffer->second.server);
         for (auto &[name, item] : servers) {
             item.unread = 0;
-            item.mentioned = false;
+            item.mentions = 0;
             item.account = false;
         }
         for (const auto &config : model.servers)
@@ -1017,7 +1053,7 @@ struct ServerRail::Impl {
             if (item != servers.end() && buffer.kind != "server" && !buffer.muted &&
                 buffer.unread > 0) {
                 item->second.unread += buffer.unread;
-                item->second.mentioned |= ui_logic::hasUnreadMention(model, buffer);
+                item->second.mentions += countUnreadMentions(model, buffer);
             }
         }
         const float padding = railPadding * scale, gap = 6 * scale;
@@ -1031,7 +1067,7 @@ struct ServerRail::Impl {
         const auto railBackdrop = themeForegroundColor("background");
         const auto place = [&](Entry &item, std::string_view caption, std::string_view avatar,
                                Color backdrop, bool collapsed = false, bool hiddenSelected = false,
-                               int aggregateUnread = -1, bool aggregateMention = false,
+                               int aggregateUnread = -1, int aggregateMentions = 0,
                                std::string_view childStatus = {}, bool childError = false) {
             if (item.placed == epoch)
                 return;
@@ -1043,7 +1079,7 @@ struct ServerRail::Impl {
             node.sync(caption, avatar, network == model.networks.end() ? nullptr : &network->second,
                       backdrop, node.key == selected, scale, item.account, collapsed,
                       hiddenSelected, aggregateUnread < 0 ? item.unread : aggregateUnread,
-                      aggregateUnread < 0 ? item.mentioned : aggregateMention, childStatus,
+                      aggregateUnread < 0 ? item.mentions : aggregateMentions, childStatus,
                       childError);
             if (canvas->children()[childIndex].get() != &node) {
                 auto retained = canvas->removeChild(&node);
@@ -1063,7 +1099,7 @@ struct ServerRail::Impl {
         };
         const auto placeProfile = [&](const ServerConfig &config, Color backdrop) {
             place(entry(config.name), serverDisplayName(model, config.name), config.avatar,
-                  backdrop, false, false, -1, false,
+                  backdrop, false, false, -1, 0,
                   !config.sojuParent.empty() && !config.sojuEnabled
                       ? "\nLocally disabled; remote upstream network is unchanged"
                       : "");
@@ -1079,15 +1115,15 @@ struct ServerRail::Impl {
             const auto fold = model.settings.workspace.find("soju-group:" + config.name);
             const bool collapsed =
                 fold != model.settings.workspace.end() && fold->second == "collapsed";
-            int aggregateUnread = item.unread;
-            bool aggregateMention = item.mentioned, hiddenSelected = false, childError = false;
+            int aggregateUnread = item.unread, aggregateMentions = item.mentions;
+            bool hiddenSelected = false, childError = false;
             std::string childStatus;
             for (const auto &configChild : model.servers) {
                 if (configChild.sojuAccount || configChild.sojuParent != config.name)
                     continue;
                 auto &childItem = entry(configChild.name);
                 aggregateUnread += childItem.unread;
-                aggregateMention |= childItem.mentioned;
+                aggregateMentions += childItem.mentions;
                 hiddenSelected |= configChild.name == activeServer;
                 if (collapsed) {
                     const auto network = model.networks.find(configChild.name);
@@ -1121,7 +1157,7 @@ struct ServerRail::Impl {
                 lerpColor(railBackdrop, capsuleStyle.fill, capsuleStyle.fill.a);
             place(item, serverDisplayName(model, config.name), config.avatar, capsuleBackdrop,
                   collapsed, collapsed && hiddenSelected, collapsed ? aggregateUnread : item.unread,
-                  collapsed ? aggregateMention : item.mentioned, childStatus, childError);
+                  collapsed ? aggregateMentions : item.mentions, childStatus, childError);
             for (const auto &configChild : model.servers) {
                 if (configChild.sojuAccount || configChild.sojuParent != config.name)
                     continue;
@@ -1189,7 +1225,6 @@ struct Sidebar::Impl {
         std::uint64_t revision = 0;
         std::size_t size = 0;
         int unread = -1;
-        bool mentioned = false;
         int64_t lastChatTimestamp = 0, lastChatSequence = 0;
         std::string lastChatTime;
         std::size_t pinRank = SIZE_MAX;
@@ -1555,8 +1590,8 @@ struct Sidebar::Impl {
                 .append(row.preview);
             if (buffer.unread > 0)
                 row.scratch.append("\nUnread: ").append(std::to_string(buffer.unread));
-            if (row.mentioned)
-                row.scratch.append("\nUnread mention");
+            if (row.mentions)
+                row.scratch.append("\nUnread mentions: ").append(std::to_string(row.mentions));
             if (row.muted)
                 row.scratch.append("\nMuted");
             if (row.pinned)
@@ -1976,7 +2011,6 @@ struct Sidebar::Impl {
                 row.markLayoutDirty();
             row.muted = buffer.muted;
             row.pinned = conversation.pinRank != SIZE_MAX;
-            row.monospace = buffer.kind == "channel";
             row.avatarOnly = !expanded;
             const auto network = model.networks.find(buffer.server);
             const std::string_view mapping = network == model.networks.end()
@@ -2003,21 +2037,14 @@ struct Sidebar::Impl {
                 conversation.revision = buffer.messagesRevision;
                 conversation.readMarker = buffer.readMarker;
                 conversation.caseMapping = mapping;
-                conversation.mentioned = ui_logic::hasUnreadMention(model, buffer);
+                row.mentions = countUnreadMentions(model, buffer);
             }
-            row.mentioned = conversation.mentioned;
             row.syncAvatar(buffer.kind == "channel" && model.settings.avatars
                                ? std::string_view(buffer.avatarPath)
                                : std::string_view{},
                            caption);
             row.emphasized = buffer.unread > 0;
-            if (buffer.unread > 0) {
-                const std::string count = buffer.unread > (expanded ? 99 : 9)
-                                              ? (expanded ? "99+" : "9+")
-                                              : std::to_string(buffer.unread);
-                row.badge->setText(row.mentioned ? "@" + count : count);
-            } else
-                row.badge->setText("");
+            row.badge->setText(countBadge(buffer.unread, row.mentions, expanded ? 0 : 9));
             row.style(scale, id == focused);
         }
         if (!hintsActive) {

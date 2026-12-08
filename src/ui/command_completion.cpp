@@ -59,7 +59,7 @@ class Row final : public InputArea {
             label->setMaxLines(1);
             label->setHitTestVisible(false);
         }
-        command->setFontFamily("monospace");
+        command->setFontFamily("JetBrains Mono");
         setOnEnter([this](const auto &) { paint(); });
         setOnLeave([this] { paint(); });
         setOnPress([this](const auto &) { paint(); });

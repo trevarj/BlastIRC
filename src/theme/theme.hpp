@@ -21,6 +21,8 @@ Color themeSurfaceFill(Color);
 Color themeSurfaceColor(std::string_view role);
 Color themeConversationBackdrop();
 Color themeSelectionPlate(Color background, Color fill);
+inline constexpr char defaultUiFamily[] = "Geist";
+inline constexpr char defaultMessageFamily[] = "Inter";
 // Font families include explicit overrides and the current presentation defaults.
 const TextFont &themeUiFont();
 const TextFont &themeMessageFont();

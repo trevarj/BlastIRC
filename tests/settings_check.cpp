@@ -2227,6 +2227,27 @@ void runSettingsCheck() {
     sync();
     auto *uiFamily = named<Input>(dialogs, "UI font family");
     auto *messageFamily = named<Input>(dialogs, "Message font family");
+    auto *installedMessage = named<Select>(dialogs, "Installed message fonts");
+    const auto preset = [&](std::string_view name) {
+        return find<Button>(dialogs, [name](const Button &button) {
+            return button.label() && button.label()->text() == name;
+        });
+    };
+    auto *sans = preset("Sans (Inter)");
+    auto *mono = preset("Mono (JetBrains Mono)");
+    assert(sans && mono && installedMessage && model.settings.messageFont.empty());
+    edit(dispatcher, *messageFamily, "unapplied-font-query");
+    press(dispatcher, *mono);
+    assert(model.settings.messageFont == "JetBrains Mono" &&
+           messageFamily->value() == "JetBrains Mono");
+    assert(find<Label>(*installedMessage,
+                       [](const Label &label) { return label.text() == "JetBrains Mono"; }));
+    installedMessage->setSelectedIndex(0);
+    assert(!installedMessage->selectedText().empty() &&
+           messageFamily->value() == installedMessage->selectedText());
+    press(dispatcher, *sans);
+    assert(model.settings.messageFont.empty() && messageFamily->value().empty() &&
+           installedMessage->selectedText().empty() && model.settings.messageFontWeight == 600);
     const auto beforeUiFamily = model.settings.uiFont;
     const auto beforeMessageFamily = model.settings.messageFont;
     edit(dispatcher, *uiFamily, "serif");
@@ -2256,7 +2277,8 @@ void runSettingsCheck() {
     sync();
     assert(model.settings.uiFont == "serif" &&
            named<Input>(dialogs, "UI font family")->value() == "serif" &&
-           model.settings.messageFont == "monospace");
+           model.settings.messageFont == "monospace" &&
+           named<Input>(dialogs, "Message font family")->value() == "monospace");
     assert(named<Select>(dialogs, "UI font weight")->selectedText() == "400" &&
            named<Select>(dialogs, "Message font weight")->selectedText() == "600");
     assert(named<Select>(dialogs, "Channel message layout")->selectedText() == layoutNames[0] &&

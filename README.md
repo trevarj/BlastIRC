@@ -32,8 +32,8 @@ If a TLS server or soju bouncer uses a self-signed certificate, choose **Review 
 - Assign shortcuts in **Settings → Keyboard**. New actions start unbound. IRC command shortcuts fill the composer without sending; Undo restores the previous draft.
 - Exchange native IRCv3 typing indicators, replies, reactions and read markers, and load history when supported by the server or bouncer.
 - Search local history and receive desktop mention alerts grouped by conversation when several arrive together. Click an alert to reopen BlastIRC at the message shown in it.
-- With a compatible system tray, closing the window keeps BlastIRC connected. A blue dot shows unread activity in unmuted chats, and a red dot takes over for unread mentions. Hover for mention counts followed by unread channel counts, or choose **Jump to next mention** to open the exact message. The tray menu also lets you reopen or quit (**right-click** on some desktops).
-- Configure independent UI and message fonts and weights, Noctalia colors, scale, transparency, motion and sound.
+- With a compatible system tray, closing the window keeps BlastIRC connected. Click the tray icon to bring BlastIRC forward or reopen it. The unread dot matches the icon; a red dot takes over for mentions. Hover for counts or open the tray menu to jump to the next mention or quit.
+- Use Geist for the interface and choose Sans (Inter), Mono (JetBrains Mono), or any installed font for messages. Customize both fonts, weights, sizes, and Noctalia colors independently.
 - Review uploads before sharing links and load link, image and media previews on click by default.
 
 ## Screenshots

@@ -138,7 +138,7 @@ struct BufferTitleLine::Impl {
     float scale = 1;
     bool compact = false, active = false;
     SidebarMode navigationMode = SidebarMode::Expanded;
-    bool hasConversation = false, channel = false, wantsIdentity = false;
+    bool hasConversation = false, channel = false;
     bool hiddenTools = false;
     float measuredScale = 0, measuredRenderScale = 0;
     std::uint64_t measuredGeneration = 0;
@@ -249,7 +249,6 @@ struct BufferTitleLine::Impl {
             historyArea->setTooltip(historyStatus->text());
             owner.markLayoutDirty();
         }
-        historyArea->setVisible(historySync != HistorySyncState::Idle);
         const bool loadingHistory = historySync == HistorySyncState::Loading;
         historySpinner->setVisible(loadingHistory);
         historyIcon->setVisible(!loadingHistory);
@@ -280,12 +279,6 @@ struct BufferTitleLine::Impl {
         }
         const bool mentions = buffer && buffer->kind == "mentions";
         const bool search = buffer && buffer->kind == "search";
-        const bool nextIdentity =
-            navigationMode != SidebarMode::Expanded || serverLog || mentions || search;
-        if (wantsIdentity != nextIdentity) {
-            wantsIdentity = nextIdentity;
-            owner.markLayoutDirty();
-        }
         const std::string_view name =
             !buffer     ? std::string_view("Conversation")
             : mentions  ? std::string_view("Mentions")
@@ -304,7 +297,6 @@ struct BufferTitleLine::Impl {
             cachedTitle = name;
             cachedNetwork = server;
             cachedTopic = description;
-            network->clearTooltip();
             measuredScale = 0;
             title->setText(name);
             network->setText(server.empty() ? "" : "· " + cachedNetwork);
@@ -315,6 +307,7 @@ struct BufferTitleLine::Impl {
                 tooltip += "\n" + cachedNetwork;
             if (!cachedTopic.empty())
                 tooltip += "\n" + cachedTopic;
+            identity->setTooltip(tooltip);
         }
         const std::string_view nextAvatarSource =
             navigationMode != SidebarMode::Expanded && nextChannel && model.settings.avatars
@@ -325,10 +318,6 @@ struct BufferTitleLine::Impl {
             loadedAvatarSize = 0;
             avatarImage->setVisible(false);
             owner.markLayoutDirty();
-        }
-        if (!wantsIdentity) {
-            identity->setVisible(false);
-            avatarImage->setVisible(false);
         }
         const auto chipFill = themeSurfaceColor("surface_container_high");
         const auto chipBackdrop = lerpColor(backdrop, chipFill, chipFill.a);
@@ -394,39 +383,35 @@ struct BufferTitleLine::Impl {
                 networkNaturalWidth,
                 std::ceil(renderer.measureText("· M…", 11 * scale, network->font()).width));
         }
-        const int fullCount = channel ? 4 : hasConversation ? 2 : 1;
-        const float fullReserved = fullCount * extent + (fullCount - 1) * gap;
-        const float padding =
-            std::min(8 * scale, std::max(0.f, (owner.width() - fullReserved) / 2));
+        const float padding = std::min((compact ? 8.f : 12.f) * scale, owner.width() / 4);
         const float available = std::max(0.f, owner.width() - 2 * padding);
-        const float networkReserve = minimumNetworkWidth > 0 ? minimumNetworkWidth + gap : 0.f;
-        const float readableIdentity = avatarExtent + gap + readableTitleWidth + networkReserve;
-        hiddenTools =
-            hasConversation && wantsIdentity && available - fullReserved - gap < readableIdentity;
-        // Keep topic and People together when search folds into More.
-        const bool showTopic = channel;
-        const bool showPeople = channel;
-        const std::array<bool, 3> visible{showPeople, hasConversation && !hiddenTools, true};
-        const int count = fullCount - hiddenTools;
-        const float reserved = count * extent + (count - 1) * gap;
+        const auto controlsWidth = [&](int count) { return count * extent + (count - 1) * gap; };
+        const int fullCount = channel ? 4 : hasConversation ? 2 : 1;
+        const bool showSearch =
+            hasConversation && available - controlsWidth(fullCount) - gap >= readableTitleWidth;
+        const bool showPeople =
+            channel && available - controlsWidth(2 + int(showSearch)) - gap >= minimumTitleWidth;
+        const bool showTopic =
+            showPeople && available - controlsWidth(3 + int(showSearch)) - gap >= minimumTitleWidth;
+        hiddenTools = hasConversation && !showSearch;
+        const std::array<bool, 3> visible{showPeople, showSearch, true};
+        const int count = 1 + int(showPeople) + int(showTopic) + int(showSearch);
+        const float controlExtent = std::min(extent, available);
+        const float reserved = count == 1 ? controlExtent : controlsWidth(count);
         const float leftBudget = std::max(0.f, available - reserved - gap);
-        const float identityMinimum = wantsIdentity ? avatarExtent + gap + minimumTitleWidth : 0.f;
-        const float historyNatural =
-            historySync == HistorySyncState::Idle
-                ? 0.f
-                : std::ceil(
-                      renderer.measureText(historyStatus->text(), 11 * scale, historyStatus->font())
-                          .width) +
-                      18 * scale;
+        const float historySpace = leftBudget - minimumTitleWidth - gap;
         const float historyBudget =
-            historyNatural > 0
-                ? std::min(historyNatural, std::max(std::min(12 * scale, leftBudget),
-                                                    leftBudget - identityMinimum - gap))
-                : 0.f;
-        const float identityBudget =
-            wantsIdentity
-                ? std::max(0.f, leftBudget - historyBudget - (historyBudget > 0 ? gap : 0.f))
-                : 0.f;
+            historySync == HistorySyncState::Idle || historySpace < 12 * scale
+                ? 0.f
+                : std::min(
+                      std::ceil(
+                          renderer
+                              .measureText(historyStatus->text(), 11 * scale, historyStatus->font())
+                              .width) +
+                          18 * scale,
+                      std::clamp(leftBudget - readableTitleWidth - gap, 12 * scale, historySpace));
+        const float identityBudget = leftBudget - (historyBudget > 0 ? gap + historyBudget : 0.f);
+        historyArea->setVisible(historyBudget > 0);
         if (historyBudget > 0) {
             const float historyX = padding + (identityBudget > 0 ? identityBudget + gap : 0.f);
             place(*historyArea, historyX, 0, historyBudget, chromeHeight);
@@ -436,23 +421,18 @@ struct BufferTitleLine::Impl {
             historyStatus->setVisible(textWidth >= 12 * scale);
             placeLabel(*historyStatus, renderer, 18 * scale, 0, textWidth, chromeHeight);
         }
-        const bool showIdentity = wantsIdentity && identityBudget > 0;
-        const float avatarTop = (chromeHeight - avatarExtent) / 2;
-        const float identityX = std::clamp(avatarTop, 0.f, padding);
-        place(*identity, identityX, 0, identityBudget + padding - identityX, chromeHeight);
+        const bool showIdentity =
+            identityBudget > 0 && (hasConversation || navigationMode != SidebarMode::Expanded);
+        const bool showAvatar = showIdentity && navigationMode != SidebarMode::Expanded &&
+                                identityBudget >= avatarExtent + gap + readableTitleWidth;
+        place(*identity, padding, 0, identityBudget, chromeHeight);
         identity->setVisible(showIdentity);
-        if (!showIdentity) {
-            if (avatarImage->hasImage())
-                avatarImage->clear(renderer);
-            loadedAvatarSource.clear();
-            loadedAvatarSize = 0;
-            avatarImage->setVisible(false);
-        }
-        if (showIdentity) {
+        avatarBackground->setVisible(showAvatar);
+        if (showAvatar) {
+            const float avatarTop = (chromeHeight - avatarExtent) / 2;
             place(*avatarBackground, 0, avatarTop, avatarExtent, avatarExtent);
             place(*avatarImage, 0, avatarTop, avatarExtent, avatarExtent);
-            const float avatarRadius =
-                std::clamp(themeCornerRadius() - identityX, 4 * scale, avatarExtent / 2);
+            const float avatarRadius = std::min(themeCornerRadius(), avatarExtent / 2);
             avatarBackground->setRadius(avatarRadius);
             avatarImage->setRadius(avatarRadius);
             const int target =
@@ -462,28 +442,24 @@ struct BufferTitleLine::Impl {
                 loadedAvatarSize = target;
                 loadChannelAvatarRaster(*avatarImage, renderer, avatarSource, target);
             }
-            avatarImage->setVisible(avatarImage->hasImage());
-            avatarInitials->setVisible(!avatarImage->hasImage());
-            if (avatarInitials->visible())
+            if (!avatarImage->hasImage())
                 avatarInitialsPlacement.place(*avatarInitials, renderer, 0, avatarTop, avatarExtent,
                                               avatarExtent);
-            const float titleX = avatarExtent + gap;
-            const float textBudget = std::max(0.f, identityBudget - titleX);
+        }
+        avatarImage->setVisible(showAvatar && avatarImage->hasImage());
+        avatarInitials->setVisible(showAvatar && !avatarImage->hasImage());
+        if (showIdentity) {
+            const float titleX = showAvatar ? avatarExtent + gap : 0.f;
+            const float textBudget = identityBudget - titleX;
             const float titleWidth = std::min(titleNaturalWidth, textBudget);
             placeLabel(*title, renderer, titleX, 0, titleWidth, chromeHeight);
             const float networkWidth = std::min(
                 {120 * scale, networkNaturalWidth, std::max(0.f, textBudget - titleWidth - gap)});
             const bool showNetwork = networkWidth > 0 && networkWidth >= minimumNetworkWidth;
             network->setVisible(showNetwork);
-            if (showNetwork) {
-                if (networkWidth < networkNaturalWidth) {
-                    if (!network->hasTooltip())
-                        network->setTooltip(cachedNetwork);
-                } else
-                    network->clearTooltip();
+            if (showNetwork)
                 placeLabel(*network, renderer, titleX + titleWidth + gap, 0, networkWidth,
                            chromeHeight);
-            }
         }
         float x = std::max(0.f, owner.width() - padding - reserved);
         const bool moveToolFocus =
@@ -500,7 +476,7 @@ struct BufferTitleLine::Impl {
             tools[i]->setExcludeSubtreeFromTabOrder(!visible[i]);
             if (!visible[i])
                 continue;
-            place(*tools[i], x, (chromeHeight - extent) / 2, extent, extent);
+            place(*tools[i], x, (chromeHeight - extent) / 2, controlExtent, extent);
             x += extent + gap;
             if (i == 0 && showTopic) {
                 place(*topic, x, (chromeHeight - extent) / 2, extent, extent);

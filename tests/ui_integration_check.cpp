@@ -339,11 +339,12 @@ void click(InputDispatcher &dispatcher, const Node &node, std::uint32_t button =
     pointerButton(dispatcher, point, button, false);
 }
 
-Label *labelWithText(Node &node, std::string_view text) {
-    if (auto *label = dynamic_cast<Label *>(&node); label && label->text() == text)
+Label *labelWithText(Node &node, std::string_view text, bool contains = false) {
+    if (auto *label = dynamic_cast<Label *>(&node);
+        label && (contains ? label->text().find(text) != std::string::npos : label->text() == text))
         return label;
     for (const auto &child : node.children())
-        if (auto *label = labelWithText(*child, text))
+        if (auto *label = labelWithText(*child, text, contains))
             return label;
     return nullptr;
 }
@@ -733,6 +734,8 @@ void minimumWindowHeightCheck() {
     theme.update(model);
     assert(themeScale() == 1 && presentationMetrics().fontSize == 15);
     assert(minimumWindowHeight(renderer) == 480);
+    const float defaultUiRow = renderer.fontRowExtent(15, themeUiFont());
+    const float defaultMessageRow = renderer.fontRowExtent(15, themeMessageFont());
     model.settings.scale = .7f;
     theme.update(model);
     assert(minimumWindowHeight(renderer) == 480);
@@ -743,44 +746,31 @@ void minimumWindowHeightCheck() {
     model.settings.messageScale = 2;
     theme.update(model);
     const auto largeMessageMinimum = minimumWindowHeight(renderer);
-    const float defaultRow = renderer.fontRowExtent(15, themeUiFont());
-    assert(
-        largeMessageMinimum ==
-        static_cast<std::uint32_t>(std::ceil(
-            480.f * std::max(1.f, renderer.fontRowExtent(30, themeMessageFont()) / defaultRow))));
     assert(largeMessageMinimum > 480 && themeScale() == .7f && themeMessageScale() == 2.f);
+    assert(largeMessageMinimum ==
+           static_cast<std::uint32_t>(std::ceil(
+               480.f * (renderer.fontRowExtent(30, themeMessageFont()) / defaultMessageRow))));
     model.settings.messageScale = .7f;
     theme.update(model);
     assert(minimumWindowHeight(renderer) == 480);
     model.settings.messageScale = 1;
     model.settings.scale = 1;
     theme.update(model);
-    const float baseline = renderer.fontRowExtent(15, themeMessageFont());
-    assert(baseline > 0);
-    // Compare resolved native metrics, not family names: unavailable fonts may alias.
-    std::vector<std::pair<float, std::uint32_t>> samples;
-    for (const auto *family :
-         {"sans-serif", "serif", "monospace", "DejaVu Serif", "Liberation Serif"}) {
+    // Compare resolved native metrics, not names: available faces and their fallbacks vary.
+    for (const auto *family : {"sans-serif", "serif", "monospace", "DejaVu Serif",
+                               "Liberation Serif", "JetBrains Mono"}) {
         model.settings.uiFont = family;
         model.settings.messageFont.clear();
         theme.update(model);
-        const float row = renderer.fontRowExtent(15, themeUiFont());
+        const float uiRow = renderer.fontRowExtent(15, themeUiFont());
         const auto uiMinimum = minimumWindowHeight(renderer);
-        assert(uiMinimum >= 480);
-        assert(row > baseline ? uiMinimum > 480 : uiMinimum == 480);
+        assert(uiMinimum >= 480 && (uiMinimum > 480) == (uiRow > defaultUiRow));
         model.settings.uiFont.clear();
         model.settings.messageFont = family;
         theme.update(model);
-        assert(renderer.fontRowExtent(15, themeMessageFont()) == row);
+        const float messageRow = renderer.fontRowExtent(15, themeMessageFont());
         const auto messageMinimum = minimumWindowHeight(renderer);
-        assert(messageMinimum == uiMinimum);
-        for (const auto &[previousRow, previousMinimum] : samples) {
-            if (row >= previousRow)
-                assert(messageMinimum >= previousMinimum);
-            if (row <= previousRow)
-                assert(messageMinimum <= previousMinimum);
-        }
-        samples.emplace_back(row, messageMinimum);
+        assert(messageMinimum >= 480 && (messageMinimum > 480) == (messageRow > defaultMessageRow));
     }
 }
 
@@ -971,11 +961,11 @@ void retainedBufferStateCheck(bool directMessage, blast::SidebarMode peoplePrefe
                 assert(static_cast<int>(themeUiFont().weight) == uiWeight);
                 assert(static_cast<int>(themeMessageFont().weight) == messageWeight);
                 for (std::size_t i = 0; i < inputs.size(); ++i) {
-                    auto *text = labelWithText(*inputs[i], drafts[i]);
+                    auto *text = labelWithText(*inputs[i], drafts[i], true);
                     assert(text && text->font() == themeMessageFont());
                     assert(renderer
                                .measureText(text->text(), text->fontSize(), text->font(), 0, 0,
-                                            TextAlign::Start, TextEllipsize::End, false)
+                                            TextAlign::Start, TextEllipsize::End, true)
                                .width ==
                            renderer
                                .measureText(drafts[i], text->fontSize(), themeMessageFont(), 0, 0,
@@ -1002,6 +992,8 @@ void retainedBufferStateCheck(bool directMessage, blast::SidebarMode peoplePrefe
             model.now += 1;
             ui.update(2000, 1200, 1);
             ui.root().layout(renderer);
+            auto *title = labelWithText(*headerFor(*active), model.buffers.at(destination).target);
+            assert(title && visible(*title) && title->width() > 0);
             assert(dispatcher.focusedArea() == active->inputArea());
             assert(
                 std::any_of(model.actions.begin(), model.actions.end(), [&](const Action &action) {
@@ -1098,7 +1090,7 @@ void retainedBufferStateCheck(bool directMessage, blast::SidebarMode peoplePrefe
             presentation(ui, model, buffers[0], people, navigation);
             auto *identity =
                 labelWithText(*headerFor(*inputs[0]), model.buffers.at(buffers[0]).target);
-            assert(identity && visible(*identity) == (navigation != SidebarMode::Expanded));
+            assert(identity && visible(*identity) && identity->width() > 0);
             auto *channel = areaWithKey(ui.root(), std::string("buffer:") + buffers[0]);
             assert(channel && visible(*channel) == (navigation != SidebarMode::Hidden));
             auto *channelName = labelWithText(*channel, model.buffers.at(buffers[0]).target);
@@ -1148,7 +1140,14 @@ void retainedBufferStateCheck(bool directMessage, blast::SidebarMode peoplePrefe
         }
         for (int step = 0; step < 3 && model.settings.peopleMode != SidebarMode::Expanded; ++step)
             ui.execute("toggle-people");
+        frame(820, 650);
+        presentation(ui, model, buffers[0], SidebarMode::Compact);
+        frame(720, 480);
+        presentation(ui, model, buffers[0], SidebarMode::Hidden);
+        assert(model.settings.peopleMode == SidebarMode::Expanded);
+        assert(model.settings.workspace.at("native_navigation_mode") == "expanded");
         frame();
+        presentation(ui, model, buffers[0], SidebarMode::Expanded);
         auto *navigationToggle = areaWithKey(ui.root(), "topbar-navigation");
         auto *peopleToggle = headerTool(*inputs[0], "People");
         assert(navigationToggle && visible(*navigationToggle) && visible(*peopleToggle));
@@ -1264,14 +1263,14 @@ void retainedBufferStateCheck(bool directMessage, blast::SidebarMode peoplePrefe
         frame();
         // A resize delivered with a queued click determines the choice, not the preceding frame.
         click(dispatcher, *navigationToggle);
-        frame(720, 480);
+        frame(700, 480);
         presentation(ui, model, buffers[0], SidebarMode::Expanded, SidebarMode::Hidden);
         assert(model.settings.workspace.at("native_navigation_mode") == "hidden");
         assert(model.settings.peopleMode == SidebarMode::Expanded);
         ui.execute("toggle-navigation");
         frame(720, 480);
         if (directMessage) {
-            // A preceding queued DM switch frees left-panel space before the next toggle.
+            // A queued DM switch and navigation toggle still apply to the retained DM editor.
             auto *sidebar = visibleNode<Sidebar>(ui.root());
             assert(sidebar);
             auto *query = areaWithKey(*sidebar, "buffer:" + destination);
@@ -2035,13 +2034,19 @@ void sidebarAvatarCheck() {
         if (auto *image = dynamic_cast<Image *>(child.get()))
             headerAvatar = image;
     assert(headerAvatar);
-    assert(!visible(*headerAvatar) && !visible(*headerInitials) && !visible(*headerName));
+    assert(!visible(*headerAvatar) && !visible(*headerInitials) && visible(*headerName));
+    auto *transcript = visibleNode<TranscriptView>(*paneFor(*input));
+    assert(transcript);
+    const auto checkAvatarAlignment = [&] {
+        assert(headerAvatar->parent()->x() + headerAvatar->x() == transcript->x());
+        assert(headerAvatar->y() * 2 + headerAvatar->height() == header->height());
+    };
     ui.execute("toggle-navigation");
     frame();
     assert(headerAvatar->hasImage() && visible(*headerAvatar) && !visible(*headerInitials));
     assert(headerAvatar->width() == 24 && headerAvatar->height() == 24);
     assert(headerAvatar->sourceWidth() == 24 && headerAvatar->sourceHeight() == 24);
-    assert(headerAvatar->parent()->x() == headerAvatar->y());
+    checkAvatarAlignment();
     float avatarRight = 0, avatarY = 0, nameLeft = 0, nameY = 0;
     Node::mapToScene(headerAvatar, headerAvatar->width(), 0, avatarRight, avatarY);
     Node::mapToScene(headerName, 0, 0, nameLeft, nameY);
@@ -2050,7 +2055,7 @@ void sidebarAvatarCheck() {
     theme.update(model);
     frame();
     assert(headerAvatar->width() == 48 && headerAvatar->sourceWidth() == 48);
-    assert(headerAvatar->parent()->x() == headerAvatar->y());
+    checkAvatarAlignment();
     model.settings.scale = 1;
     theme.update(model);
     frame();
@@ -2088,7 +2093,7 @@ void sidebarAvatarCheck() {
     ui.execute("toggle-navigation");
     ui.execute("toggle-navigation");
     frame();
-    assert(!visible(*headerAvatar) && !visible(*headerInitials) && !visible(*headerName));
+    assert(!visible(*headerAvatar) && !visible(*headerInitials) && visible(*headerName));
 }
 
 void serverLogConsumerCheck() {
@@ -2423,23 +2428,17 @@ void sojuDisplayNameConsumerCheck() {
         auto *input = dynamic_cast<Input *>(editor);
         assert(input && input->value().empty() && visible(*input));
         auto *header = headerFor(*input);
-        // Expanded navigation owns network identity; the header label is shown
-        // only once navigation is compact/hidden.
-        assert(!visibleLabelContaining(*header, caption));
+        auto *headerAlias = labelWithText(*header, "· " + std::string(caption));
+        assert(headerAlias && visible(*headerAlias));
+        auto *identity = dynamic_cast<InputArea *>(headerAlias->parent());
+        assert(identity);
+        const auto hint = identity->tooltipContent();
+        const auto *text = std::get_if<std::string>(&hint);
+        assert(text && *text == "#label-proof\n" + std::string(caption) + "\n" + buffer.topic);
         ui.execute("toggle-navigation");
         frame();
         assert(model.settings.workspace.at("native_navigation_mode") == "compact");
-        auto *headerAlias = labelWithText(*header, "· " + std::string(caption));
-        assert(headerAlias && visible(*headerAlias));
-        assert(visibleCount<Box>(*headerAlias->parent()) == 1);
-        const auto metrics =
-            renderer.measureText(headerAlias->text(), headerAlias->fontSize(), headerAlias->font(),
-                                 0, 1, TextAlign::Start, TextEllipsize::End, false);
-        if (headerAlias->width() + .5f < metrics.width) {
-            const auto hint = headerAlias->tooltipContent();
-            const auto *text = std::get_if<std::string>(&hint);
-            assert(text && *text == caption);
-        }
+        assert(visible(*headerAlias) && visibleCount<Box>(*identity) == 1);
         assert(!visibleLabelContaining(*header, childKey));
         ui.execute("toggle-navigation");
         ui.execute("toggle-navigation");
@@ -2946,6 +2945,23 @@ void titlebarGeometryCheck() {
         assert(std::abs(paneY - (compact ? 57.f : 63.f) * scale) < .1f);
         assert(headerFor(*composer)->height() >= 32 * scale &&
                headerFor(*composer)->height() <= 36 * scale);
+        auto *pane = paneFor(*composer);
+        auto *transcript = visibleNode<blast::TranscriptView>(*pane);
+        assert(transcript);
+        int dividers = 0;
+        for (const auto &child : headerFor(*composer)->children())
+            if (const auto *rule = dynamic_cast<const Box *>(child.get()); rule && visible(*rule)) {
+                ++dividers;
+                assert(rule->x() == transcript->x() && rule->width() == transcript->width());
+                assert(rule->height() <= 1.f && rule->style().borderWidth == 0 &&
+                       rule->style().fill.a > 0 && rule->style().fill.a < 1.f);
+            }
+        assert(dividers == 1);
+        assert(std::ranges::any_of(pane->children(), [&](const auto &child) {
+            const auto *surface = dynamic_cast<const Box *>(child.get());
+            return surface && surface->width() == pane->width() &&
+                   surface->height() == pane->height() && surface->style().borderWidth == 0;
+        }));
         auto *status = areaWithKey(ui.root(), "status-nick");
         assert(status && visible(*status));
         const float footerTop = 1000 - (compact ? 32.f : 40.f) * scale;
@@ -3142,7 +3158,7 @@ void initialHistoryConsumerCheck() {
     auto *input = inputWithText(ui.root(), edgeDrafts[0]);
     assert(input && visible(*input));
     auto *header = headerFor(*input);
-    // Status is independent of the identity subtree, which Expanded navigation hides.
+    // History status remains independent of the conversation identity.
     InputArea *historyArea = nullptr;
     for (const auto &child : header->children())
         if (auto *area = dynamic_cast<InputArea *>(child.get()))
@@ -4311,12 +4327,12 @@ void selectedServerAvyCheck() {
     ui.execute("buffer:" + std::string(edgeBuffers[0]));
     frame();
     auto *header = headerFor(*input);
-    assert(visible(*header) && !visibleLabelContaining(*header, "first"));
+    auto *title = visibleLabelContaining(*header, "first");
+    assert(visible(*header) && title);
     ui.execute("toggle-navigation");
     frame();
     assert(visibleCount<Sidebar>(ui.root()) == 1 && sidebar->width() == 56);
-    auto *title = visibleLabelContaining(*header, "first");
-    assert(title && visible(*headerTool(*input, "Search conversation")) &&
+    assert(visible(*title) && visible(*headerTool(*input, "Search conversation")) &&
            visible(*headerTool(*input, "More conversation actions")));
     dispatcher.setFocus(input->inputArea());
     const auto point = pointerPoint(*title);
@@ -7165,9 +7181,26 @@ void tightSearchFocusCheck() {
         auto *tool = headerTool(*input, peopleAction ? "People" : "Search conversation");
         auto *more = headerTool(*input, "More conversation actions");
         assert(visible(*header) && visible(*tool) && visible(*more));
+        auto *title = labelWithText(*header, target);
+        assert(title && visible(*title));
+        const auto titleWidth = [&] {
+            return static_cast<Renderer &>(renderer)
+                .measureText(target, title->fontSize(), title->font())
+                .width;
+        };
+        assert(title->width() + .5f >= titleWidth());
         dispatcher.setFocus(tool);
         tight();
         assert(visible(*header) && visible(*more));
+        assert(visible(*title) && title->width() > 0 && title->width() < titleWidth() &&
+               title->ellipsize() == TextEllipsize::End);
+        assert(pointerPoint(*title)[0] + .75f * title->width() <
+               pointerPoint(*more)[0] - .25f * more->width());
+        auto *identity = dynamic_cast<InputArea *>(title->parent());
+        assert(identity);
+        const auto hint = identity->tooltipContent();
+        const auto *fullName = std::get_if<std::string>(&hint);
+        assert(fullName && fullName->starts_with(target));
         const bool directTool = visible(*tool);
         assert(dispatcher.focusedArea() == (directTool ? tool : more));
         assert(model.activeBuffer == origin && visibleCount<TranscriptView>(ui.root()) == 1);
@@ -7626,14 +7659,26 @@ void alphaForegroundCheck() {
                     dispatcher.pointerMotion(-10, -10, 30001);
                     frame();
                 };
+                const auto hasSelectionMarker = [&] {
+                    return std::ranges::any_of(row->children(), [&](const auto &node) {
+                        const auto *rect = dynamic_cast<const RectNode *>(node.get());
+                        return rect && visible(*rect) && rect->x() == 0 &&
+                               rect->width() < rect->height() && rect->style().fill.a > 0 &&
+                               rect->style().borderWidth == 0;
+                    });
+                };
                 const auto checkSelected = [&](const Label &label, Color fill) {
                     const auto origin = model.activeBuffer;
+                    assert(!hasSelectionMarker());
                     model.activeBuffer = unread.id;
                     frame();
+                    assert(hasSelectionMarker());
                     checkBadge(*row, label, fill);
                     checkHovered(*row, label, fill);
+                    assert(hasSelectionMarker());
                     model.activeBuffer = origin;
                     frame();
+                    assert(!hasSelectionMarker());
                 };
                 const auto checkMuted = [&](const Label &label, Color unmutedFill) {
                     const auto count = unread.unread;
@@ -7669,7 +7714,7 @@ void alphaForegroundCheck() {
                 unread.readMarker.clear();
                 unread.unread = 8;
                 frame();
-                auto *expandedMention = labelWithText(*row, "@8");
+                auto *expandedMention = labelWithText(*row, "@1");
                 assert(expandedMention && visible(*expandedMention));
                 checkBadge(*row, *expandedMention, ::palette.error);
                 checkHovered(*row, *expandedMention, ::palette.error);
@@ -7682,6 +7727,11 @@ void alphaForegroundCheck() {
                     if (const auto *label = dynamic_cast<const Label *>(child.get()))
                         assert(label->color().a == 1.f);
                 assert(badge->color() == ::palette.onPrimary);
+                unread.unread = 100;
+                frame();
+                auto *fullCount = labelWithText(*row, "100");
+                assert(fullCount && visible(*fullCount));
+                unread.unread = 7;
                 ui.execute("toggle-navigation");
                 frame();
                 assert(std::abs(row->width() - 48 * scale) < .01f && visible(*row));
@@ -7722,29 +7772,35 @@ void alphaForegroundCheck() {
                 unread.readMarker.clear();
                 unread.unread = 8;
                 frame();
-                auto *mentionBadge = labelWithText(*row, "@8");
+                auto *mentionBadge = labelWithText(*row, "@1");
                 assert(mentionBadge && visible(*mentionBadge) && mentionBadge->color().a == 1.f);
                 assert(mentionBadge->color() == ::palette.onError);
                 checkBadge(*row, *mentionBadge, ::palette.error);
                 checkHovered(*row, *mentionBadge, ::palette.error);
                 checkSelected(*mentionBadge, ::palette.error);
                 checkMuted(*mentionBadge, ::palette.error);
-                serverBadge = labelWithText(*server, "8");
+                serverBadge = labelWithText(*server, "@1");
                 assert(serverBadge && visible(*serverBadge));
                 checkBadge(*server, *serverBadge, ::palette.error);
                 checkHovered(*server, *serverBadge, ::palette.error);
                 accountUnread.readMarker.clear();
                 accountUnread.unread = 8;
                 frame();
-                accountBadge = labelWithText(*accountRow, "8");
+                accountBadge = labelWithText(*accountRow, "@1");
                 assert(accountBadge && visible(*accountBadge));
                 checkBadge(*accountRow, *accountBadge, ::palette.error);
                 checkHovered(*accountRow, *accountBadge, ::palette.error);
+                model.settings.workspace["soju-group:badge-account"] = "collapsed";
+                frame();
+                auto *aggregate = labelWithText(*accountRow, "@2");
+                assert(aggregate && visible(*aggregate) && !visible(*server));
+                model.settings.workspace["soju-group:badge-account"] = "expanded";
                 accountUnread.readMarker = "local:sidebar-mention";
                 accountUnread.unread = 7;
                 const auto tooltip = row->tooltipContent();
                 const auto *textTooltip = std::get_if<std::string>(&tooltip);
-                assert(textTooltip && textTooltip->find("Unread mention") != std::string::npos);
+                assert(textTooltip && textTooltip->find("Unread: 8") != std::string::npos &&
+                       textTooltip->find("Unread mentions: 1") != std::string::npos);
                 unread.readMarker = "local:sidebar-mention";
                 unread.unread = 7;
                 frame();
@@ -7756,7 +7812,7 @@ void alphaForegroundCheck() {
                 assert(input && visible(*input));
                 dispatcher.setFocus(input->inputArea());
                 frame();
-                auto *text = labelWithText(*input, edgeDrafts[0]);
+                auto *text = labelWithText(*input, edgeDrafts[0], true);
                 assert(text && visible(*text) && text->color().a == 1.f);
                 assert(model.buffers.at(edgeBuffers[0]).draft == edgeDrafts[0]);
             }
@@ -9307,7 +9363,7 @@ void focusedUnreadTransitionCheck(
     // Returning to a focused window hides the divider, not the durable unread data.
     ui.setWindowActive(true);
     frame();
-    auto *separator = labelWithText(*transcript, "New since your last visit");
+    auto *separator = labelWithText(*transcript, "New messages");
     assert(!separator || !visible(*separator));
     assert(buffer.unread == 1 && buffer.readMarker == marker);
     assert(readRequests() == initialReads);
@@ -9315,14 +9371,14 @@ void focusedUnreadTransitionCheck(
     ui.setWindowActive(false);
     scroll->setScrollOffset(scroll->maxScrollOffset());
     frame();
-    separator = labelWithText(*transcript, "New since your last visit");
+    separator = labelWithText(*transcript, "New messages");
     assert(separator && visible(*separator));
     assert(buffer.unread == 1 && buffer.readMarker == marker);
     assert(readRequests() == initialReads);
     ui.setWindowActive(true);
     model.now += 1;
     frame();
-    separator = labelWithText(*transcript, "New since your last visit");
+    separator = labelWithText(*transcript, "New messages");
     assert(!separator || !visible(*separator));
     assert(readRequests() == initialReads + 1);
     dispatcher.setFocus(nullptr);
@@ -9609,7 +9665,7 @@ void minimumPendingPasteBoundsCheck() {
     assert(plus && send && visible(*plus) && visible(*send));
     const float inputHeight = input->height(), nativeHeight = input->inputArea()->height();
     const auto document = input->editingState();
-    auto *inputText = labelWithText(*input, "abc");
+    auto *inputText = labelWithText(*input, "abc", true);
     assert(inputText && visible(*inputText));
     const float inputFontSize = inputText->fontSize();
     ui.execute("paste");
@@ -9660,7 +9716,7 @@ void minimumPendingPasteBoundsCheck() {
     assert(std::abs(input->height() - inputHeight) <= .5f &&
            std::abs(input->inputArea()->height() - nativeHeight) <= .5f);
     assert(input->editingStateMatches(document) && model.buffers.at(edgeBuffers[0]).draft == "abc");
-    inputText = labelWithText(*input, "abc");
+    inputText = labelWithText(*input, "abc", true);
     assert(inputText && visible(*inputText) && inputText->fontSize() == inputFontSize);
     assert(std::none_of(model.actions.begin(), model.actions.end(), [](const Action &action) {
         return action.type == "send" || action.type == "command";

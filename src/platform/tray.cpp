@@ -30,6 +30,7 @@ constexpr auto iconName = "io.github.trevarj.blastirc";
 constexpr auto title = "BlastIRC";
 constexpr auto noUnread = "No unread channels";
 constexpr int watcherTimeoutMs = 1500;
+constexpr gint64 activationTokenLifetime = 2 * G_TIME_SPAN_SECOND;
 constexpr gint32 openId = 1, quitId = 2, mentionId = 3;
 enum Badge { NoBadge, UnreadBadge, MentionBadge };
 
@@ -39,6 +40,7 @@ constexpr auto introspection = R"xml(
     <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
     <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
     <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="ProvideXdgActivationToken"><arg type="s" direction="in"/></method>
     <method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
     <property name="Category" type="s" access="read"/>
     <property name="Id" type="s" access="read"/>
@@ -129,9 +131,10 @@ std::array<Variant, 3> loadPixmaps(bool light) {
     const int clearance = size * 13 / 64;
     const int cx = radius + 1, cy = height - radius - 1;
     using Argb = std::array<std::uint8_t, 4>;
-    constexpr Argb clear{}, blue{0xff, 0x63, 0xc5, 0xff}, red{0xff, 0xf4, 0x5a, 0x67};
+    constexpr Argb clear{}, red{0xff, 0xf4, 0x5a, 0x67};
+    const Argb unread{0xff, shade, shade, shade};
     for (const auto badge : {UnreadBadge, MentionBadge}) {
-        const auto &dot = badge == MentionBadge ? red : blue;
+        const auto &dot = badge == MentionBadge ? red : unread;
         for (int y = std::max(0, cy - clearance); y < std::min(height, cy + clearance + 1); ++y) {
             for (int x = std::max(0, cx - clearance); x < std::min(width, cx + clearance + 1);
                  ++x) {
@@ -298,7 +301,8 @@ struct Watcher : std::enable_shared_from_this<Watcher> {
 
 struct Tray::State {
     Model &model;
-    std::function<void()> restore, quit;
+    std::function<void(std::string)> restore;
+    std::function<void()> quit;
     GDBusConnection *bus = nullptr;
     guint itemObject = 0, menuObject = 0, nameWatch = 0, hostSignals = 0, hostProperties = 0;
     std::array<Variant, 3> pixmaps;
@@ -308,8 +312,13 @@ struct Tray::State {
     std::shared_ptr<Watcher> watcher;
     std::string description = noUnread, escapedDescription = noUnread, nextDescription;
     std::string mentionDescription, lastMentionBuffer, lastMentionMessage;
+    struct ActivationToken {
+        std::string sender, value;
+        gint64 expires;
+    };
+    std::optional<ActivationToken> activationToken;
 
-    State(Model &model, std::function<void()> restore, std::function<void()> quit)
+    State(Model &model, std::function<void(std::string)> restore, std::function<void()> quit)
         : model(model), restore(std::move(restore)), quit(std::move(quit)) {
         bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
         if (!bus)
@@ -426,19 +435,39 @@ struct Tray::State {
         if (name == "Menu")
             return g_variant_new_object_path(menuPath);
         if (name == "ItemIsMenu")
-            return g_variant_new_boolean(true);
+            return g_variant_new_boolean(false);
         if (name == "AttentionIconPixmap" || name == "OverlayIconPixmap")
             return emptyArray(G_VARIANT_TYPE("(iiay)"));
         return g_variant_new_string("");
     }
 
-    static void itemMethod(GDBusConnection *, const gchar *, const gchar *, const gchar *,
-                           const gchar *method, GVariant *, GDBusMethodInvocation *call,
+    void restoreFrom(const char *sender) {
+        if (!restore)
+            return;
+        if (activationToken && g_get_monotonic_time() >= activationToken->expires)
+            activationToken.reset();
+        std::string token;
+        if (activationToken && sender && activationToken->sender == sender) {
+            token = std::move(activationToken->value);
+            activationToken.reset();
+        }
+        restore(std::move(token));
+    }
+
+    static void itemMethod(GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
+                           const gchar *method, GVariant *parameters, GDBusMethodInvocation *call,
                            gpointer data) {
         auto &state = *static_cast<State *>(data);
+        const std::string_view name(method);
+        if (name == "ProvideXdgActivationToken" && sender) {
+            const char *token;
+            g_variant_get(parameters, "(&s)", &token);
+            state.activationToken =
+                ActivationToken{sender, token, g_get_monotonic_time() + activationTokenLifetime};
+        } else if (name == "Activate") {
+            state.restoreFrom(sender);
+        }
         g_dbus_method_invocation_return_value(call, nullptr);
-        if (std::string_view(method) == "Activate" && state.restore)
-            state.restore();
     }
 
     static GVariant *menuInterfaceProperty(GDBusConnection *, const gchar *, const gchar *,
@@ -454,7 +483,7 @@ struct Tray::State {
         return emptyArray(G_VARIANT_TYPE_STRING);
     }
 
-    void jumpToNextMention() {
+    void jumpToNextMention(const char *sender) {
         using Order = decltype(mentionOrder({}, std::declval<const Message &>()));
         struct Candidate {
             Order order;
@@ -479,8 +508,7 @@ struct Tray::State {
         lastMentionBuffer = target->buffer->id;
         lastMentionMessage = target->message->id;
         model.actions.push_back({"source-jump", lastMentionBuffer, lastMentionMessage, {}});
-        if (restore)
-            restore();
+        restoreFrom(sender);
     }
 
     void updateBadge(Badge nextBadge) {
@@ -509,18 +537,18 @@ struct Tray::State {
             nullptr);
     }
 
-    void menuEvent(gint32 id, std::string_view name) {
+    void menuEvent(gint32 id, std::string_view name, const char *sender) {
         if (name != "clicked")
             return;
-        if (id == openId && restore)
-            restore();
+        if (id == openId)
+            restoreFrom(sender);
         else if (id == mentionId)
-            jumpToNextMention();
+            jumpToNextMention(sender);
         else if (id == quitId && quit)
             quit();
     }
 
-    static void menuMethod(GDBusConnection *, const gchar *, const gchar *, const gchar *,
+    static void menuMethod(GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
                            const gchar *method, GVariant *parameters, GDBusMethodInvocation *call,
                            gpointer data) {
         auto &state = *static_cast<State *>(data);
@@ -573,7 +601,7 @@ struct Tray::State {
             g_variant_get_child(parameters, 1, "&s", &event);
             if (!validItem(id))
                 return invalidMenuArgument(call);
-            state.menuEvent(id, event);
+            state.menuEvent(id, event, sender);
             g_dbus_method_invocation_return_value(call, nullptr);
         } else if (name == "AboutToShow") {
             gint32 id;
@@ -594,7 +622,7 @@ struct Tray::State {
                     g_variant_get_child(entry.get(), 0, "i", &id);
                     g_variant_get_child(entry.get(), 1, "&s", &event);
                     if (validItem(id))
-                        state.menuEvent(id, event);
+                        state.menuEvent(id, event, sender);
                     else
                         g_variant_builder_add(&errors, "i", id);
                 }
@@ -612,7 +640,7 @@ struct Tray::State {
     }
 };
 
-Tray::Tray(Model &model, std::function<void()> restore, std::function<void()> quit)
+Tray::Tray(Model &model, std::function<void(std::string)> restore, std::function<void()> quit)
     : state_(std::make_unique<State>(model, std::move(restore), std::move(quit))) {}
 
 Tray::~Tray() = default;

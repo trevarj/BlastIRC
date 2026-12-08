@@ -2354,8 +2354,9 @@ void Input::updateDisplayText() {
   m_labelSliceOriginX = 0.0F;
   if (displayProjected()) m_displayProjection = m_displayProjector(m_value);
   m_label->setUseMarkup(displayProjected());
-  m_label->setMaxLines(m_multiline || displayProjected() ? 0 : 1);
-  if (m_value.empty() && !m_placeholder.empty()) {
+  const bool showingPlaceholder = m_value.empty() && !m_placeholder.empty();
+  m_label->setMaxLines(!showingPlaceholder && (m_multiline || displayProjected()) ? 0 : 1);
+  if (showingPlaceholder) {
     m_label->setUseMarkup(false);
     m_label->setText(m_placeholder);
   } else if (passwordMasked()) {

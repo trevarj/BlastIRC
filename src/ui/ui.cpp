@@ -154,10 +154,10 @@ std::pair<SidebarMode, SidebarMode> fitSidebarModes(SidebarMode navigation, Side
     };
     if (people == SidebarMode::Expanded && chatFor(navigation, people) < minimumChat)
         people = SidebarMode::Compact;
-    if (navigation == SidebarMode::Expanded && chatFor(navigation, people) < minimumChat)
-        navigation = SidebarMode::Compact;
     if (people == SidebarMode::Compact && chatFor(navigation, people) < minimumChat)
         people = SidebarMode::Hidden;
+    if (navigation == SidebarMode::Expanded && chatFor(navigation, people) < minimumChat)
+        navigation = SidebarMode::Compact;
     return {navigation, people};
 }
 bool withinNode(const Node *node, const Node *root) {
@@ -1086,8 +1086,9 @@ struct Ui::Impl {
                                  title->textAlign(), title->ellipsize(), false)
                     .width;
             const float right = networksButton->x() - 8 * scale;
-            const float titleWidth =
-                std::min(naturalWidth, std::max(0.f, right - titleRow->x() - 64 * scale));
+            const float available = std::max(1.f, right - titleRow->x());
+            const float dragReserve = std::min(64 * scale, available * .20f);
+            const float titleWidth = std::min(naturalWidth, available - dragReserve);
             title->setMaxWidth(titleWidth);
             titleRow->setSize(titleWidth, titleRow->height());
             applicationMenu->setSize(titleRow->x() + titleWidth - applicationMenu->x(),
@@ -1151,6 +1152,7 @@ struct Ui::Impl {
             {.align = FlexAlign::Center},
             ui::label({.out = &title, .text = "BlastIRC", .fontWeight = FontWeight::Bold}))));
         titleRow->setHitTestVisible(false);
+        titleRow->setClipChildren(true);
         title->setHitTestVisible(false);
         title->setMaxLines(1);
         modeLine = static_cast<ModeLine *>(
@@ -1553,7 +1555,7 @@ struct Ui::Impl {
 struct Ui::Impl::PaneView final : Node {
     Impl &ui;
     PaneState &pane;
-    MaterialNode *conversationMaterial = nullptr;
+    Box *conversationSurface = nullptr;
     BufferTitleLine *titleLine = nullptr;
     Box *titleDivider = nullptr;
     TranscriptView *transcript = nullptr;
@@ -1572,9 +1574,8 @@ struct Ui::Impl::PaneView final : Node {
     float userScale = 1;
     PaneView(Impl &owner, PaneState &state) : ui(owner), pane(state) {
         setClipChildren(true);
-        conversationMaterial = static_cast<MaterialNode *>(
-            addChild(std::make_unique<MaterialNode>(MaterialKind::Conversation)));
-        conversationMaterial->setHitTestVisible(false);
+        conversationSurface = static_cast<Box *>(addChild(std::make_unique<Box>()));
+        conversationSurface->setHitTestVisible(false);
         titleLine = static_cast<BufferTitleLine *>(
             addChild(std::make_unique<BufferTitleLine>(ui.model, ui.chromeCallbacks())));
         titleDivider = static_cast<Box *>(titleLine->addChild(std::make_unique<Box>()));
@@ -1890,8 +1891,9 @@ struct Ui::Impl::PaneView final : Node {
             exists && (found->second.kind == "search" || found->second.kind == "mentions");
         const auto *setup = onboardingProfile();
         const bool guide = setup || !exists;
-        conversationMaterial->sync();
-        titleDivider->setFill(withAlpha(themeColor("outline_variant"), .18f * themeSurfaceAlpha()));
+        conversationSurface->setFill(themeSurfaceColor("surface_container_low"));
+        conversationSurface->setRadius(themeCornerRadius());
+        titleDivider->setFill(withAlpha(themeColor("outline_variant"), .25f * themeSurfaceAlpha()));
         if (guide && transcript->visible())
             ui.retireSubtreePointerCapture(*transcript);
         transcript->setVisible(exists && !guide);
@@ -1921,14 +1923,14 @@ struct Ui::Impl::PaneView final : Node {
         const float panelGap = (shortPane ? 6.f : 12.f) * s;
         const float left = paddingX;
         const float innerWidth = std::max(0.f, width() - 2 * left);
-        place(*conversationMaterial, 0, 0, width(), height());
+        place(*conversationSurface, 0, 0, width(), height());
         titleLine->setCompact(shortPane);
         LayoutConstraints titleConstraints = LayoutConstraints::unconstrained();
         titleConstraints.setExactWidth(width());
         const float headerHeight = std::min(titleLine->measure(renderer, titleConstraints).height,
                                             std::max(0.f, height()));
         place(*titleLine, 0, 0, width(), headerHeight);
-        place(*titleDivider, 0, std::max(0.f, headerHeight - 1.f), width(),
+        place(*titleDivider, left, std::max(0.f, headerHeight - 1.f), innerWidth,
               std::min(1.f, headerHeight));
         const float top = headerHeight + panelGap;
         const float available = std::max(0.f, height() - top);

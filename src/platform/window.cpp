@@ -2,44 +2,150 @@
 
 #include <algorithm>
 #include <limits>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <wayland-client.h>
 #include <wayland/wayland_connection.h>
+#include <wlr-foreign-toplevel-management-unstable-v1-client-protocol.h>
 #include <xdg-activation-v1-client-protocol.h>
 #include <xdg-shell-client-protocol.h>
 
 namespace blast {
 namespace {
-class NotificationActivation final : public WaylandExtension {
-  public:
-    explicit NotificationActivation(WaylandConnection &) {}
+constexpr std::string_view appId = "io.github.trevarj.blastirc";
 
-    void activate(wl_surface *surface, const std::string &token) const {
-        if (activation_)
-            xdg_activation_v1_activate(activation_, token.c_str(), surface);
+class WindowActivation final : public WaylandExtension {
+  public:
+    explicit WindowActivation(WaylandConnection &connection) : connection_(connection) {}
+
+    void activate(wl_surface *surface, const std::string &token) {
+        cancelFocus();
+        if (!token.empty()) {
+            if (activation_)
+                xdg_activation_v1_activate(activation_, token.c_str(), surface);
+            return;
+        }
+
+        // Include announcements for the first buffer commit and any other newly mapped windows.
+        if (!manager_ || wl_display_roundtrip(connection_.display()) < 0 || !manager_)
+            return;
+        focusPending_ = true;
+        focusUniqueToplevel();
     }
+
+    void cancelFocus() { focusPending_ = false; }
 
     void onGlobal(wl_registry *registry, std::uint32_t name, std::string_view interface,
                   std::uint32_t) override {
         if (!activation_ && interface == xdg_activation_v1_interface.name) {
-            name_ = name;
+            activationName_ = name;
             activation_ = static_cast<xdg_activation_v1 *>(
                 wl_registry_bind(registry, name, &xdg_activation_v1_interface, 1));
+        } else if (!manager_ && interface == zwlr_foreign_toplevel_manager_v1_interface.name) {
+            static const zwlr_foreign_toplevel_manager_v1_listener listener = {
+                .toplevel =
+                    [](void *data, zwlr_foreign_toplevel_manager_v1 *,
+                       zwlr_foreign_toplevel_handle_v1 *handle) {
+                        static_cast<WindowActivation *>(data)->track(handle);
+                    },
+                .finished =
+                    [](void *data, zwlr_foreign_toplevel_manager_v1 *) {
+                        static_cast<WindowActivation *>(data)->releaseToplevels();
+                    },
+            };
+            managerName_ = name;
+            manager_ = static_cast<zwlr_foreign_toplevel_manager_v1 *>(
+                wl_registry_bind(registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 1));
+            zwlr_foreign_toplevel_manager_v1_add_listener(manager_, &listener, this);
         }
     }
 
     void onGlobalRemove(std::uint32_t name) override {
-        if (name == name_)
-            releaseGlobals();
+        if (activation_ && name == activationName_)
+            xdg_activation_v1_destroy(std::exchange(activation_, nullptr));
+        if (manager_ && name == managerName_) {
+            zwlr_foreign_toplevel_manager_v1_stop(manager_);
+            releaseToplevels();
+        }
     }
 
     void releaseGlobals() override {
-        if (activation_)
-            xdg_activation_v1_destroy(std::exchange(activation_, nullptr));
+        onGlobalRemove(activationName_);
+        onGlobalRemove(managerName_);
     }
 
   private:
+    struct Toplevel {
+        bool ready = false;
+        bool matches = false;
+    };
+
+    void focusUniqueToplevel() {
+        if (!focusPending_)
+            return;
+        zwlr_foreign_toplevel_handle_v1 *match = nullptr;
+        bool ambiguous = false;
+        for (const auto &[handle, state] : toplevels_) {
+            if (!state.ready)
+                return;
+            if (state.matches) {
+                ambiguous |= match != nullptr;
+                match = handle;
+            }
+        }
+        cancelFocus();
+        if (match && !ambiguous) {
+            if (auto *seat = connection_.seat())
+                zwlr_foreign_toplevel_handle_v1_activate(match, seat);
+        }
+    }
+
+    void track(zwlr_foreign_toplevel_handle_v1 *handle) {
+        static const zwlr_foreign_toplevel_handle_v1_listener listener = {
+            .title = [](void *, zwlr_foreign_toplevel_handle_v1 *, const char *) {},
+            .app_id =
+                [](void *data, zwlr_foreign_toplevel_handle_v1 *handle, const char *id) {
+                    auto &state = static_cast<WindowActivation *>(data)->toplevels_.at(handle);
+                    state.matches = id == appId;
+                    state.ready = false;
+                },
+            .output_enter = [](void *, zwlr_foreign_toplevel_handle_v1 *, wl_output *) {},
+            .output_leave = [](void *, zwlr_foreign_toplevel_handle_v1 *, wl_output *) {},
+            .state = [](void *, zwlr_foreign_toplevel_handle_v1 *, wl_array *) {},
+            .done =
+                [](void *data, zwlr_foreign_toplevel_handle_v1 *handle) {
+                    auto &self = *static_cast<WindowActivation *>(data);
+                    self.toplevels_.at(handle).ready = true;
+                    self.focusUniqueToplevel();
+                },
+            .closed =
+                [](void *data, zwlr_foreign_toplevel_handle_v1 *handle) {
+                    auto &self = *static_cast<WindowActivation *>(data);
+                    self.toplevels_.erase(handle);
+                    zwlr_foreign_toplevel_handle_v1_destroy(handle);
+                    self.focusUniqueToplevel();
+                },
+            .parent = nullptr,
+        };
+        toplevels_.try_emplace(handle);
+        zwlr_foreign_toplevel_handle_v1_add_listener(handle, &listener, this);
+    }
+
+    void releaseToplevels() {
+        cancelFocus();
+        for (const auto &[handle, state] : toplevels_)
+            zwlr_foreign_toplevel_handle_v1_destroy(handle);
+        toplevels_.clear();
+        zwlr_foreign_toplevel_manager_v1_destroy(std::exchange(manager_, nullptr));
+    }
+
+    WaylandConnection &connection_;
     xdg_activation_v1 *activation_ = nullptr;
-    std::uint32_t name_ = 0;
+    zwlr_foreign_toplevel_manager_v1 *manager_ = nullptr;
+    std::uint32_t activationName_ = 0, managerName_ = 0;
+    bool focusPending_ = false;
+    std::unordered_map<zwlr_foreign_toplevel_handle_v1 *, Toplevel> toplevels_;
 };
 } // namespace
 
@@ -47,21 +153,22 @@ Window::Window(WaylandConnection &connection, std::uint32_t width, std::uint32_t
     : Surface(connection), width_(width), height_(std::max(height, 480u)), normalWidth_(width),
       normalHeight_(height_) {
     setDebugName("BlastIRC");
+    connection.extension<WindowActivation>();
 }
 
 Window::~Window() { hide(); }
 
 void Window::hide() {
+    if (m_surface)
+        m_connection.extension<WindowActivation>().cancelFocus();
     m_connection.unregisterSurface(m_surface);
     destroyRole();
     destroySurface();
 }
 
 void Window::activate(const std::string &token) {
-    if (!token.empty())
-        m_connection.extension<NotificationActivation>().activate(m_surface, token);
-    else if (m_connection.lastInputSerial() && m_connection.seat())
-        m_connection.activateSurface(m_surface);
+    if (m_surface)
+        m_connection.extension<WindowActivation>().activate(m_surface, token);
 }
 
 bool Window::initialize() {
@@ -84,7 +191,7 @@ bool Window::initialize() {
     };
     xdg_toplevel_add_listener(toplevel_, &listener, this);
     xdg_toplevel_set_title(toplevel_, "BlastIRC");
-    xdg_toplevel_set_app_id(toplevel_, "io.github.trevarj.blastirc");
+    xdg_toplevel_set_app_id(toplevel_, appId.data());
     xdg_toplevel_set_min_size(toplevel_, 720, static_cast<std::int32_t>(minimumHeight_));
     if (maximized_)
         xdg_toplevel_set_maximized(toplevel_);

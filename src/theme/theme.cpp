@@ -91,8 +91,8 @@ RoleColors builtin() {
 }
 RoleColors current = builtin();
 std::string source = "built-in";
-TextFont uiFont{.family = "sans-serif", .features = {}},
-    messageFont{.family = "sans-serif", .features = {}};
+TextFont uiFont{.family = defaultUiFamily, .features = {}},
+    messageFont{.family = defaultMessageFamily, .features = {}};
 float userScale = 1, messageScale = 1, surfaceAlpha = 1;
 std::uint64_t revision = 0;
 
@@ -166,10 +166,10 @@ void apply(const Settings &settings) {
         ++revision;
         publishPalette();
     }
-    const std::string_view uiFamily = settings.uiFont.empty() ? std::string_view("sans-serif")
+    const std::string_view uiFamily = settings.uiFont.empty() ? std::string_view(defaultUiFamily)
                                                               : std::string_view(settings.uiFont);
     const std::string_view messageFamily = settings.messageFont.empty()
-                                               ? std::string_view("sans-serif")
+                                               ? std::string_view(defaultMessageFamily)
                                                : std::string_view(settings.messageFont);
     if (uiFont.family != uiFamily)
         uiFont.family = uiFamily;
@@ -200,9 +200,9 @@ Color themePairedForeground(Color background, Color authored) {
     return pairedForeground(background, authored);
 }
 Color themeMessageBackground(bool own, bool presence, bool hovered) {
-    const auto fill = themeForegroundColor(presence ? "surface_container_low"
-                                           : own    ? "primary_container"
-                                                    : "surface_container_high");
+    auto fill = themeForegroundColor(presence ? "surface_container_low" : "surface_container_high");
+    if (own && !presence)
+        fill = lerpColor(fill, themeForegroundColor("primary_container"), .52f);
     return hovered ? lerpColor(fill, themeForegroundColor("tertiary_container"), .15f) : fill;
 }
 float themeSurfaceAlpha() { return surfaceAlpha; }

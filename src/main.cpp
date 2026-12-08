@@ -410,11 +410,15 @@ int main(int argc, char **argv) {
         const auto closeWindow = [&] { closeRequested = true; };
         bool windowRendered = false;
         std::optional<std::string> activationToken;
+        const auto activateWindow = [&](std::string token) {
+            activationToken = std::move(token);
+            restoreRequested = true;
+            nextTick = Clock::now();
+        };
         Notifications notifications;
         std::optional<blast::Tray> tray;
         if (!opts.frames)
-            tray.emplace(
-                app.model, [&] { restoreRequested = true; }, [&] { app.model.quit = true; });
+            tray.emplace(app.model, activateWindow, [&] { app.model.quit = true; });
         window.setClosedCallback(closeWindow);
         window.setRenderedCallback([&] {
             windowRendered = true;
@@ -634,6 +638,8 @@ int main(int argc, char **argv) {
             input.pointerLeave();
             input.setTextInputContext(nullptr, nullptr);
             popupOpeningKey = 0;
+            activationToken.reset();
+            windowRendered = false;
             window.hide();
         };
         showWindow();
@@ -663,9 +669,7 @@ int main(int argc, char **argv) {
                                                  std::move(destination->buffer),
                                                  std::move(destination->message),
                                                  {}});
-                    activationToken = std::move(destination->token);
-                    restoreRequested = true;
-                    nextTick = Clock::now();
+                    activateWindow(std::move(destination->token));
                 }
                 if (!window.isRunning() && (restoreRequested || (tray && !tray->available())))
                     showWindow();

@@ -783,7 +783,7 @@ void presenceGeometry(TranscriptTestRenderer &renderer, const Body &b) {
     assert(measured.width > 0 && measured.bottom > measured.top && measured.lineCount == 1);
     near(b.fragment.width(), measured.width);
     // Native baseline and Pango's painted logical extent stay inside the hit box.
-    near(b.text.y() + measured.top, 0);
+    assert(b.text.y() + measured.top >= -.02f);
     assert(b.text.y() + measured.bottom <= b.fragment.height() + .02f);
     assert(b.row.height() >= b.y() + b.fragment.height());
     assert(b.row.height() < b.fragment.height() * 2);
@@ -937,7 +937,7 @@ void traditionalDecorations(TranscriptTestRenderer &renderer, float zoom) {
             const auto rendered = body(view, "DecorationBody" + std::to_string(i), true);
             auto *nick = plainText(rendered.content, buffer.messages[i].nick);
             assert(nick && nick->visible());
-            assert(nick->font().weight == FontWeight::Bold);
+            assert(nick->font().weight == FontWeight::SemiBold);
             assert(rendered.text.font().weight ==
                    static_cast<FontWeight>(model.settings.messageFontWeight));
             auto *hit = dynamic_cast<InputArea *>(nick->parent()->parent());
@@ -952,14 +952,14 @@ void traditionalDecorations(TranscriptTestRenderer &renderer, float zoom) {
             assert(nativeInk.width > 0 && nativeInk.height > 0);
             const auto labelBounds = sceneBounds(*nick->parent());
             const auto bodyBounds = sceneBounds(rendered.body);
-            const bool stacked =
-                viewport.width <= 240 * zoom ||
+            const bool reading =
                 model.settings.messageLayouts.at(buffer.id) == blast::MessageLayout::Stacked;
+            const bool stacked = viewport.width <= 240 * zoom || reading;
             if (stacked) {
                 const float headerX = hx + (enabled ? (20 + 6) * zoom : 0);
                 near(labelBounds.x, headerX);
                 near(bodyBounds.x, headerX);
-                near(bodyBounds.y, hy + hit->height() + 4 * zoom);
+                near(bodyBounds.y, hy + hit->height() + (reading ? 3.f : 4.f) * zoom);
                 assert(nativeInk.y + nativeInk.height <= bodyBounds.y + .02f);
             } else {
                 assert(labelBounds.x + labelBounds.width <= bodyBounds.x + .02f);
@@ -1246,8 +1246,10 @@ void traditionalClocks(TranscriptTestRenderer &renderer, float zoom) {
             const auto nickInk = nativeTextInk(renderer, *nick);
             if (stacked) {
                 near(nickBounds.x, bodyBounds.x);
-                near(time->fontSize(), .75f * blast::messageTextSize(model.settings, buffer));
-                assert(time->font() == blast::themeUiFont());
+                near(time->fontSize(), 12 * model.settings.messageScale);
+                assert(time->font().family == blast::themeUiFont().family);
+                near(renderer.measureText("11:11", time->fontSize(), time->font()).width,
+                     renderer.measureText("88:88", time->fontSize(), time->font()).width);
                 float clusterRight = nickBounds.x + nickBounds.width;
                 if (auto *badge = find<GlyphNode>(*nick->parent()->parent())) {
                     assert(dynamic_cast<Glyph *>(badge->parent()));
@@ -2417,7 +2419,9 @@ void compactMeaningfulBodies(TranscriptTestRenderer &renderer, const char *kind)
                     const auto strut =
                         renderer.measureText("Mg", nativeBodyFont, rendered.text.font(), 0, 1);
                     near(rendered.text.fontSize(), nativeBodyFont);
-                    assert(position.height <= strut.bottom - strut.top + .02f);
+                    const float line =
+                        std::max(strut.bottom - strut.top, nativeBodyFont * (23.f / 16.f));
+                    assert(position.height <= line + .02f);
                     const bool first = original.messages.front().text == sentence;
                     bubbleGeometry(renderer, rendered, 2, first ? "12:34" : "");
                     if (auto *author = plainText(rendered.content, own ? "Me" : "Peer")) {
@@ -2560,6 +2564,10 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
     auto *right = find<blast::MaterialNode>(outgoing.content);
     assert(left && right && left->visible() && right->visible());
     assert(left->x() < incoming.row.width() * .5f && right->x() > outgoing.row.width() * .5f);
+    const auto leftBounds = sceneBounds(*left), rightBounds = sceneBounds(*right);
+    const auto groupBounds = sceneBounds(*bubbleSurface(grouped));
+    near(groupBounds.y - leftBounds.y - leftBounds.height, 3 * zoom);
+    near(rightBounds.y - groupBounds.y - groupBounds.height, 9 * zoom);
     assert(plainText(incoming.content, "Alice") && plainText(outgoing.content, "Me") &&
            !plainText(grouped.content, "Alice") &&
            !plainText(body(view, "OutgoingGrouped").content, "Me"));
@@ -2571,7 +2579,9 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
         auto *footer = bubbleFooter(rendered.content, zoom);
         assert(footer && footer->fontSize() < chip->fontSize() &&
                chip->fontSize() < rendered.text.fontSize());
-        assert(chip->fontWeight() == FontWeight::Bold);
+        assert(chip->fontWeight() == FontWeight::SemiBold);
+        near(chip->fontSize(), 14 * zoom);
+        near(footer->fontSize(), 12 * zoom);
         const auto foreground = readableTextColorForBackground(expected);
         near(chip->color().r, foreground.r);
         near(chip->color().g, foreground.g);
@@ -2647,7 +2657,7 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
     assert(body(view, "IncomingOne").row.height() < withFooter);
     for (std::size_t i = 0; i < buffer.messages.size(); ++i) {
         const auto rendered = messageBody(i);
-        near(rendered.text.fontSize(), 14 * zoom);
+        near(rendered.text.fontSize(), 16 * zoom);
         assert(!bubbleFooter(rendered.content, zoom));
         auto *pending = find<Spinner>(rendered.content);
         bubbleDelivery(rendered, buffer.messages[i], zoom);
@@ -2929,7 +2939,8 @@ void minuteAuthorGroups(TranscriptTestRenderer &renderer, const char *kind) {
                 near(runOn.y, nextRow.y);
                 const auto scale = blast::themeScale();
                 near(nextRow.y + nextRow.height - (runOn.y + runOn.height), 3 * scale);
-                near(authorHeader.y - (runOn.y + runOn.height), 14 * scale);
+                const float groupGap = layout == blast::MessageLayout::Irc ? 14.f : 9.f;
+                near(authorHeader.y - (runOn.y + runOn.height), groupGap * scale);
             }
             clock("RunStart", "12:34", timestamps);
             for (const auto token :
@@ -2957,7 +2968,7 @@ void minuteAuthorGroups(TranscriptTestRenderer &renderer, const char *kind) {
     buffer.unread = 1;
     append("AfterUnread", "Peer[", "2026-11-08T12:36:30Z");
     arrange();
-    assert(plainText(view, "New since your last visit"));
+    assert(plainText(view, "New messages"));
     header("AfterUnread", true);
     assert(model.actions.empty());
 }
@@ -4616,7 +4627,7 @@ void channelActivity(TranscriptTestRenderer &renderer, float zoom, float message
         const auto rendered = body(view, original[index]);
         near(rendered.body.foregroundBlurRadius(), 0);
         near(rendered.text.fontSize(),
-             kinds[index] == blast::ActivityKind::None ? 14 * messageZoom : 12 * messageZoom);
+             kinds[index] == blast::ActivityKind::None ? 16 * messageZoom : 12 * messageZoom);
         if (kinds[index] != blast::ActivityKind::None) {
             assert(rendered.text.font().family == "monospace");
             assert(plainText(rendered.content, "· 12:34"));
@@ -5377,7 +5388,7 @@ void messageTextSelection(TranscriptTestRenderer &renderer, float zoom) {
     const auto shortLine = point("q", 0);
     const float longLineWidth = renderer
                                     .measureText("A substantially longer second visual line.",
-                                                 14 * zoom, blast::themeMessageFont(), 0, 1)
+                                                 16 * zoom, blast::themeMessageFont(), 0, 1)
                                     .width;
     drag(shortLine, std::pair{shortLine.first + longLineWidth * .8f, shortLine.second});
     assert(view.copySelection() && clipboard.clipboardText() == "q");
@@ -5523,8 +5534,8 @@ void emptyLineSelection(TranscriptTestRenderer &renderer, float zoom) {
     arrange();
     const auto lf = view.selectedMessage();
     assert(lf && lf->anchor);
-    const auto strut = renderer.measureText("Mg", 14 * zoom, blast::themeMessageFont(), 0, 1);
-    const float lineHeight = strut.bottom - strut.top;
+    const auto strut = renderer.measureText("Mg", 16 * zoom, blast::themeMessageFont(), 0, 1);
+    const float lineHeight = std::max(23 * zoom, strut.bottom - strut.top);
     const float padding = (lf->anchor->height - 2 * lineHeight) * .5f;
     assert(lineHeight > 0 && padding >= -.02f);
     const float x = lf->anchor->x + lf->anchor->width * .5f;
@@ -7196,7 +7207,7 @@ void bubbleNickBoundaries(TranscriptTestRenderer &renderer) {
                                                   : contentBounds.width - 2 * horizontalPadding;
                                 if (text->maxWidth() > 0)
                                     assert(text->maxWidth() <= availableWidth + .02f);
-                                if (nick.size() == 4)
+                                if (nick.size() == 4 && width > 240.f)
                                     assert(natural.width <= availableWidth + .02f);
                                 if (natural.width <= availableWidth + .02f) {
                                     near(bounded.width, natural.width);
@@ -7260,13 +7271,13 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     arrange();
     view.setWindowActive(false);
     arrange();
-    assert(!plainText(view, "New since your last visit"));
+    assert(!plainText(view, "New messages"));
     ++buffer.messagesRevision;
     arrange();
-    assert(!plainText(view, "New since your last visit"));
+    assert(!plainText(view, "New messages"));
     buffer.typing["TypingPeer"] = model.now;
     arrange();
-    assert(!plainText(view, "New since your last visit") && pane.unseen == 0);
+    assert(!plainText(view, "New messages") && pane.unseen == 0);
     buffer.typing.clear();
     blast::Message own;
     own.nick = "Me";
@@ -7276,12 +7287,12 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     own.sendStatus = blast::SendStatus::Queued;
     buffer.messages.push_back(own);
     arrange();
-    assert(!plainText(view, "New since your last visit") && pane.unseen == 0);
+    assert(!plainText(view, "New messages") && pane.unseen == 0);
     for (const auto status : {blast::SendStatus::Sent, blast::SendStatus::Confirmed}) {
         buffer.messages.back().pending = false;
         buffer.messages.back().sendStatus = status;
         arrange();
-        assert(!plainText(view, "New since your last visit") && pane.unseen == 0);
+        assert(!plainText(view, "New messages") && pane.unseen == 0);
     }
     blast::Message replay;
     replay.id = "history-replay";
@@ -7291,7 +7302,7 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     buffer.messages.push_back(replay);
     buffer.unread = 2; // Core recount includes both the stale-marker tail and replay.
     arrange();
-    assert(!plainText(view, "New since your last visit") && pane.unseen == 0);
+    assert(!plainText(view, "New messages") && pane.unseen == 0);
     blast::Message presence;
     presence.id = "presence";
     presence.nick = "Peer";
@@ -7299,7 +7310,7 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     presence.presence = true;
     buffer.messages.push_back(presence);
     arrange();
-    assert(!plainText(view, "New since your last visit") && pane.unseen == 0);
+    assert(!plainText(view, "New messages") && pane.unseen == 0);
     blast::Message remote;
     remote.id = "remote";
     remote.nick = "Peer";
@@ -7307,28 +7318,28 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     buffer.messages.push_back(remote);
     buffer.unread = 3;
     arrange();
-    assert(plainText(body(view, "RemoteArrival").row, "New since your last visit"));
-    assert(!plainText(body(view, "OwnSend").row, "New since your last visit"));
+    assert(plainText(body(view, "RemoteArrival").row, "New messages"));
+    assert(!plainText(body(view, "OwnSend").row, "New messages"));
     assert(pane.unseen == 1);
     view.setWindowActive(true);
     arrange();
-    assert(!plainText(view, "New since your last visit"));
+    assert(!plainText(view, "New messages"));
     assert(buffer.readMarker == prior.id && buffer.unread == 3 && pane.unseen == 1);
     view.setWindowActive(false);
     arrange();
-    assert(plainText(body(view, "RemoteArrival").row, "New since your last visit"));
+    assert(plainText(body(view, "RemoteArrival").row, "New messages"));
     assert(buffer.readMarker == prior.id && buffer.unread == 3 && pane.unseen == 1);
     assert(model.actions.empty());
     buffer.unread = 0;
     arrange();
-    assert(!plainText(view, "New since your last visit"));
+    assert(!plainText(view, "New messages"));
     buffer.readMarker = "local:" + remote.id;
     arrange();
     view.setWindowActive(true);
     arrange();
     view.setWindowActive(false);
     arrange();
-    assert(!plainText(view, "New since your last visit"));
+    assert(!plainText(view, "New messages"));
 
     // A fresh view must retain genuine persisted unread even though hydration marks it history.
     buffer.readMarker = "local:" + replay.id;
@@ -7337,13 +7348,13 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     blast::TranscriptView restored(model, pane, clipboard, [](auto) {}, [](auto) {});
     restored.sync();
     restored.arrange(renderer, {17, 23, 700, 1000});
-    assert(plainText(body(restored, "RemoteArrival").row, "New since your last visit"));
+    assert(plainText(body(restored, "RemoteArrival").row, "New messages"));
     model.settings.foolDisplay = blast::FoolDisplay::Dimmed;
     model.settings.fools.insert("Peer");
     buffer.unread = 0;
     restored.sync();
     restored.arrange(renderer, {17, 23, 700, 1000});
-    assert(!plainText(restored, "New since your last visit"));
+    assert(!plainText(restored, "New messages"));
     auto other = remote;
     other.id = "other-unread";
     other.nick = "OtherPeer";
@@ -7352,18 +7363,18 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     buffer.unread = 1;
     restored.sync();
     restored.arrange(renderer, {17, 23, 700, 1000});
-    assert(plainText(body(restored, "OtherUnread").row, "New since your last visit"));
-    assert(!plainText(body(restored, "RemoteArrival").row, "New since your last visit"));
+    assert(plainText(body(restored, "OtherUnread").row, "New messages"));
+    assert(!plainText(body(restored, "RemoteArrival").row, "New messages"));
     model.settings.foolUnread = true;
     buffer.unread = 2;
     restored.sync();
     restored.arrange(renderer, {17, 23, 700, 1000});
-    assert(plainText(body(restored, "RemoteArrival").row, "New since your last visit"));
-    assert(!plainText(body(restored, "OtherUnread").row, "New since your last visit"));
+    assert(plainText(body(restored, "RemoteArrival").row, "New messages"));
+    assert(!plainText(body(restored, "OtherUnread").row, "New messages"));
     buffer.unread = 0;
     restored.sync();
     restored.arrange(renderer, {17, 23, 700, 1000});
-    assert(!plainText(restored, "New since your last visit"));
+    assert(!plainText(restored, "New messages"));
 
     // Replay already received before first opening a conversation is not startup restoration.
     auto &unvisited = model.buffers["unvisited"];
@@ -7376,7 +7387,7 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     blast::TranscriptView unopened(model, unopenedPane, clipboard, [](auto) {}, [](auto) {});
     unopened.sync();
     unopened.arrange(renderer, {17, 23, 700, 1000});
-    assert(!plainText(unopened, "New since your last visit"));
+    assert(!plainText(unopened, "New messages"));
 
     auto &empty = model.buffers["empty-visit"];
     empty.id = empty.target = "empty-visit";
@@ -7388,16 +7399,16 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     emptyView.setWindowActive(false);
     emptyView.sync();
     emptyView.arrange(renderer, {17, 23, 700, 1000});
-    assert(!plainText(emptyView, "New since your last visit"));
+    assert(!plainText(emptyView, "New messages"));
     empty.messages.push_back(remote);
     empty.unread = 1;
     emptyView.sync();
     emptyView.arrange(renderer, {17, 23, 700, 1000});
-    assert(plainText(body(emptyView, "RemoteArrival").row, "New since your last visit"));
+    assert(plainText(body(emptyView, "RemoteArrival").row, "New messages"));
     empty.readMarker = remote.id;
     emptyView.sync();
     emptyView.arrange(renderer, {17, 23, 700, 1000});
-    assert(!plainText(emptyView, "New since your last visit"));
+    assert(!plainText(emptyView, "New messages"));
     model.settings.foolUnread = false;
     empty.unread = 0;
     emptyView.sync();
@@ -7408,12 +7419,12 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     empty.messages.push_back(newlyMuted);
     emptyView.sync();
     emptyView.arrange(renderer, {17, 23, 700, 1000});
-    assert(!plainText(emptyView, "New since your last visit"));
+    assert(!plainText(emptyView, "New messages"));
     model.settings.foolUnread = true;
     empty.unread = 1;
     emptyView.sync();
     emptyView.arrange(renderer, {17, 23, 700, 1000});
-    assert(plainText(body(emptyView, "NewlyMutedUnread").row, "New since your last visit"));
+    assert(plainText(body(emptyView, "NewlyMutedUnread").row, "New messages"));
 }
 
 void persistentMentions(TranscriptTestRenderer &renderer) {
@@ -7525,7 +7536,11 @@ void persistentMentions(TranscriptTestRenderer &renderer) {
         if (width == 900)
             assert(ink(history(), "https://example.org/OldMe").fontWeight() ==
                    blast::themeMessageFont().weight);
-        assert(!plainText(history().content, "@"));
+        const auto *symbol = plainText(history().content, "@");
+        assert(symbol && !symbol->parent()->hitTestVisible() &&
+               !plainText(adjacentRow().content, "@"));
+        const auto symbolInk = nativeTextInk(renderer, *symbol);
+        assert(symbolInk.width > 0 && symbolInk.x + symbolInk.width <= frame.x + .02f);
         unchanged(buffer, before);
 
         if (width == 900) {
@@ -7536,19 +7551,19 @@ void persistentMentions(TranscriptTestRenderer &renderer) {
             assert(view.copySelection());
             assert(clipboard.clipboardText() ==
                    "Mentioned OldMe oldme OldMeToo https://example.org/OldMe OLDME");
-            assert(marker(history()));
+            assert(marker(history()) && plainText(history().content, "@"));
             view.clearTextSelection();
             dispatcher.setFocus(nullptr);
         }
         buffer.messages.back().mentionNick.clear();
         ++buffer.messagesRevision;
         arrange();
-        assert(marker(history()));
+        assert(marker(history()) && plainText(history().content, "@"));
         assert(ink(history(), "OldMe").fontWeight() == blast::themeMessageFont().weight);
         buffer.messages.back().mention = false;
         ++buffer.messagesRevision;
         arrange();
-        assert(!marker(history()));
+        assert(!marker(history()) && !plainText(history().content, "@"));
         near(sceneBounds(surface(history())).x, frame.x);
         dispatcher.setSceneRoot(nullptr);
     }
@@ -7881,9 +7896,13 @@ void independentSendEffects(TranscriptTestRenderer &renderer) {
 }
 
 void cappedTranscriptBodies(TranscriptTestRenderer &renderer) {
-    for (const bool traditional : {false, true}) {
+    for (const auto layout : {blast::MessageLayout::Irc, blast::MessageLayout::Stacked,
+                              blast::MessageLayout::Bubbles}) {
+        const bool traditional = layout == blast::MessageLayout::Irc;
         blast::Model model;
         model.settings.channelMessageLayout = blast::MessageLayout::Bubbles;
+        model.settings.messageFont = "monospace";
+        model.settings.messageScale = layout == blast::MessageLayout::Stacked ? 2 : 1;
         model.settings.timestamps = model.settings.avatars = false;
         model.settings.reducedMotion = true;
         blast::Theme theme;
@@ -7891,20 +7910,21 @@ void cappedTranscriptBodies(TranscriptTestRenderer &renderer) {
         auto &buffer = model.buffers["grapheme-cap"];
         buffer.id = buffer.target = "grapheme-cap";
         buffer.kind = "channel";
-        if (traditional)
-            model.settings.messageLayouts[buffer.id] = blast::MessageLayout::Irc;
+        model.settings.messageLayouts[buffer.id] = layout;
         const std::string ascii =
             std::string(40, 'a') + "\x02" + std::string(40, 'b') + "\x02" + "c";
         // The 80th grapheme crosses an IRC style boundary; the emoji is the 81st.
         const std::string unicode = std::string(79, 'x') + "e\x02\u0301\x02👩‍💻";
         const std::string legal = std::string(75, 'z') + " boundary";
-        const std::string combiningSpace = std::string(80, 'x') + " \u0301tail";
+        const std::string combiningSpace = std::string(80, 'k') + " \u0301tail";
         const std::string explicitLines = "Original \x02"
                                           "decoded\x02 e\u0301 👩‍💻\n\nlast & <line>\n";
         // IRC decoding strips CR controls: CRLF retains LF, lone CR joins text.
         const std::string carriageReturns = "CRLFStart\r\nCRLFMiddle\rCRLFEnd\n";
-        const std::vector<std::string> source{ascii,         unicode,        legal,
-                                              explicitLines, combiningSpace, carriageReturns};
+        const std::string prose = "A calm reading measure keeps this conversation easy to scan. "
+                                  "Repeated prose makes the desired line length visible.";
+        const std::vector<std::string> source{ascii,           unicode, legal, explicitLines,
+                                              combiningSpace, carriageReturns, prose};
         for (std::size_t i = 0; i < source.size(); ++i) {
             blast::Message message;
             message.id = "cap-" + std::to_string(i);
@@ -7946,16 +7966,22 @@ void cappedTranscriptBodies(TranscriptTestRenderer &renderer) {
         };
         arrange();
         assert(model.settings.messageWrapColumns == 80);
-        assert((lines(std::string(40, 'a')) ==
-                std::vector<std::string>{std::string(40, 'a') + std::string(40, 'b'), "c"}));
-        assert((lines(std::string(79, 'x')) ==
-                std::vector<std::string>{std::string(79, 'x') + "e\u0301", "👩‍💻"}));
-        assert((lines(std::string(75, 'z')) ==
-                std::vector<std::string>{std::string(75, 'z'), "boundary"}));
-        // The leading space and its combining accent are one native grapheme.
-        // Omitting ASCII soft-wrap gaps must not consume half of that grapheme.
-        assert((lines(std::string(80, 'x')) ==
-                std::vector<std::string>{std::string(80, 'x'), " \u0301tail"}));
+        if (traditional) {
+            assert((lines(std::string(40, 'a')) ==
+                    std::vector<std::string>{std::string(40, 'a') + std::string(40, 'b'), "c"}));
+            assert((lines(std::string(79, 'x')) ==
+                    std::vector<std::string>{std::string(79, 'x') + "e\u0301", "👩‍💻"}));
+            assert((lines(std::string(75, 'z')) ==
+                    std::vector<std::string>{std::string(75, 'z'), "boundary"}));
+            // An ASCII space carrying a combining accent is not a soft-wrap gap.
+            assert((lines(std::string(80, 'k')) ==
+                    std::vector<std::string>{std::string(80, 'k'), " \u0301tail"}));
+        } else {
+            const auto wrapped = lines("A calm reading");
+            assert(wrapped.size() == 2 && wrapped.front().size() >= 65 &&
+                   wrapped.front().size() <= 75);
+            assert(wrapped.front() + " " + wrapped.back() == prose);
+        }
         assert((lines("CRLFStart") == std::vector<std::string>{"CRLFStart", "CRLFMiddleCRLFEnd"}));
         const std::vector<std::string> decoded{
             std::string(40, 'a') + std::string(40, 'b') + "c",
@@ -7964,9 +7990,9 @@ void cappedTranscriptBodies(TranscriptTestRenderer &renderer) {
             "Original decoded e\u0301 👩‍💻\n\nlast & <line>\n",
             combiningSpace,
             "CRLFStart\nCRLFMiddleCRLFEnd\n"};
-        const std::vector<std::string> tokens{std::string(40, 'a'), std::string(79, 'x') + "e",
-                                              std::string(75, 'z'), "Original",
-                                              std::string(80, 'x'), "CRLFStart"};
+        const std::vector<std::string> tokens{std::string(40, 'a'), std::string(40, 'x'),
+                                              std::string(40, 'z'), "Original",
+                                              std::string(40, 'k'), "CRLFStart"};
         for (std::size_t i = 0; i < decoded.size(); ++i) {
             const auto rendered = body(view, tokens[i]);
             dispatcher.setFocus(&rendered.row);
@@ -7983,7 +8009,8 @@ void cappedTranscriptBodies(TranscriptTestRenderer &renderer) {
         const auto explicitBody = body(view, "Original");
         const auto strut = renderer.measureText("Mg", explicitBody.text.fontSize(),
                                                 explicitBody.text.font(), 0, 1);
-        const float minimumLine = std::max(1.f, strut.bottom - strut.top);
+        const float minimumLine = std::max(traditional ? 1.f : 23 * model.settings.messageScale,
+                                           strut.bottom - strut.top);
         float lastTop = 0, lastBottom = 0;
         bool foundText = false;
         for (const auto &child : explicitBody.body.children())
@@ -8004,8 +8031,9 @@ void cappedTranscriptBodies(TranscriptTestRenderer &renderer) {
         assert(lines(std::string(40, 'a')).size() == 1);
         assert(lines(std::string(79, 'x')).size() == 1);
         assert((lines(std::string(75, 'z')) == std::vector<std::string>{legal}));
-        assert((lines(std::string(80, 'x')) == std::vector<std::string>{combiningSpace}));
+        assert((lines(std::string(80, 'k')) == std::vector<std::string>{combiningSpace}));
         assert((lines("CRLFStart") == std::vector<std::string>{"CRLFStart", "CRLFMiddleCRLFEnd"}));
+        assert((lines("A calm reading") == std::vector<std::string>{prose}));
         unchanged(buffer, before);
         dispatcher.setFocus(nullptr);
         dispatcher.setSceneRoot(nullptr);
@@ -8067,7 +8095,7 @@ void typingFooterGeometry(TranscriptTestRenderer &renderer) {
             blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
             view.setReadEligible(false);
             const float messageSize = blast::messageTextSize(model.settings, buffer);
-            const float typingSize = traditional ? messageSize * 14.f / 15.f : messageSize * .82f;
+            const float typingSize = 14 * messageZoom;
             const float dotScale = typingSize / 14.f;
             const float typingHeight = blast::typingIndicatorHeight(renderer, zoom, messageSize);
             assert(typingHeight >= renderer.fontRowExtent(typingSize, blast::themeMessageFont()));
@@ -9861,14 +9889,13 @@ void inlineNicknameChips(TranscriptTestRenderer &renderer) {
                     buffer.messages.front().own = own;
                     model.settings.nickColors.clear();
                     arrange();
-                    const auto surface = blast::themeSurfaceColor(
-                        layout == blast::MessageLayout::Bubbles
-                            ? (own ? "primary_container" : "surface_container_high")
-                            : "surface_container_low");
+                    const auto current = body(view, original, true);
+                    const auto surface = layout == blast::MessageLayout::Bubbles
+                                             ? blast::themeMessageBackground(own, false, false)
+                                             : blast::themeConversationBackdrop();
                     const auto raw = blast::nickColor(model, "Alice", buffer.server);
                     const auto ink = nicknameInk("Alice", true);
                     assert(contrast(ink, surface) >= 4.5f);
-                    const auto current = body(view, original, true);
                     if (layout != blast::MessageLayout::Bubbles) {
                         auto *sender = plainText(current.content, "Alice");
                         assert(sender);
@@ -10147,7 +10174,7 @@ void contentFitAndConsecutiveGroups(TranscriptTestRenderer &renderer) {
     };
     const float groupGap = gapBefore("Short-3", "Short-4");
     const float messageGap = gapBefore("Short-4", "Short-5");
-    assert(groupGap > messageGap && messageGap >= 4);
+    assert(groupGap > messageGap && messageGap > 0);
 }
 
 // Records the primitive emitted by the real material painter; no GPU or replacement layout.
@@ -10359,10 +10386,16 @@ void selectedContentGeometry(TranscriptTestRenderer &renderer) {
                 if (fragment->visible() && dynamic_cast<InputArea *>(fragment.get()))
                     containedBounds(sceneBounds(*fragment), bounds);
             if (!dense) {
-                const auto innerRadius = normal.style.radius.tl;
-                const auto outerRadius = ring->style().radius.tl;
-                assert(outerRadius > innerRadius);
-                assert(outerRadius <= std::min(bounds.width, bounds.height) * .5f);
+                // Radii are local; subtracting translated scene edges can round the extent down.
+                const float maxRadius = std::min(ring->width(), ring->height()) * .5f;
+                const auto &inner = normal.style.radius;
+                const auto &outer = ring->style().radius;
+                for (const auto &[inside, outside] :
+                     {std::pair{inner.tl, outer.tl}, std::pair{inner.tr, outer.tr},
+                      std::pair{inner.br, outer.br}, std::pair{inner.bl, outer.bl}}) {
+                    assert(outside > inside);
+                    assert(outside <= maxRadius);
+                }
                 if (i == 0) {
                     const auto &text = rendered.text;
                     constexpr std::string_view selected = "MaterialBody";
@@ -11040,9 +11073,10 @@ void actionPresentation(TranscriptTestRenderer &renderer) {
                         }
                 assert(red);
                 assert(markup.find("style=\"italic\"> ActionReset") != std::string::npos);
-                assert(markup.find("font_family=\"monospace\"") != std::string::npos);
+                assert(markup.find("font_family=\"JetBrains Mono\"") != std::string::npos);
                 assert(markup.find("ActionMono") != std::string::npos);
-                assert(markup.find("😀👩‍💻") != std::string::npos);
+                const auto grin = markup.find("😀");
+                assert(grin != std::string::npos && markup.find("👩‍💻", grin + 1) != std::string::npos);
                 if (!traditional) {
                     auto *clock = bubbleFooter(rendered.content, 1);
                     if (token == std::string_view("OwnEmote"))
@@ -11232,9 +11266,9 @@ void nativeReactionRow(TranscriptTestRenderer &renderer) {
                 if (bubbles) {
                     const float lane =
                         tight ? 0 : (blast::presentationMetrics().avatarSize + 10) * scale;
-                    const float available = std::max(1.f, canvas.width - 2 * inset - lane);
+                    const float available = std::max(1.f, canvas.width - 18 * scale - inset - lane);
                     budget = std::min(available, std::max(240 * scale, available * .9f)) -
-                             2 * (tight ? 4 : 12) * scale;
+                             2 * (tight ? 2 : 12) * scale;
                 }
                 const auto bodyBounds = sceneBounds(rendered.body);
                 budget =
@@ -11514,8 +11548,9 @@ void independentMessageScales(TranscriptTestRenderer &renderer) {
                 auto *nick = plainText(current.content, "ScaleNick");
                 auto *reaction = find<Button>(current.content);
                 assert(nick && reaction);
-                near(nick->fontSize(),
-                     traditional ? 14 * messageScale : current.text.fontSize() * .82f);
+                near(nick->fontSize(), 14 * messageScale);
+                if (!traditional)
+                    assert(current.fragment.height() >= 23 * messageScale - .02f);
                 near(reaction->label()->fontSize(), 14 * messageScale);
                 unchanged(buffer, before);
                 assert(model.actions.empty());

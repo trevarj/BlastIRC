@@ -134,7 +134,7 @@ constexpr std::array formatToggles{
     FormatToggle{"Italic", "italic", "<i>Italic</i>", '\x1d', &IrcStyle::italic},
     FormatToggle{"Underline", "underline", "<u>Underline</u>", '\x1f', &IrcStyle::underline},
     FormatToggle{"Strikethrough", "strike", "<s>Strikethrough</s>", '\x1e', &IrcStyle::strike},
-    FormatToggle{"Monospace", "monospace", "<span font_family=\"monospace\">Monospace</span>",
+    FormatToggle{"Monospace", "monospace", "<span font_family=\"JetBrains Mono\">Monospace</span>",
                  '\x11', &IrcStyle::monospace},
     FormatToggle{"Reverse", "reverse", "Reverse", '\x16', &IrcStyle::reverse},
 };
@@ -369,7 +369,9 @@ struct EditorStore::Impl {
         size_t pasteLines = 0, pasteMessages = 0;
         std::uint64_t revision = 0, pasteVersion = 0, renderedPasteVersion = 0;
         float scale = 0, heightLimit = 0;
-        float messageSize = 0;
+        float messageSize = 0, lineHeightFactor = 1;
+        bool readingLayout = false;
+        std::string lineHeightMarkup;
         TextFont font, labelFont;
         LayoutRect arrangedInput;
         std::shared_ptr<int> menuAlive = std::make_shared<int>(0);
@@ -411,6 +413,7 @@ struct EditorStore::Impl {
         Button *iconButton(Flex &, std::string_view, std::string_view, std::function<void()>);
         void measureActions(Renderer &);
         float measurePreview(Renderer &, const LayoutConstraints &);
+        float measureInputLine(Renderer &);
         float measureMinimum(Renderer &, float innerWidth, float maxComposerHeight);
         void setPaste(std::string, std::string error = {});
         bool pasteTargetValid();
@@ -1522,7 +1525,7 @@ Input::DisplayProjection EditorStore::Impl::Composer::project(std::string_view r
         spellLanguage == owner.model.settings.spellcheckLanguage &&
         spellPathGeneration == owner.spellPathGeneration && spellText == formatDocument.text;
     const auto markup = [&](bool colors) {
-        std::string result;
+        std::string result = lineHeightMarkup;
         for (const auto &run : formatDocument.runs) {
             size_t begin = run.start;
             while (begin < run.end) {
@@ -1582,6 +1585,8 @@ Input::DisplayProjection EditorStore::Impl::Composer::project(std::string_view r
                 begin = end;
             }
         }
+        if (!lineHeightMarkup.empty())
+            result += "</span>";
         return result;
     };
     auto normal = markup(true), contrast = markup(false);
@@ -3229,11 +3234,29 @@ float EditorStore::Impl::Composer::measurePreview(Renderer &renderer,
     shown(*pastePreviewView, true);
     return height;
 }
+float EditorStore::Impl::Composer::measureInputLine(Renderer &renderer) {
+    const float native = renderer.measureText(" ", messageSize, font).layoutHeight;
+    const float target = readingLayout ? std::max(native, messageSize * (23.f / 16.f)) : native;
+    const float factor = native > 0 ? target / native : 1.f;
+    if (lineHeightFactor != factor) {
+        lineHeightFactor = factor;
+        lineHeightMarkup.clear();
+        if (factor > 1) {
+            char number[G_ASCII_DTOSTR_BUF_SIZE];
+            lineHeightMarkup = "<span line_height=\"";
+            lineHeightMarkup += g_ascii_dtostr(number, sizeof(number), factor);
+            lineHeightMarkup += "\">";
+        }
+        input->refreshDisplayProjection();
+    }
+    return target;
+}
 float EditorStore::Impl::Composer::measureMinimum(Renderer &renderer, float innerWidth,
                                                   float maxComposerHeight) {
     LayoutConstraints width;
     width.setExactWidth(std::max(1.f, innerWidth));
     const float target = std::max(32.f, 32 * scale);
+    const float lineHeight = measureInputLine(renderer);
     bool roomyFitsWidth = true;
     const auto measure = [&](bool compact) {
         if (compactActions != compact) {
@@ -3260,7 +3283,6 @@ float EditorStore::Impl::Composer::measureMinimum(Renderer &renderer, float inne
             if (compact)
                 control->setMaxWidth(width.maxWidth);
         }
-        const float lineHeight = renderer.measureText(" ", messageSize, font).layoutHeight;
         const float nativeRow = std::max(target, lineHeight + 12);
         float height = tools->paddingTop() + tools->paddingBottom();
         const float previewHeight = measurePreview(renderer, width);
@@ -3311,7 +3333,7 @@ void EditorStore::Impl::Composer::fit(Renderer &renderer, const LayoutConstraint
         budget = std::min(budget, constraints.maxHeight);
     const float target = std::max(32.f, 32 * scale);
     const float padding = tools->paddingTop() + tools->paddingBottom();
-    const float lineHeight = renderer.measureText(" ", messageSize, font).layoutHeight;
+    const float lineHeight = measureInputLine(renderer);
     const float minimum = std::max(target, lineHeight + 12);
     const float pasteActionsHeight =
         !paste.empty() ? pasteActions->measure(renderer, width).height : 0;
@@ -3522,6 +3544,8 @@ void EditorStore::Impl::Composer::sync() {
     const float nextScale = themeScale();
     const auto &nextFont = themeMessageFont();
     const auto activeBuffer = owner.model.buffers.find(buffer);
+    readingLayout = activeBuffer != owner.model.buffers.end() &&
+                    messageLayout(owner.model.settings, activeBuffer->second) != MessageLayout::Irc;
     const float nextSize = activeBuffer == owner.model.buffers.end()
                                ? messageTextSize(owner.model.settings, Buffer{})
                                : messageTextSize(owner.model.settings, activeBuffer->second);

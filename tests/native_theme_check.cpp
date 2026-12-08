@@ -257,8 +257,7 @@ void presentation() {
     theme.update(model);
     assert(static_cast<int>(themeUiFont().weight) == 400 &&
            static_cast<int>(themeMessageFont().weight) == 400);
-    const auto uiFont = themeUiFont().family;
-    const auto messageFont = themeMessageFont().family;
+    assert(themeUiFont().family == "Geist" && themeMessageFont().family == "Inter");
     model.settings.uiFont = "serif";
     model.settings.messageFont = "monospace";
     theme.update(model);
@@ -267,7 +266,7 @@ void presentation() {
     model.settings.uiFont.clear();
     model.settings.messageFont.clear();
     theme.update(model);
-    assert(themeUiFont().family == uiFont && themeMessageFont().family == messageFont);
+    assert(themeUiFont().family == "Geist" && themeMessageFont().family == "Inter");
 
     Buffer channel, query, server;
     channel.id = "network/#room";

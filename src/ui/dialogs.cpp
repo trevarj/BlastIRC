@@ -16,6 +16,7 @@
 #include <core/input/keybind_matcher.h>
 #include <core/log.h>
 #include <fontconfig/fontconfig.h>
+#include <glib.h>
 #include <render/animation/animation_manager.h>
 #include <render/scene/input_dispatcher.h>
 #include <ui/controls/box.h>
@@ -2007,24 +2008,25 @@ struct Dialogs::Impl {
             fontsLoaded = true;
         }
         auto *typography = section("appearance.fonts", "Fonts");
-        fontPicker(*typography, "UI font family", "Installed UI fonts", model.settings.uiFont);
         fontPicker(*typography, "Message font family", "Installed message fonts",
-                   model.settings.messageFont);
+                   model.settings.messageFont, "Inter (default)", true);
         const std::vector<std::string> weights{"300", "400", "500", "600", "700"};
-        select(*typography, "UI font weight", weights, std::to_string(model.settings.uiFontWeight),
-               [this](std::size_t index, std::string_view) {
-                   model.settings.uiFontWeight = 300 + static_cast<int>(index) * 100;
-               });
         select(*typography, "Message font weight", weights,
                std::to_string(model.settings.messageFontWeight),
                [this](std::size_t index, std::string_view) {
                    model.settings.messageFontWeight = 300 + static_cast<int>(index) * 100;
                });
+        fontPicker(*typography, "UI font family", "Installed UI fonts", model.settings.uiFont,
+                   "Geist (default)");
+        select(*typography, "UI font weight", weights, std::to_string(model.settings.uiFontWeight),
+               [this](std::size_t index, std::string_view) {
+                   model.settings.uiFontWeight = 300 + static_cast<int>(index) * 100;
+               });
         if (fonts.empty())
             label(*typography, "No installed fonts were found; you can still enter a family name.");
         label(*typography, "Type to find installed fonts and choose one to apply, or press Enter "
-                           "for a custom family; each font is independent, empty uses sans-serif, "
-                           "and closing discards unapplied text.");
+                           "for a custom family. An empty field uses Geist for the interface or "
+                           "Inter for messages. Closing discards unapplied text.");
         spellingSettings(*section("appearance.spellcheck", "Spelling & prediction"));
         auto *cursor = section("appearance.cursor", "Cursor");
         static constexpr const char *shapeIds[] = {"line", "box", "underline"};
@@ -2293,24 +2295,55 @@ struct Dialogs::Impl {
     }
 
     void fontPicker(Flex &parent, std::string_view familyLabel, std::string_view installedLabel,
-                    std::string &family) {
+                    std::string &family, std::string_view defaultLabel, bool quickChoices = false) {
+        static constexpr auto monoFamily = "JetBrains Mono";
+        Button *sans = nullptr, *mono = nullptr;
+        if (quickChoices) {
+            label(parent, "Message typography")->setColor(colorSpecFromRole(ColorRole::OnSurface));
+            auto *choices = row(parent);
+            sans = button(*choices, "Sans (Inter)", {});
+            mono = button(*choices, "Mono (JetBrains Mono)", {});
+        }
+
         auto *field = text(parent, familyLabel, family, {});
+        field->setPlaceholder(defaultLabel);
         field->setSubmitOnFocusLoss(false);
         auto options = std::make_shared<std::vector<std::string>>(fonts);
-        auto *picker = select(parent, installedLabel, *options, family,
-                              [field, &family](std::size_t, std::string_view value) {
-                                  family = value;
-                                  field->setValue(value);
-                              });
+        auto *picker = select(parent, installedLabel, *options, family, {});
         picker->setNotifyOnReselect(true);
-        const auto syncSelection = [picker, options, &family] {
+        const auto syncSelection = [picker, options, &family, defaultLabel, sans, mono] {
             const auto found = std::find(options->begin(), options->end(), family);
-            picker->clearSelection();
             if (found != options->end())
                 picker->setSelectedIndexSilently(std::size_t(found - options->begin()));
-            else
-                picker->setPlaceholder(family.empty() ? "Style default" : family);
+            else {
+                picker->clearSelection();
+                picker->setPlaceholder(family.empty() ? defaultLabel : std::string_view(family));
+            }
+            if (sans) {
+                sans->setSelected(family.empty() ||
+                                  g_ascii_strcasecmp(family.c_str(), "Inter") == 0);
+                mono->setSelected(g_ascii_strcasecmp(family.c_str(), monoFamily) == 0);
+            }
         };
+        syncSelection();
+        const auto applyFamily = [field, &family, syncSelection](std::string_view value) {
+            family = value;
+            field->setValue(family);
+            syncSelection();
+        };
+        picker->setOnSelectionChanged(
+            [applyFamily](std::size_t, std::string_view value) { applyFamily(value); });
+        if (sans) {
+            const auto applyPreset = [this, picker, options, applyFamily](std::string_view value) {
+                if (*options != fonts) {
+                    *options = fonts;
+                    picker->setOptions(*options);
+                }
+                applyFamily(value);
+            };
+            sans->setOnClick([applyPreset] { applyPreset(""); });
+            mono->setOnClick([applyPreset] { applyPreset(monoFamily); });
+        }
         field->setOnSubmit([&family, syncSelection](const std::string &value) {
             family = value;
             syncSelection();

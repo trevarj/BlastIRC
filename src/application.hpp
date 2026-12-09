@@ -211,9 +211,9 @@ class Application {
     void receive(Event);
     bool insert(Buffer &, Message, bool persist = true, const string &completedSend = "",
                 bool confirmed = false, bool *firstAdmission = nullptr);
-    bool store(const Buffer &, Message &, bool update = false, const string &completedSend = "",
+    bool store(Buffer &, Message &, bool update = false, const string &completedSend = "",
                bool confirmed = false);
-    void captureHistoryRow(const Buffer &, Message &);
+    void captureHistoryRow(Buffer &, Message &);
     void repairChatActivity(Buffer &);
     void clearActivityStatus(const string &buffer);
     void report(const string &, const string &server = "", const string &origin = "");
@@ -229,8 +229,9 @@ class Application {
     void flushPresence(PresenceGroup &, bool aggregate);
     using ReadPosition = std::pair<Storage::ReadPosition, size_t>;
     std::optional<ReadPosition> readPosition(const Buffer &);
+    int unreadAfter(const Buffer &, const std::optional<ReadPosition> &) const;
     void recount(Buffer &);
-    bool markRead(Buffer &, bool includeStored = false);
+    bool markRead(Buffer &, bool includeStored = false, std::string_view through = {});
     string historyCursor(const Buffer &, const string &) const;
     bool historyUsesMsgid(const string &server, const string &id) const;
     bool zncPlayback(const string &server) const;

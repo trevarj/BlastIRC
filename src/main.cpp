@@ -1,5 +1,6 @@
-#include "application.hpp"
+#include "desktop_core.hpp"
 #include "fx/effects.hpp"
+#include "model.hpp"
 #include "platform/capture.hpp"
 #include "platform/clipboard.hpp"
 #include "platform/tray.hpp"
@@ -41,7 +42,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <future>
 #include <gio/gio.h>
 #include <iostream>
 #include <map>
@@ -345,7 +345,6 @@ int main(int argc, char **argv) {
         blast::configureNativeControlBindings();
         codecs::installImageDecoder();
 
-        std::future<std::unique_ptr<blast::Application>> startup;
         // The registered IME service outlives connection teardown.
         TextInputService ime;
         WaylandConnection connection;
@@ -359,8 +358,8 @@ int main(int argc, char **argv) {
         registerFonts();
         RenderContext render;
         render.initialize(shared);
-        startup = std::async(std::launch::async, &blast::Application::restoreDesktopSession);
-        std::unique_ptr<blast::Application> app;
+        blast::DesktopCore core;
+        blast::Model model;
         blast::Theme theme;
         std::string fontFamily = blast::themeUiFont().family;
         auto uiFontWeight = blast::themeUiFont().weight;
@@ -405,8 +404,7 @@ int main(int argc, char **argv) {
         blast::Capture capture(window, !opts.screenshot.empty());
         window.setOverlayNode(&capture);
         SceneBindings bindings{connection, window, input, dropdown, root};
-        auto start = Clock::now();
-        auto nextTick = start;
+        auto nextTick = Clock::now();
         std::uint64_t frame = 0;
         bool laidOutBeforeEffects = false, animationsAtLayout = false;
 
@@ -421,15 +419,16 @@ int main(int argc, char **argv) {
         };
         Notifications notifications;
         std::optional<blast::Tray> tray;
-        const auto quitting = [&] { return stopping || (app && app->model.quit); };
+        bool quitRequested = false;
+        const auto quitting = [&] { return stopping || quitRequested || model.quit; };
         window.setClosedCallback(closeWindow);
         window.setRenderedCallback([&] {
             windowRendered = true;
-            if (!app)
+            if (!view)
                 return;
             ++frame;
             if (opts.frames && frame >= static_cast<std::uint64_t>(opts.frames))
-                app->model.quit = true;
+                quitRequested = true;
             else if (opts.frames)
                 window.requestRedraw();
         });
@@ -595,7 +594,7 @@ int main(int argc, char **argv) {
             if (dropdown.isSelectDropdownOpen()) {
                 if (event.pressed && !event.preedit && event.modifiers == KeyMod::Ctrl &&
                     event.sym == XKB_KEY_g)
-                    app->model.status.clear();
+                    model.status.clear();
                 auto menuKey = event;
                 const int step = blast::emacsListStep(event.sym, event.modifiers);
                 if (!event.preedit &&
@@ -633,9 +632,8 @@ int main(int argc, char **argv) {
         });
 
         const auto syncBackgroundBlur = [&] {
-            if (!app)
+            if (!view)
                 return;
-            auto &model = app->model;
             model.backgroundBlurSupported = window.supportsBackgroundBlur();
             window.setBackgroundBlur(model.backgroundBlurSupported &&
                                      model.settings.backgroundBlur &&
@@ -664,17 +662,28 @@ int main(int argc, char **argv) {
             window.hide();
         };
         showWindow();
+        const auto startView = [&](bool active) {
+            theme.update(model);
+            view.emplace(model, clipboard);
+            view->setInputDispatcher(input);
+            view->setWindowActions(std::move(windowActions));
+            view->setWindowActive(active);
+            root = &view->root();
+            root->setAnimationManager(&animations);
+            root->setPopupContext(&dropdown);
+            window.setSceneRoot(root);
+            input.setSceneRoot(root);
+            Input::setTextClipboard(&clipboard);
+            effects.attach(*root);
+            if (!opts.frames)
+                tray.emplace(model, activateWindow, [&] { quitRequested = true; });
+            window.requestUpdate();
+        };
         const auto persist = [&] {
             if (!view)
-                return;
+                return core.finish(model);
             view->flush();
-            // A close can precede the next core tick. Admit submitted actions, then retain
-            // any buffer or selection that their final dispatch creates before saving.
-            if (!app->model.actions.empty()) {
-                app->tick(std::chrono::duration<double>(Clock::now() - start).count());
-                view->flush();
-            }
-            app->save();
+            core.finish(model, [&] { view->flush(); });
         };
         std::vector<pollfd> fds;
         fds.reserve(8);
@@ -687,32 +696,13 @@ int main(int argc, char **argv) {
                 }
                 if (quitting())
                     break;
-                if (!app && startup.wait_for(Clock::duration{}) == std::future_status::ready) {
-                    app = startup.get();
-                    theme.update(app->model);
-                    view.emplace(app->model, clipboard);
-                    view->setInputDispatcher(input);
-                    view->setWindowActions(std::move(windowActions));
-                    root = &view->root();
-                    root->setAnimationManager(&animations);
-                    root->setPopupContext(&dropdown);
-                    window.setSceneRoot(root);
-                    input.setSceneRoot(root);
-                    Input::setTextClipboard(&clipboard);
-                    effects.attach(*root);
-                    if (!opts.frames)
-                        tray.emplace(app->model, activateWindow, [&] { app->model.quit = true; });
-                    nextTick = start = Clock::now();
-                    window.requestUpdate();
+                if (auto destination = notifications.takeActivation()) {
+                    model.actions.push_back({"source-jump",
+                                             std::move(destination->buffer),
+                                             std::move(destination->message),
+                                             {}});
+                    activateWindow(std::move(destination->token));
                 }
-                if (app)
-                    if (auto destination = notifications.takeActivation()) {
-                        app->model.actions.push_back({"source-jump",
-                                                      std::move(destination->buffer),
-                                                      std::move(destination->message),
-                                                      {}});
-                        activateWindow(std::move(destination->token));
-                    }
                 if (!window.isRunning() && (restoreRequested || (tray && !tray->available())))
                     showWindow();
                 restoreRequested = false;
@@ -795,19 +785,24 @@ int main(int argc, char **argv) {
                 TimerManager::instance().tick();
                 const auto now = Clock::now();
                 const bool tickDue = now >= nextTick;
-                if (tickDue)
+                if (tickDue) {
                     nextTick = now + std::chrono::milliseconds(16);
-                if (tickDue && app && !quitting()) {
+                    model.now = core.now();
+                    bool ready = false;
+                    if (!quitting()) {
+                        UiPhaseScope phase(UiPhase::Update);
+                        ready = core.exchange(model, active && windowRendered);
+                    }
+                    if (ready && !view)
+                        startView(active);
+                }
+                if (tickDue && view && !quitting()) {
                     UiPhaseScope phase(UiPhase::Update);
-                    app->tick(std::chrono::duration<double>(now - start).count());
                     if (tray)
                         tray->update();
-                    if (frame != 0)
-                        app->preloadScrollback();
-                    if (!quitting())
-                        notifications.update(app->model, active, Clock::now());
+                    notifications.update(model, active, now);
                     const auto revision = blast::themeRevision();
-                    theme.update(app->model);
+                    theme.update(model);
                     syncBackgroundBlur();
                     if (revision != blast::themeRevision())
                         root->markPaintDirty();
@@ -828,7 +823,8 @@ int main(int argc, char **argv) {
                         laidOutBeforeEffects = layoutScene();
                         animationsAtLayout = animations.hasActive();
                     }
-                    effects.draw(app->model);
+                    effects.draw(model);
+                    model.effects.clear();
                 }
                 if (!quitting()) {
                     // The SDK suppresses node callbacks during Update/Layout; schedule their

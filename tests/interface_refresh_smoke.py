@@ -173,7 +173,7 @@ def main():
                                  "cursor-affordances", "composer-affordances", "overlay-refinements",
                                  "activity-pins", "input-routing", "logo-alignment",
                                  "minimum-height", "message-links", "typing-focus", "mentions-unread",
-                                 "startup-history-sync", "jump-bottom", "scrollbar", "buffer-boundaries",
+                                 "startup-history-sync", "history-async", "jump-bottom", "scrollbar", "buffer-boundaries",
                                  "conversation-history", "soju-search-context", "mention-highlight", "avatar-alignment",
                                  "muted-unread", "network-sidebar", "idle-redraw"))
     options, remaining = parser.parse_known_args()
@@ -10170,6 +10170,181 @@ def run_soju_search_context(ctx):
         'captures': [search_capture, str(_policy_capture(ctx, 'soju-search-source-context'))]})
 
 
+def _history_relay_profile(profile):
+    # Match gui_smoke's generated profile writer: JSON quotes TOML scalar/array values.
+    rendered = ''.join(f'{key} = {json.dumps(value)}\n' for key, value in profile.items()
+                       if key not in ('identity', 'server'))
+    for section in ('identity', 'server'):
+        for table in profile[section]:
+            rendered += f'\n[[{section}]]\n'
+            rendered += ''.join(f'{key} = {json.dumps(value)}\n' for key, value in table.items())
+    assert tomllib.loads(rendered) == profile, 'Private profile rewrite changed unrelated settings'
+    return rendered
+
+
+def run_history_async(ctx):
+    """A completed live history batch must not stall native edits behind SQLite."""
+    from contextlib import closing
+
+    channel, channel_id = ctx['channel'], ctx['channel_id']
+    observer, own_nick = ctx['observer'], ctx['own_nick']
+    destination = Path(ctx['destination'])
+    config = Path(ctx['preferences']).with_name('config.toml')
+    original_config = config.read_text()
+    colors = [(42, 185, 113), (45, 155, 217), (179, 79, 213), (209, 99, 57)]
+    bodies = [
+        f'\x04{r:02X}{g:02X}{b:02X},{r:02X}{g:02X}{b:02X}HISTORY SWATCH\x0f {text}'
+        for (r, g, b), text in zip(colors, (
+            'Prior retained history', 'OFFLINEHISTORY first',
+            'OFFLINEHISTORY second', 'OFFLINEHISTORY third'))
+    ]
+    _policy_focus(ctx, channel_id)
+    _policy_send(ctx, bodies[0], target=channel)
+    gui.save_state(ctx['proc'], ctx['preferences'], ctx['database_path'])
+    out, err = gui.finish_gui(ctx['proc'], ctx['window'], ctx['screenshot'],
+                              destination.with_name('history-async-before-restart.bmp'), ctx['args'].size)
+    ctx['logs'].append(('history-async-before-restart', out, err))
+    departed = {own_nick, ctx['other_nick']}
+    while departed:
+        _, _, prefix = observer.wait(lambda command, params, prefix:
+            command == 'QUIT' and prefix.split('!', 1)[0] in departed, timeout=15)
+        departed.remove(prefix.split('!', 1)[0])
+
+    for body in bodies[1:]:
+        observer.send(f'PRIVMSG {channel} :{body}')
+        # Separate real server timestamps even when the fixture runs on loopback.
+        time.sleep(.05)
+    observer.send('PING :history-async-offline-stored')
+    observer.wait(lambda command, params, _: command == 'PONG' and
+                  params[-1] == 'history-async-offline-stored', timeout=10)
+
+    relay = _StartupHistoryRelay(ctx['lab'], channel)
+    ctx['cleanup'].callback(relay.close)
+    relay.gap_release.set()  # This scope only gates the first live page.
+    profile = tomllib.loads(original_config)
+    local, = [server for server in profile['server'] if server['name'] == 'Local']
+    assert local['port'] == ctx['lab'].endpoints['direct']['port']
+    local['port'] = relay.port
+    config.write_text(_history_relay_profile(profile))
+    try:
+        screenshot = Path(ctx['screenshot']).with_name('history-async-restart.bmp')
+        proc, window = gui.launch_gui(ctx['binary'], screenshot, ctx['env'], ctx['args'].size, ctx['logs'])
+        ctx.update(proc=proc, window=window, screenshot=screenshot)
+
+        def close_restarted_gui():
+            if not proc.native_debug_stream.closed:
+                gui.stop_group(proc)
+                ctx['logs'].append(('history-async-restart-cleanup', *gui.collect_gui(proc)))
+
+        ctx['cleanup'].callback(close_restarted_gui)
+        gui.SESSION.until('actual CHATHISTORY page held on the wire', lambda: relay.ready(relay.held))
+    finally:
+        config.write_text(original_config)
+    _policy_wait_box(ctx, colors[0])  # Startup disk restoration has already painted.
+    gui.composer_targets(window, gui.read_layout(ctx['preferences']), ctx['args'].zoom)
+    gui._composer_native(window, '', 0, 0)
+    geometry = gui.window_geometry(window)
+    region = f'{geometry["X"]},{geometry["Y"]} {geometry["WIDTH"]}x{geometry["HEIGHT"]}'
+    _, debug, surface = gui.GUI_DEBUG[window]
+    root_attach = re.compile(rb'wl_surface[@#]%d\.attach\(wl_buffer[@#]\d+,' % surface)
+    root_commit = re.compile(rb'wl_surface[@#]%d\.commit\(' % surface)
+    draft = 'Unsaved live history draft'
+    end = len(draft.encode('utf-8'))
+    edit = re.compile(
+        rb'zwp_text_input_v3[@#]\d+\.set_surrounding_text\("%s",\s*%d,\s*%d\).*?'
+        rb'zwp_text_input_v3[@#]\d+\.commit\(\)' % (draft.encode('utf-8'), end, end), re.S)
+    query = ('SELECT id,time,nick,text,own,pending,presence FROM messages WHERE buffer=? AND '
+             'text IN (?,?,?,?) ORDER BY sort_time,time,tie_order,seq')
+    parameters = (channel_id, *bodies)
+    locked_capture = destination.with_name(destination.stem + '-history-async-locked.png')
+    with closing(sqlite3.connect(ctx['database_path'], timeout=1)) as gate:
+        gate.execute('BEGIN IMMEDIATE')
+        started = time.monotonic()
+        deadline = started + 4
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            assert seconds > 0, 'No native draft and painted frame within the SQLite lock budget'
+            return seconds
+
+        before = gate.execute(query, parameters).fetchall()
+        assert len(before) == 1 and before[0][3] == bodies[0], before
+        relay.release.set()
+        assert relay.completed.wait(remaining()), 'Relay did not forward the actual BATCH end'
+        relay.ready(relay.completed)
+        assert relay.pages[0]['fixture_messages'] == bodies[1:], relay.pages[0]
+        # A real CTCP roundtrip on the same connection proves the IRC reader
+        # processed the preceding BATCH end, not just that the relay wrote it.
+        ping = '\x01PING history-async-after-batch\x01'
+        observer.socket.settimeout(remaining())
+        observer.send(f'PRIVMSG {own_nick} :{ping}')
+        observer.wait(lambda command, params, prefix: command == 'NOTICE' and
+                      params == [ctx['query_target'], ping] and prefix.split('!', 1)[0] == own_nick,
+                      timeout=remaining())
+
+        offset = debug.stat().st_size
+        subprocess.run(['wtype', '-d', '15', '--', draft], env=gui.SESSION.env, check=True,
+                       timeout=remaining())
+        while True:
+            assert proc.poll() is None, 'GUI exited while the history transaction waited for SQLite'
+            remaining()
+            trace = debug.read_bytes()
+            transaction = edit.search(trace, offset)
+            state = gui.native_input_state(window, record_bytes=trace)
+            if transaction and state and state['caret'] and (
+                    state['text'], state['cursor'], state['anchor']) == (draft, end, end):
+                attachment = root_attach.search(trace, transaction.end())
+                if attachment and root_commit.search(trace, attachment.end()):
+                    break
+            time.sleep(.025)
+        x, y, width, height = state['caret']
+        assert width > 0 and height > 0 and x >= 0 and y >= 0, state
+        assert x + width <= geometry['WIDTH'] and y + height <= geometry['HEIGHT'], state
+        subprocess.run(['grim', '-g', region, '-s', '1', str(locked_capture)],
+                       env=gui.SESSION.env, check=True, timeout=remaining())
+        assert gate.execute(query, parameters).fetchall() == before, 'History changed under the writer lock'
+        remaining()
+        held_seconds = time.monotonic() - started
+        gate.rollback()
+
+    with Image.open(locked_capture) as captured:
+        image = {'geometry': geometry, 'width': captured.width, 'height': captured.height,
+                 'pixels': captured.convert('RGB').tobytes()}
+    assert _policy_box(ctx, colors[0], image=image), 'Locked native frame lost the cached message'
+
+    with closing(sqlite3.connect(f"file:{ctx['database_path']}?mode=ro", uri=True)) as db:
+        def committed_rows():
+            return db.execute(query, parameters).fetchall()
+
+        gui.SESSION.until('completed live history is durable after unlocking',
+                          lambda: len(committed_rows()) >= len(bodies))
+        after = committed_rows()
+    assert after[0] == before[0], (before, after)
+    assert [row[2:] for row in after] == [
+        (ctx['query_target'], body, 0, 0, 0) for body in bodies], after
+    assert all(row[0] and row[1] for row in after) and len({row[0] for row in after}) == len(bodies), after
+
+    def painted_boxes():
+        frame = gui.native_rgb_capture(window)
+        boxes = [_policy_box(ctx, color, image=frame) for color in colors]
+        return boxes if all(boxes) else None
+
+    boxes = gui.SESSION.until('one native frame shows retained and replayed history', painted_boxes)
+    assert all(a[3] <= b[1] for a, b in zip(boxes, boxes[1:])), boxes
+    gui.key('Left')
+    gui._composer_native(window, draft, end - 1, end - 1)
+    gui.key('Right')
+    gui._composer_native(window, draft, end, end)
+    gui.save_state(proc, ctx['preferences'], ctx['database_path'])
+    gui.wait_rows(proc, ctx['database_path'], 'SELECT draft FROM buffers WHERE id=?', (channel_id,), [(draft,)])
+    return _refresh_return(ctx, 'history-async', {
+        'batch': relay.held_batch, 'request': relay.pages[0]['request'],
+        'while_locked_seconds': held_seconds, 'locked_native_input': state,
+        'locked_capture': str(locked_capture), 'ordered_durable_rows': after,
+        'ordered_native_boxes': boxes})
+
+
+
 def run_startup_history_sync(ctx):
     """Real presence-heavy startup seam, legacy local window, and saved overlapping gaps."""
     destination = Path(ctx['destination'])
@@ -10303,15 +10478,7 @@ def run_startup_history_sync(ctx):
              if server['name'] == 'Local' and server['port'] == endpoint['port']]
     assert len(local) == 1, 'Private Local profile was not uniquely identified'
     local[0]['port'] = relay.port
-    # Match gui_smoke's generated profile writer: JSON quotes TOML scalar/array values.
-    changed = ''.join(f'{key} = {json.dumps(value)}\n' for key, value in profile.items()
-                      if key not in ('identity', 'server'))
-    for section in ('identity', 'server'):
-        for table in profile[section]:
-            changed += f'\n[[{section}]]\n'
-            changed += ''.join(f'{key} = {json.dumps(value)}\n' for key, value in table.items())
-    assert tomllib.loads(changed) == profile, 'Private profile rewrite changed unrelated settings'
-    config.write_text(changed)
+    config.write_text(_history_relay_profile(profile))
     try:
         screenshot = Path(ctx['screenshot']).with_name('startup-history-restart.bmp')
         proc, window = gui.launch_gui(ctx['binary'], screenshot, ctx['env'], ctx['args'].size, ctx['logs'])
@@ -10593,15 +10760,7 @@ def run_startup_history_sync(ctx):
     saved_relay = _StartupHistoryRelay(ctx['lab'], ctx['channel'])
     ctx['cleanup'].callback(saved_relay.close)
     local[0]['port'] = saved_relay.port
-    saved_config = ''.join(f'{key} = {json.dumps(value)}\n' for key, value in profile.items()
-                           if key not in ('identity', 'server'))
-    for section in ('identity', 'server'):
-        for table in profile[section]:
-            saved_config += f'\n[[{section}]]\n'
-            saved_config += ''.join(f'{key} = {json.dumps(value)}\n'
-                                    for key, value in table.items())
-    assert tomllib.loads(saved_config) == profile
-    config.write_text(saved_config)
+    config.write_text(_history_relay_profile(profile))
     try:
         screenshot = Path(ctx['screenshot']).with_name('startup-history-saved-gap-restart.bmp')
         saved_proc, saved_window = gui.launch_gui(

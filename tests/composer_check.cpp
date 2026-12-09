@@ -1,4 +1,5 @@
 #include "../src/model.hpp"
+#include "../src/desktop_model.hpp"
 #include "../src/render/graphics.hpp"
 #include "../src/spellcheck.hpp"
 #include "../src/theme/theme.hpp"
@@ -2878,6 +2879,59 @@ void checkComposerColors(Renderer &renderer) {
         assert(unsetenv("XDG_CONFIG_HOME") == 0);
     std::filesystem::remove_all(created);
 }
+
+void checkDesktopProjection() {
+    using namespace blast;
+    Model core, presentation;
+    DesktopProjection projection;
+    DesktopFrontend frontend;
+    projection.bind(core);
+    auto &room = core.buffers["test/#room"];
+    room.id = "test/#room";
+    auto &original = room.messages.emplace_back();
+    original.id = "original";
+    original.text = "Before";
+    frontend.apply(presentation, projection.publish(core, 0));
+
+    presentation.buffers.at(room.id).draft = "First draft";
+    presentation.settings.spellcheckLanguage = "en_US";
+    auto first = frontend.collect(presentation);
+    const auto firstAck = first.revision;
+    projection.apply(core, std::move(first));
+    room.messages.front().text = "Edited";
+    ++room.messagesContentRevision;
+    auto stale = projection.publish(core, firstAck);
+
+    presentation.buffers.at(room.id).draft = "Newer draft";
+    presentation.settings.spellcheckLanguage = "fr_FR";
+    auto newer = frontend.collect(presentation);
+    frontend.apply(presentation, std::move(stale));
+    assert(presentation.buffers.at(room.id).draft == "Newer draft");
+    assert(presentation.settings.spellcheckLanguage == "fr_FR");
+    const auto &edited = presentation.buffers.at(room.id).messages;
+    assert(edited.size() == 1 && edited.front().text == "Edited");
+
+    const auto newerAck = newer.revision;
+    projection.apply(core, std::move(newer));
+    auto &incoming = room.messages.emplace_back();
+    incoming.id = "incoming";
+    incoming.text = "New message";
+    auto &effect = core.effects.emplace_back();
+    effect.type = "notify";
+    effect.text = incoming.text;
+    effect.id = incoming.id;
+    effect.sourceBuffer = room.id;
+    frontend.apply(presentation, projection.publish(core, newerAck));
+    const auto &updated = presentation.buffers.at(room.id);
+    assert(updated.draft == "Newer draft" && presentation.settings.spellcheckLanguage == "fr_FR");
+    assert(updated.messages.size() == 2 && updated.messages.front().text == "Edited" &&
+           updated.messages.back().text == "New message");
+    assert(presentation.effects.size() == 1 && presentation.effects.front().type == "notify" &&
+           presentation.effects.front().id == "incoming");
+    presentation.effects.clear();
+    frontend.apply(presentation, projection.publish(core, newerAck));
+    assert(presentation.effects.empty());
+}
 } // namespace
 
 void checkEmojiCompletion();
@@ -2885,6 +2939,7 @@ void checkEmojiCompletion();
 void runComposerCheck() {
     using namespace blast;
     checkEmojiCompletion();
+    checkDesktopProjection();
     {
         Model uploads;
         uploads.buffers["source"].id = "source";

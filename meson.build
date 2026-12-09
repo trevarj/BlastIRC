@@ -131,6 +131,8 @@ app_deps = [irc_dep, avatar_dep, preview_dep, picker_dep, spell_dep, word_comple
   mpv_dep, sdl_dep, sdl_mixer_dep, fontconfig_dep] + storage_deps
 application_sources = files('src/application.cpp', 'src/application_history.cpp')
 app_core_sources = application_sources + files(
+  'src/desktop_core.cpp',
+  'src/desktop_model.cpp',
   'src/storage.cpp',
   'src/platform/clipboard.cpp',
   'src/ui/ui.cpp',

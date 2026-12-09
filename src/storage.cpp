@@ -3113,11 +3113,11 @@ void Storage::visitRecentSpeakers(const string &buffer, int limit,
     while (query.step())
         visit(query.textView(0), query.integer(1));
 }
-void Storage::read(const string &buffer, const string &marker) {
+void Storage::read(const string &buffer, const string &marker, int unread) {
     Statement write(
         impl->db,
-        "INSERT INTO buffers(id,server,target,title,kind,read_marker) VALUES(?,?,?,?,?,?) ON "
-        "CONFLICT(id) DO UPDATE SET read_marker=excluded.read_marker,unread=0");
+        "INSERT INTO buffers(id,server,target,title,kind,read_marker,unread) VALUES(?,?,?,?,?,?,?) "
+        "ON CONFLICT(id) DO UPDATE SET read_marker=excluded.read_marker,unread=excluded.unread");
     const auto slash = buffer.find('/');
     const string target = slash == string::npos ? string{} : buffer.substr(slash + 1);
     write.bind(1, buffer);
@@ -3126,6 +3126,7 @@ void Storage::read(const string &buffer, const string &marker) {
     write.bind(4, target);
     write.bind(5, target == "*server*" ? string("server") : string("channel"));
     write.bind(6, marker);
+    write.bind(7, static_cast<int64_t>(unread));
     write.step();
 }
 void Storage::clearHistory() {

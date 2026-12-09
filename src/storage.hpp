@@ -130,7 +130,7 @@ class Storage {
     void closeBuffer(const Buffer &buffer, const vector<string> &submissions = {});
     // Atomically migrate/merge durable state and return the chosen read marker.
     string renameBuffer(const string &oldId, const string &newId);
-    void read(const string &buffer, const string &marker);
+    void read(const string &buffer, const string &marker, int unread = 0);
     void clearHistory();
     void clearHistory(const string &buffer);
     // Non-destructive reset checks; call before stopping workers or disabling saves.

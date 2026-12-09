@@ -1380,7 +1380,7 @@ struct TranscriptView::Impl {
             return;
         if (const auto *last = ui_logic::readTarget(buffer))
             if (last->id != cache->readKey || last->time != cache->readTime || buffer.unread > 0) {
-                model.actions.push_back({"read", buffer.id, {}, {}});
+                model.actions.push_back({"read", buffer.id, last->id, {}});
                 cache->readKey = last->id;
                 cache->readTime = last->time;
                 cache->lastRead = model.now;

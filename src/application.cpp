@@ -442,6 +442,7 @@ void Application::repairChatActivity(Buffer &b) {
                 row.storageSequence = stored->storageSequence;
                 row.orderingTimestamp = stored->orderingTimestamp;
                 row.historyOrder = stored->historyOrder;
+                ++b.messagesContentRevision;
                 recordChatActivity(b, *stored);
                 continue;
             }
@@ -1156,10 +1157,12 @@ void Application::report(const string &text, const string &server, const string 
     if (b.kind != "search")
         ++messageCount_;
 }
-bool Application::store(const Buffer &b, Message &m, bool update, const string &completedSend,
+bool Application::store(Buffer &b, Message &m, bool update, const string &completedSend,
                         bool confirmed) {
     if (b.kind == "search" || b.kind == "mentions")
         return false;
+    if (update)
+        ++b.messagesContentRevision;
     ++mentionsLiveRevision_;
     auto remember = [&] {
         // Own-send recovery is backed by queued_sends, not the incoming-source retry cache.
@@ -1199,10 +1202,12 @@ bool Application::store(const Buffer &b, Message &m, bool update, const string &
         return false;
     }
 }
-void Application::captureHistoryRow(const Buffer &buffer, Message &row) {
+void Application::captureHistoryRow(Buffer &buffer, Message &row) {
     if (!applyingHistory_)
         return;
     if (const auto position = storage_.messagePosition(buffer.id, row.id)) {
+        if (row.storageSequence != position->first || row.historyOrder != position->second)
+            ++buffer.messagesContentRevision;
         row.storageSequence = position->first;
         row.historyOrder = position->second;
     } else {
@@ -1586,17 +1591,18 @@ std::optional<Application::ReadPosition> Application::readPosition(const Buffer 
             return ReadPosition{*stored, lastReadIndex};
     return {};
 }
-void Application::recount(Buffer &b) {
-    b.unread = 0;
-    if (b.kind == "search" || b.messages.empty())
-        return;
-    const auto position = readPosition(b);
+int Application::unreadAfter(const Buffer &b, const std::optional<ReadPosition> &position) const {
+    int unread = 0;
     for (size_t i = 0; i < b.messages.size(); ++i) {
         const auto &m = b.messages[i];
         if (!m.own && !m.presence && (!position || afterReadPosition(m, i, *position)) &&
             (model.settings.foolUnread || !isFool(model, b.server, m.nick)))
-            ++b.unread;
+            ++unread;
     }
+    return unread;
+}
+void Application::recount(Buffer &b) {
+    b.unread = b.kind == "search" || b.messages.empty() ? 0 : unreadAfter(b, readPosition(b));
 }
 void Application::receive(Event e) {
     auto &network = model.networks[e.server];
@@ -2093,8 +2099,10 @@ void Application::reduce(const Event &input) {
         for (auto &[id, b] : model.buffers)
             if (b.server == e.server)
                 for (auto &m : b.messages)
-                    if (m.own && m.label == e.label && m.sendStatus == SendStatus::Queued)
+                    if (m.own && m.label == e.label && m.sendStatus == SendStatus::Queued) {
                         m.sendStatus = SendStatus::Sent;
+                        ++b.messagesContentRevision;
+                    }
         if (tag(e, "echo-expected") == "0")
             for (auto queued = queuedSends_.begin(); queued != queuedSends_.end(); ++queued) {
                 auto &send = queued->second;
@@ -2981,7 +2989,7 @@ void Application::reduce(const Event &input) {
         recount(b);
         if (savingAllowed_)
             try {
-                storage_.read(b.id, b.readMarker);
+                storage_.read(b.id, b.readMarker, b.unread);
             } catch (const std::exception &error) {
                 report(error.what(), b.server);
             }
@@ -3002,6 +3010,7 @@ void Application::reduce(const Event &input) {
                         m->deleted = true;
                         m->text.clear();
                         m->reactions.clear();
+                        ++b.messagesContentRevision;
                     }
                     break;
                 }
@@ -3092,15 +3101,20 @@ void Application::reduce(const Event &input) {
         insert(b, std::move(m));
     }
 }
-bool Application::markRead(Buffer &b, bool includeStored) {
+bool Application::markRead(Buffer &b, bool includeStored, std::string_view through) {
     if (b.kind == "search" || b.kind == "mentions")
         return true;
     string marker;
+    int unread = 0;
     try {
         auto position = readPosition(b);
         const Message *newest = nullptr;
+        bool seen = false;
         for (size_t n = b.messages.size(); n > 0; --n) {
             const auto &row = b.messages[n - 1];
+            if (!through.empty() && row.id != through)
+                continue;
+            seen = true;
             if (!row.pending && !row.presence &&
                 (!position || afterReadPosition(row, n - 1, *position))) {
                 position = readRowPosition(row, n - 1);
@@ -3109,29 +3123,49 @@ bool Application::markRead(Buffer &b, bool includeStored) {
         }
         marker = b.readMarker;
         if (newest) {
+            marker = "local:" + newest->id;
             if (const auto time = irc::parseTimestampParts(newest->time);
                 time && time->seconds == std::get<0>(position->first)) {
-                position = timestampReadPosition(*time);
-                marker = newest->time;
-            } else {
-                marker = "local:" + newest->id;
+                const auto inclusive = timestampReadPosition(*time);
+                const bool unreadTie =
+                    !through.empty() && std::ranges::any_of(b.messages, [&](const auto &row) {
+                        return row.id != newest->id && !row.pending && !row.presence &&
+                               afterReadPosition(row, lastReadIndex, *position) &&
+                               !afterReadPosition(row, lastReadIndex, inclusive);
+                    });
+                if (!unreadTie) {
+                    position = inclusive;
+                    marker = newest->time;
+                }
+            }
+        } else if (!through.empty() && !seen && savingAllowed_) {
+            string requested = "local:" + string(through);
+            if (const auto stored = storage_.readPosition(b.id, requested);
+                stored && (!position || *stored > position->first)) {
+                position = ReadPosition{*stored, lastReadIndex};
+                marker = std::move(requested);
             }
         }
         if (includeStored && savingAllowed_)
             if (auto stored = storage_.latestReadBoundary(b.id);
                 stored && (!position || stored->position > position->first))
                 marker = std::move(stored->marker);
+        if (!through.empty()) {
+            if (marker == b.readMarker)
+                return true;
+            unread = unreadAfter(b, position);
+        }
         if (marker == b.readMarker && !b.unread)
             return true;
         if (savingAllowed_)
-            storage_.read(b.id, marker);
+            storage_.read(b.id, marker, unread);
     } catch (const std::exception &e) {
         report(e.what(), b.server);
         return false;
     }
     const bool advanced = marker != b.readMarker;
     b.readMarker = std::move(marker);
-    b.unread = 0;
+    b.unread = unread;
     const auto network = model.networks.find(b.server);
     if (advanced && (b.kind == "channel" || b.kind == "query") &&
         irc::parseTimestampParts(b.readMarker) && network != model.networks.end() &&
@@ -4502,7 +4536,7 @@ void Application::action(const Action &a) {
         return;
     }
     if (a.type == "read") {
-        markRead(*b);
+        markRead(*b, false, a.text);
         return;
     }
     if (a.type == "send") {
@@ -4813,6 +4847,7 @@ void Application::refreshMentions() {
             sources = storage_.mentionSources(model.networks);
     } catch (const std::exception &error) {
         model.mentionSources.clear();
+        model.mentionSourcesRevision = ++messageRevision_;
         if (auto feed = model.buffers.find(GlobalMentionsBufferId); feed != model.buffers.end()) {
             feed->second.messages.clear();
             reviseMessages(feed->second);
@@ -4917,8 +4952,14 @@ void Application::refreshMentions() {
         source.sourceMessageIndex.clear();
         for (size_t i = 0; i < source.messages.size(); ++i)
             source.sourceMessageIndex.emplace(source.messages[i].id, i);
+        const auto old = model.mentionSources.find(id);
+        source.messagesRevision =
+            old != model.mentionSources.end() && old->second.messages == source.messages
+                ? old->second.messagesRevision
+                : ++messageRevision_;
     }
     model.mentionSources = std::move(sources);
+    model.mentionSourcesRevision = ++messageRevision_;
     // Backfilled positives are recorded facts even before a failed live write is retried.
     auto preserveClassified = [&](Buffer &source) {
         const auto retained = model.mentionSources.find(source.id);
@@ -4927,6 +4968,9 @@ void Application::refreshMentions() {
         for (auto &row : source.messages) {
             const auto found = retained->second.sourceMessageIndex.find(row.id);
             if (found != retained->second.sourceMessageIndex.end()) {
+                if (!row.mention || (row.mentionNick.empty() &&
+                                     !retained->second.messages[found->second].mentionNick.empty()))
+                    ++source.messagesContentRevision;
                 row.mention = true;
                 if (row.mentionNick.empty())
                     row.mentionNick = retained->second.messages[found->second].mentionNick;

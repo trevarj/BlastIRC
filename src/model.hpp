@@ -186,6 +186,7 @@ struct Message {
     bool own = false, history = false, pending = false, deleted = false, mention = false,
          action = false, presence = false, timestampFromHistory = false;
     map<string, vector<string>> reactions;
+    bool operator==(const Message &) const = default;
 };
 struct Nick {
     string name, account, prefix;
@@ -233,6 +234,7 @@ struct Buffer {
     map<string, size_t> sourceMessageIndex;
     // Non-append identity/order token; genuine tail appends leave it unchanged.
     uint64_t messagesRevision = 0;
+    uint64_t messagesContentRevision = 0;
     // Transient Smart-presence invalidation when raw participation evidence changes.
     uint64_t participationRevision = 0;
     vector<Nick> nicks;
@@ -440,6 +442,7 @@ struct Model {
     WhoisProfile whoisProfile;
     ChannelToolsState channelTools;
     map<string, Buffer> mentionSources;
+    uint64_t mentionSourcesRevision = 0;
     SourceJumpRequest pendingSourceJump;
     // Synchronous native identity callbacks; absent in headless core clients.
     // Called before a rename, with the source intact and destination optional.

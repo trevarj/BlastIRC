@@ -4672,6 +4672,37 @@ struct ApplicationRegression {
         assert(reopened.readMarker == "local:stored-latest" && reopened.unread == 1);
     }
 
+    static void visibleReadBoundary() {
+        Application app;
+        app.model = Model{};
+        app.model.settings.retentionDays = 0;
+        app.storage_.prune(app.model.settings);
+        auto &room = app.buffer("visible-read", "#room");
+        Event message;
+        message.type = "message";
+        message.server = room.server;
+        message.target = room.target;
+        message.nick = "Peer";
+        message.time = "2026-11-05T00:00:00.900Z";
+        message.timestamp = *irc::parseTimestamp(message.time);
+        message.id = "seen";
+        message.text = "visible before the backend caught up";
+        app.reduce(message);
+        message.id = "unseen";
+        message.text = "arrived on the backend at the same timestamp";
+        app.reduce(message);
+        assert(room.unread == 2);
+        app.action({"read", room.id, "seen", {}});
+        assert(room.readMarker == "local:seen" && room.unread == 1);
+        app.action({"read", room.id, "missing", {}});
+        assert(room.readMarker == "local:seen" && room.unread == 1);
+        Model saved;
+        app.storage_.load(saved);
+        assert(saved.buffers.at(room.id).unread == 1);
+        app.action({"read", room.id, "unseen", {}});
+        assert(room.readMarker == message.time && room.unread == 0);
+    }
+
     static void queryRenameReadMarker() {
         Application app;
         app.model = Model{};
@@ -7926,6 +7957,7 @@ struct ApplicationRegression {
         sojuHierarchy();
         globalRead();
         durableGlobalRead();
+        visibleReadBoundary();
         queryRenameReadMarker();
         historyReadyWithoutIsupport();
         zncReconnectPlaybackCursor();

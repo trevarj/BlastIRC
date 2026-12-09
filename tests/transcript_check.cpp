@@ -1642,7 +1642,8 @@ void channelConversation(TranscriptTestRenderer &renderer, float zoom) {
     view.arrange(renderer, viewport);
     near(scroll->scrollOffset(), scroll->maxScrollOffset());
     assert(pane.following && pane.unseen == 0);
-    assert(model.actions.size() == 1 && model.actions.back().type == "read");
+    assert(model.actions.size() == 1 && model.actions.back().type == "read" &&
+           model.actions.back().text == arrival.id);
 }
 
 TextNode *bubbleFooter(Node &node, float) {

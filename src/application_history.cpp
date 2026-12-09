@@ -430,6 +430,8 @@ bool Application::applyHistoryPage(HistoryPage &page, const Event &end) {
                 ranks.begin(), ranks.end(), row.storageSequence,
                 [](const auto &entry, int64_t sequence) { return entry.first < sequence; });
             if (rank != ranks.end() && rank->first == row.storageSequence) {
+                if (row.historyOrder != rank->second)
+                    ++b->messagesContentRevision;
                 row.historyOrder = rank->second;
                 playbackPositions.push_back(position);
             }

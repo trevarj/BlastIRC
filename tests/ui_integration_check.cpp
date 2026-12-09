@@ -9180,14 +9180,13 @@ void hiddenUnreadStatusCheck(
     assert(sidebar);
     auto *foolRow = areaWithKey(*sidebar, "buffer:" + fools);
     assert(foolRow && visible(*foolRow));
-    const auto badge = "@" + std::to_string(model.buffers.at(fools).unread);
-    assert(labelWithText(*foolRow, badge));
+    assert(labelWithText(*foolRow, "@1"));
     model.networks["test"].caseMapping = "rfc1459";
     frame();
-    assert(!labelWithText(*foolRow, badge));
+    assert(labelWithText(*foolRow, "1") && !labelWithText(*foolRow, "@1"));
     model.settings.fools.clear();
     frame();
-    assert(labelWithText(*foolRow, badge));
+    assert(labelWithText(*foolRow, "@3"));
     ui.execute("toggle-navigation");
     ui.execute("toggle-navigation");
     frame();

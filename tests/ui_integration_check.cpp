@@ -9310,7 +9310,7 @@ void hiddenUnreadStatusCheck(
         ui.beginPointerInteraction(point[0], point[1]);
         assert(!ui.handlePointerButton(BTN_LEFT, true, point[0], point[1], touch));
         dispatcher.pointerButton(point[0], point[1], BTN_LEFT, true, 1101, 11010, touch);
-        model.buffers.at(normal).unread = 2;
+        model.buffers.at(normal).unread = 12;
         frame();
         assert(dispatcher.focusedArea() == pressed);
         assert(dispatcher.capturedArea() == pressed ||

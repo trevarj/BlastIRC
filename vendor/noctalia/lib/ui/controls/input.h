@@ -300,6 +300,7 @@ private:
   void rebuildCursorStops(Renderer& renderer);
   void rebuildCursorStopsFull(Renderer& renderer);
   void recomputeContentLeadSlack(Renderer& renderer, float width, bool showClearButton);
+  void cacheLabelExtents(const TextMetrics& metrics);
   void updateLabelVisibleSlice(Renderer& renderer);
   void syncLabelScrollPosition();
   std::size_t visibleLabelStartByte() const;
@@ -356,6 +357,7 @@ private:
   // That stable binding is reused to shape committed geometry after native preedit cancellation.
   Renderer* m_renderer = nullptr;
   float m_projectedLayoutBaseline = 0.0F;
+  TextCharSpan m_labelPaintSpan;
   float m_projectedOriginY = 0.0F;
   float m_cachedLabelY = 0.0F;
   std::string m_labelVisibleSlice;

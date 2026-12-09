@@ -544,7 +544,8 @@ struct ModeLine::Impl {
     void moveButton(Button &button, float x, float width, float contentHeight) {
         auto &area = *button.area;
         const float height = owner.height();
-        if (area.pressed() && (area.x() != x || area.width() != width || area.height() != height))
+        const bool resized = area.height() != height || (!button.network && area.width() != width);
+        if (area.pressed() && (area.x() != x || resized))
             retire(area);
         area.setPosition(x, 0);
         area.setSize(width, height);

@@ -533,7 +533,7 @@ void nativeCheck(bool pixelsOnly) {
                 input.layout(renderer);
             };
 
-            input.setValue("abé");
+            input.setValue("abéc");
             input.measure(renderer, LayoutConstraints::exact(240, 80));
             input.setSize(240, 80);
             input.layout(renderer);
@@ -547,6 +547,10 @@ void nativeCheck(bool pixelsOnly) {
                             caret = layer.get();
                         }
             assert(viewport && caret && caret->visible());
+            const auto nextInsertion = input.textInputState();
+            const float nextX = caret->x();
+            input.setValue("abé");
+            input.layout(renderer);
             const auto inserted = input.textInputState();
             const float insertedX = caret->x(), rowY = caret->y(), cellWidth = caret->width();
             input.setValue("ab");
@@ -564,25 +568,32 @@ void nativeCheck(bool pixelsOnly) {
                 assert(input.value() == "abé" && state.cursor == 4 && state.anchor == 4 &&
                        sameImeRect(state, inserted));
             };
-            const auto expectInFlight = [&] {
-                assert(caret->visible() && beforeX < caret->x() && caret->x() < insertedX &&
-                       near(caret->y(), rowY) && near(caret->width(), cellWidth));
+            const auto expectAhead = [&](float destinationX) {
+                assert(caret->visible() && caret->x() > destinationX && near(caret->y(), rowY) &&
+                       near(caret->width(), cellWidth));
             };
             key(XKB_KEY_eacute, U'é');
             expectInsertion();
-            expectInFlight();
-            assert(caret->x() < midpoint);
+            expectAhead(insertedX);
+            key(XKB_KEY_c, U'c');
+            const auto second = input.textInputState();
+            assert(input.value() == "abéc" && second.cursor == 5 && second.anchor == 5 &&
+                   sameImeRect(second, nextInsertion));
+            expectAhead(nextX);
             std::this_thread::sleep_for(150ms);
             animations.tick(0);
             input.layout(renderer);
+            assert(near(caret->x(), nextX));
+
+            key(XKB_KEY_BackSpace);
             expectInsertion();
-            assert(near(caret->x(), insertedX));
+            expectAhead(insertedX);
 
             key(XKB_KEY_BackSpace);
             assert(input.value() == "ab" && input.cursorPosition() == 2 &&
                    sameImeRect(input.textInputState(), before));
-            expectInFlight();
-            assert(caret->x() > midpoint);
+            expectAhead(beforeX);
+            assert(caret->x() > midpoint && caret->x() <= insertedX);
             key(XKB_KEY_Left);
             const auto navigated = input.textInputState();
             float sceneX = 0, sceneY = 0;
@@ -590,9 +601,26 @@ void nativeCheck(bool pixelsOnly) {
             assert(navigated.cursor == 1 && navigated.anchor == 1 &&
                    std::lround(sceneX) == navigated.cursorRectX && !animations.hasActive());
 
+            key(XKB_KEY_x, U'x');
+            const auto midline = input.textInputState();
+            Node::mapToScene(viewport, caret->x(), caret->y(), sceneX, sceneY);
+            assert(input.value() == "axb" && midline.cursor == 2 && midline.anchor == 2 &&
+                   std::lround(sceneX) == midline.cursorRectX && !animations.hasActive());
+
+            input.setValue("ab");
+            input.layout(renderer);
+            key(XKB_KEY_eacute, U'é');
+            expectAhead(insertedX);
+            input.setInlineGhost(" suffix");
+            expectInsertion();
+            assert(near(caret->x(), insertedX) && !animations.hasActive());
+            key(XKB_KEY_BackSpace);
+            assert(input.value() == "ab" && near(caret->x(), beforeX) && !animations.hasActive());
+            input.setInlineGhost({});
+
             key(XKB_KEY_End);
             key(XKB_KEY_eacute, U'é');
-            expectInFlight();
+            expectAhead(insertedX);
             motion.setEnabled(false);
             input.layout(renderer);
             expectInsertion();
@@ -600,6 +628,19 @@ void nativeCheck(bool pixelsOnly) {
             key(XKB_KEY_BackSpace);
             assert(input.value() == "ab" && near(caret->x(), beforeX) &&
                    sameImeRect(input.textInputState(), before));
+
+            motion.setEnabled(true);
+            input.setCaretStyle(Input::CaretShape::Line, Input::CaretBlink::Off);
+            input.setValue("אבג");
+            input.layout(renderer);
+            const auto rtlEnd = input.textInputState();
+            const float rtlX = caret->x();
+            input.setValue("אב");
+            input.layout(renderer);
+            assert(caret->x() > rtlX);
+            key(XKB_KEY_hebrew_gimel, U'ג');
+            assert(input.value() == "אבג" && sameImeRect(input.textInputState(), rtlEnd) &&
+                   near(caret->x(), rtlX) && !animations.hasActive());
             dispatcher.setFocus(nullptr);
             dispatcher.setSceneRoot(nullptr);
             motion.setSpeed(previousSpeed);

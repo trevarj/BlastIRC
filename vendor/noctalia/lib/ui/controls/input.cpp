@@ -60,7 +60,8 @@ namespace {
   constexpr auto kCursorBlinkIdle = std::chrono::seconds(15);
   constexpr auto kCursorBlinkSample = std::chrono::milliseconds(16);
   constexpr float kCaretGlideMs = 120.0F;
-  constexpr float kCaretGlideCellFraction = 0.85F;
+  constexpr float kCaretGlideInsertFraction = 0.35F;
+  constexpr float kCaretGlideEraseFraction = 0.85F;
   constexpr auto kCursorTrailDwell = std::chrono::milliseconds(1);
   constexpr auto kCursorTrailSample = std::chrono::milliseconds(10);
   constexpr float kTextInnerInset = 3.0F;
@@ -1549,7 +1550,7 @@ void Input::rebuildCursorStopsFull(Renderer& renderer) {
     }
     const auto metrics = renderer.measureText(m_displayProjection.markup, m_fontSize, m_label->font(),
         wrapWidth, 0, TextAlign::Start, TextEllipsize::End, true);
-    m_projectedLayoutBaseline = metrics.layoutBaseline;
+    cacheLabelExtents(metrics);
     m_contentTextHeight = metrics.layoutHeight;
     m_multilineLabelX = metrics.alignOffsetX;
     if (!m_multiline) m_stopsInLogicalOrder = std::ranges::is_sorted(m_stopX);
@@ -1578,7 +1579,7 @@ void Input::rebuildCursorStopsFull(Renderer& renderer) {
     m_stopX.resize(m_stopRect.size());
     for (std::size_t i = 0; i < m_stopRect.size(); ++i) m_stopX[i] = m_stopRect[i].x;
     const auto metrics = renderer.measureText(m_value, m_fontSize, m_label->font(), m_stopsBuiltForWidth);
-    m_projectedLayoutBaseline = metrics.layoutBaseline;
+    cacheLabelExtents(metrics);
     m_multilineLabelX = metrics.alignOffsetX;
     m_contentTextHeight = metrics.layoutHeight;
   } else if (!showPasswordGlyphs) {
@@ -1697,10 +1698,16 @@ void Input::updateLabelVisibleSlice(Renderer& renderer) {
     m_labelVisibleSlice = slice;
     m_label->setText(m_labelVisibleSlice);
     m_label->measure(renderer);
-    m_projectedLayoutBaseline = renderer.measureText(m_labelVisibleSlice, m_fontSize, m_label->font()).layoutBaseline;
+    cacheLabelExtents(renderer.measureText(m_labelVisibleSlice, m_fontSize, m_label->font()));
     const float h = m_controlHeight;
     m_cachedLabelY = std::round((h - m_label->height()) * 0.5F);
   }
+}
+
+void Input::cacheLabelExtents(const TextMetrics& metrics) {
+  m_projectedLayoutBaseline = metrics.layoutBaseline;
+  m_labelPaintSpan = {std::min(0.0F, metrics.inkLeft - metrics.alignOffsetX - 1.0F / m_metricsRenderScale),
+                      std::max(metrics.width, metrics.inkRight - metrics.alignOffsetX)};
 }
 
 void Input::syncLabelScrollPosition() {
@@ -2635,13 +2642,25 @@ void Input::updateCaretGlide(const LayoutRect& rect, const LayoutRect& viewport,
   auto* animations = animationManager();
   if (previous) animations->cancelForOwner(&m_caretGlideOffset);
   float from = 0.0F;
-  if (pending && sameLine && previous->rect.width > 0.0F && rect.width > 0.0F && rect.height > 0.0F) {
-    const float limit = kCaretGlideCellFraction * std::min(m_fontSize, std::abs(previous->insertionX - next.insertionX));
-    const float left = std::ceil(viewport.x * next.scale) / next.scale - viewport.x - rect.x;
-    const float right = std::floor((viewport.x + viewport.width) * next.scale) / next.scale -
-        viewport.x - rect.x - rect.width;
-    from = std::clamp(m_cursor->x() - rect.x, std::clamp(left, -limit, 0.0F), std::clamp(right, 0.0F, limit));
-    if (std::round(from * next.scale) == 0.0F) from = 0.0F;
+  if (pending && sameLine && previous->rect.width > 0.0F && rect.width > 0.0F && rect.height > 0.0F &&
+      displayByte(m_cursorPos) == displayByte(m_value.size()) && !passwordMasked() && !m_inlineGhost->visible() &&
+      (!m_value.empty() || m_placeholder.empty())) {
+    const float scale = next.scale;
+    const float left = std::round((viewport.x + rect.x) * scale);
+    const float right = std::round((viewport.x + rect.x + rect.width) * scale);
+    const float delta = previous->insertionX - next.insertionX;
+    const float origin = std::round((viewport.x + m_label->x() + m_label->textOriginX()) * scale);
+    // ponytail: use the whole label's ink bounds; a shorter wrapped row may snap.
+    const float direction = m_label->text().empty() ? (delta < 0.0F ? -1.0F : 1.0F)
+        : left >= origin + std::ceil(m_labelPaintSpan.right * scale) ? 1.0F
+        : right <= origin + std::floor(m_labelPaintSpan.left * scale) ? -1.0F : 0.0F;
+    if (direction != 0.0F) {
+      const float room = direction > 0.0F ? std::floor((viewport.x + viewport.width) * scale) - right
+                                        : left - std::ceil(viewport.x * scale);
+      const float fraction = delta * direction > 0.0F ? kCaretGlideEraseFraction : kCaretGlideInsertFraction;
+      const float distance = std::round(fraction * std::min(m_fontSize, std::abs(delta)) * scale);
+      from = direction * std::min(distance, room) / scale;
+    }
   }
   m_caretGlideGeometry = next;
   paintCaretGlide(from);
@@ -2986,6 +3005,7 @@ void Input::updateInlineGhost() {
                     !m_textMetricsDirty;
   m_inlineGhost->setVisible(show);
   if (!show) return;
+  if (m_caretGlideOffset != 0.0F) resetCaretGlide();
   m_inlineGhost->setFontSize(m_fontSize);
   if (m_inlineGhost->fontFamily() != m_label->font().family)
     m_inlineGhost->setFontFamily(m_label->font().family);

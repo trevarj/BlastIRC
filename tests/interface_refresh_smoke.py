@@ -9687,7 +9687,7 @@ def run_muted_unread(ctx):
     evidence['target_never_selected_after_arrival'] = True
     evidence['local_badge_dimmed_and_restored_ltrb'] = badge_box
     gui.set_navigation(p, w, prefs, db, 'expanded', 'muted-unread-click-read')
-    _, _, point = footer()
+    _, point = read_slot()
     marker = gui.GUI_DEBUG[w][1].stat().st_size
     gui.click(w, *point)
     gui.await_native_frame(w, marker,

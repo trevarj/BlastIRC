@@ -60,8 +60,6 @@ namespace {
   constexpr auto kCursorBlinkIdle = std::chrono::seconds(15);
   constexpr auto kCursorBlinkSample = std::chrono::milliseconds(16);
   constexpr float kCaretGlideMs = 120.0F;
-  constexpr float kCaretGlideInsertFraction = 0.35F;
-  constexpr float kCaretGlideEraseFraction = 0.85F;
   constexpr auto kCursorTrailDwell = std::chrono::milliseconds(1);
   constexpr auto kCursorTrailSample = std::chrono::milliseconds(10);
   constexpr float kTextInnerInset = 3.0F;
@@ -405,7 +403,7 @@ Input::Input() {
       if (alive.expired() || m_inputArea == nullptr || !m_inputArea->focused()) {
         return;
       }
-      if (!m_caretGlidePending) requestCaretUpdate(false);
+      if (m_caretGlidePending == CaretEdit::None) requestCaretUpdate(false);
     });
     if (m_onFocusGain) {
       m_onFocusGain();
@@ -858,7 +856,7 @@ void Input::setTextColors(std::optional<Color> foreground, std::optional<Color> 
   markLayoutDirty();
 }
 
-void Input::updateClippedText(Renderer& renderer, RectNode* rect, SelectionText& item, Color color) {
+void Input::updateClippedText(Renderer& renderer, const LayoutRect& rect, SelectionText& item, Color color) {
   if (item.clip == nullptr) {
     auto clip = std::make_unique<Node>();
     clip->setClipChildren(true);
@@ -867,9 +865,8 @@ void Input::updateClippedText(Renderer& renderer, RectNode* rect, SelectionText&
     item.label = static_cast<Label*>(clip->addChild(std::move(label)));
     item.clip = m_textViewport->addChild(std::move(clip));
   }
-  item.clip->setVisible(rect->visible());
-  item.clip->setPosition(rect->x(), rect->y());
-  item.clip->setFrameSize(rect->width(), rect->height());
+  item.clip->setPosition(rect.x, rect.y);
+  item.clip->setFrameSize(rect.width, rect.height);
   item.label->setUseMarkup(displayProjected());
   item.label->setText(displayProjected() ? m_displayProjection.contrastMarkup : m_label->text());
   item.label->setFontSize(m_fontSize);
@@ -883,8 +880,8 @@ void Input::updateClippedText(Renderer& renderer, RectNode* rect, SelectionText&
   item.label->setMaxWidth(m_label->maxWidth());
   item.label->setColor(color);
   item.label->measure(renderer);
-  item.label->setPosition(m_label->x() + m_label->textOriginX() - item.label->textOriginX() - rect->x(),
-                          m_label->y() + m_label->baselineOffset() - item.label->baselineOffset() - rect->y());
+  item.label->setPosition(m_label->x() + m_label->textOriginX() - item.label->textOriginX() - rect.x,
+                          m_label->y() + m_label->baselineOffset() - item.label->baselineOffset() - rect.y);
 }
 
 void Input::updateTextOverlays(Renderer& renderer) {
@@ -894,17 +891,21 @@ void Input::updateTextOverlays(Renderer& renderer) {
     if ((!m_selectionForeground && !displayProjected()) || !hasSelection() || passwordMasked() || !rect->visible() ||
         rect->y() + rect->height() <= 0 || rect->y() >= m_textViewport->height()) return;
     if (used == m_selectionText.size()) m_selectionText.push_back({});
-    updateClippedText(renderer, rect, m_selectionText[used++],
+    updateClippedText(renderer, {rect->x(), rect->y(), rect->width(), rect->height()}, m_selectionText[used++],
                       m_selectionForeground.value_or(readableTextColorForBackground(rect->style().fill)));
     m_selectionText[used - 1].clip->setZIndex(displayProjected() ? 2 : 0);
+    m_selectionText[used - 1].clip->setVisible(true);
   };
   overlay(m_selectionRect);
   for (auto* rect : m_selectionLineRects) overlay(rect);
   for (; used < m_selectionText.size(); ++used) m_selectionText[used].clip->setVisible(false);
   if (m_caretShape == CaretShape::Box && caretPaintEligible() && !m_value.empty() && !passwordMasked()) {
-    updateClippedText(renderer, m_cursor, m_caretText,
+    const auto rect = m_caretGlideGeometry ? m_caretGlideGeometry->rect :
+        LayoutRect{m_cursor->x(), m_cursor->y(), m_cursor->width(), m_cursor->height()};
+    updateClippedText(renderer, rect, m_caretText,
                       readableTextColorForBackground(m_cursor->style().fill));
     m_caretText.clip->setZIndex(2);
+    m_caretText.clip->setVisible(m_cursor->visible() && m_caretGlideOffset == 0.0F);
   } else if (m_caretText.clip != nullptr) {
     m_caretText.clip->setVisible(false);
   }
@@ -945,7 +946,8 @@ void Input::trackPreeditRange(const EditSnapshot& before, std::size_t replacedSt
 }
 
 bool Input::replaceTextRange(
-    std::size_t start, std::size_t end, std::string_view text, EditCoalesceKind kind, bool preedit, bool* textChanged
+    std::size_t start, std::size_t end, std::string_view text, EditCoalesceKind kind, bool preedit,
+    bool* textChanged, bool* exactEdit
 ) {
   if (m_editRewriter || m_preeditBase) {
     auto before = currentEditSnapshot();
@@ -953,6 +955,10 @@ bool Input::replaceTextRange(
     after.value.replace(start, end - start, text);
     after.cursorPos = after.selectionAnchor = start + text.size();
     if (!rewriteEdit(before, after, preedit)) return false;
+    if (exactEdit)
+      *exactEdit = after.cursorPos == after.value.size() && after.selectionAnchor == after.cursorPos &&
+          std::string_view(after.value).starts_with(std::string_view(before.value).substr(0, start)) &&
+          std::string_view(after.value).substr(start) == text;
     if (textChanged)
       *textChanged = before.value != after.value;
     removePreeditText();
@@ -971,6 +977,7 @@ bool Input::replaceTextRange(
     after.replace(start, end - start, text);
     if (!m_editValidator(m_value, after, preedit)) return false;
   }
+  if (exactEdit) *exactEdit = true;
   if (textChanged)
     *textChanged = m_value.compare(start, end - start, text) != 0;
   if (preedit) m_preeditBase = currentEditSnapshot();
@@ -1039,6 +1046,7 @@ std::optional<std::size_t> Input::textByteAtPoint(float localX, float localY) co
 void Input::setInlineGhost(std::string text) {
   if (m_inlineGhost->text() == text) return;
   m_inlineGhost->setText(std::move(text));
+  if (!m_inlineGhost->text().empty()) resetCaretGlide();
   updateInlineGhost();
   markPaintDirty();
 }
@@ -1382,7 +1390,13 @@ TextInputState Input::textInputState() const {
 }
 
 void Input::textInputApplyEdit(const TextInputEdit& edit) {
-  resetCaretGlide();
+  const bool glideCandidate = caretGlideEligible() && edit.hasCommitText && !edit.commitText.empty() &&
+      !edit.hasDelete && (!edit.hasPreedit || edit.preeditText.empty()) && m_cursorPos == m_value.size() &&
+      g_utf8_validate(edit.commitText.data(), static_cast<gssize>(edit.commitText.size()), nullptr) &&
+      edit.commitText.size() == static_cast<std::size_t>(g_utf8_skip[static_cast<unsigned char>(edit.commitText[0])]) &&
+      g_unichar_isprint(g_utf8_get_char(edit.commitText.c_str())) &&
+      !g_unichar_ismark(g_utf8_get_char(edit.commitText.c_str()));
+  if (!glideCandidate) resetCaretGlide();
   const auto before = currentEditSnapshot();
   auto permanent = before;
   auto start = std::min(permanent.cursorPos, permanent.selectionAnchor);
@@ -1405,6 +1419,9 @@ void Input::textInputApplyEdit(const TextInputEdit& edit) {
   }
   if (permanent.value != before.value && !rewriteEdit(before, permanent, false)) return;
   const bool changed = permanent.value != before.value;
+  const bool glide = glideCandidate && permanent.cursorPos == permanent.value.size() &&
+      permanent.selectionAnchor == permanent.cursorPos && permanent.value.starts_with(before.value) &&
+      std::string_view(permanent.value).substr(before.value.size()) == edit.commitText;
   auto display = permanent;
   bool showPreedit = edit.hasPreedit && !edit.preeditText.empty();
   if (showPreedit) {
@@ -1437,8 +1454,8 @@ void Input::textInputApplyEdit(const TextInputEdit& edit) {
   m_selectionAnchor = display.selectionAnchor;
   if (showPreedit && m_editRewriter) trackPreeditRange(permanent, start, end);
   if (displayChanged) {
-    updateDisplayText();
-    markTextContentChanged();
+    updateDisplayText(glide ? CaretEdit::Append : CaretEdit::None);
+    markTextContentChanged(glide);
   } else if (caretChanged) {
     m_revealCursorYPending = true;
     if (m_multiline) ensureCursorVisibleY();
@@ -1485,12 +1502,8 @@ void Input::textInputDeactivated(TextInputService& service) {
 }
 
 void Input::markTextContentChanged(bool glide) {
-  if (glide) {
-    resetCaretTrail();
-    m_caretGlidePending = true;
-  } else {
-    resetCaretEffects();
-  }
+  resetCaretTrail();
+  if (!glide) resetCaretGlide();
   m_textMetricsDirty = true;
   m_revealCursorYPending = true;
   markLayoutDirty();
@@ -1706,8 +1719,7 @@ void Input::updateLabelVisibleSlice(Renderer& renderer) {
 
 void Input::cacheLabelExtents(const TextMetrics& metrics) {
   m_projectedLayoutBaseline = metrics.layoutBaseline;
-  m_labelPaintSpan = {std::min(0.0F, metrics.inkLeft - metrics.alignOffsetX - 1.0F / m_metricsRenderScale),
-                      std::max(metrics.width, metrics.inkRight - metrics.alignOffsetX)};
+  m_labelLayoutLeft = metrics.alignOffsetX;
 }
 
 void Input::syncLabelScrollPosition() {
@@ -1966,19 +1978,22 @@ void Input::handleKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modi
   auto previousPreedit = m_editValidator && m_preeditBase
       ? std::optional<EditingState>(editingState()) : std::nullopt;
   std::optional<KeyEdit> keyEdit;
-  bool glideEdit = false;
+  CaretEdit glideEdit = CaretEdit::None;
   const bool reportDeletion = !composing();
   bool rejected = false;
   auto replace = [&](std::size_t start, std::size_t end, std::string_view text, EditCoalesceKind kind,
                      std::optional<KeyEdit> sound, bool isPreedit = false) {
     const bool report = sound && m_onKeyEdit && !preedit;
-    const bool glide = glideKey && !hasSelection() && sound && *sound != KeyEdit::DeleteWord && text != "\n";
+    const bool glide = glideKey && !hasSelection() && end == m_value.size() && m_cursorPos == end && sound &&
+        *sound != KeyEdit::DeleteWord && text != "\n";
     bool textChanged = false;
-    const bool accepted = replaceTextRange(start, end, text, kind, isPreedit, report || glide ? &textChanged : nullptr);
+    bool exactEdit = false;
+    const bool accepted = replaceTextRange(start, end, text, kind, isPreedit,
+        report || glide ? &textChanged : nullptr, glide ? &exactEdit : nullptr);
     rejected = !accepted;
     if (accepted) {
       displayTextCurrent = false;
-      glideEdit = glide && textChanged;
+      if (glide && textChanged && exactEdit) glideEdit = text.empty() ? CaretEdit::Erase : CaretEdit::Append;
       if (report && textChanged) keyEdit = sound;
     }
     return accepted;
@@ -2245,8 +2260,8 @@ void Input::handleKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modi
   }
   if (changed) {
     if (!displayTextCurrent) {
-      updateDisplayText();
-      markTextContentChanged(glideEdit);
+      updateDisplayText(glideEdit);
+      markTextContentChanged(glideEdit != CaretEdit::None);
     }
     revealCursor();
     notifyTextInputStateChanged(TextInputChangeCause::Other);
@@ -2420,11 +2435,22 @@ void Input::applyVisualState() {
   updateInlineGhost();
 }
 
-void Input::updateDisplayText() {
+void Input::updateDisplayText(CaretEdit edit) {
   m_labelVisibleSlice.clear();
   m_labelVisibleStartByte = 0;
   m_labelSliceOriginX = 0.0F;
-  if (displayProjected()) m_displayProjection = m_displayProjector(m_value);
+  if (displayProjected()) {
+    auto projection = m_displayProjector(m_value);
+    if ((edit == CaretEdit::Append &&
+         (projection.text.size() <= m_displayProjection.text.size() ||
+          !projection.text.starts_with(m_displayProjection.text))) ||
+        (edit == CaretEdit::Erase &&
+         (projection.text.size() >= m_displayProjection.text.size() ||
+          !m_displayProjection.text.starts_with(projection.text)))) edit = CaretEdit::None;
+    m_displayProjection = std::move(projection);
+  }
+  if (edit != CaretEdit::None) queueCaretGlide(edit);
+  else resetCaretGlide();
   m_label->setUseMarkup(displayProjected());
   const bool showingPlaceholder = m_value.empty() && !m_placeholder.empty();
   m_label->setMaxLines(!showingPlaceholder && (m_multiline || displayProjected()) ? 0 : 1);
@@ -2525,16 +2551,25 @@ void Input::updateCaretPaint(float cellX, float cellWidth, int lineIndex, bool l
       rect.y += rect.height - stroke;
       rect.height = stroke;
     }
+  } else if (m_cursorPos == m_value.size() && !m_textMetricsDirty) {
+    const auto* stop = caretGlideStop(displayByte(m_cursorPos));
+    if (stop && stop->rowDirection < 0) {
+      const float minX = std::ceil(viewport.x * m_cursorRenderScale) / m_cursorRenderScale - viewport.x;
+      rect.x = std::max(minX, rect.x - rect.width);
+    }
   }
   rect.x += viewport.x;
   rect.y += viewport.y;
   rect = input_caret::clippedPixels(rect, viewport, m_cursorRenderScale);
   rect.x -= viewport.x;
   rect.y -= viewport.y;
-  if (caretGlideEligible() && !m_textMetricsDirty && (!m_caretGlidePending || laidOut)) {
-    updateCaretGlide(rect, viewport, lineIndex);
-  } else if (m_caretGlidePending) {
+  if (!caretGlideEligible()) {
+    resetCaretGlide();
+    paintCaretRect(rect);
+  } else if (m_caretGlidePending != CaretEdit::None && !laidOut) {
     return;
+  } else if (!m_textMetricsDirty) {
+    updateCaretGlide(rect, viewport, lineIndex);
   } else {
     paintCaretRect(rect);
   }
@@ -2601,68 +2636,142 @@ void Input::paintCaretRect(const LayoutRect& rect) {
     m_caretText.label->setPosition(
         m_label->x() + m_label->textOriginX() - m_caretText.label->textOriginX() - rect.x,
         m_label->y() + m_label->baselineOffset() - m_caretText.label->baselineOffset() - rect.y);
+    m_caretText.clip->setVisible(m_cursor->visible() && m_caretShape == CaretShape::Box &&
+                                !m_value.empty() && !passwordMasked() && !m_textMetricsDirty);
   }
 }
 
 bool Input::caretGlideEligible() const {
-  return m_caretGlideEnabled && animationManager() != nullptr &&
-      MotionService::instance().enabled() && caretPaintEligible() && !composing();
+  return m_caretGlideEnabled && animationManager() != nullptr && MotionService::instance().enabled() &&
+      caretPaintEligible() && !composing() && !m_passwordMode && m_inlineGhost->text().empty();
 }
 
 void Input::resetCaretGlide() {
-  m_caretGlidePending = false;
+  m_caretGlidePending = CaretEdit::None;
   if (!m_caretGlideGeometry) return;
   animationManager()->cancelForOwner(&m_caretGlideOffset);
-  const auto geometry = std::exchange(m_caretGlideGeometry, std::nullopt);
-  if (std::exchange(m_caretGlideOffset, 0.0F) != 0.0F)
-    paintCaretRect(geometry->rect);
+  paintCaretGlide(0.0F);
+  m_caretGlideGeometry.reset();
 }
 
 void Input::paintCaretGlide(float offset) {
-  m_caretGlideOffset = offset;
-  auto rect = m_caretGlideGeometry->rect;
-  const float scale = m_caretGlideGeometry->scale;
-  rect.x += std::round(offset * scale) / scale;
-  paintCaretRect(rect);
+  const auto& geometry = *m_caretGlideGeometry;
+  const float scale = geometry.scale;
+  const float snapped = std::round(offset * scale) / scale;
+  m_caretGlideOffset = snapped;
+  auto rect = geometry.rect;
+  if (snapped == 0.0F) {
+    m_caretGlideEdit = CaretEdit::None;
+    m_label->m_textNode->setPaintExclusion(std::nullopt);
+    paintCaretRect(rect);
+    return;
+  }
+  rect.x += snapped;
+  m_cursor->setPosition(rect.x, rect.y);
+  m_cursor->setFrameSize(rect.width, rect.height);
+  if (m_caretText.clip != nullptr) m_caretText.clip->setVisible(false);
+  if (m_caretGlideEdit != CaretEdit::Append) {
+    m_label->m_textNode->setPaintExclusion(std::nullopt);
+    return;
+  }
+
+  const auto& end = geometry.end;
+  const bool rtl = end.rowDirection < 0;
+  const float textLeft = geometry.viewport.x - geometry.textX - 1.0F / scale;
+  const float textRight = textLeft + geometry.viewport.width + 2.0F / scale;
+  const float cut = geometry.viewport.x + rect.x + (rtl ? rect.width : 0.0F) - geometry.textX;
+  const float top = geometry.originY - geometry.textY + std::floor(end.rowPaintTop * scale) / scale;
+  const float bottom = geometry.originY - geometry.textY + std::ceil(end.rowPaintBottom * scale) / scale;
+  m_label->m_textNode->setPaintExclusion(LayoutRect{
+      rtl ? textLeft : cut, top, rtl ? cut - textLeft : textRight - cut, bottom - top});
+}
+
+const TextCursorStop* Input::caretGlideStop(std::size_t byte) const {
+  const auto& bytes = displayProjected() ? m_displayStopByte : m_stopByte;
+  const auto& stops = displayProjected() ? m_displayCells : (m_multiline ? m_stopRect : m_caretCells);
+  if (bytes.size() != stops.size() || bytes.empty()) return nullptr;
+  if (bytes.back() == byte) return &stops.back();
+  const auto i = std::ranges::lower_bound(bytes, byte);
+  if (i == bytes.end() || *i != byte) return nullptr;
+  return &stops[static_cast<std::size_t>(i - bytes.begin())];
+}
+
+void Input::queueCaretGlide(CaretEdit edit) {
+  if (!m_caretGlideGeometry || !caretGlideEligible() ||
+      (m_textMetricsDirty && m_caretGlidePending == CaretEdit::None) ||
+      (m_caretGlidePending != CaretEdit::None && m_caretGlidePending != edit)) {
+    resetCaretGlide();
+    return;
+  }
+  if (edit == CaretEdit::Erase) {
+    const auto* stop = caretGlideStop(displayByte(m_value.size()));
+    if (!stop) {
+      resetCaretGlide();
+      return;
+    }
+    m_caretGlideBoundary = *stop;
+  }
+  m_caretGlidePending = edit;
 }
 
 void Input::updateCaretGlide(const LayoutRect& rect, const LayoutRect& viewport, int lineIndex) {
   const auto& previous = m_caretGlideGeometry;
-  const CaretGlideGeometry next{rect, viewport, m_caretInsertionRect.x, m_cursorRenderScale,
-                               m_scrollOffset, m_scrollOffsetY, lineIndex,
-                               m_multiline && !m_stopRect.empty() ? m_stopRect.back().lineIndex : 0};
-  const bool pending = std::exchange(m_caretGlidePending, false);
+  const auto edit = std::exchange(m_caretGlidePending, CaretEdit::None);
+  const auto byte = displayByte(m_value.size());
+  const auto* stop = caretGlideStop(byte);
+  const float scale = m_cursorRenderScale;
+  const auto pixel = [scale](float value) { return std::round(value * scale) / scale; };
+  const float textX = pixel(viewport.x + m_label->x() + m_label->textOriginX());
+  const float textY = pixel(viewport.y + m_label->y() + m_label->baselineOffset());
+  const CaretGlideGeometry next{rect, viewport, stop ? *stop : TextCursorStop{},
+      byte == 0 ? viewport.x + m_caretInsertionRect.x : textX - std::floor(m_labelLayoutLeft * scale) / scale,
+      textY - std::floor(m_projectedLayoutBaseline * scale) / scale, textX, textY,
+      scale, m_scrollOffset, m_scrollOffsetY, byte, lineIndex};
   const bool sameLine = previous && input_caret::equal(previous->viewport, viewport) &&
-      previous->scale == next.scale && previous->scrollX == next.scrollX && previous->scrollY == next.scrollY &&
-      previous->lineIndex == next.lineIndex && previous->lastLine == next.lastLine;
-  if (!pending && sameLine && previous->insertionX == next.insertionX && input_caret::equal(previous->rect, rect)) {
-    paintCaretGlide(m_caretGlideOffset);
+      previous->scale == scale && previous->scrollX == next.scrollX && previous->scrollY == next.scrollY &&
+      previous->lineIndex == lineIndex && previous->end.lineIndex == lineIndex && next.end.lineIndex == lineIndex &&
+      previous->rect.y == rect.y && previous->rect.height == rect.height &&
+      (previous->displayEnd == 0 || byte == 0 || previous->originY == next.originY);
+  if (edit == CaretEdit::None && sameLine && previous->displayEnd == byte &&
+      previous->originX == next.originX && input_caret::equal(previous->rect, rect)) {
     return;
   }
+
   auto* animations = animationManager();
   if (previous) animations->cancelForOwner(&m_caretGlideOffset);
   float from = 0.0F;
-  if (pending && sameLine && previous->rect.width > 0.0F && rect.width > 0.0F && rect.height > 0.0F &&
-      displayByte(m_cursorPos) == displayByte(m_value.size()) && !passwordMasked() && !m_inlineGhost->visible() &&
-      (!m_value.empty() || m_placeholder.empty())) {
-    const float scale = next.scale;
-    const float left = std::round((viewport.x + rect.x) * scale);
-    const float right = std::round((viewport.x + rect.x + rect.width) * scale);
-    const float delta = previous->insertionX - next.insertionX;
-    const float origin = std::round((viewport.x + m_label->x() + m_label->textOriginX()) * scale);
-    // ponytail: use the whole label's ink bounds; a shorter wrapped row may snap.
-    const float direction = m_label->text().empty() ? (delta < 0.0F ? -1.0F : 1.0F)
-        : left >= origin + std::ceil(m_labelPaintSpan.right * scale) ? 1.0F
-        : right <= origin + std::floor(m_labelPaintSpan.left * scale) ? -1.0F : 0.0F;
-    if (direction != 0.0F) {
-      const float room = direction > 0.0F ? std::floor((viewport.x + viewport.width) * scale) - right
-                                        : left - std::ceil(viewport.x * scale);
-      const float fraction = delta * direction > 0.0F ? kCaretGlideEraseFraction : kCaretGlideInsertFraction;
-      const float distance = std::round(fraction * std::min(m_fontSize, std::abs(delta)) * scale);
-      from = direction * std::min(distance, room) / scale;
+  if (edit != CaretEdit::None && sameLine && rect.width > 0.0F && rect.height > 0.0F &&
+      previous->rect.width == rect.width && !hasSelection() && m_cursorPos == m_value.size() &&
+      displayByte(m_cursorPos) == byte && m_labelVisibleStartByte == 0 &&
+      (m_multiline || displayProjected() || m_label->text().size() == byte) &&
+      (byte != 0 || m_placeholder.empty())) {
+    const bool append = edit == CaretEdit::Append;
+    const auto& longer = append ? next : *previous;
+    const auto& shorter = append ? *previous : next;
+    const auto* boundary = append ? caretGlideStop(shorter.displayEnd) : &m_caretGlideBoundary;
+    const int direction = longer.end.rowDirection;
+    const float start = m_cursor->x();
+    const bool movesRight = append == (direction > 0);
+    if (direction != 0 && longer.displayEnd > shorter.displayEnd && longer.end.rowPrefixShape != 0 &&
+        boundary && boundary->lineIndex == lineIndex && boundary->rowPrefixShape != 0 &&
+        (shorter.displayEnd == 0 || (shorter.end.rowDirection == direction &&
+                                    longer.end.rowStartByte == shorter.end.rowStartByte &&
+                                    boundary->rowPrefixShape == shorter.end.rowPrefixShape)) &&
+        pixel(longer.originX + boundary->x) == pixel(shorter.originX + (shorter.displayEnd ? shorter.end.x : 0.0F)) &&
+        (movesRight ? rect.x > start : rect.x < start)) {
+      const auto cut = [&](float x) { return viewport.x + x + (direction < 0 ? rect.width : 0.0F); };
+      const auto& survivors = shorter.end;
+      const bool clear = shorter.displayEnd == 0 || survivors.rowInkRight <= survivors.rowInkLeft ||
+          (m_caretGlideEdit == CaretEdit::Append && append) ||
+          (direction > 0
+              ? cut(append ? start : rect.x) >= shorter.originX + std::ceil(survivors.rowInkRight * scale) / scale
+              : cut(append ? start : rect.x) <= shorter.originX + std::floor(survivors.rowInkLeft * scale) / scale);
+      if (clear && (!append || std::floor(next.end.rowPaintTop * scale) >=
+                                  std::ceil(next.end.precedingInkBottom * scale))) from = start - rect.x;
     }
   }
   m_caretGlideGeometry = next;
+  m_caretGlideEdit = edit;
   paintCaretGlide(from);
   if (from == 0.0F) return;
   animations->animate(from, 0.0F, kCaretGlideMs, Easing::EaseOutQuad,
@@ -2670,7 +2779,9 @@ void Input::updateCaretGlide(const LayoutRect& rect, const LayoutRect& viewport,
         if (m_caretGlideOffset == 0.0F) return;
         if (!caretGlideEligible() || !input_caret::equal(caretViewport(), m_caretGlideGeometry->viewport))
           offset = 0.0F;
-        paintCaretGlide(offset);
+        else if (m_caretGlidePending != CaretEdit::None) return;
+        if (std::round(offset * m_caretGlideGeometry->scale) / m_caretGlideGeometry->scale != m_caretGlideOffset)
+          paintCaretGlide(offset);
       }, {}, &m_caretGlideOffset);
 }
 
@@ -3033,7 +3144,8 @@ void Input::updateCursorVisibility() {
   if (m_caretText.clip != nullptr) {
     m_caretText.clip->setOpacity(m_cursorOpacity);
     m_caretText.clip->setVisible(m_cursor->visible() && m_caretShape == CaretShape::Box &&
-                                !m_value.empty() && !passwordMasked() && !m_textMetricsDirty);
+                                !m_value.empty() && !passwordMasked() && !m_textMetricsDirty &&
+                                m_caretGlideOffset == 0.0F);
   }
   if (!eligible || !motion) resetCaretEffects();
   updateInlineGhost();

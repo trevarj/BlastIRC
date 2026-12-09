@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "render/backend/render_backend.h"
 #include "render/core/texture_manager.h"
+#include "render/scene/node.h"
 #include "render/text/font_registry.h"
 #include "render/text/font_weight_catalog.h"
 
@@ -679,10 +680,38 @@ void CairoTextRenderer::measureCursorStopsWrapped(
   // every mixed-font stop on a native row the same logical bounds.
   m_cursorLineBounds.clear();
   m_cursorLineBounds.reserve(static_cast<std::size_t>(pango_layout_get_line_count(layout)));
+  PangoRectangle lastInk{};
+  int lastXShift = 0;
+  int precedingInkBottom = std::numeric_limits<int>::min();
   PangoLayoutIter* lineIter = pango_layout_get_iter(layout);
   do {
+    if (includeCells && lastInk.height > 0)
+      precedingInkBottom = std::max(precedingInkBottom, lastInk.y + lastInk.height);
     PangoRectangle logical{};
-    pango_layout_iter_get_line_extents(lineIter, nullptr, &logical);
+    pango_layout_iter_get_line_extents(lineIter, includeCells ? &lastInk : nullptr, &logical);
+    if (includeCells) {
+      if (useMarkup) {
+        const auto* line = pango_layout_iter_get_line_readonly(lineIter);
+        bool background = false;
+        for (auto* run = line->runs; run != nullptr && !background; run = run->next) {
+          for (auto* attr = static_cast<PangoGlyphItem*>(run->data)->item->analysis.extra_attrs;
+               attr != nullptr && !background; attr = attr->next)
+            background = static_cast<PangoAttribute*>(attr->data)->klass->type == PANGO_ATTR_BACKGROUND;
+        }
+        if (background) {
+          const int top = std::min(lastInk.y, logical.y);
+          const int right = std::max(lastInk.x + lastInk.width, logical.x + logical.width);
+          const int bottom = std::max(lastInk.y + lastInk.height, logical.y + logical.height);
+          lastInk.x = std::min(lastInk.x, logical.x);
+          lastInk.y = top;
+          lastInk.width = right - lastInk.x;
+          lastInk.height = bottom - lastInk.y;
+        }
+      }
+      // The rasterizer floors each line's x and baseline before drawing it.
+      lastXShift = -(logical.x % PANGO_SCALE);
+      lastInk.y -= pango_layout_iter_get_baseline(lineIter) % PANGO_SCALE;
+    }
     m_cursorLineBounds.push_back(
         CursorLineBounds{
             static_cast<float>(logical.y) * pscale * invScale,
@@ -737,6 +766,59 @@ void CairoTextRenderer::measureCursorStopsWrapped(
         if (line != nullptr && pango_layout_line_get_resolved_direction(line) == PANGO_DIRECTION_RTL)
           stop.cellX -= spaceWidth;
       }
+    }
+  }
+  if (includeCells && !outStops.empty() && outStops.back().lineIndex + 1 ==
+      static_cast<int>(m_cursorLineBounds.size())) {
+    auto& end = outStops.back();
+    auto* line = pango_layout_get_line_readonly(layout, end.lineIndex);
+    const int direction = pango_layout_line_get_resolved_direction(line) == PANGO_DIRECTION_RTL ? -1 : 1;
+    const auto mix = [](std::uint64_t hash, std::uint64_t value) {
+      return (hash ^ value) * 1099511628211ULL;
+    };
+    const char* decoded = pango_layout_get_text(layout);
+    bool uniform = true;
+    for (auto* link = line->runs; link != nullptr; link = link->next) {
+      auto* run = static_cast<PangoGlyphItem*>(link->data);
+      const int level = run->item->analysis.level;
+      if (level != (direction < 0 ? 1 : 0)) {
+        uniform = false;
+        break;
+      }
+      auto offset = std::lower_bound(byteOffsets.begin(), byteOffsets.end(), run->item->offset);
+      PangoGlyphItemIter cluster{};
+      for (bool valid = pango_glyph_item_iter_init_start(&cluster, run, decoded); valid;
+           valid = pango_glyph_item_iter_next_cluster(&cluster)) {
+        const auto boundary = static_cast<std::size_t>(cluster.end_index);
+        while (offset != byteOffsets.end() && *offset < boundary) ++offset;
+        if (offset == byteOffsets.end() || *offset != boundary) continue;
+        std::uint64_t glyphs = mix(1, reinterpret_cast<std::uintptr_t>(run->item->analysis.font));
+        glyphs = mix(glyphs, level);
+        for (int i = cluster.start_glyph; i != cluster.end_glyph; i += direction) {
+          const auto& glyph = run->glyphs->glyphs[i];
+          glyphs = mix(glyphs, glyph.glyph);
+          glyphs = mix(glyphs, glyph.geometry.width);
+          glyphs = mix(glyphs, glyph.geometry.x_offset);
+          glyphs = mix(glyphs, glyph.geometry.y_offset);
+        }
+        outStops[static_cast<std::size_t>(offset - byteOffsets.begin())].rowPrefixShape = glyphs | 1;
+      }
+    }
+    if (uniform) {
+      const auto begin = std::lower_bound(byteOffsets.begin(), byteOffsets.end(), line->start_index);
+      std::uint64_t prefix = 1;
+      for (std::size_t i = static_cast<std::size_t>(begin - byteOffsets.begin()); i < outStops.size(); ++i) {
+        auto& stop = outStops[i];
+        if (byteOffsets[i] == static_cast<std::size_t>(line->start_index)) stop.rowPrefixShape = prefix;
+        else if (stop.rowPrefixShape != 0) stop.rowPrefixShape = prefix = mix(prefix, stop.rowPrefixShape) | 1;
+      }
+      end.rowDirection = direction;
+      end.rowStartByte = static_cast<std::size_t>(line->start_index);
+      end.rowInkLeft = static_cast<float>(lastInk.x + lastXShift) * pscale * invScale;
+      end.rowInkRight = static_cast<float>(lastInk.x + lastXShift + lastInk.width) * pscale * invScale;
+      end.rowPaintTop = static_cast<float>(lastInk.y) * pscale * invScale;
+      end.rowPaintBottom = static_cast<float>(lastInk.y + lastInk.height) * pscale * invScale;
+      end.precedingInkBottom = static_cast<float>(precedingInkBottom) * pscale * invScale;
     }
   }
 
@@ -1145,7 +1227,8 @@ CairoTextRenderer::CacheEntry* CairoTextRenderer::lookupOrRasterize(
 void CairoTextRenderer::draw(
     float contentScale, float surfaceWidth, float surfaceHeight, float x, float baselineY, std::string_view text,
     float fontSize, const Color& color, const Mat3& transform, const TextFont& font, float maxWidth, int maxLines,
-    TextAlign align, TextEllipsize ellipsize, bool useMarkup, bool coverageOnly, std::optional<float> inkCenterY
+    TextAlign align, TextEllipsize ellipsize, bool useMarkup, bool coverageOnly, std::optional<float> inkCenterY,
+    const LayoutRect* paintExclusion
 ) {
   maybeSyncFontConfig();
   if (m_pangoContext == nullptr || m_backend == nullptr || text.empty()) {
@@ -1219,35 +1302,40 @@ void CairoTextRenderer::draw(
   for (const auto& tile : entry->tiles) {
     const float tileYLocal = static_cast<float>(tile.pixelYOffset) * invScale;
     const float tileH = static_cast<float>(tile.pixelHeight) * invScale;
-    const Mat3 tileWorld = baseWorld * Mat3::translation(0.0F, tileYLocal);
-    if (entry->tinted) {
-      m_backend->drawGlyph(
-          RenderGlyphDraw{
-              .texture = tile.texture.id,
-              .surfaceWidth = surfaceWidth,
-              .surfaceHeight = surfaceHeight,
-              .width = quadW,
-              .height = tileH,
-              .opacity = 1.0F,
-              .tint = color,
-              .tinted = true,
-              .transform = tileWorld,
-          }
-      );
-    } else {
-      // RGBA entries are rasterized at alpha=1.0 and color-keyed by rgb, so
-      // the caller's alpha is applied here as opacity.
-      m_backend->drawGlyph(
-          RenderGlyphDraw{
-              .texture = tile.texture.id,
-              .surfaceWidth = surfaceWidth,
-              .surfaceHeight = surfaceHeight,
-              .width = quadW,
-              .height = tileH,
-              .opacity = color.a,
-              .transform = tileWorld,
-          }
-      );
+    const Mat3 tileWorld = tileYLocal == 0.0F ? baseWorld : baseWorld * Mat3::translation(0.0F, tileYLocal);
+    const auto submit = [&](float left, float top, float right, float bottom) {
+      if (right <= left || bottom <= top) return;
+      m_backend->drawGlyph(RenderGlyphDraw{
+          .texture = tile.texture.id,
+          .surfaceWidth = surfaceWidth,
+          .surfaceHeight = surfaceHeight,
+          .width = right - left,
+          .height = bottom - top,
+          .u0 = left / quadW,
+          .v0 = top / tileH,
+          .u1 = right / quadW,
+          .v1 = bottom / tileH,
+          .opacity = entry->tinted ? 1.0F : color.a,
+          .tint = color,
+          .tinted = entry->tinted,
+          .transform = left == 0.0F && top == 0.0F ? tileWorld : tileWorld * Mat3::translation(left, top),
+      });
+    };
+    if (paintExclusion) {
+      const float tileY = quadY + tileYLocal;
+      const float tileX = x - inkOffX;
+      const float left = std::clamp(paintExclusion->x - tileX, 0.0F, quadW);
+      const float right = std::clamp(paintExclusion->x + paintExclusion->width - tileX, 0.0F, quadW);
+      const float top = std::clamp(paintExclusion->y - tileY, 0.0F, tileH);
+      const float bottom = std::clamp(paintExclusion->y + paintExclusion->height - tileY, 0.0F, tileH);
+      if (left < right && top < bottom) {
+        submit(0.0F, 0.0F, quadW, top);
+        submit(0.0F, top, left, bottom);
+        submit(right, top, quadW, bottom);
+        submit(0.0F, bottom, quadW, tileH);
+        continue;
+      }
     }
+    submit(0.0F, 0.0F, quadW, tileH);
   }
 }

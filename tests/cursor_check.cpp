@@ -45,6 +45,300 @@ bool sameImeRect(const TextInputState &a, const TextInputState &b) {
            a.cursorRectWidth == b.cursorRectWidth && a.cursorRectHeight == b.cursorRectHeight;
 }
 
+void caretGlideCheck(RenderTarget &target, const auto &capture) {
+    constexpr int width = 240, height = 160, bufferWidth = 360, bufferHeight = 240;
+    constexpr float scale = 1.5F;
+    target.setLogicalSize(width, height);
+    target.resize(bufferWidth, bufferHeight);
+    target.setContentScale(scale);
+    auto &renderer = target.renderer();
+
+    auto &motion = MotionService::instance();
+    const bool wasEnabled = motion.enabled();
+    const float previousSpeed = motion.speed();
+    motion.setEnabled(true);
+    motion.setSpeed(.4F);
+
+    AnimationManager animations;
+    Input input;
+    input.setAnimationManager(&animations);
+    input.setMultiline(true);
+    input.setFrameVisible(false);
+    input.setFontFamily("monospace");
+    input.setFontSize(24);
+    input.setCaretStyle(Input::CaretShape::Box, Input::CaretBlink::Off, true);
+    InputDispatcher dispatcher;
+    dispatcher.setSceneRoot(&input);
+    dispatcher.setFocus(input.inputArea());
+    input.measure(renderer, LayoutConstraints::exact(width, height));
+    input.setSize(width, height);
+    input.layout(renderer);
+
+    const Node *viewport = nullptr;
+    const Node *caret = nullptr;
+    for (const auto &child : input.children())
+        if (child->clipChildren())
+            for (const auto &layer : child->children())
+                if (layer->type() == NodeType::Rect && layer->zIndex() == 1) {
+                    viewport = child.get();
+                    caret = layer.get();
+                }
+    assert(viewport && caret);
+    struct Resting {
+        TextInputState ime;
+        float x;
+    };
+    const auto rest = [&](std::string_view value) {
+        input.setValue(value);
+        input.layout(renderer);
+        assert(caret->visible());
+        return Resting{input.textInputState(), caret->x()};
+    };
+    const auto expectValue = [&](const Resting &expected) {
+        const auto state = input.textInputState();
+        assert(input.value() == expected.ime.surroundingText &&
+               state.surroundingText == expected.ime.surroundingText &&
+               state.cursor == expected.ime.cursor && state.anchor == expected.ime.anchor);
+    };
+    const auto expectIme = [&](const Resting &expected) {
+        expectValue(expected);
+        assert(sameImeRect(input.textInputState(), expected.ime));
+    };
+    const auto key = [&](std::uint32_t sym, std::uint32_t utf32 = 0) {
+        dispatcher.keyEvent(sym, utf32, 0, true);
+        dispatcher.keyEvent(sym, utf32, 0, false);
+    };
+    const auto edit = [&](const Resting &expected, std::uint32_t sym, std::uint32_t utf32 = 0) {
+        key(sym, utf32);
+        expectValue(expected);
+        input.layout(renderer);
+        expectIme(expected);
+    };
+    const auto expectX = [&](float x) { assert(caret->visible() && near(caret->x(), x)); };
+    const auto drive = [&](float start, const Resting &destination, const auto &interrupt) {
+        const float direction = destination.x > start ? 1.F : -1.F;
+        const float row = caret->y();
+        float last = start;
+        bool advanced = false;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (animations.hasActive() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(2ms);
+            animations.tick(0);
+            input.layout(renderer);
+            expectIme(destination);
+            const float x = caret->x();
+            assert(caret->visible() && near(caret->y(), row) && direction * (x - last) >= -.02F &&
+                   direction * (destination.x - x) >= -.02F);
+            last = x;
+            if (!near(x, start) && !near(x, destination.x)) {
+                advanced = true;
+                if (interrupt())
+                    return x;
+            }
+        }
+        assert(advanced && !animations.hasActive());
+        expectX(destination.x);
+        return last;
+    };
+    const auto finish = [&](float start, const Resting &end) {
+        drive(start, end, [] { return false; });
+    };
+    const auto atRest = [&](const Resting &end) {
+        expectX(end.x);
+        assert(!animations.hasActive());
+    };
+
+    const auto replacement = rest("x");
+    const auto committed = rest("abéx");
+    const auto third = rest("abécd");
+    const auto second = rest("abéc");
+    const auto first = rest("abé");
+    const float rowY = caret->y();
+    const auto before = rest("ab");
+    assert(before.x < first.x && first.x < second.x && second.x < third.x &&
+           before.ime.cursorRectY == first.ime.cursorRectY);
+    input.setCaretGlide(true);
+    input.layout(renderer);
+
+    edit(first, XKB_KEY_eacute, U'é');
+    expectX(before.x);
+    assert(near(caret->y(), rowY));
+    finish(before.x, first);
+    edit(before, XKB_KEY_BackSpace);
+    expectX(first.x);
+    finish(first.x, before);
+
+    input.textInputApplyEdit({.commitText = "é", .preeditText = {}, .hasCommitText = true});
+    expectValue(first);
+    input.layout(renderer);
+    expectIme(first);
+    expectX(before.x);
+    finish(before.x, first);
+    rest("ab");
+
+    edit(first, XKB_KEY_eacute, U'é');
+    edit(second, XKB_KEY_c, U'c');
+    expectX(before.x);
+    const float sampled = drive(before.x, second, [] { return true; });
+    assert(sampled > before.x && sampled < second.x);
+    edit(third, XKB_KEY_d, U'd');
+    expectX(sampled);
+    finish(sampled, third);
+
+    rest("ab");
+    edit(first, XKB_KEY_eacute, U'é');
+    edit(before, XKB_KEY_BackSpace);
+    atRest(before);
+    edit(first, XKB_KEY_eacute, U'é');
+    const float forward =
+        drive(before.x, first, [&] { return caret->x() > before.x + (first.x - before.x) / 3; });
+    assert(forward > before.x && forward < first.x);
+    edit(before, XKB_KEY_BackSpace);
+    expectX(forward);
+    finish(forward, before);
+
+    rest("abé");
+    edit(before, XKB_KEY_BackSpace);
+    key(XKB_KEY_Left);
+    key(XKB_KEY_x, U'x');
+    input.layout(renderer);
+    const auto midline = input.textInputState();
+    float sceneX = 0, sceneY = 0;
+    Node::mapToScene(viewport, caret->x(), caret->y(), sceneX, sceneY);
+    assert(input.value() == "axb" && midline.cursor == 2 && midline.anchor == 2 &&
+           std::lround(sceneX) == midline.cursorRectX && !animations.hasActive());
+
+    rest("ab");
+    edit(first, XKB_KEY_eacute, U'é');
+    input.selectAll();
+    assert(!caret->visible() && !animations.hasActive());
+    edit(replacement, XKB_KEY_x, U'x');
+    atRest(replacement);
+
+    rest("ab");
+    edit(first, XKB_KEY_eacute, U'é');
+    input.setInlineGhost(" suffix");
+    expectIme(first);
+    atRest(first);
+    edit(before, XKB_KEY_BackSpace);
+    atRest(before);
+    input.setInlineGhost({});
+
+    key(XKB_KEY_End);
+    edit(first, XKB_KEY_eacute, U'é');
+    expectX(before.x);
+    motion.setEnabled(false);
+    input.layout(renderer);
+    expectIme(first);
+    expectX(first.x);
+    edit(before, XKB_KEY_BackSpace);
+    expectX(before.x);
+    motion.setEnabled(true);
+
+    rest("ab");
+    edit(first, XKB_KEY_eacute, U'é');
+    input.textInputApplyEdit({.commitText = {},
+                              .preeditText = "x",
+                              .preeditCursorBegin = 1,
+                              .preeditCursorEnd = 1,
+                              .hasPreedit = true});
+    input.layout(renderer);
+    const auto composing = input.textInputState();
+    assert(input.composing() && composing.surroundingText == first.ime.surroundingText &&
+           composing.cursor == first.ime.cursor && sameImeRect(composing, committed.ime));
+    atRest(committed);
+    input.textInputApplyEdit({.commitText = "x", .preeditText = {}, .hasCommitText = true});
+    expectValue(committed);
+    input.layout(renderer);
+    assert(!input.composing());
+    expectIme(committed);
+    atRest(committed);
+
+    input.setCaretStyle(Input::CaretShape::Line, Input::CaretBlink::Off);
+    const auto rtlEnd = rest("אבג");
+    const auto rtlStart = rest("אב");
+    assert(rtlStart.x > rtlEnd.x && rtlStart.ime.cursorRectY == rtlEnd.ime.cursorRectY);
+    edit(rtlEnd, XKB_KEY_hebrew_gimel, U'ג');
+    expectX(rtlStart.x);
+    finish(rtlStart.x, rtlEnd);
+    edit(rtlStart, XKB_KEY_BackSpace);
+    expectX(rtlEnd.x);
+    finish(rtlEnd.x, rtlStart);
+
+    motion.setSpeed(.2F);
+    input.setTextColors(rgbHex(0x00ff00), {}, {}, rgbHex(0xff0000));
+    input.setDisplayProjector([](std::string_view raw) {
+        const auto doc = blast::parseIrcFormatting(raw, rgbHex(0x00ff00), rgbHex(0x111111));
+        return Input::DisplayProjection{doc.text, blast::ircMarkup(doc),
+                                        blast::ircMarkup(doc, false), doc.rawToDisplay};
+    });
+    const std::string wrapped = "\x04"
+                                "00FF00" +
+                                std::string(40, 'W') + "\nab";
+    const auto inkEnd = rest(wrapped + 'W');
+    const auto afterFrame = capture(input);
+    const auto inkStart = rest(wrapped);
+    const auto beforeFrame = capture(input);
+    float startX = 0, top = 0;
+    Node::absolutePosition(caret, startX, top);
+    const float endX = startX + inkEnd.x - inkStart.x;
+    const float stroke = caret->width();
+    assert(startX < endX && top > 2 * caret->height() &&
+           inkStart.ime.cursorRectY == inkEnd.ime.cursorRectY);
+
+    const auto checkInk = [&](float edge) {
+        const auto frame = capture(input);
+        bool revealed = false, hidden = false, precedingInk = false;
+        for (int y = 0; y < bufferHeight; ++y) {
+            const float ly = (y + .5F) / scale;
+            for (int x = 0; x < bufferWidth; ++x) {
+                const float lx = (x + .5F) / scale;
+                const auto pixel = (std::size_t(bufferHeight - 1 - y) * bufferWidth + x) * 4;
+                if (ly < top - 1.F) {
+                    assert(std::equal(frame.data() + pixel, frame.data() + pixel + 4,
+                                      beforeFrame.data() + pixel));
+                    precedingInk |= beforeFrame[pixel + 1] > 0;
+                } else if (lx > startX + stroke + 1.F && lx < endX - 1.F &&
+                           afterFrame[pixel + 1] > beforeFrame[pixel + 1]) {
+                    if (lx < edge - 1.F) {
+                        assert(frame[pixel + 1] == afterFrame[pixel + 1]);
+                        revealed = true;
+                    } else if (lx > edge + stroke + 1.F) {
+                        assert(frame[pixel + 1] == beforeFrame[pixel + 1]);
+                        hidden = true;
+                    }
+                }
+            }
+        }
+        assert(precedingInk);
+        return std::pair{revealed, hidden};
+    };
+    edit(inkEnd, XKB_KEY_W, U'W');
+    expectX(inkStart.x);
+    const auto [revealedAtStart, hiddenAtStart] = checkInk(startX);
+    assert(!revealedAtStart && hiddenAtStart);
+    bool partialInk = false;
+    drive(inkStart.x, inkEnd, [&] {
+        if (!partialInk) {
+            const auto [revealed, hidden] = checkInk(startX + caret->x() - inkStart.x);
+            partialInk = revealed && hidden;
+        }
+        return false;
+    });
+    assert(partialInk && capture(input) == afterFrame);
+    edit(inkStart, XKB_KEY_BackSpace);
+    expectX(inkEnd.x);
+    const auto [revealedAfterErase, hiddenAfterErase] = checkInk(startX);
+    assert(!revealedAfterErase && hiddenAfterErase);
+    finish(inkEnd.x, inkStart);
+    assert(capture(input) == beforeFrame);
+
+    dispatcher.setFocus(nullptr);
+    dispatcher.setSceneRoot(nullptr);
+    motion.setSpeed(previousSpeed);
+    motion.setEnabled(wasEnabled);
+}
+
 void pixelPartitionCheck(wl_display *display, RenderContext &context) {
     wl_compositor *compositor = nullptr;
     auto *registry = wl_display_get_registry(display);
@@ -68,19 +362,23 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
         target.setLogicalSize(64, 48);
         target.resize(101, 83);
         struct Readback final : CustomDrawNode {
+            explicit Readback(const RenderTarget &target) : target(target) {}
+            const RenderTarget &target;
             mutable std::vector<std::uint8_t> pixels;
             void draw(RenderBackend &, const CustomDrawContext &) const override {
-                pixels.resize(101 * 83 * 4);
-                glReadPixels(0, 0, 101, 83, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                pixels.resize(std::size_t(target.bufferWidth()) * target.bufferHeight() * 4);
+                glReadPixels(0, 0, target.bufferWidth(), target.bufferHeight(), GL_RGBA,
+                             GL_UNSIGNED_BYTE, pixels.data());
                 assert(glGetError() == GL_NO_ERROR);
             }
-        } readback;
-        readback.setSize(64, 48);
+        } readback(target);
         readback.setHitTestVisible(false);
         const auto capture = [&](Node &scene) {
+            readback.setSize(target.logicalWidth(), target.logicalHeight());
             readback.pixels.clear();
             context.renderScene(target, &scene, &readback);
-            assert(readback.pixels.size() == 101 * 83 * 4);
+            assert(readback.pixels.size() ==
+                   std::size_t(target.bufferWidth()) * target.bufferHeight() * 4);
             return readback.pixels;
         };
 
@@ -491,6 +789,7 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
         focus.setFocus(nullptr);
         focus.setSceneRoot(nullptr);
         MotionService::instance().setEnabled(motion);
+        caretGlideCheck(target, capture);
     }
     wl_surface_destroy(surface);
     wl_compositor_destroy(compositor);
@@ -510,142 +809,6 @@ void nativeCheck(bool pixelsOnly) {
         context.initialize(shared);
         pixelPartitionCheck(display, context);
         ScaledRenderer renderer(context, 1.F);
-        {
-            auto &motion = MotionService::instance();
-            const bool wasEnabled = motion.enabled();
-            const float previousSpeed = motion.speed();
-            motion.setEnabled(true);
-            motion.setSpeed(1.F);
-
-            AnimationManager animations;
-            Input input;
-            input.setAnimationManager(&animations);
-            input.setMultiline(true);
-            input.setFontFamily("monospace");
-            input.setFontSize(24);
-            input.setCaretStyle(Input::CaretShape::Box, Input::CaretBlink::Off, true);
-            InputDispatcher dispatcher;
-            dispatcher.setSceneRoot(&input);
-            dispatcher.setFocus(input.inputArea());
-            const auto key = [&](std::uint32_t sym, std::uint32_t utf32 = 0) {
-                dispatcher.keyEvent(sym, utf32, 0, true);
-                dispatcher.keyEvent(sym, utf32, 0, false);
-                input.layout(renderer);
-            };
-
-            input.setValue("abéc");
-            input.measure(renderer, LayoutConstraints::exact(240, 80));
-            input.setSize(240, 80);
-            input.layout(renderer);
-            const Node *viewport = nullptr;
-            const Node *caret = nullptr;
-            for (const auto &child : input.children())
-                if (child->clipChildren())
-                    for (const auto &layer : child->children())
-                        if (layer->type() == NodeType::Rect && layer->zIndex() == 1) {
-                            viewport = child.get();
-                            caret = layer.get();
-                        }
-            assert(viewport && caret && caret->visible());
-            const auto nextInsertion = input.textInputState();
-            const float nextX = caret->x();
-            input.setValue("abé");
-            input.layout(renderer);
-            const auto inserted = input.textInputState();
-            const float insertedX = caret->x(), rowY = caret->y(), cellWidth = caret->width();
-            input.setValue("ab");
-            input.layout(renderer);
-            const auto before = input.textInputState();
-            const float beforeX = caret->x();
-            const float midpoint = (beforeX + insertedX) / 2;
-            assert(before.cursorRectX < inserted.cursorRectX &&
-                   before.cursorRectY == inserted.cursorRectY);
-            input.setCaretGlide(true);
-            input.layout(renderer);
-
-            const auto expectInsertion = [&] {
-                const auto state = input.textInputState();
-                assert(input.value() == "abé" && state.cursor == 4 && state.anchor == 4 &&
-                       sameImeRect(state, inserted));
-            };
-            const auto expectAhead = [&](float destinationX) {
-                assert(caret->visible() && caret->x() > destinationX && near(caret->y(), rowY) &&
-                       near(caret->width(), cellWidth));
-            };
-            key(XKB_KEY_eacute, U'é');
-            expectInsertion();
-            expectAhead(insertedX);
-            key(XKB_KEY_c, U'c');
-            const auto second = input.textInputState();
-            assert(input.value() == "abéc" && second.cursor == 5 && second.anchor == 5 &&
-                   sameImeRect(second, nextInsertion));
-            expectAhead(nextX);
-            std::this_thread::sleep_for(150ms);
-            animations.tick(0);
-            input.layout(renderer);
-            assert(near(caret->x(), nextX));
-
-            key(XKB_KEY_BackSpace);
-            expectInsertion();
-            expectAhead(insertedX);
-
-            key(XKB_KEY_BackSpace);
-            assert(input.value() == "ab" && input.cursorPosition() == 2 &&
-                   sameImeRect(input.textInputState(), before));
-            expectAhead(beforeX);
-            assert(caret->x() > midpoint && caret->x() <= insertedX);
-            key(XKB_KEY_Left);
-            const auto navigated = input.textInputState();
-            float sceneX = 0, sceneY = 0;
-            Node::mapToScene(viewport, caret->x(), caret->y(), sceneX, sceneY);
-            assert(navigated.cursor == 1 && navigated.anchor == 1 &&
-                   std::lround(sceneX) == navigated.cursorRectX && !animations.hasActive());
-
-            key(XKB_KEY_x, U'x');
-            const auto midline = input.textInputState();
-            Node::mapToScene(viewport, caret->x(), caret->y(), sceneX, sceneY);
-            assert(input.value() == "axb" && midline.cursor == 2 && midline.anchor == 2 &&
-                   std::lround(sceneX) == midline.cursorRectX && !animations.hasActive());
-
-            input.setValue("ab");
-            input.layout(renderer);
-            key(XKB_KEY_eacute, U'é');
-            expectAhead(insertedX);
-            input.setInlineGhost(" suffix");
-            expectInsertion();
-            assert(near(caret->x(), insertedX) && !animations.hasActive());
-            key(XKB_KEY_BackSpace);
-            assert(input.value() == "ab" && near(caret->x(), beforeX) && !animations.hasActive());
-            input.setInlineGhost({});
-
-            key(XKB_KEY_End);
-            key(XKB_KEY_eacute, U'é');
-            expectAhead(insertedX);
-            motion.setEnabled(false);
-            input.layout(renderer);
-            expectInsertion();
-            assert(near(caret->x(), insertedX));
-            key(XKB_KEY_BackSpace);
-            assert(input.value() == "ab" && near(caret->x(), beforeX) &&
-                   sameImeRect(input.textInputState(), before));
-
-            motion.setEnabled(true);
-            input.setCaretStyle(Input::CaretShape::Line, Input::CaretBlink::Off);
-            input.setValue("אבג");
-            input.layout(renderer);
-            const auto rtlEnd = input.textInputState();
-            const float rtlX = caret->x();
-            input.setValue("אב");
-            input.layout(renderer);
-            assert(caret->x() > rtlX);
-            key(XKB_KEY_hebrew_gimel, U'ג');
-            assert(input.value() == "אבג" && sameImeRect(input.textInputState(), rtlEnd) &&
-                   near(caret->x(), rtlX) && !animations.hasActive());
-            dispatcher.setFocus(nullptr);
-            dispatcher.setSceneRoot(nullptr);
-            motion.setSpeed(previousSpeed);
-            motion.setEnabled(wasEnabled);
-        }
         if (pixelsOnly)
             return;
         // The block and inverse glyph use exactly the native cell/layout, never the IME edge.

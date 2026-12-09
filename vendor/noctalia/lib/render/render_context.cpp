@@ -537,7 +537,7 @@ void RenderContext::renderNode(
       m_textRenderer.draw(
           renderScale, sw, sh, 0.0F, 0.0F, text->text(), text->fontSize(), color, worldTransform, font,
           text->maxWidth(), text->maxLines(), text->textAlign(), text->ellipsize(), text->useMarkup(), false,
-          text->inkCenterY()
+          text->inkCenterY(), text->paintExclusion() ? &*text->paintExclusion() : nullptr
       );
     }
     break;

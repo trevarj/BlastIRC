@@ -59,6 +59,13 @@ struct TextCursorStop {
   float lineHeight = 0.0F;
   // A caret-only fallback cell, not native painted occupancy.
   bool cellIsVirtual = false;
+  // Paint-only metadata for the last native row. A zero prefix is not a shaped cluster boundary.
+  std::uint64_t rowPrefixShape = 0;
+  float rowInkLeft = 0.0F, rowInkRight = 0.0F;
+  float rowPaintTop = 0.0F, rowPaintBottom = 0.0F;
+  std::size_t rowStartByte = 0;
+  float precedingInkBottom = 0.0F;
+  int rowDirection = 0;
 };
 
 struct TextCharSpan {

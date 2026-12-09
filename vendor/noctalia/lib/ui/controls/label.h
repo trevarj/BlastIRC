@@ -85,6 +85,7 @@ public:
   void measure(Renderer& renderer);
 
 private:
+  friend class Input;
   // Labels opt out of hit-testing by default; a tooltip needs hits to reach the label.
   void onTooltipChanged() override { syncHoverInteraction(); }
   void doLayout(Renderer& renderer) override;

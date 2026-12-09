@@ -199,11 +199,12 @@ private:
     Typing = 1,
     Discrete = 2,
   };
+  enum class CaretEdit : std::uint8_t { None, Append, Erase };
 
   bool insertionAllowed(std::string_view text, bool preedit = false) const;
   bool replaceTextRange(
       std::size_t start, std::size_t end, std::string_view text, EditCoalesceKind kind, bool preedit = false,
-      bool* textChanged = nullptr
+      bool* textChanged = nullptr, bool* exactEdit = nullptr
   );
   bool rewriteEdit(const EditSnapshot& before, EditSnapshot& after, bool preedit) const;
   void trackPreeditRange(const EditSnapshot& before, std::size_t replacedStart, std::size_t replacedEnd);
@@ -215,7 +216,7 @@ private:
   void notifyTextInputStateChanged(TextInputChangeCause cause);
   bool removePreeditText();
   void applyVisualState();
-  void updateDisplayText();
+  void updateDisplayText(CaretEdit edit = CaretEdit::None);
   void requestCaretUpdate(bool snapGlide = true);
   void updateInteractiveGeometry(bool laidOut = false);
   bool caretPaintEligible() const;
@@ -224,6 +225,8 @@ private:
   void paintCaretRect(const LayoutRect& rect);
   bool caretGlideEligible() const;
   void resetCaretGlide();
+  const TextCursorStop* caretGlideStop(std::size_t byte) const;
+  void queueCaretGlide(CaretEdit edit);
   void paintCaretGlide(float offset);
   void updateCaretGlide(const LayoutRect& rect, const LayoutRect& viewport, int lineIndex);
   bool caretTrailEligible() const;
@@ -357,7 +360,7 @@ private:
   // That stable binding is reused to shape committed geometry after native preedit cancellation.
   Renderer* m_renderer = nullptr;
   float m_projectedLayoutBaseline = 0.0F;
-  TextCharSpan m_labelPaintSpan;
+  float m_labelLayoutLeft = 0.0F;
   float m_projectedOriginY = 0.0F;
   float m_cachedLabelY = 0.0F;
   std::string m_labelVisibleSlice;
@@ -375,13 +378,17 @@ private:
   LayoutRect m_caretInsertionRect;
   struct CaretGlideGeometry {
     LayoutRect rect, viewport;
-    float insertionX, scale, scrollX, scrollY;
-    int lineIndex, lastLine;
+    TextCursorStop end;
+    float originX, originY, textX, textY, scale, scrollX, scrollY;
+    std::size_t displayEnd;
+    int lineIndex;
   };
   std::optional<CaretGlideGeometry> m_caretGlideGeometry;
   float m_caretGlideOffset = 0.0F;
   bool m_caretGlideEnabled = false;
-  bool m_caretGlidePending = false;
+  CaretEdit m_caretGlidePending = CaretEdit::None;
+  CaretEdit m_caretGlideEdit = CaretEdit::None;
+  TextCursorStop m_caretGlideBoundary;
   CaretShape m_caretShape = CaretShape::Line;
   CaretBlink m_caretBlink = CaretBlink::Step;
   bool m_caretTrailEnabled = false;
@@ -396,7 +403,7 @@ private:
   Timer m_trailTimer;
   LayoutRect m_caretTrailViewport;
   float m_caretTrailScale = 1.0F, m_caretTrailScrollX = 0.0F, m_caretTrailScrollY = 0.0F;
-  void updateClippedText(Renderer& renderer, RectNode* rect, SelectionText& item, Color color);
+  void updateClippedText(Renderer& renderer, const LayoutRect& rect, SelectionText& item, Color color);
   void updateTextOverlays(Renderer& renderer);
   float m_scrollOffset = 0.0F;
   float m_scrollOffsetY = 0.0F;

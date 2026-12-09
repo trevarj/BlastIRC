@@ -21,6 +21,13 @@ public:
   const std::string& fontFamily() const noexcept { return m_font.family; }
   const std::string& fontFeatures() const noexcept { return m_font.features; }
   std::optional<float> inkCenterY() const noexcept { return m_inkCenterY; }
+  const std::optional<LayoutRect>& paintExclusion() const noexcept { return m_paintExclusion; }
+
+  void setPaintExclusion(std::optional<LayoutRect> exclusion) {
+    if (!exclusion && !m_paintExclusion) return;
+    m_paintExclusion = exclusion;
+    markPaintDirty();
+  }
 
   // Optional paint target relative to the local baseline; layout metrics stay unchanged.
   void setInkCenterY(std::optional<float> center) {
@@ -148,6 +155,7 @@ public:
 
 private:
   std::string m_text;
+  std::optional<LayoutRect> m_paintExclusion;
   TextFont m_font;
   float m_fontSize = 14.0F;
   float m_maxWidth = 0.0F;

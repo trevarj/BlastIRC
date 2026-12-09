@@ -34,8 +34,8 @@ OTHER_CHANNEL = "#mission-control"
 JUMP = "Jump to next mention"
 SIZE = (1440, 960)
 TRAY_SIZE = 64
-LETTER_STROKES = ((18, 29), (27, 29), (43, 29))
-LETTER_GAPS = ((32, 27), (49, 29))
+LETTER_STROKES = ((13, 29), (22, 29), (40, 29))
+LETTER_GAPS = ((26, 26), (48, 29))
 LETTER_FILL = {
     0x24: {"unread": 0x78bdff, "mention": 0xff786e},
     0xf5: {"unread": 0x174ea6, "mention": 0xb4232d},
@@ -284,6 +284,11 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
                     "expected large, flat tray glyph")
             shade = ink[0] & 255
             require(ink[0] == shade * 0x010101, "idle tray glyph must be monochrome")
+            alpha = Image.frombytes("L", (TRAY_SIZE, TRAY_SIZE), pixmap[::4])
+            left, top, right, bottom = alpha.point(lambda value: 255 if value >= 128 else 0).getbbox()
+            require(right - left >= 56 and bottom - top >= 56, "wickless glyph must fill the tray canvas")
+            require(sum(value >= 128 for value in pixmap[top * TRAY_SIZE * 4:(top + 1) * TRAY_SIZE * 4:4])
+                    >= TRAY_SIZE // 3, "tray glyph must have a broad top edge, not a wick")
             require(all(pixel(pixmap, x, y) >> 24 == 0 for x, y in LETTER_STROKES),
                     "idle IRC strokes must remain transparent")
             require(all(pixel(pixmap, x, y) == 0xff000000 | ink[0] for x, y in LETTER_GAPS),
@@ -300,7 +305,7 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
             for i, ((after,), (before,)) in enumerate(zip(struct.iter_unpack("!I", pixmap),
                                                           struct.iter_unpack("!I", passive_pixmap))):
                 y, x = divmod(i, TRAY_SIZE)
-                if 17 <= x < 57 and 20 <= y < 40 and before >> 24 < 255:
+                if 8 <= x < 59 and 17 <= y < 44 and before >> 24 < 255:
                     continue
                 require(after == before, f"{fill} tray changed non-letter ink at ({x}, {y})")
 

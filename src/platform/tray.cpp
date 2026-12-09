@@ -129,7 +129,7 @@ std::array<Variant, 3> loadPixmaps(bool light) {
     using Rgb = std::array<int, 3>;
     const Rgb unread = light ? Rgb{0x17, 0x4e, 0xa6} : Rgb{0x78, 0xbd, 0xff};
     const Rgb mention = light ? Rgb{0xb4, 0x23, 0x2d} : Rgb{0xff, 0x78, 0x6e};
-    constexpr int lettersLeft = 17, lettersTop = 20, lettersRight = 57, lettersBottom = 40;
+    constexpr int lettersLeft = 8, lettersTop = 17, lettersRight = 59, lettersBottom = 44;
     auto colored = pixels;
     for (const auto badge : {UnreadBadge, MentionBadge}) {
         const auto &ink = badge == MentionBadge ? mention : unread;

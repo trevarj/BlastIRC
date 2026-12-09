@@ -1,14 +1,19 @@
-<div align="center"><img src="assets/icon.png" alt="BlastIRC" width="192"></div>
+# BlastIRC
 
-<div align="center"><img src="assets/screenshot.png" alt="BlastIRC channel with grouped two-line messages, a mention, and unread counts" width="768"></div>
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Wayland](https://img.shields.io/badge/display-Wayland-orange)](https://wayland.freedesktop.org/)
+[![Flatpak: build from source](https://img.shields.io/badge/Flatpak-build%20from%20source-4A90D9)](#flatpak)
+[![Nix](https://img.shields.io/badge/package-Nix-5277C3)](#nix)
 
-# BLAST IRC
+A native IRCv3 client for Wayland on x86-64 Linux. Connect directly or through soju or ZNC.
 
-A native IRCv3 client for x86_64 Linux and Wayland; X11 and Xwayland are not supported.
+![BlastIRC showing a channel, grouped messages, and unread counts](assets/screenshot.png)
 
-## Getting started
+## Install
 
-On x86_64 Linux with a Wayland session, build and install the Flatpak from a checkout. You need `flatpak`, `flatpak-builder`, and `appstream` (or use `nix develop .#flatpak` for the pinned tools). The first build downloads the Freedesktop 26.08 SDK and runtime from Flathub.
+### Flatpak
+
+Build from a checkout with `flatpak`, `flatpak-builder`, and `appstream`. On Nix, `nix develop .#flatpak` provides all three. Flathub supplies the Freedesktop 26.08 runtime and SDK, not the app.
 
 ```sh
 flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
@@ -18,9 +23,10 @@ flatpak-builder --user --arch=x86_64 --install-deps-from=flathub --install \
 flatpak run io.github.trevarj.blastirc
 ```
 
-For file picking and opening web links, your Wayland session needs an XDG Desktop Portal backend. Direct transfers can save into the desktop’s Downloads directory. The Flatpak uses runtime and system fonts and does not include the Nix package’s English dictionary or word-frequency file.
+File picking and link opening require an XDG Desktop Portal backend. Direct transfers can save to Downloads. Unlike the Nix build, the Flatpak doesn't bundle an English dictionary or word-frequency data.
 
-To share the build as a bundle:
+<details>
+<summary>Build a shareable Flatpak bundle</summary>
 
 ```sh
 flatpak build-bundle --arch=x86_64 \
@@ -28,41 +34,32 @@ flatpak build-bundle --arch=x86_64 \
   build-flatpak-repo build-flatpak/BlastIRC.flatpak io.github.trevarj.blastirc
 ```
 
-From a checkout with Nix:
+</details>
+
+### Nix
+
+From the checkout:
 
 ```sh
 nix run .
 ```
 
-To build separately, use `nix build .#default` and run `./result/bin/blastirc`; for development setup, see [Development and design](UI-DESIGN.md#verification-contract).
+Use `nix build` to get `./result/bin/blastirc`. Run `nix run .#install-dev` to add a launcher that rebuilds from the checkout when opened. It shares the main profile, so quit the regular instance first. Rerun the installer after changing the flake or lockfile.
 
-Run `nix run .#install-dev` from the checkout root to build the current source and install **BlastIRC (Dev)** in your app launcher. If the build fails, the launcher is left untouched. Opening it later rebuilds only what changed, including uncommitted edits, using the development environment cached at installation. Rerun the installer after changing the flake or its lockfile. It shares your BlastIRC settings and history; quit the stable instance first. No NixOS rebuild is needed.
+## Connect
 
-On the welcome screen, choose a server and nickname, add any auto-join channels, and select **Save and connect**. TLS is on by default. For a plaintext listener, turn off **TLS** under **Advanced options** and use the listener's port. Plaintext exposes messages and passwords to the network.
-
-For soju, choose **Add soju account** in **Settings → Networks**, enter the bouncer endpoint and base-account identity without a `/network` suffix, then set **Password (SASL PLAIN)** credentials and select **Save and connect**.
-
-If a TLS server or soju bouncer uses a self-signed certificate, choose **Review certificate…** after the connection fails. Confirm the SHA-256 fingerprint with the server administrator before selecting **Trust**. Trust applies only to that hostname, port, and certificate; manage it in the network's settings.
-
-Open `irc://` and `ircs://` links from your desktop or pass one to `blastirc`, for example `blastirc 'ircs://irc.libera.chat/#libera'`. BlastIRC asks before using an unfamiliar address or opening a plaintext link.
-
-Use `blastirc --profile-dir ~/IRC-work` for a separate, movable profile. Its `config`, `data`, and `cache` directories keep settings, trust, and history separate from the default profile. Quit before moving the directory; system keyring secrets stay with the system keyring, not the profile.
+- Choose a server and nick, then **Save and connect**. TLS is on by default. Plaintext exposes messages and passwords.
+- For soju, use **Settings → Networks → Add soju account** and enter your account name without a `/network` suffix. For a self-signed certificate, verify its SHA-256 fingerprint with the administrator before trusting it.
+- Open `irc://` and `ircs://` links from your desktop or pass one to `blastirc`. Use `blastirc --profile-dir ~/IRC-work` for separate settings and history. BlastIRC uses the system keyring for credentials.
 
 ## Features
 
-- Connect directly or through ZNC and soju with TLS, SASL authentication and native soju network management. Configure HTTP CONNECT or SOCKS5 per network; remote previews, uploads, avatars and direct transfers are unavailable through a proxy. Store IRC and upload credentials in the system keyring.
-- Choose messenger bubbles, adaptive traditional IRC rows or Traditional · two-line with indented message text. Bubbles and two-line group consecutive messages by sender and displayed minute.
-- Adjust message spacing, the chat clock and day dividers under **Appearance → Messages**. Use **Quote as text** for clients without reply tags, or `/format` and `/plain` to choose between typed formatting and literal text.
-- Use keyboard navigation, command and nickname completion, emoji completion and Emacs-style editing. Open **Chats** with `Ctrl+X B`, or cycle through unread channels and DMs with `Ctrl+X Ctrl+Space`.
-- Assign shortcuts in **Settings → Keyboard**. New actions start unbound. IRC command shortcuts fill the composer without sending; Undo restores the previous draft.
-- Exchange native IRCv3 typing indicators, replies, reactions and read markers, and load history when supported by the server or bouncer.
-- Search retained history across networks by sender or conversation, bookmark messages, and filter mentions and reactions in Activity. Click a result or desktop alert to jump to the original message. Add private notes in a nick’s profile.
-- Notifications default to DMs and highlights. Set a network or conversation to All, Highlights, Silent or Muted, and add highlight words, exceptions or replies to your messages. Muted chats retain their read position and show only highlight badges.
-- With a compatible system tray, closing the window keeps BlastIRC connected. Click its icon to restore the window; colored IRC lettering distinguishes unread messages and highlights. Hover for counts or open the tray menu to jump to the next mention or quit.
-- Arrange chats with manual ordering and cross-network categories, or hide muted chats until they are highlighted. Use `/list` to find channels and **Channel Tools** to manage lists the server supports.
-- Use Geist for the interface and choose Sans (Inter), Mono (JetBrains Mono), or any installed font for the conversation, including nicknames and the composer. Customize fonts, weights, sizes, and Noctalia colors independently. Appearance also offers transparency and optional background blur on supported Wayland compositors.
-- Review the exact file before upload. Supported images are stripped of identifying metadata and can optionally be resized. Zipline and Chibisafe are supported. Use `/dcc` for direct file transfers or Secure DCC with compatible peers; it exposes your IP and does not authenticate the peer.
-- Set **Idle auto-away** in Chat settings on compatible Wayland desktops, or opt in to **Release checks** in Data settings. Release checks never install anything.
+- IRCv3 replies, reactions, typing, read markers, and server history where supported.
+- Search across networks, bookmark messages, and jump to a message from a desktop notification. Closing the window keeps you connected on desktops with a compatible system tray.
+- Emacs-style editing, configurable keys, and command, nick, and emoji completion. Press `Ctrl+X B` to switch chats.
+- Bubble or traditional IRC layouts, separate interface and message fonts, and optional transparency and blur.
+- Per-chat notification rules, highlight words, and cross-network chat categories.
+- Review files before uploading, with metadata removal for supported images. Direct transfers support DCC and Secure DCC; both expose your IP and do not authenticate the peer.
 
 ## Screenshots
 

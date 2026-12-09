@@ -117,36 +117,34 @@ std::array<Variant, 3> loadPixmaps(bool light) {
         pixels[i] = pixels[i + 3];
         pixels[i + 1] = pixels[i + 2] = pixels[i + 3] = shade;
     }
-    const auto pixmap = [&] {
+    const auto pixmap = [width, height](const auto &argb) {
         auto *entry = g_variant_new(
             "(ii@ay)", width, height,
-            g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, pixels.data(), pixels.size(), 1));
+            g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, argb.data(), argb.size(), 1));
         return Variant(
             g_variant_ref_sink(g_variant_new_array(G_VARIANT_TYPE("(iiay)"), &entry, 1)));
     };
-    pixmaps[NoBadge] = pixmap();
+    pixmaps[NoBadge] = pixmap(pixels);
 
-    const int size = std::min(width, height);
-    const int radius = size * 11 / 64;
-    const int clearance = size * 13 / 64;
-    const int cx = radius + 1, cy = height - radius - 1;
-    using Argb = std::array<std::uint8_t, 4>;
-    constexpr Argb clear{}, red{0xff, 0xf4, 0x5a, 0x67};
-    const Argb unread{0xff, shade, shade, shade};
+    using Rgb = std::array<int, 3>;
+    const Rgb unread = light ? Rgb{0x17, 0x4e, 0xa6} : Rgb{0x78, 0xbd, 0xff};
+    const Rgb mention = light ? Rgb{0xb4, 0x23, 0x2d} : Rgb{0xff, 0x78, 0x6e};
+    constexpr int lettersLeft = 17, lettersTop = 20, lettersRight = 57, lettersBottom = 40;
+    auto colored = pixels;
     for (const auto badge : {UnreadBadge, MentionBadge}) {
-        const auto &dot = badge == MentionBadge ? red : unread;
-        for (int y = std::max(0, cy - clearance); y < std::min(height, cy + clearance + 1); ++y) {
-            for (int x = std::max(0, cx - clearance); x < std::min(width, cx + clearance + 1);
-                 ++x) {
-                const int dx = x - cx, dy = y - cy;
-                const int distance = dx * dx + dy * dy;
-                if (distance > clearance * clearance)
-                    continue;
-                const auto &color = distance <= radius * radius ? dot : clear;
-                std::copy(color.begin(), color.end(), pixels.data() + 4 * (y * width + x));
+        const auto &ink = badge == MentionBadge ? mention : unread;
+        for (int y = lettersTop; y < std::min(height, lettersBottom); ++y) {
+            for (int x = lettersLeft; x < std::min(width, lettersRight); ++x) {
+                const auto offset = 4 * (y * width + x);
+                const int alpha = pixels[offset];
+                colored[offset] = 0xff;
+                for (std::size_t channel = 0; channel < ink.size(); ++channel) {
+                    colored[offset + 1 + channel] =
+                        (shade * alpha + ink[channel] * (255 - alpha) + 127) / 255;
+                }
             }
         }
-        pixmaps[badge] = pixmap();
+        pixmaps[badge] = pixmap(colored);
     }
     return pixmaps;
 }

@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 from threading import Thread
 
+from PIL import Image
+
 from capture_readme import DemoIRC, NETWORK, NICK, CHANNEL
 from dpi_smoke import HeadlessSway, capture_png, main_surface_ids, require, stop_group, tree_windows
 from gui_smoke import native_library
@@ -31,7 +33,13 @@ MENU = "com.canonical.dbusmenu"
 OTHER_CHANNEL = "#mission-control"
 JUMP = "Jump to next mention"
 SIZE = (1440, 960)
-MENTION_DOT = 0xfff45a67
+TRAY_SIZE = 64
+LETTER_STROKES = ((18, 29), (27, 29), (43, 29))
+LETTER_GAPS = ((32, 27), (49, 29))
+LETTER_FILL = {
+    0x24: {"unread": 0x78bdff, "mention": 0xff786e},
+    0xf5: {"unread": 0x174ea6, "mention": 0xb4232d},
+}
 P, S, U = C.c_void_p, C.c_char_p, C.c_uint
 Method = C.CFUNCTYPE(None, P, S, S, S, S, P, P, P)
 GetProperty = C.CFUNCTYPE(P, P, S, S, S, S, P, P)
@@ -164,7 +172,7 @@ class TrayIRC(DemoIRC):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("build-native/blastirc"))
-    parser.add_argument("--output-dir", type=Path, required=True, help="new directory for smoke logs")
+    parser.add_argument("--output-dir", type=Path, required=True, help="new directory for smoke artifacts")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     artifacts = args.output_dir.resolve()
@@ -259,65 +267,42 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
             value = property_value("IconPixmap")
             match = re.fullmatch(r"\(<(\[.*\])>,\)", value)
             require(match, "expected nonempty StatusNotifierItem.IconPixmap")
-            pixmaps = [(width, height, bytes(pixels))
-                       for width, height, pixels in ast.literal_eval(match[1].replace("byte ", ""))]
-            require(pixmaps, "expected at least one tray pixmap")
-            require(property_value("IconName") == "(<''>,)",
-                    "IconName must yield to the tray glyph, even without a badge")
-            return pixmaps
+            pixmaps = ast.literal_eval(match[1].replace("byte ", ""))
+            require(len(pixmaps) == 1, "expected one native tray pixmap")
+            width, height, pixels = pixmaps[0]
+            require((width, height) == (TRAY_SIZE, TRAY_SIZE) and len(pixels) == width * height * 4,
+                    f"invalid ARGB tray pixmap, got {width}x{height}")
+            require(property_value("IconName") == "(<''>,)", "IconName must yield to the tray glyph")
+            return bytes(pixels)
 
-        def check_icon(pixmaps, badge=None, baseline=None):
-            if baseline is not None:
-                require(len(pixmaps) == len(baseline), "tray badge changed the pixmap count")
-            shades = []
-            for index, (width, height, pixels) in enumerate(pixmaps):
-                require(0 < width <= 64 and 0 < height <= 64 and len(pixels) == width * height * 4,
-                        f"invalid ARGB tray pixmap, got {width}x{height}")
-                argb = [pixel for pixel, in struct.iter_unpack("!I", pixels)]
-                ink = [pixel & 0xffffff for pixel in argb if pixel >> 24 >= 128 and pixel != MENTION_DOT]
-                require(len(ink) > width * height // 4 and len(set(ink)) == 1,
-                        "expected large, flat tray glyph")
-                tint = ink[0]
-                shade = tint & 255
-                require(tint == shade * 0x010101, "tray glyph must be monochrome")
-                shades.append(shade)
-                require((MENTION_DOT in argb) == (badge == "mention"), "wrong red mention badge state")
-                if badge is None:
+        def pixel(pixmap, x, y):
+            return struct.unpack_from("!I", pixmap, 4 * (y * TRAY_SIZE + x))[0]
+
+        def idle_shade(pixmap):
+            ink = [argb & 0xffffff for argb, in struct.iter_unpack("!I", pixmap) if argb >> 24 >= 128]
+            require(len(ink) > TRAY_SIZE ** 2 // 4 and len(set(ink)) == 1,
+                    "expected large, flat tray glyph")
+            shade = ink[0] & 255
+            require(ink[0] == shade * 0x010101, "idle tray glyph must be monochrome")
+            require(all(pixel(pixmap, x, y) >> 24 == 0 for x, y in LETTER_STROKES),
+                    "idle IRC strokes must remain transparent")
+            require(all(pixel(pixmap, x, y) == 0xff000000 | ink[0] for x, y in LETTER_GAPS),
+                    "idle R counter and C opening must retain solid glyph ink")
+            return shade
+
+        def check_fill(pixmap, fill):
+            if fill is None:
+                require(pixmap == passive_pixmap, "reading all channels did not restore the idle icon")
+                return
+            color = 0xff000000 | LETTER_FILL[shade][fill]
+            for letter, (x, y) in zip("IRC", LETTER_STROKES):
+                require(pixel(pixmap, x, y) == color, f"{fill} tray icon has the wrong {letter} fill")
+            for i, ((after,), (before,)) in enumerate(zip(struct.iter_unpack("!I", pixmap),
+                                                          struct.iter_unpack("!I", passive_pixmap))):
+                y, x = divmod(i, TRAY_SIZE)
+                if 17 <= x < 57 and 20 <= y < 40 and before >> 24 < 255:
                     continue
-                idle_width, idle_height, idle = baseline[index]
-                require((width, height) == (idle_width, idle_height), "tray badge resized the glyph")
-                require(all(pixels[i:i + 4] == idle[i:i + 4]
-                            for i in range(0, len(pixels), 4)
-                            if (i // 4) % width >= width // 2 or (i // 4) // width < height * .6),
-                        "tray badge must leave the lettering area and right-hand tail intact")
-
-                color = MENTION_DOT if badge == "mention" else 0xff000000 | tint
-                start = (width // 5, height * 4 // 5)
-                require(argb[start[1] * width + start[0]] == color, "wrong ink at the lower-left badge")
-                dot = {start}
-                pending = [start]
-                while pending:
-                    x, y = pending.pop()
-                    for ny in range(max(y - 1, 0), min(y + 2, height)):
-                        for nx in range(max(x - 1, 0), min(x + 2, width)):
-                            if (nx, ny) in dot:
-                                continue
-                            pixel = argb[ny * width + nx]
-                            if pixel == color:
-                                dot.add((nx, ny))
-                                pending.append((nx, ny))
-                            else:
-                                require(pixel >> 24 == 0, "tray badge touches the glyph")
-                require(len(dot) >= width * height * 0.08, "tray badge is too small")
-                xs, ys = zip(*dot)
-                x, y = (min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2
-                require(x < width / 4 and y > height * 3 / 4, "tray badge must be in the lower left")
-                require(all((x + dx, y + dy) in dot for dx in (-1, 0, 1) for dy in (-1, 0, 1)),
-                        "tray badge center is not solid")
-                for y in range(min(ys), max(ys) + 1):
-                    row = [x for x, py in dot if py == y]
-                    require(len(row) == max(row) - min(row) + 1, "tray badge has a gap")
-            return shades
+                require(after == before, f"{fill} tray changed non-letter ink at ({x}, {y})")
 
         initial, = sway.until("initial native window", windows)
         surface, _, top = main_surface_ids(trace)
@@ -326,9 +311,9 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
         require(property_value("ItemIsMenu") == "(<false>,)", "tray left click must activate the item")
         sway.until("empty BlastIRC tooltip", lambda: tooltip("No unread channels"))
         sway.until("disabled jump without unread channels", lambda: jump_enabled("false"))
-        original_pixmaps = passive_pixmaps = icon()
-        require(all(shade > 127 for shade in check_icon(passive_pixmaps)),
-                "expected light tray ink under the default dark palette")
+        original_pixmap = passive_pixmap = icon()
+        shade = idle_shade(passive_pixmap)
+        require(shade == 0xf5, "expected light tray ink under the default dark palette")
         joined = dict(server.joined.get(timeout=10) for _ in range(2))
         require(set(joined) == {CHANNEL, OTHER_CHANNEL}, f"unexpected IRC joins: {list(joined)}")
 
@@ -361,7 +346,7 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
 
         sway.until("xdg_toplevel close followed by destruction", native_closed)
 
-        def updates_tray(line, badge, icon_changed, *expected):
+        def updates_tray(line, fill, icon_changed, *expected):
             watcher.dispatch()
             previous = watcher.changes[b"NewToolTip"]
             previous_icon = watcher.changes[b"NewIcon"]
@@ -377,21 +362,21 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
 
             sway.until(f"NewToolTip and hidden IRC unread counts {expected}", updated)
             if icon_changed:
-                sway.until("NewIcon for the changed unread badge",
+                sway.until("NewIcon for the changed lettering",
                            lambda: watcher.dispatch() and watcher.changes[b"NewIcon"] > previous_icon)
-            pixmaps = icon()
-            check_icon(pixmaps, badge, passive_pixmaps)
+            pixmap = icon()
+            check_fill(pixmap, fill)
             watcher.dispatch()
             require(watcher.changes[b"NewIcon"] == previous_icon + icon_changed,
-                    "NewIcon must fire once per badge transition and not for count-only changes")
+                    "NewIcon must fire once per lettering transition and not for count-only changes")
             require(not windows(), "IRC traffic remapped the hidden native window")
-            return pixmaps
+            return pixmap
 
         def message(channel, stamp, text):
             return f"@time={stamp};msgid={channel[1:]}-{stamp} :nova!demo@localhost PRIVMSG {channel} :{text}"
 
-        def unread(channel, stamp, text, badge, icon_changed, *expected):
-            return updates_tray(message(channel, stamp, text), badge, icon_changed, *expected)
+        def unread(channel, stamp, text, fill, icon_changed, *expected):
+            return updates_tray(message(channel, stamp, text), fill, icon_changed, *expected)
 
         base = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=2)
 
@@ -401,6 +386,8 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
         palette = config / "noctalia.toml"
         primary = f"{CHANNEL} ({NETWORK})"
         other = f"{OTHER_CHANNEL} ({NETWORK})"
+        # Columns: idle, unread, mention. Rows: 16px then 24px, dark palette above light.
+        sheet = Image.new("RGB", (84, 112))
         for light in (False, True):
             if light:
                 palette.write_text("""[colors]
@@ -414,31 +401,40 @@ error = '#ba1a1a'
                 client.send_signal(SIGUSR1)
 
                 def light_palette():
-                    pixmaps = icon()
-                    return pixmaps if all(shade < 128 for shade in check_icon(pixmaps)) else None
+                    pixmap = icon()
+                    return pixmap if idle_shade(pixmap) == 0x24 else None
 
-                passive_pixmaps = sway.until("light palette with dark tray ink", light_palette)
+                passive_pixmap = sway.until("light palette with dark tray ink", light_palette)
+                shade = 0x24
             offset = 4 if light else 0
             first, second, elsewhere, mention = map(stamp, range(offset, offset + 4))
             unread(CHANNEL, first, "first unread", "unread", True, f"{primary}: 1")
-            plain_pixmaps = unread(CHANNEL, second, "second unread", "unread", False, f"{primary}: 2")
+            plain_pixmap = unread(CHANNEL, second, "second unread", "unread", False, f"{primary}: 2")
             unread(OTHER_CHANNEL, elsewhere, "first elsewhere",
                    "unread", False, f"{other}: 1", f"{primary}: 2")
             sway.until("disabled jump with only plain unread messages", lambda: jump_enabled("false"))
-            unread(OTHER_CHANNEL, mention, f"{NICK}: second elsewhere",
-                   "mention", True, f"{other}: 1 mention", f"{other}: 2", f"{primary}: 2")
+            mention_pixmap = unread(OTHER_CHANNEL, mention, f"{NICK}: second elsewhere",
+                                    "mention", True, f"{other}: 1 mention", f"{other}: 2", f"{primary}: 2")
             sway.until("enabled jump with one unread mention", lambda: jump_enabled("true"))
             plain_again = updates_tray(f":irc.demo MARKREAD {OTHER_CHANNEL} timestamp={mention}",
                                        "unread", True, f"{primary}: 2")
-            require(plain_again == plain_pixmaps, "reading the mention channel did not restore the unread icon")
-            cleared = updates_tray(f":irc.demo MARKREAD {CHANNEL} timestamp={second}",
-                                   None, True, "No unread channels")
-            require(cleared == passive_pixmaps, "reading all channels did not restore the idle icon")
+            require(plain_again == plain_pixmap, "reading the mention channel did not restore the unread icon")
+            updates_tray(f":irc.demo MARKREAD {CHANNEL} timestamp={second}",
+                         None, True, "No unread channels")
             sway.until("disabled jump after read markers clear the mentions", lambda: jump_enabled("false"))
+            for column, pixmap in enumerate((passive_pixmap, plain_pixmap, mention_pixmap)):
+                rgba = Image.frombytes("RGBA", (TRAY_SIZE, TRAY_SIZE), pixmap, "raw", "ARGB")
+                for row, size in enumerate((16, 24), 2 * light):
+                    x, y = 28 * column, 28 * row
+                    sheet.paste("#f5f5f5" if light else "#242424", (x, y, x + 28, y + 28))
+                    cell = rgba.resize((size, size), Image.Resampling.LANCZOS)
+                    pad = (28 - size) // 2
+                    sheet.paste(cell, (x + pad, y + pad), cell)
+        sheet.save(artifacts / "tray-pixmaps.png")
 
         palette.unlink()
         client.send_signal(SIGUSR1)
-        sway.until("default dark palette to restore light tray ink", lambda: icon() == original_pixmaps)
+        sway.until("default dark palette to restore light tray ink", lambda: icon() == original_pixmap)
 
         oldest = "Copper telescope"
         following = "Silver compass"
@@ -540,7 +536,7 @@ error = '#ba1a1a'
         require(client.wait(timeout=10) == 0, "Quit menu action did not exit cleanly")
 
     print("Tray smoke passed: native focus and remap, one-shot tray activation token, "
-          "unread badges in both palettes, exact mention jumps, notification activation, "
+          "unread and mention lettering in both palettes, exact mention jumps, notification activation, "
           "Open, watcher loss, and Quit")
 
 

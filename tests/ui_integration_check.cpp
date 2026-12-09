@@ -8635,7 +8635,7 @@ void messageAutoscrollCheck() {
         Message message;
         message.id = "autoscroll-" + std::to_string(i);
         message.nick = "Peer";
-        message.text = "Retained message history " + std::string(80, 'x');
+        message.text = "Retained " + message.id + ": " + std::string(80, 'x');
         message.time = "2026-11-07T12:34:56Z";
         message.timestamp = i + 1;
         buffer.messages.push_back(std::move(message));
@@ -8676,6 +8676,30 @@ void messageAutoscrollCheck() {
     dispatcher.setFocus(autoscrollFocus);
     frame();
     const auto anchor = pointerPoint(*scroll);
+    const auto findMessage = [&](auto &&self, Node &node, std::string_view token,
+                                 bool nearCenter) -> const TextNode * {
+        if (!node.visible())
+            return nullptr;
+        if (const auto *text = dynamic_cast<const TextNode *>(&node);
+            text && text->text().contains(token) &&
+            (!nearCenter || std::abs(pointerPoint(*text)[1] - anchor[1]) < 48))
+            return text;
+        for (const auto &child : node.children())
+            if (const auto *match = self(self, *child, token, nearCenter))
+                return match;
+        return nullptr;
+    };
+    const auto *sample = findMessage(findMessage, *scroll, "autoscroll-", true);
+    assert(sample);
+    const auto startId = sample->text().find("autoscroll-");
+    const auto endId = sample->text().find(':', startId);
+    assert(endId != std::string::npos);
+    const auto token = sample->text().substr(startId, endId - startId + 1);
+    const auto messageY = [&] {
+        const auto *text = findMessage(findMessage, *scroll, token, false);
+        assert(text);
+        return pointerPoint(*text)[1];
+    };
     std::uint32_t serial = 71000;
     const auto button = [&](std::uint32_t code, bool pressed, const auto &point) {
         if (pressed)
@@ -8694,21 +8718,22 @@ void messageAutoscrollCheck() {
         dispatcher.pointerMotion(anchor[0], anchor[1] + delta, ++serial);
     };
     start();
-    const float initial = scroll->scrollOffset();
+    const float initial = messageY();
     move(4);
     frame();
     frame();
-    assert(scroll->scrollOffset() == initial); // Deadzone, even with effects disabled.
+    assert(messageY() == initial); // Deadzone, even with effects disabled.
     move(-60);
     frame();
-    const float older = scroll->scrollOffset();
+    const float older = messageY();
     frame();
-    assert(older < initial && scroll->scrollOffset() < older);
+    const float oldest = messageY();
+    assert(older > initial && oldest > older);
     move(60);
     frame();
-    const float newer = scroll->scrollOffset();
+    const float newer = messageY();
     frame();
-    assert(scroll->scrollOffset() > newer);
+    assert(newer < oldest && messageY() < newer);
     assert(input->editingStateMatches(editing) && buffer.draft == edgeDrafts[0]);
     hostKey(ui, dispatcher, XKB_KEY_Escape);
     const float stopped = scroll->scrollOffset();

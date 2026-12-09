@@ -1,0 +1,108 @@
+#include "irc/protocol.hpp"
+#include "platform/desktop_services.hpp"
+#include <arpa/inet.h>
+#include <cassert>
+#include <cstdlib>
+#include <poll.h>
+#include <string_view>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+using blast::irc::parseLink;
+
+void linkChecks() {
+    const auto link = parseLink("IRCS://irc.Example:7000/%23one,#two");
+    assert(link && link->tls && link->port == 7000 && link->host == "irc.example" &&
+           link->channels == (std::vector<std::string>{"#one", "#two"}));
+    const auto ipv6 = parseLink("irc://[::1]/room");
+    assert(ipv6 && !ipv6->tls && ipv6->port == 6667 && ipv6->host == "::1" &&
+           ipv6->channels == std::vector<std::string>{"#room"});
+    for (auto malformed : {"irc://user:pass@irc.example/#room", "irc://user%40irc.example/",
+                           "ircs://host/#room?pass=hidden", "ircs://host/#room,needkey",
+                           "ircs://host/#room%00", "ircs://host/#room%0D%0AQUIT",
+                           "ircs://host/#room%20password", "ircs://host/#room%7f",
+                           "ircs://host/#room%ff", "ircs://host/#room%C2%85",
+                           "irc://host:/", "irc://[::1]x/", "irc://host:65536/"})
+        assert(!parseLink(malformed));
+}
+
+void profileChecks() {
+    char path[] = "/tmp/blastirc-profile-check-XXXXXX";
+    assert(mkdtemp(path));
+    const fs::path directory(path), root = directory / "one", other = directory / "two";
+    fs::create_directory(root);
+    fs::create_directory_symlink(root, directory / "alias");
+    blast::ProfileActivation primary(root);
+    assert(!primary.forward({}));
+    blast::ProfileActivation secondary(directory / "alias");
+    blast::ProfileActivation independent(other);
+    assert(!independent.forward({}));
+    assert(fs::path(std::getenv("XDG_CONFIG_HOME")) == other / "config");
+    assert(fs::path(std::getenv("XDG_DATA_HOME")) == other / "data");
+    assert(fs::path(std::getenv("XDG_CACHE_HOME")) == other / "cache");
+    assert(!fs::exists(root / "config") && !fs::exists(other));
+    const blast::DesktopActivation request{"fixture-token", {"ircs://host/#room", "irc://other/"}};
+    assert(secondary.forward(request));
+    assert(independent.receive().empty());
+    const auto delivered = primary.receive();
+    assert(delivered.size() == 1 && delivered.front().token == request.token &&
+           delivered.front().links == request.links);
+    fs::remove_all(directory);
+}
+
+void releaseChecks() {
+    const auto fixture = [](std::string_view tag, bool prerelease = false) {
+        return "{\"draft\":false,\"prerelease\":" + std::string(prerelease ? "true" : "false") +
+               ",\"html_url\":\"https://unrelated.example\",\"tag_name\":\"" + std::string(tag) + "\"}";
+    };
+    assert(blast::newerRelease("0.10.0", fixture("v0.9.9")).empty());
+    assert(blast::newerRelease("0.10.0", fixture("v0.10.0")).empty());
+    assert(blast::newerRelease("0.10.0", fixture("0.10.1")) == "0.10.1");
+    assert(blast::newerRelease("0.10.0", fixture("v1.0.0")) == "v1.0.0");
+    assert(blast::newerRelease("0.10.0", fixture("v1.0.0", true)).empty());
+    assert(blast::newerRelease("0.10.0", fixture("v1.0.0-rc.2")).empty());
+    assert(blast::newerRelease("0.10.0", "{\"message\":\"Not Found\"}").empty());
+
+    const int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(listener >= 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0);
+    assert(listen(listener, 1) == 0);
+    socklen_t length = sizeof(address);
+    assert(getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+    const auto proxy = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+    assert(setenv("https_proxy", proxy.c_str(), 1) == 0);
+    assert(setenv("HTTPS_PROXY", proxy.c_str(), 1) == 0);
+    assert(setenv("no_proxy", "", 1) == 0);
+    assert(setenv("NO_PROXY", "", 1) == 0);
+    blast::ReleaseCheck check;
+    check.update(false);
+    pollfd incoming{listener, POLLIN, 0};
+    assert(poll(&incoming, 1, 150) == 0);
+    check.update(true);
+    assert(poll(&incoming, 1, 2500) == 1);
+    const int request = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    assert(request >= 0);
+    incoming = {request, POLLIN, 0};
+    std::string header;
+    while (header.find('\n') == header.npos && header.size() < 1024) {
+        assert(poll(&incoming, 1, 1000) == 1);
+        char buffer[1024];
+        const auto count = recv(request, buffer, sizeof(buffer), MSG_DONTWAIT);
+        assert(count > 0);
+        header.append(buffer, static_cast<std::size_t>(count));
+    }
+    assert(header.starts_with("CONNECT api.github.com:443 HTTP/"));
+    check.update(false);
+    close(request);
+    close(listener);
+}
+
+int main() {
+    linkChecks();
+    profileChecks();
+    releaseChecks();
+}

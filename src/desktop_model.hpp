@@ -5,10 +5,11 @@
 
 namespace blast {
 template <class T> using DesktopMapEdits = map<string, std::optional<T>>;
+inline constexpr size_t desktopSettingsFieldCapacity = 80;
 
 struct DesktopSettingsEdit {
     std::optional<Settings> values;
-    std::bitset<64> fields;
+    std::bitset<desktopSettingsFieldCapacity> fields;
     DesktopMapEdits<string> workspace;
     DesktopMapEdits<MessageLayout> messageLayouts;
     DesktopMapEdits<PresenceMode> channelPresence;
@@ -37,7 +38,7 @@ struct DesktopInput {
     std::optional<bool> firstRun;
     std::optional<std::optional<ConnectionSetup>> connectionSetup;
     std::optional<uint64_t> settingsSaveRequest;
-    std::optional<string> dismissWhois, dismissChannelTools;
+    std::optional<string> dismissWhois, dismissChannelTools, dismissChannelDirectory;
     vector<DesktopDraftEdit> drafts;
     bool empty() const;
     void apply(Model &);
@@ -45,6 +46,8 @@ struct DesktopInput {
 
 struct DesktopBufferMetadata {
     string id, server, target, title, kind, topic, readMarker, avatar, avatarPath, searchSource;
+    PeerPresence peerPresence = PeerPresence::Unknown;
+    string profileName;
     int64_t lastChatTimestamp = 0, lastChatSequence = 0;
     string lastChatTime;
     uint64_t messagesRevision = 0, messagesContentRevision = 0, participationRevision = 0;
@@ -54,6 +57,8 @@ struct DesktopBufferMetadata {
     HistorySyncState initialHistorySync = HistorySyncState::Idle;
     HistoryState historyState;
     bool loading = false, joined = false, muted = false, archived = false;
+    NotificationLevel notificationOverride = NotificationLevel::Inherit;
+    std::optional<MessageReadKey> readKey;
 };
 
 struct DesktopBufferPatch {
@@ -78,12 +83,15 @@ struct DesktopUpdate {
     vector<ServerConfig> servers;
     map<string, Network> networks;
     string activeBuffer, status, onboardingNetwork;
+    string credentialMigrationError;
     bool firstRun = true, quit = false;
     std::optional<ConnectionSetup> connectionSetup;
     uint64_t draftResetRevision = 0, preferencesResetRevision = 0, cacheResetRevision = 0;
     SettingsSaveResult settingsSaveResult;
     WhoisProfile whoisProfile;
-    ChannelToolsState channelTools;
+    std::optional<ChannelToolsState> channelTools;
+    ChannelDirectoryState channelDirectory;
+    std::shared_ptr<const DccPanel> dcc;
     SourceJumpRequest pendingSourceJump;
     vector<Event> effects;
     vector<DesktopRename> renames;
@@ -107,7 +115,7 @@ class DesktopFrontend {
     uint64_t revision_ = 0, renamesSeen_ = 0, renamesSent_ = 0;
     std::shared_ptr<const Settings> sharedSettings_;
     Settings observedSettings_;
-    std::array<uint64_t, 64> settingsRevisions_{};
+    std::array<uint64_t, desktopSettingsFieldCapacity> settingsRevisions_{};
     map<string, uint64_t> workspaceRevisions_, layoutRevisions_, presenceRevisions_, foolRevisions_;
     DesktopField<vector<Identity>> identities_;
     DesktopField<vector<ServerConfig>> servers_;
@@ -115,7 +123,7 @@ class DesktopFrontend {
     DesktopField<bool> firstRun_{true};
     DesktopField<std::optional<ConnectionSetup>> connectionSetup_;
     DesktopField<uint64_t> settingsSaveRequest_;
-    DesktopField<bool> whoisOpen_, channelToolsOpen_;
+    DesktopField<bool> whoisOpen_, channelToolsOpen_, channelDirectoryOpen_;
     struct Draft {
         DesktopField<string> local;
         string core;
@@ -144,7 +152,9 @@ class DesktopProjection {
                                vector<DesktopBufferPatch> &, vector<string> &);
     map<string, BufferBaseline> buffers_, mentionSources_;
     std::optional<uint64_t> mentionSourcesRevision_;
+    std::optional<std::array<uint64_t, 3>> channelToolsStamp_;
     std::shared_ptr<const Settings> settings_;
+    std::shared_ptr<const DccPanel> dcc_;
     uint64_t renameSequence_ = 0, appliedRevision_ = 0;
     vector<DesktopRename> renames_;
     struct RenameRoute {

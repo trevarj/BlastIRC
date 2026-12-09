@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <wayland/surface.h>
@@ -26,6 +27,7 @@ class Window final : public Surface {
     void setMinimumHeight(std::uint32_t height);
     bool supportsBackgroundBlur() const;
     void setBackgroundBlur(bool enabled);
+    std::optional<bool> desktopIdle(std::uint32_t timeoutMs);
     void minimize();
     void toggleMaximize();
     void beginMove(std::uint32_t serial);

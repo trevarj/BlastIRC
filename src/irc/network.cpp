@@ -1,4 +1,5 @@
 #include "network.hpp"
+#include "dcc.hpp"
 #include "protocol.hpp"
 #include "sts.hpp"
 #include <algorithm>
@@ -231,15 +232,31 @@ const vector<vector<string>> aliases = {
 } // namespace
 
 struct NetworkClient::Impl {
+    struct DccAnnouncement {
+        string target, text, host, account;
+        dcc::SignalReceipt receipt;
+        Clock::time_point verifiedUntil = Clock::time_point::max();
+        bool hostVerified = false, accountVerified = false, canceled = false;
+
+        bool pending() const {
+            return !canceled && Clock::now() < verifiedUntil && receipt(dcc::Signal::Pending);
+        }
+        void fail() {
+            if (!canceled) receipt(dcc::Signal::Failed);
+            canceled = true;
+        }
+    };
     struct Request {
         string type, target, text, extra, submission;
         string commandId{};
         string fallbackNick{};
         bool initial = false;
         vector<string> targets{};
+        map<string, string> profile{};
         HistoryRequest history{};
         Clock::time_point admitted = Clock::now();
         bool timestampRetry = false;
+        std::shared_ptr<DccAnnouncement> dcc{};
     };
     struct SentMultiline {
         Request request;
@@ -307,6 +324,8 @@ struct NetworkClient::Impl {
         string modeList{};
         bool retired = false;
         bool uncertainTarget = false;
+        size_t listKind = channelListKinds.size(), directoryRows = 0;
+        std::shared_ptr<DccAnnouncement> dcc{};
     };
     std::deque<Command> commands;
     std::deque<Command> supplementalCommands;
@@ -340,6 +359,16 @@ struct NetworkClient::Impl {
     string sojuCommand, sojuId, sojuLabel;
     Clock::time_point sojuDeadline;
     unsigned nickRetries = 0;
+    bool regain = false, regainPending = false, preferredFree = false;
+    Clock::time_point nextRegain{}, lastRegain{}, nextProfileLookup{};
+    vector<string> peerTargets;
+    map<string, string> watched;
+    map<string, string> pendingProfileLookups;
+    set<string> knownProfileTargets;
+    string watchCommand;
+    bool watchAway = false;
+    size_t watchLimit = 1024, refusedWatchLimit = 1024;
+    map<string, string> profileSent;
     string nick, mechanism, receive, pingToken;
     Clock::time_point lastReceive, lastPing, registrationDeadline, pingSent;
     std::map<string, string> advertised, isupport;
@@ -368,6 +397,8 @@ struct NetworkClient::Impl {
     struct OutputFrame {
         string bytes, label;
         bool echoExpected = false;
+        bool tlsRetry = false;
+        std::shared_ptr<DccAnnouncement> dcc{};
     };
     std::deque<OutputFrame> output;
     size_t outputOffset = 0;
@@ -508,8 +539,9 @@ struct NetworkClient::Impl {
         }
     }
     string diagnostic(string s) const {
-        for (const auto *secret : {&identity.password, &config.password})
-            if (!secret->empty()) {
+        for (const auto *secret :
+             {&identity.password, &config.password, config.proxy ? &config.proxy->password : nullptr})
+            if (secret && !secret->empty()) {
                 size_t p = 0;
                 while ((p = s.find(*secret, p)) != string::npos) {
                     s.replace(p, secret->size(), "[redacted]");
@@ -532,6 +564,21 @@ struct NetworkClient::Impl {
         e.type = "state";
         e.text = s;
         e.nick = nick;
+        if (s == "Ready") {
+            sockaddr_storage addr{};
+            socklen_t len = sizeof(addr);
+            char address[INET6_ADDRSTRLEN]{};
+            if (getsockname(socket, reinterpret_cast<sockaddr *>(&addr), &len) == 0) {
+                if (addr.ss_family == AF_INET)
+                    inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in &>(addr).sin_addr,
+                              address, sizeof(address));
+                else if (addr.ss_family == AF_INET6)
+                    inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6 &>(addr).sin6_addr,
+                              address, sizeof(address));
+            }
+            if (dcc::numericAddress(address))
+                e.tags["dcc-local-address"] = address;
+        }
         if (!err.empty())
             e.tags["error"] = diagnostic(err);
         if (certificate) {
@@ -591,6 +638,10 @@ struct NetworkClient::Impl {
         failedSend(target, text, l, reason);
     }
     void rejectRequest(const Request &r, const string &reason) {
+        if (r.dcc) {
+            r.dcc->fail();
+            return;
+        }
         if (r.type == "history" || r.type == "search") {
             deliver(historyFailure(r, reason));
             return;
@@ -794,8 +845,12 @@ struct NetworkClient::Impl {
                        r.submission.size() + r.commandId.size() + r.fallbackNick.size() +
                        r.history.first.id.size() + r.history.first.time.size() +
                        r.history.second.id.size() + r.history.second.time.size();
+        if (r.dcc)
+            bytes += r.dcc->target.size() + r.dcc->text.size() + r.dcc->host.size() + r.dcc->account.size();
         for (const auto &target : r.targets)
             bytes += target.size();
+        for (const auto &[key, value] : r.profile)
+            bytes += key.size() + value.size();
         std::lock_guard lock(queueMutex);
         if (!accepting)
             throw std::runtime_error("IRC client is stopped or reconnecting");
@@ -871,7 +926,8 @@ struct NetworkClient::Impl {
             resolution = std::make_shared<Resolution>();
             auto result = resolution;
             result->notify = fcntl(wake[1], F_DUPFD_CLOEXEC, 0);
-            string host = config.host, port = std::to_string(config.port);
+            string host = config.proxy ? config.proxy->host : config.host;
+            string port = std::to_string(config.proxy ? config.proxy->port : config.port);
             std::thread([result, host, port] {
                 addrinfo hints{};
                 hints.ai_family = AF_UNSPEC;
@@ -957,7 +1013,162 @@ struct NetworkClient::Impl {
         }
         return 0;
     }
+    void proxyWait(short events, Clock::time_point deadline) {
+        if (stopping)
+            throw Failure("Proxy handshake interrupted");
+        const auto remaining =
+            std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (remaining <= 0)
+            throw Failure("Proxy handshake timed out");
+        waitFd(events, static_cast<int>(remaining));
+    }
+    size_t proxyReceive(void *data, size_t size, Clock::time_point deadline, int flags = 0) {
+        while (!stopping && Clock::now() < deadline) {
+            const auto count = ::recv(socket, data, size, flags);
+            if (count > 0)
+                return static_cast<size_t>(count);
+            if (count == 0)
+                throw Failure("Proxy closed the connection during negotiation");
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                proxyWait(POLLIN, deadline);
+            else if (errno != EINTR)
+                throw Failure("Could not read the proxy response");
+        }
+        throw Failure("Proxy handshake timed out");
+    }
+    void proxyRead(void *data, size_t size, Clock::time_point deadline) {
+        auto *bytes = static_cast<unsigned char *>(data);
+        while (size) {
+            const auto count = proxyReceive(bytes, size, deadline);
+            size -= count;
+            bytes += count;
+        }
+    }
+    void proxySend(std::string_view data, Clock::time_point deadline) {
+        while (!data.empty() && !stopping && Clock::now() < deadline) {
+            const auto count = ::send(socket, data.data(), data.size(), MSG_NOSIGNAL);
+            if (count > 0)
+                data.remove_prefix(static_cast<size_t>(count));
+            else if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                proxyWait(POLLOUT, deadline);
+            else if (count >= 0 || errno != EINTR)
+                throw Failure("Could not write the proxy request");
+        }
+        if (!data.empty())
+            throw Failure("Proxy handshake timed out");
+    }
+    void httpConnect(const irc::ProxyConfig &proxy, Clock::time_point deadline) {
+        const auto authority = (config.host.find(':') == string::npos
+                                    ? config.host
+                                    : "[" + config.host + "]") +
+                               ":" + std::to_string(config.port);
+        string request = "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n";
+        if (!proxy.username.empty())
+            request += "Proxy-Authorization: Basic " +
+                       base64(proxy.username + ":" + proxy.password) + "\r\n";
+        proxySend(request + "\r\n", deadline);
+
+        std::array<char, 16384> header;
+        size_t used = 0, budget = header.size();
+        while (budget) {
+            // Leave any bytes sent by the IRC origin in the socket for TLS or IRC.
+            const auto count = proxyReceive(header.data() + used, budget, deadline, MSG_PEEK);
+            const std::string_view received(header.data(), used + count);
+            const auto end = received.find("\r\n\r\n", used > 3 ? used - 3 : 0);
+            const auto consume = end == received.npos ? count : end + 4 - used;
+            proxyRead(header.data() + used, consume, deadline);
+            used += consume;
+            budget -= consume;
+            if (end == received.npos)
+                continue;
+            const auto status = received.substr(0, received.find("\r\n"));
+            int code = 0;
+            if (status.size() < 12 ||
+                (!status.starts_with("HTTP/1.0 ") && !status.starts_with("HTTP/1.1 ")) ||
+                (status.size() > 12 && status[12] != ' ') ||
+                std::from_chars(status.data() + 9, status.data() + 12, code).ptr !=
+                    status.data() + 12 ||
+                code < 100 || code > 599)
+                throw Failure("Invalid HTTP CONNECT reply", true);
+            if (code / 100 == 1 && code != 101) {
+                used = 0;
+                continue;
+            }
+            if (code == 407)
+                throw Failure("HTTP proxy authentication failed", true);
+            if (code / 100 != 2)
+                throw Failure("HTTP proxy refused the tunnel (status " + std::to_string(code) +
+                                  ")",
+                              code / 100 != 5);
+            return;
+        }
+        throw Failure("HTTP CONNECT reply exceeds the header limit", true);
+    }
+    void socksConnect(const irc::ProxyConfig &proxy, Clock::time_point deadline) {
+        const char method = proxy.username.empty() ? '\x00' : '\x02';
+        const char greeting[] = {'\x05', '\x01', method};
+        proxySend({greeting, sizeof(greeting)}, deadline);
+        std::array<unsigned char, 257> reply;
+        proxyRead(reply.data(), 2, deadline);
+        if (reply[0] != 5 || reply[1] != method)
+            throw Failure("SOCKS5 proxy rejected the configured authentication method", true);
+        if (method == '\x02') {
+            string auth{'\x01', static_cast<char>(proxy.username.size())};
+            auth += proxy.username;
+            auth += static_cast<char>(proxy.password.size());
+            auth += proxy.password;
+            proxySend(auth, deadline);
+            proxyRead(reply.data(), 2, deadline);
+            if (reply[0] != 1 || reply[1] != 0)
+                throw Failure("SOCKS5 proxy authentication failed", true);
+        }
+
+        string request("\x05\x01\x00", 3);
+        in6_addr ip{};
+        if (inet_pton(AF_INET, config.host.c_str(), &ip) == 1) {
+            request += '\x01';
+            request.append(reinterpret_cast<const char *>(&ip), 4);
+        } else if (inet_pton(AF_INET6, config.host.c_str(), &ip) == 1) {
+            request += '\x04';
+            request.append(reinterpret_cast<const char *>(&ip), 16);
+        } else {
+            request += '\x03';
+            request += static_cast<char>(config.host.size());
+            request += config.host;
+        }
+        request += static_cast<char>(config.port >> 8);
+        request += static_cast<char>(config.port & 255);
+        proxySend(request, deadline);
+        proxyRead(reply.data(), 4, deadline);
+        if (reply[0] != 5 || reply[2] != 0)
+            throw Failure("Invalid SOCKS5 CONNECT reply", true);
+        if (reply[1] != 0)
+            throw Failure("SOCKS5 proxy refused the tunnel (code " +
+                          std::to_string(reply[1]) + ")");
+        size_t length = 0;
+        switch (reply[3]) {
+        case 1:
+            length = 4;
+            break;
+        case 4:
+            length = 16;
+            break;
+        case 3:
+            proxyRead(reply.data(), 1, deadline);
+            length = reply[0];
+            break;
+        }
+        if (!length)
+            throw Failure("Invalid SOCKS5 CONNECT address", true);
+        proxyRead(reply.data(), length + 2, deadline);
+    }
     void connectTransport() {
+        if (const auto &proxy = config.proxy) {
+            if (const auto error = irc::proxyConfigError(*proxy); !error.empty())
+                throw Failure(string(error), true);
+            if (!irc::proxyHostValid(config.host) || config.port < 1 || config.port > 65535)
+                throw Failure("Invalid IRC origin address for the proxy tunnel", true);
+        }
         for (const auto &[address, length] : resolve()) {
             if (stopping)
                 return;
@@ -990,9 +1201,19 @@ struct NetworkClient::Impl {
         }
         if (stopping)
             return;
-        if (socket < 0)
+        if (socket < 0) {
+            if (config.proxy)
+                throw Failure("Could not connect to the configured proxy");
             throw Failure("Could not connect to " + config.host + ":" +
                           std::to_string(config.port));
+        }
+        if (const auto &proxy = config.proxy) {
+            const auto deadline = Clock::now() + 15s;
+            if (proxy->type == irc::ProxyType::HttpConnect)
+                httpConnect(*proxy, deadline);
+            else
+                socksConnect(*proxy, deadline);
+        }
         if (!config.tls)
             return;
         context = SSL_CTX_new(TLS_client_method());
@@ -1073,7 +1294,7 @@ struct NetworkClient::Impl {
         return static_cast<size_t>(
             std::clamp(it == isupport.end() ? 512 : integer(it->second, 512), 512, 65536) - 2);
     }
-    void wire(WireMessage m, const string &commandId = {}) {
+    void wire(WireMessage m, const string &commandId = {}, std::shared_ptr<DccAnnouncement> announcement = {}) {
         const bool query = m.command == "WHOIS" || m.command == "WHO" || m.command == "NAMES" ||
                            m.command == "LIST" || m.command == "MODE" || m.command == "TOPIC";
         string wireLabel;
@@ -1095,6 +1316,7 @@ struct NetworkClient::Impl {
                             : m.command == "WHOIS"                  ? m.params.back()
                                                                     : m.params.front();
             Command pending{commandId, wireLabel, m.command, target, Clock::now() + 30s};
+            pending.dcc = std::move(announcement);
             pending.fallback = query;
             if (m.command == "TOPIC" && m.params.size() != 1)
                 pending.fallback = false;
@@ -1102,8 +1324,31 @@ struct NetworkClient::Impl {
                 pending.modeList = m.params.size() == 2 ? m.params[1] : "";
                 if (pending.modeList.starts_with('+'))
                     pending.modeList.erase(0, 1);
-                pending.fallback =
-                    pending.modeList == "b" || pending.modeList == "e" || pending.modeList == "I";
+                pending.fallback = false;
+                if (pending.modeList.size() == 1) {
+                    const auto support = [&](const char *name) -> std::string_view {
+                        const auto found = isupport.find(name);
+                        return found == isupport.end() ? std::string_view{} : found->second;
+                    };
+                    const auto groups = support("CHANMODES");
+                    const auto prefixes = support("PREFIX");
+                    const bool quiet = groups.substr(0, groups.find(',')).find('q') != groups.npos &&
+                                       prefixes.substr(0, prefixes.find(')')).find('q') == prefixes.npos;
+                    const char exception = advertisedListMode(support("EXCEPTS"), 'e');
+                    const char invite = advertisedListMode(support("INVEX"), 'I');
+                    const char mode = pending.modeList.front();
+                    if (mode == 'b')
+                        pending.listKind = 0;
+                    else if (mode == 'q' && quiet)
+                        pending.listKind = 3;
+                    else if (mode != 'q' && exception != invite) {
+                        if (mode == exception)
+                            pending.listKind = 1;
+                        if (mode == invite)
+                            pending.listKind = 2;
+                    }
+                    pending.fallback = pending.listKind < channelListKinds.size();
+                }
             }
             // Missing, wildcard and multi-target queries cannot safely match numeric targets.
             pending.uncertainTarget =
@@ -1134,7 +1379,32 @@ struct NetworkClient::Impl {
         m.tags = std::move(tags);
         wire(std::move(m));
     }
+    void writeDcc(const std::shared_ptr<DccAnnouncement> &announcement) {
+        if (!announcement->pending()) return;
+        try {
+            raw("PRIVMSG", {announcement->target, announcement->text});
+            output.back().dcc = announcement;
+        } catch (const std::invalid_argument &) {
+            announcement->fail();
+        }
+    }
+
+    void invalidateDccPeer(const string &previous, const string &next) {
+        const auto old = fold(previous), replacement = fold(next);
+        const auto invalidate = [&](const auto &entry) {
+            if (entry.dcc) {
+                const auto target = fold(entry.dcc->target);
+                if (target == old || (!next.empty() && target == replacement)) entry.dcc->fail();
+            }
+        };
+        for (const auto &command : commands) invalidate(command);
+        for (const auto &frame : output) invalidate(frame);
+    }
     void completeCommand(const Command &command, const string &reason = {}) {
+        if (command.dcc) {
+            command.dcc->fail();
+            return;
+        }
         if (command.id.empty())
             return;
         Event e;
@@ -1222,10 +1492,10 @@ struct NetworkClient::Impl {
         }
     }
     // ponytail: bounded scan uses the current IRC casemap, including later ISUPPORT changes.
-    void correlateCommand(const WireMessage &m, Event &e) {
+    bool correlateCommand(const WireMessage &m, Event &e) {
         expireCommands();
         if (e.history || m.command == "PRIVMSG" || m.command == "NOTICE" || m.command == "TAGMSG")
-            return;
+            return true;
         auto selected = commands.end();
         bool terminal = false;
         if (!e.label.empty()) {
@@ -1233,15 +1503,17 @@ struct NetworkClient::Impl {
                 return !c.label.empty() && c.label == e.label;
             });
             terminal = attr(m, "batch").empty();
-        } else if (fallbackSafe && m.command.size() == 3 && m.command.front() >= '0' &&
-                   m.command.front() <= '9') {
+        } else if (fallbackSafe && ((m.command.size() == 3 && m.command.front() >= '0' &&
+                                     m.command.front() <= '9') ||
+                                    (m.command == "FAIL" && m.params.size() >= 3 &&
+                                     m.params.front() == "LIST"))) {
             if (m.command == "401" &&
                 (!rejectedSend(m, e).empty() || !rejectedReaction(m, e).empty()))
-                return;
+                return true;
             const string &n = m.command;
             if (n == "329" || n == "333") {
                 if (m.params.size() < 2)
-                    return;
+                    return true;
                 Command query;
                 query.name = n == "329" ? "MODE" : "TOPIC";
                 query.target = m.params[1];
@@ -1265,7 +1537,7 @@ struct NetworkClient::Impl {
                     e.tags["command-complete"] = "1";
                     supplementalCommands.erase(context);
                 }
-                return;
+                return true;
             }
             size_t matches = 0;
             for (auto it = commands.begin(); it != commands.end(); ++it) {
@@ -1292,11 +1564,16 @@ struct NetworkClient::Impl {
                 } else if (it->name == "MODE") {
                     // Primary responses release the active route; optional metadata
                     // uses a short-lived, nonblocking completed context.
-                    family = it->modeList.empty()  ? n == "221" || n == "324"
-                             : it->modeList == "b" ? n == "367" || n == "368"
-                             : it->modeList == "e" ? n == "348" || n == "349"
-                                                   : n == "346" || n == "347";
-                    end = n == "221" || n == "324" || n == "347" || n == "349" || n == "368";
+                    if (it->modeList.empty()) {
+                        family = n == "221" || n == "324";
+                        end = family;
+                    } else {
+                        const auto &kind = channelListKinds[it->listKind];
+                        end = n == kind.end;
+                        family = (end || n == kind.row) &&
+                                 (kind.key != 'q' ||
+                                  (m.params.size() > 2 && m.params[2] == it->modeList));
+                    }
                     if (n == "221")
                         targetIndex = 0;
                 } else if (it->name == "TOPIC") {
@@ -1309,16 +1586,18 @@ struct NetworkClient::Impl {
                                            it->name == "MODE" || it->name == "TOPIC"));
                 const bool commandError =
                     n == "421" || n == "461" || n == "263" || (n == "416" && it->name == "LIST");
-                if (targetError || commandError) {
+                const bool standardListError = n == "FAIL" && it->name == "LIST";
+                if (targetError || commandError || standardListError) {
                     family = true;
                     end = true;
                     targetIndex = 1;
                 }
                 if (!family || m.params.size() <= targetIndex)
                     continue;
-                if (commandError
-                        ? upper(m.params[1]) != it->name
-                        : it->name != "LIST" && fold(m.params[targetIndex]) != fold(it->target))
+                if (!standardListError &&
+                    (commandError
+                         ? upper(m.params[1]) != it->name
+                         : it->name != "LIST" && fold(m.params[targetIndex]) != fold(it->target)))
                     continue;
                 ++matches;
                 if (selected == commands.end())
@@ -1333,8 +1612,9 @@ struct NetworkClient::Impl {
                 // without claiming its output. Errors may precede another terminator.
                 if (selected != commands.end() && terminal &&
                     (n == "318" || n == "315" || n == "366" || n == "323" || n == "221" ||
-                     n == "324" || n == "347" || n == "349" || n == "368" || n == "331" ||
-                     n == "332")) {
+                     n == "324" || n == "331" || n == "332" ||
+                     std::ranges::any_of(channelListKinds,
+                                         [&](const auto &kind) { return n == kind.end; }))) {
                     Command retired = std::move(*selected);
                     commands.erase(selected);
                     completeCommand(retired);
@@ -1344,15 +1624,54 @@ struct NetworkClient::Impl {
                         retainSupplemental(std::move(retired));
                     }
                 }
-                return;
+                return n != "321" && n != "322" && n != "323";
             }
         }
         if (selected == commands.end())
-            return;
+            return m.command != "321" && m.command != "322" && m.command != "323";
+        const bool dccWhois = bool(selected->dcc);
+        if (dccWhois) {
+            const auto &check = selected->dcc;
+            if (m.params.size() >= 2 && fold(m.params[1]) == fold(check->target)) {
+                if (m.command == "311" && m.params.size() >= 4) {
+                    if ("!" + m.params[2] + "@" + m.params[3] == check->host) {
+                        check->hostVerified = true;
+                        check->verifiedUntil = Clock::now() + 2s;
+                    } else
+                        check->fail();
+                }
+                if (m.command == "330" && m.params.size() >= 3 && !check->account.empty()) {
+                    if (m.params[2] == check->account)
+                        check->accountVerified = true;
+                    else
+                        check->fail();
+                }
+                if (m.command == "318") {
+                    terminal = true;
+                    if (check->pending() && check->hostVerified &&
+                        (check->account.empty() || check->accountVerified))
+                        writeDcc(check);
+                    else
+                        check->fail();
+                }
+            }
+            if (terminal && m.command != "318") check->fail();
+        }
         if (!selected->id.empty()) {
             e.tags["command-id"] = selected->id;
             e.tags["command-name"] = selected->name;
-            if (m.command != "ACK") {
+            const bool directory = selected->id.starts_with("channel-directory-") &&
+                                   selected->name == "LIST";
+            if (directory && m.command == "322") {
+                if (selected->directoryRows > channelDirectoryLimit)
+                    return false;
+                if (++selected->directoryRows > channelDirectoryLimit) {
+                    e.params.clear();
+                    e.tags["directory-truncated"] = "1";
+                }
+            }
+            if (m.command != "ACK" &&
+                !(directory && (m.command == "321" || m.command == "322" || m.command == "323"))) {
                 string response = m.command;
                 const bool numeric =
                     m.command.size() == 3 && m.command.front() >= '0' && m.command.front() <= '9';
@@ -1369,7 +1688,8 @@ struct NetworkClient::Impl {
                 completeCommand(*selected);
             const bool lateTerminator =
                 selected->label.empty() && selected->fallback &&
-                (m.command.front() == '4' || m.command.front() == '5' || m.command == "263");
+                (m.command.front() == '4' || m.command.front() == '5' || m.command == "263" ||
+                 m.command == "FAIL");
             Command retired = std::move(*selected);
             commands.erase(selected);
             if (retired.label.empty() && (m.command == "324" || m.command == "332"))
@@ -1377,6 +1697,7 @@ struct NetworkClient::Impl {
             if (lateTerminator)
                 retainCommandTombstone(std::move(retired));
         }
+        return !dccWhois;
     }
     void sojuFailure(const string &command, const string &id, const string &reason) {
         Event e;
@@ -1388,7 +1709,16 @@ struct NetworkClient::Impl {
     }
     void flush() {
         while (!output.empty() && !stopping) {
-            auto &s = output.front().bytes;
+            auto &frame = output.front();
+            auto &s = frame.bytes;
+            if (frame.dcc && !frame.dcc->pending()) {
+                if (outputOffset || frame.tlsRetry)
+                    throw Failure("A revoked direct file announcement interrupted an IRC write");
+                frame.dcc->fail();
+                outputBytes -= s.size();
+                output.pop_front();
+                continue;
+            }
             int n = 0;
             if (tls) {
                 ERR_clear_error();
@@ -1397,6 +1727,7 @@ struct NetworkClient::Impl {
                 if (n <= 0) {
                     int e = SSL_get_error(tls, n);
                     if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                        frame.tlsRetry = true;
                         writeWant = e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
                         return;
                     }
@@ -1420,8 +1751,13 @@ struct NetworkClient::Impl {
                 outputBytes -= s.size();
                 string completed = std::move(output.front().label);
                 const bool echoExpected = output.front().echoExpected;
+                auto announcement = std::move(output.front().dcc);
                 output.pop_front();
                 outputOffset = 0;
+                if (announcement) {
+                    if (announcement->pending()) announcement->receipt(dcc::Signal::Written);
+                    else announcement->fail();
+                }
                 if (!completed.empty()) {
                     if (!echoExpected) {
                         auto pending = pendingSends.find(completed);
@@ -1478,12 +1814,59 @@ struct NetworkClient::Impl {
         auto n = limits.find("max-subs");
         return n == limits.end() || integer(n->second, 0) > 0;
     }
+    vector<string> profileRequest(const string &target, const string &operation) const {
+        vector<string> params{target, operation};
+        params.insert(params.end(), std::begin(profileKeys), std::end(profileKeys));
+        return params;
+    }
+    void getProfile(const string &target) {
+        if (metadataEnabled() && irc::validNickname(target) && !channel(target) &&
+            target.size() + 55 <= coreLimit())
+            raw("METADATA", profileRequest(target, "GET"));
+    }
+    void setProfile(const map<string, string> &fields) {
+        const auto configuredBinding =
+            config.bouncer.starts_with("soju:") ? std::string_view(config.bouncer).substr(5)
+                                                : std::string_view{};
+        if (!metadataEnabled() || bindNetwork != configuredBinding)
+            return;
+        const auto limits = attributes(advertised.at("draft/metadata-2"));
+        const auto limit = [&](const string &key, int fallback) {
+            const auto it = limits.find(key);
+            return it == limits.end() ? fallback : integer(it->second, fallback);
+        };
+        int remaining = limit("max-keys", 4);
+        const int maxValue = std::min(limit("max-value-bytes", 450), 450);
+        for (const bool clearing : {true, false})
+            for (const auto *key : profileKeys) {
+                const auto it = fields.find(key);
+                if (it == fields.end() || it->second.empty() != clearing)
+                    continue;
+                const auto &value = it->second;
+                if (!validProfileField(key, value) ||
+                    (!clearing && (remaining-- <= 0 ||
+                                   static_cast<int>(value.size()) > maxValue)))
+                    continue;
+                const auto already = profileSent.find(key);
+                if (already != profileSent.end() && already->second == value)
+                    continue;
+                vector<string> params{"*", "SET", key};
+                if (!clearing)
+                    params.push_back(value);
+                raw("METADATA", std::move(params));
+                profileSent[key] = value;
+            }
+    }
     void enableMetadata() {
         if (!metadataEnabled() || avatarMetadataRejected)
             return;
         metadataSubscribed = metadataSubscriptions();
         if (metadataSubscribed) {
-            raw("METADATA", {"*", "SUB", "avatar"});
+            auto params = profileRequest("*", "SUB");
+            auto limits = attributes(advertised.at("draft/metadata-2"));
+            if (const auto limit = limits.find("max-subs"); limit != limits.end())
+                params.resize(2 + std::clamp(integer(limit->second, 0), 1, 4));
+            raw("METADATA", std::move(params));
             return;
         }
         const auto now = Clock::now();
@@ -1492,6 +1875,9 @@ struct NetworkClient::Impl {
     }
     void clearMetadataSync() {
         metadataSubscribed = false;
+        profileSent.clear();
+        knownProfileTargets.clear();
+        pendingProfileLookups.clear();
         for (auto &[target, deadline] : joinedChannels)
             deadline = {};
         // Capability events bypass ordered delivery. Do not let metadata held
@@ -2270,6 +2656,188 @@ struct NetworkClient::Impl {
             flushOrdered();
         }
     }
+    void peerPresence(const string &target, const char *presence) {
+        Event e;
+        e.type = "network";
+        e.tags = {{"kind", "peer-presence"}, {"presence", presence}};
+        e.target = target;
+        emit(std::move(e));
+    }
+    void queuePeerProfile(const string &target) {
+        const auto key = fold(target);
+        if (metadataEnabled() && knownProfileTargets.contains(key))
+            pendingProfileLookups.try_emplace(key, target);
+    }
+    void updateWatches() {
+        if (!ready)
+            return;
+        const auto monitor = isupport.find("MONITOR"), watch = isupport.find("WATCH");
+        const string transport = monitor != isupport.end() ? "MONITOR"
+                                 : watch != isupport.end() ? "WATCH"
+                                                           : "";
+        const auto limit = transport == "MONITOR" ? monitor : watch;
+        const size_t capacity = transport.empty() ? 0
+                                : limit->second.empty() ? 1024
+                                : std::clamp(integer(limit->second, 0), 0, 1024);
+        const bool away = transport == "WATCH" && isupport.contains("WATCHOPTS") &&
+                          isupport.at("WATCHOPTS").find('A') != string::npos;
+        const auto sendWatches = [&](const string &command, char op,
+                                     const vector<std::string_view> &targets) {
+            if (targets.empty())
+                return;
+            const bool monitor = command == "MONITOR";
+            vector<string> params;
+            size_t bytes = 0;
+            const auto reset = [&] {
+                params.clear();
+                if (monitor)
+                    params.emplace_back(1, op);
+                else if (op == '+' && away)
+                    params.emplace_back("A");
+                bytes = command.size() + 2 * params.size();
+            };
+            reset();
+            for (const auto target : targets) {
+                if (bytes + target.size() + 2 > coreLimit() || params.size() >= 15) {
+                    raw(command, params);
+                    reset();
+                }
+                if (monitor && params.size() == 2)
+                    params.back().append(",").append(target);
+                else if (monitor)
+                    params.emplace_back(target);
+                else
+                    params.push_back(string(1, op).append(target));
+                bytes += target.size() + (monitor ? 1 : 2);
+            }
+            raw(command, std::move(params));
+        };
+        if (transport != watchCommand || capacity != watchLimit) {
+            refusedWatchLimit = capacity;
+            watchLimit = capacity;
+        }
+        map<string, string> wanted;
+        const auto add = [&](const string &target) {
+            if (wanted.size() < std::min(capacity, refusedWatchLimit) &&
+                irc::validNickname(target) && !channel(target) && !own(target) &&
+                target.size() + 14 <= coreLimit())
+                wanted.try_emplace(fold(target), target);
+        };
+        if (regain)
+            add(identity.nick);
+        for (const auto &target : peerTargets)
+            add(target);
+        map<string, string> previous;
+        vector<std::string_view> removals, additions;
+        const bool switched = transport != watchCommand || away != watchAway;
+        for (const auto &[key, target] : watched) {
+            const auto current = fold(target);
+            previous.try_emplace(current, target);
+            if (switched || !wanted.contains(current)) {
+                removals.emplace_back(target);
+                peerPresence(target, "unknown");
+            }
+        }
+        if (isupport.contains(watchCommand))
+            sendWatches(watchCommand, '-', removals);
+        for (const auto &[key, target] : wanted)
+            if (switched || !previous.contains(key))
+                additions.emplace_back(target);
+        if (regain) {
+            const auto preferred = std::ranges::find(additions, identity.nick);
+            if (preferred != additions.end())
+                std::iter_swap(additions.begin(), preferred);
+        }
+        sendWatches(transport, '+', additions);
+        if (regain && (switched || !wanted.contains(fold(identity.nick))))
+            preferredFree = false;
+        watchCommand = transport;
+        watchAway = away;
+        watched = std::move(wanted);
+    }
+    bool watchEvent(const WireMessage &m, const Event &e) {
+        if (!ready || e.history || m.params.size() < 2 ||
+            (m.params[0] != "*" && !own(m.params[0])))
+            return false;
+        const bool monitor = watchCommand == "MONITOR";
+        const bool watch = watchCommand == "WATCH";
+        const char *presence = nullptr;
+        if (monitor && m.command == "730")
+            presence = "online";
+        else if (monitor && m.command == "731")
+            presence = "offline";
+        else if (watch && (m.command == "600" || m.command == "604" || m.command == "599"))
+            presence = "online";
+        else if (watch && (m.command == "601" || m.command == "605"))
+            presence = "offline";
+        else if (watch && (m.command == "598" || m.command == "609"))
+            presence = "away";
+        const bool full = monitor && m.command == "734" && m.params.size() >= 4;
+        if (!presence && !full)
+            return false;
+        std::string_view targets = m.params[full ? 2 : 1];
+        do {
+            const auto comma = monitor ? targets.find(',') : std::string_view::npos;
+            const auto item = targets.substr(0, comma);
+            const auto target = irc::prefixNick(string(item));
+            const auto found = watched.find(fold(target));
+            if (found != watched.end()) {
+                if (full) {
+                    peerPresence(found->second, "unknown");
+                    watched.erase(found);
+                    refusedWatchLimit = watched.size();
+                } else {
+                    peerPresence(found->second, presence);
+                    if (m.command == "730" || m.command == "600" || m.command == "604" ||
+                        m.command == "609")
+                        queuePeerProfile(found->second);
+                    if (regain && fold(target) == fold(identity.nick)) {
+                        preferredFree = std::string_view(presence) == "offline";
+                        if (preferredFree && lastRegain == Clock::time_point{})
+                            nextRegain = Clock::now();
+                    }
+                }
+            }
+            if (comma == std::string_view::npos)
+                break;
+            targets.remove_prefix(comma + 1);
+        } while (!targets.empty());
+        return true;
+    }
+    void chooseBackup(const string &reason) {
+        if (config.bouncer != "none" || !bindNetwork.empty() ||
+            advertised.contains("soju.im/bouncer-networks"))
+            throw Failure("Bouncer rejected registration nickname (" + reason + ")", true);
+        if (nickRetries == 0)
+            regain = reason != "432";
+        while (nickRetries < identity.backupNicks.size()) {
+            const auto &backup = identity.backupNicks[nickRetries++];
+            const string key = fold(backup);
+            if (irc::validNickname(backup) && key != fold(identity.nick) &&
+                std::none_of(identity.backupNicks.begin(),
+                             identity.backupNicks.begin() + nickRetries - 1,
+                             [&](const string &previous) { return key == fold(previous); })) {
+                nick = backup;
+                raw("NICK", {nick});
+                return;
+            }
+        }
+        const size_t suffix = ++nickRetries - identity.backupNicks.size();
+        if (suffix > 3)
+            throw Failure("Nickname unavailable", true);
+        const int limit = isupport.contains("NICKLEN") ? integer(isupport["NICKLEN"], 505) : 505;
+        const auto size = static_cast<size_t>(std::clamp(limit, 1, 505));
+        if (suffix >= size)
+            throw Failure("Nickname unavailable", true);
+        size_t end = std::min(identity.nick.size(), size - suffix);
+        while (end < identity.nick.size() &&
+               (static_cast<unsigned char>(identity.nick[end]) & 0xC0) == 0x80)
+            --end;
+        if (!end)
+            throw Failure("Nickname unavailable", true);
+        nick = identity.nick.substr(0, end) + string(suffix, '_');
+        raw("NICK", {nick});
+    }
     void becameReady() {
         if (ready) {
             state("Ready");
@@ -2282,6 +2850,9 @@ struct NetworkClient::Impl {
         if (config.sojuAccount && has("soju.im/bouncer-networks"))
             raw("BOUNCER", {"LISTNETWORKS"});
         enableMetadata();
+        regain = regain && !own(identity.nick);
+        nextRegain = Clock::now() + 30s;
+        updateWatches();
         // Application owns wanted channels, including runtime JOIN/PART intent.
     }
     void support(const WireMessage &m) {
@@ -2300,6 +2871,7 @@ struct NetworkClient::Impl {
         e.tags.insert(isupport.begin(), isupport.end());
         e.tags["kind"] = "isupport";
         emit(std::move(e));
+        updateWatches();
     }
     void renameTarget(const string &oldTarget, const string &newTarget) {
         const string oldKey = fold(oldTarget), newKey = fold(newTarget);
@@ -2453,11 +3025,15 @@ struct NetworkClient::Impl {
             return;
         }
         if (m.command == "432" || m.command == "433" || m.command == "436") {
-            if (!ready) {
-                if (++nickRetries > 3)
-                    throw Failure("Nickname unavailable", true);
-                nick += "_";
-                raw("NICK", {nick});
+            if (!registered) {
+                chooseBackup(m.command);
+            } else if (regainPending && m.params.size() > 1 &&
+                       fold(m.params[1]) == fold(identity.nick)) {
+                regainPending = preferredFree = false;
+                if (m.command == "432") {
+                    regain = false;
+                    updateWatches();
+                }
             } else if (!earlyCommandReply)
                 error(m.params.empty() ? "Nickname unavailable" : m.params.back());
             return;
@@ -2497,6 +3073,10 @@ struct NetworkClient::Impl {
             return;
         }
         Event e = event(m);
+        if (!e.history && (m.command == "QUIT" || m.command == "CHGHOST" || m.command == "ACCOUNT" ||
+                           m.command == "SETNAME" || (m.command == "NICK" && !m.params.empty() &&
+                                                      fold(e.nick) != fold(m.params.front()))))
+            invalidateDccPeer(e.nick, m.command == "NICK" ? m.params.front() : string{});
         if (auto h = histories.find(e.tags.contains("history-owner") ? e.tags.at("history-owner")
                                                                      : e.label);
             h != histories.end() && h->second.direction == "targets" && m.command != "BATCH" &&
@@ -2520,7 +3100,32 @@ struct NetworkClient::Impl {
             emit(std::move(e));
             return;
         }
-        correlateCommand(m, e);
+        if (!correlateCommand(m, e))
+            return;
+        if (watchEvent(m, e) && !e.tags.contains("command-id"))
+            return;
+        if ((m.command == "321" || m.command == "322" || m.command == "323") &&
+            e.tags.contains("command-id") &&
+            e.tags.at("command-id").starts_with("channel-directory-")) {
+            e.type = "network";
+            e.tags["kind"] = "channel-directory";
+            if (m.command == "322" && e.params.size() >= 3) {
+                if (e.params[1].size() > 512 || e.params[2].size() > 10)
+                    e.params.clear();
+                else if (e.params.size() >= 4) {
+                    e.params.resize(4);
+                    auto &topic = e.params[3];
+                    if (topic.size() > 1024) {
+                        size_t end = 1024;
+                        while (end && (static_cast<unsigned char>(topic[end]) & 0xc0) == 0x80)
+                            --end;
+                        topic = topic.substr(0, end);
+                    }
+                }
+            }
+            emit(std::move(e));
+            return;
+        }
         if (!m.params.empty())
             e.target = conversationTarget(m.params[0]);
         if (!e.tags.contains("command-id") &&
@@ -2544,6 +3149,18 @@ struct NetworkClient::Impl {
         if (m.command == "PRIVMSG" || m.command == "NOTICE") {
             if (m.params.size() < 2)
                 return;
+            if (const auto packet = dcc::parse(m.params[1])) {
+                const auto host = m.prefix.find('!');
+                if (ready && !config.proxy && !e.history && !e.own && own(m.params[0]) &&
+                    host != string::npos && m.prefix.find('@', host) != string::npos &&
+                    (m.command == "PRIVMSG" || packet->verb == dcc::Verb::Reject)) {
+                    e.type = "dcc-file";
+                    e.text = m.params[1];
+                    e.tags["dcc-peer"] = m.prefix.substr(host);
+                    emit(std::move(e));
+                }
+                return;
+            }
             e.type = m.command == "NOTICE" ? "notice" : "message";
             e.text = m.params[1];
             if (own(e.target) && !channel(e.target))
@@ -2640,6 +3257,8 @@ struct NetworkClient::Impl {
             } else if (m.params.size() > (m.command == "KICK" ? 2u : 1u))
                 e.text = m.params.back();
             if (!e.history) {
+                if (m.command == "QUIT" && watched.contains(fold(e.nick)))
+                    peerPresence(e.nick, "offline");
                 if (m.command == "QUIT" && e.own)
                     joinedChannels.clear();
                 else if ((m.command == "PART" && e.own) ||
@@ -2658,8 +3277,12 @@ struct NetworkClient::Impl {
                 e.text = m.params[0];
             e.target =
                 e.history && e.tags.contains("history-target") ? e.tags["history-target"] : "";
-            if (e.own && !e.history)
+            if (e.own && !e.history) {
                 nick = e.text;
+                if (regain && own(identity.nick))
+                    regain = regainPending = preferredFree = false;
+                updateWatches();
+            }
             emit(std::move(e));
             return;
         }
@@ -2704,6 +3327,8 @@ struct NetworkClient::Impl {
             e.target =
                 e.history && e.tags.contains("history-target") ? e.tags["history-target"] : "";
             e.tags["away"] = away ? "1" : "0";
+            if (!e.history && watched.contains(fold(e.nick)))
+                peerPresence(e.nick, away ? "away" : "online");
             emit(std::move(e));
             return;
         }
@@ -3272,6 +3897,61 @@ struct NetworkClient::Impl {
         }
         if (!ready)
             throw std::invalid_argument("Not connected");
+        if (r.type == "peers") {
+            if (peerTargets != r.targets) {
+                peerTargets = r.targets;
+                refusedWatchLimit = watchLimit;
+                updateWatches();
+            }
+            set<string> targets;
+            if (metadataEnabled())
+                for (const auto &target : peerTargets) {
+                    if (targets.size() >= 1024)
+                        break;
+                    const auto key = fold(target);
+                    if (targets.insert(key).second && !knownProfileTargets.contains(key))
+                        pendingProfileLookups.try_emplace(key, target);
+                }
+            knownProfileTargets = std::move(targets);
+            std::erase_if(pendingProfileLookups, [&](const auto &lookup) {
+                return !knownProfileTargets.contains(lookup.first);
+            });
+            return;
+        }
+        if (r.type == "profile-get") {
+            getProfile(r.target);
+            return;
+        }
+        if (r.type == "profile-set") {
+            setProfile(r.profile);
+            return;
+        }
+        if (r.type == "dcc-file") {
+            if (config.proxy)
+                throw std::invalid_argument("Direct file transfers are unavailable through a proxy");
+            const auto &target = r.dcc ? r.dcc->target : r.target;
+            const auto &text = r.dcc ? r.dcc->text : r.text;
+            if (!token(target) || target.size() > 64 || channel(target) ||
+                target.find_first_of(",*:!@?$%~+") != string::npos || own(target))
+                throw std::invalid_argument("DCC requires one private nickname");
+            const auto packet = dcc::parse(text);
+            if (!packet)
+                throw std::invalid_argument("Invalid DCC file message");
+            if (r.dcc) {
+                if (!r.dcc->pending()) return;
+                if (r.dcc->host.empty()) {
+                    writeDcc(r.dcc);
+                } else {
+                    WireMessage verify;
+                    verify.command = "WHOIS";
+                    verify.params = {target};
+                    wire(std::move(verify), "dcc-" + label(), r.dcc);
+                }
+                return;
+            }
+            raw(packet->verb == dcc::Verb::Reject ? "NOTICE" : "PRIVMSG", {r.target, r.text});
+            return;
+        }
         if (r.type == "soju") {
             if (!config.sojuAccount || !has("soju.im/bouncer-networks"))
                 throw std::invalid_argument("Bouncer management unavailable on this session");
@@ -3463,6 +4143,11 @@ struct NetworkClient::Impl {
         if (message->command == "BOUNCER" && !message->params.empty() &&
             upper(message->params[0]) == "LISTNETWORKS" && !config.sojuAccount)
             throw std::invalid_argument("Bouncer catalogs require an account control session");
+        if (message->command == "NICK" && message->params.size() == 1 &&
+            irc::validNickname(message->params.front())) {
+            regain = regainPending = preferredFree = false;
+            updateWatches();
+        }
         if (message->command == "QUIT") {
             wire(*message, r.commandId);
             flush();
@@ -3490,8 +4175,8 @@ struct NetworkClient::Impl {
             } catch (const std::invalid_argument &e) {
                 rejectRequest(r, e.what());
             } catch (const std::exception &e) {
-                if (!reconfigure &&
-                    (r.type == "send" || !r.submission.empty() || !r.commandId.empty()))
+                if (r.dcc || (!reconfigure &&
+                    (r.type == "send" || !r.submission.empty() || !r.commandId.empty())))
                     rejectRequest(r, e.what());
                 for (const auto &queued : work)
                     rejectRequest(queued, "Connection changed before send");
@@ -3525,6 +4210,20 @@ struct NetworkClient::Impl {
         if (registered && !deferred) {
             deferred = true;
             negotiate();
+        }
+        if (ready && regain && now >= nextRegain) {
+            if (preferredFree || !watched.contains(fold(identity.nick))) {
+                raw("NICK", {identity.nick});
+                regainPending = true;
+                lastRegain = now;
+                nextRegain = now + 30s;
+            }
+        }
+        if (ready && metadataEnabled() && !pendingProfileLookups.empty() &&
+            now >= nextProfileLookup) {
+            auto lookup = pendingProfileLookups.extract(pendingProfileLookups.begin());
+            getProfile(lookup.mapped());
+            nextProfileLookup = now + 250ms;
         }
         if (ready && metadataEnabled())
             for (auto &[target, deadline] : joinedChannels)
@@ -3596,6 +4295,17 @@ struct NetworkClient::Impl {
         registrationSent = false;
         registered = false;
         nickRetries = 0;
+        regain = regainPending = preferredFree = false;
+        lastRegain = {};
+        peerTargets.clear();
+        watched.clear();
+        watchCommand.clear();
+        watchAway = false;
+        watchLimit = refusedWatchLimit = 1024;
+        knownProfileTargets.clear();
+        pendingProfileLookups.clear();
+        nextProfileLookup = {};
+        profileSent.clear();
         nick = identity.nick;
         ordered.clear();
         capture.reset();
@@ -3708,6 +4418,8 @@ struct NetworkClient::Impl {
                     sojuId.clear();
                     sojuLabel.clear();
                 }
+                for (const auto &frame : output)
+                    if (frame.dcc) frame.dcc->fail();
                 for (const auto &pending : commands)
                     completeCommand(pending, "Connection closed");
                 commands.clear();
@@ -3761,12 +4473,27 @@ NetworkClient::NetworkClient(const ServerConfig &c, const Identity &i)
 NetworkClient::~NetworkClient() = default;
 void NetworkClient::start() { impl_->start(); }
 void NetworkClient::stop() { impl_->stop(); }
+bool NetworkClient::matchesProxy(const std::optional<irc::ProxyConfig> &proxy) const {
+    return impl_->config.proxy == proxy;
+}
 void NetworkClient::send(const string &target, const string &text, const string &reply,
                          const string &submission, const string &fallbackNick) {
     impl_->enqueue({"send", target, text, reply, submission, {}, fallbackNick});
 }
 void NetworkClient::command(const string &line, const string &submission, const string &commandId) {
     impl_->enqueue({"command", {}, line, {}, submission, commandId});
+}
+void NetworkClient::dccFile(const string &target, string ctcp, dcc::SignalReceipt receipt,
+                            const string &peerHost, const string &peerAccount) {
+    Impl::Request request{"dcc-file", {}, {}, {}, {}};
+    if (receipt) {
+        request.dcc = std::make_shared<Impl::DccAnnouncement>(Impl::DccAnnouncement{
+            target, std::move(ctcp), peerHost, peerAccount, std::move(receipt)});
+    } else {
+        request.target = target;
+        request.text = std::move(ctcp);
+    }
+    impl_->enqueue(std::move(request));
 }
 void NetworkClient::sojuMutation(const string &command, const string &id,
                                  const std::map<string, string> &attrs) {
@@ -3809,6 +4536,19 @@ void NetworkClient::search(const string &target, const string &query, const stri
 void NetworkClient::prioritizeHistory(const vector<string> &targets) {
     Impl::Request request{"history-priority", {}, {}, {}, {}};
     request.targets = targets;
+    impl_->enqueue(std::move(request));
+}
+void NetworkClient::watchPeers(vector<string> targets) {
+    Impl::Request request{"peers", {}, {}, {}, {}};
+    request.targets = std::move(targets);
+    impl_->enqueue(std::move(request));
+}
+void NetworkClient::readProfile(const string &target) {
+    impl_->enqueue({"profile-get", target, {}, {}, {}});
+}
+void NetworkClient::publishProfile(const map<string, string> &fields) {
+    Impl::Request request{"profile-set", {}, {}, {}, {}};
+    request.profile = fields;
     impl_->enqueue(std::move(request));
 }
 void NetworkClient::cancelInitialHistory(const string &target) {

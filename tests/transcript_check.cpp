@@ -15,6 +15,7 @@
 #include <core/text_clipboard.h>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <glib.h>
 #include <iterator>
@@ -1841,6 +1842,23 @@ void rowGapReflow(TranscriptTestRenderer &renderer, bool presence) {
     view.arrange(renderer, viewport);
     near(scroll->scrollOffset(), retained);
     assert(!pane.following && model.actions.empty());
+    if (!presence) {
+        const auto fragmentY = [&] {
+            float x, y;
+            Node::absolutePosition(&body(view, "GapAnchor-2").fragment, x, y);
+            return y;
+        };
+        scroll->setScrollOffset(scroll->scrollOffset() + fragmentY() + 2 - view.y());
+        view.sync();
+        view.arrange(renderer, viewport);
+        const float anchored = fragmentY();
+        for (const int spacing : {blast::messageSpacingMax, blast::messageSpacingMin}) {
+            model.settings.chatAppearance.spacing = spacing;
+            view.sync();
+            view.arrange(renderer, viewport);
+            near(fragmentY(), anchored);
+        }
+    }
 }
 
 LayoutRect sceneBounds(const Node &node) {
@@ -1910,6 +1928,102 @@ LayoutRect nativeTextInk(TranscriptTestRenderer &renderer, const TextNode &text)
     Node::mapToScene(&text, measured.inkRight, measured.inkBottom, right, bottom);
     assert(right > left && bottom > top);
     return {left, top, right - left, bottom - top};
+}
+
+void customChatAppearance(TranscriptTestRenderer &renderer) {
+    using namespace blast;
+    Model model;
+    model.settings.avatars = false;
+    model.settings.reducedMotion = true;
+    model.settings.themeSource = "builtin";
+    Theme theme;
+    theme.update(model);
+    auto &buffer = model.buffers["appearance"];
+    buffer.id = buffer.target = "appearance";
+    buffer.kind = "channel";
+    std::tm local{};
+    local.tm_sec = 7;
+    local.tm_min = 59;
+    local.tm_hour = 23;
+    local.tm_mday = 15;
+    local.tm_year = 125;
+    local.tm_isdst = -1;
+    const auto midnight = std::mktime(&local) + 53;
+    assert(midnight > 0);
+    const auto append = [&](const char *id, int offset) {
+        Message message;
+        message.id = message.text = id;
+        message.nick = "MidnightPeer";
+        message.timestamp = midnight + offset;
+        buffer.messages.push_back(std::move(message));
+    };
+    append("BeforeMidnight", -53);
+    append("BeforeMidnightGrouped", -32);
+    append("AfterMidnight", 54);
+    append("AfterMidnightGrouped", 59);
+    PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
+    Clipboard clipboard;
+    Node root;
+    root.setSize(900, 480);
+    auto &view = *static_cast<TranscriptView *>(root.addChild(
+        std::make_unique<TranscriptView>(model, pane, clipboard, [](auto) {}, [](auto) {})));
+    view.setReadEligible(false);
+    InputDispatcher dispatcher;
+    dispatcher.setSceneRoot(&root);
+    view.setInputDispatcher(dispatcher);
+    const auto arrange = [&] {
+        view.sync();
+        view.arrange(renderer, {0, 0, 900, 480});
+    };
+    const auto gap = [&] {
+        return body(view, "BeforeMidnightGrouped", true).row.y() -
+               body(view, "BeforeMidnight", true).row.y();
+    };
+    const auto fullLabel = [&](Node &parent, std::string_view value) {
+        const auto *label = plainText(parent, value);
+        assert(label);
+        const auto natural = renderer.measureText(value, label->fontSize(), label->font(), 0, 1);
+        assert(label->maxWidth() == 0 || label->maxWidth() >= natural.width - .02f);
+    };
+    for (const auto layout : {MessageLayout::Irc, MessageLayout::Stacked, MessageLayout::Bubbles}) {
+        model.settings.messageLayouts[buffer.id] = layout;
+        model.settings.chatAppearance = {};
+        arrange();
+        const float defaultGap = gap();
+        const auto *target = &body(view, "AfterMidnight", true).row;
+        const auto targetKey = target->tabFocusKey();
+        fullLabel(body(view, "BeforeMidnight", true).content, "23:59");
+        fullLabel(body(view, "AfterMidnight", true).content, "00:00");
+        model.settings.chatAppearance = {.spacing = 0, .twelveHour = true, .seconds = true,
+                                         .dateFormat = "iso"};
+        arrange();
+        const float customClockGap = gap();
+        for (const int spacing : {messageSpacingMin, messageSpacingMax}) {
+            model.settings.chatAppearance.spacing = spacing;
+            arrange();
+            near(gap(), customClockGap + spacing);
+            const auto before = body(view, "BeforeMidnight", true);
+            const auto after = body(view, "AfterMidnight", true);
+            fullLabel(before.content, "11:59:07 PM");
+            fullLabel(after.content, "12:00:54 AM");
+            fullLabel(before.row, "2025-01-15");
+            fullLabel(after.row, "2025-01-16");
+            assert(plainText(after.content, "MidnightPeer"));
+            const auto grouped = body(view, "AfterMidnightGrouped", true);
+            assert(!plainText(grouped.content, "MidnightPeer") &&
+                   !plainText(grouped.row, "2025-01-16") &&
+                   !plainText(grouped.content, "12:00:59 AM"));
+            const auto hit = sceneBounds(after.fragment);
+            Node *area = dispatcher.inputAreaAt(hit.x + hit.width / 2, hit.y + hit.height / 2);
+            while (area && area != &after.row)
+                area = area->parent();
+            assert(area == target && after.row.tabFocusKey() == targetKey);
+        }
+        model.settings.chatAppearance = {};
+        arrange();
+        near(gap(), defaultGap);
+    }
+    dispatcher.setSceneRoot(nullptr);
 }
 
 // CPU native glyph metrics and real scene clips, not a GPU pixel assertion.
@@ -4111,7 +4225,7 @@ void focusRevealIntents(TranscriptTestRenderer &renderer) {
         return false;
     };
     for (const auto &[kind, caption] : {std::pair{"search", "No matching messages."},
-                                        std::pair{"mentions", "No mentions yet."}}) {
+                                        std::pair{"mentions", "No matching activity."}}) {
         buffer.kind = kind;
         arrange();
         assert(visibleText(caption));
@@ -5598,6 +5712,7 @@ void messageLinkEnter(TranscriptTestRenderer &renderer) {
     buffer.id = buffer.target = "enter-links";
     buffer.kind = "query";
     buffer.server = "network";
+    model.servers.emplace_back().name = buffer.server;
     buffer.draft = "Untouched \x02 draft";
     blast::Message message;
     message.id = "original-id";
@@ -5857,6 +5972,7 @@ void messageNavigation(TranscriptTestRenderer &renderer, bool traditional) {
         message.presence = i == 1 || i == 4;
         message.action = i == 2;
         if (i == 3) {
+            message.text = "\x02" "NavigationBody3\x02";
             message.id = "local:navigation";
             message.label = "navigation-send";
             message.pending = true;
@@ -5871,6 +5987,12 @@ void messageNavigation(TranscriptTestRenderer &renderer, bool traditional) {
     auto transcript =
         std::make_unique<blast::TranscriptView>(model, pane, clipboard, [](auto) {}, [](auto) {});
     auto &view = *transcript;
+    std::string quoted;
+    view.setOnQuote([&](std::string_view id, std::string_view text) {
+        assert(id == buffer.id);
+        quoted.assign(text);
+        return true;
+    });
     scene.addChild(std::move(transcript));
     auto composer = std::make_unique<Input>();
     auto *input = composer.get();
@@ -5904,6 +6026,7 @@ void messageNavigation(TranscriptTestRenderer &renderer, bool traditional) {
     assert(view.replyToMessage(queued) && pane.reply == "echo:navigation-send" &&
            pane.focusComposer && buffer.draft == draft && model.actions.empty());
     assert(!view.reactToMessage(queued, "👍"));
+    assert(view.quoteToDraft(queued) && quoted == "NavigationBody3");
     pane.reply.clear();
     pane.focusComposer = false;
     assert(view.navigateMessage(-1));
@@ -6009,6 +6132,7 @@ void messageNavigation(TranscriptTestRenderer &renderer, bool traditional) {
     arrange();
     assert(!view.resolveMessage(queued) && !view.replyToMessage(queued) &&
            !view.reactToMessage(queued, "👍"));
+    assert(!view.quoteToDraft(queued) && quoted == "NavigationBody3");
     assert(model.actions.empty());
     for (int i = 0; i < 64; ++i) {
         blast::Message message;
@@ -6048,6 +6172,7 @@ void linkPreviewMenus(TranscriptTestRenderer &renderer) {
     auto &buffer = model.buffers["preview-menu"];
     buffer.id = buffer.target = "preview-menu";
     buffer.server = "network";
+    model.servers.emplace_back().name = buffer.server;
     buffer.kind = "channel";
     auto &network = model.networks[buffer.server];
     network.state = "Ready";
@@ -9318,11 +9443,13 @@ void retainedMentionFooter(TranscriptTestRenderer &renderer) {
            model.actions.back().buffer == buffer.id && other.unread == 7);
     // Model the existing Core read result; retained history must not keep the control visible.
     buffer.unread = 0;
+    buffer.readMarker = "local:" + buffer.messages.back().id;
     arrange();
     assert(!older->parent()->visible());
     near(scroll->height(), 600);
     near(sceneBounds(body(view, "RetainedBody-250").body).y, beforeReadBodyY);
     buffer.unread = 260;
+    buffer.readMarker.clear();
     arrange();
     const auto overlayOffset = scroll->scrollOffset();
     retained.messages.clear();
@@ -10753,6 +10880,7 @@ void lateReplyParent(TranscriptTestRenderer &renderer) {
     theme.update(model);
     auto &buffer = model.buffers["reply-late-parent"];
     buffer.id = buffer.target = "reply-late-parent";
+    buffer.server = "fixture-network";
     buffer.kind = "channel";
     blast::Message parent;
     parent.id = "Opaque-Parent";
@@ -11646,6 +11774,7 @@ void runTranscriptCheck() {
     linkPreviewMenus(renderer);
     nativeReactionRow(renderer);
     independentMessageScales(renderer);
+    customChatAppearance(renderer);
     messageSelectionGeometry(renderer);
     selectedContentGeometry(renderer);
     replyCardNativeGeometry(renderer);

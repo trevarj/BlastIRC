@@ -703,7 +703,10 @@ vector<string> Application::historyOrder(const string &server) const {
             return a->id == model.activeBuffer;
         if (pin(*a) != pin(*b))
             return pin(*a) < pin(*b);
-        const bool lowA = a->muted || a->archived, lowB = b->muted || b->archived;
+        const bool lowA = effectiveNotificationLevel(model.settings, *a) == NotificationLevel::Muted ||
+                          a->archived;
+        const bool lowB = effectiveNotificationLevel(model.settings, *b) == NotificationLevel::Muted ||
+                          b->archived;
         if (lowA != lowB)
             return !lowA;
         if (advertised(*a) != advertised(*b))

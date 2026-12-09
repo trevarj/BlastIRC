@@ -24,6 +24,8 @@ constexpr auto settingsFields = std::tuple{
     &Settings::previewMediaMaxSeconds,
     &Settings::previewAllowLocal,
     &Settings::presence,
+    &Settings::idleAwayMinutes,
+    &Settings::checkReleases,
     &Settings::opacity,
     &Settings::scale,
     &Settings::messageScale,
@@ -36,6 +38,7 @@ constexpr auto settingsFields = std::tuple{
     &Settings::typingSend,
     &Settings::typingReceive,
     &Settings::timestamps,
+    &Settings::chatAppearance,
     &Settings::avatars,
     &Settings::transparency,
     &Settings::backgroundBlur,
@@ -53,6 +56,7 @@ constexpr auto settingsFields = std::tuple{
     &Settings::spellcheckLanguage,
     &Settings::spellcheckDictionaryPaths,
     &Settings::wordPrediction,
+    &Settings::typedFormatting,
     &Settings::typingSounds,
     &Settings::cursorShape,
     &Settings::cursorBlink,
@@ -68,8 +72,9 @@ constexpr auto settingsFields = std::tuple{
     &Settings::channelMessageLayout,
     &Settings::directMessageLayout,
     &Settings::pinnedBuffers,
+    &Settings::notifications,
 };
-static_assert(std::tuple_size_v<decltype(settingsFields)> <= 64);
+static_assert(std::tuple_size_v<decltype(settingsFields)> <= desktopSettingsFieldCapacity);
 
 void forSettings(auto f) {
     size_t index = 0;
@@ -78,7 +83,8 @@ void forSettings(auto f) {
 
 constexpr auto identityFields = std::tuple{
     &Identity::name,     &Identity::nick,        &Identity::username, &Identity::realname,
-    &Identity::password, &Identity::certificate, &Identity::key};
+    &Identity::password, &Identity::certificate, &Identity::key, &Identity::passwordRef,
+    &Identity::backupNicks};
 constexpr auto serverFields = std::tuple{&ServerConfig::name,
                                          &ServerConfig::host,
                                          &ServerConfig::alias,
@@ -88,6 +94,7 @@ constexpr auto serverFields = std::tuple{&ServerConfig::name,
                                          &ServerConfig::identity,
                                          &ServerConfig::sasl,
                                          &ServerConfig::password,
+                                         &ServerConfig::passwordRef,
                                          &ServerConfig::bouncer,
                                          &ServerConfig::channels,
                                          &ServerConfig::sojuAccount,
@@ -95,7 +102,10 @@ constexpr auto serverFields = std::tuple{&ServerConfig::name,
                                          &ServerConfig::sojuParent,
                                          &ServerConfig::sojuNetworkId,
                                          &ServerConfig::sojuTrustedFileHost,
-                                         &ServerConfig::trustedCertificate};
+                                         &ServerConfig::profile,
+                                         &ServerConfig::profileConsent,
+                                         &ServerConfig::trustedCertificate,
+                                         &ServerConfig::proxy};
 
 bool same(const auto &a, const auto &b) { return a == b; }
 template <class T> bool same(const vector<T> &, const vector<T> &);
@@ -128,9 +138,9 @@ bool same(const HistoryState &a, const HistoryState &b) {
 }
 bool same(const UploadConfig &a, const UploadConfig &b) {
     return std::tie(a.provider, a.customEndpoint, a.expiryHours, a.litterboxExpiry, a.secret,
-                    a.maxBytes, a.username, a.password) ==
+                    a.maxBytes, a.username, a.password, a.passwordRef) ==
            std::tie(b.provider, b.customEndpoint, b.expiryHours, b.litterboxExpiry, b.secret,
-                    b.maxBytes, b.username, b.password);
+                    b.maxBytes, b.username, b.password, b.passwordRef);
 }
 bool same(const map<string, Cue> &a, const map<string, Cue> &b) {
     return std::ranges::equal(a, b, [](const auto &lhs, const auto &rhs) {
@@ -147,7 +157,7 @@ template <class T> bool same(const std::optional<T> &a, const std::optional<T> &
     return a.has_value() == b.has_value() && (!a || same(*a, *b));
 }
 bool same(const Settings &a, const Settings &b) {
-    return same(a, b, settingsFields) &&
+    return a.sidebar == b.sidebar && same(a, b, settingsFields) &&
            std::tie(a.workspace, a.messageLayouts, a.channelPresence, a.bufferFools) ==
                std::tie(b.workspace, b.messageLayouts, b.channelPresence, b.bufferFools);
 }
@@ -293,9 +303,12 @@ void remapKey(auto &values, const string &oldId, const string &newId) {
 }
 
 void remapActions(vector<Action> &actions, const string &oldId, const string &newId) {
-    for (auto &action : actions)
+    for (auto &action : actions) {
         if (action.buffer == oldId)
             action.buffer = newId;
+        if (action.type == "sidebar-move-chat" && action.text == oldId)
+            action.text = newId;
+    }
 }
 
 void remapInput(DesktopInput &input, const string &oldId, const string &newId, bool merged) {
@@ -317,10 +330,12 @@ void remapInput(DesktopInput &input, const string &oldId, const string &newId, b
 
 auto bufferFields(auto &b) {
     return std::tie(b.id, b.server, b.target, b.title, b.kind, b.topic, b.readMarker, b.avatar,
-                    b.avatarPath, b.searchSource, b.lastChatTimestamp, b.lastChatSequence,
+                    b.avatarPath, b.peerPresence, b.profileName, b.searchSource,
+                    b.lastChatTimestamp, b.lastChatSequence,
                     b.lastChatTime, b.messagesRevision, b.messagesContentRevision,
                     b.participationRevision, b.nicks, b.typing, b.unread, b.initialHistorySync,
-                    b.historyState, b.loading, b.joined, b.muted, b.archived);
+                    b.historyState, b.loading, b.joined, b.muted, b.archived,
+                    b.notificationOverride, b.readKey);
 }
 
 template <class A, class B, size_t... I>
@@ -369,7 +384,8 @@ void DesktopSettingsEdit::apply(Settings &settings) {
 bool DesktopInput::empty() const {
     return !renamesChanged && actions.empty() && settings.empty() && !identities && !servers &&
            !activeBuffer && !status && !onboardingNetwork && !firstRun && !connectionSetup &&
-           !settingsSaveRequest && !dismissWhois && !dismissChannelTools && drafts.empty();
+           !settingsSaveRequest && !dismissWhois && !dismissChannelTools &&
+           !dismissChannelDirectory && drafts.empty();
 }
 
 void DesktopInput::apply(Model &model) {
@@ -395,8 +411,10 @@ void DesktopInput::apply(Model &model) {
         whois.open = whois.loading = false;
         ++whois.revision;
     }
-    if (dismissChannelTools == model.channelTools.buffer)
+    if (dismissChannelTools == model.channelTools.modesRequest)
         model.channelTools.open = false;
+    if (dismissChannelDirectory == model.channelDirectory.request)
+        model.channelDirectory.open = false;
     for (auto &edit : drafts)
         if (auto b = model.buffers.find(edit.buffer); b != model.buffers.end())
             applyDraft(b->second.draft, edit);
@@ -473,7 +491,10 @@ DesktopInput DesktopFrontend::collect(Model &model) {
     if (whoisOpen_.collect(model.whoisProfile.open, next) && !model.whoisProfile.open)
         input.dismissWhois = model.whoisProfile.requestId;
     if (channelToolsOpen_.collect(model.channelTools.open, next) && !model.channelTools.open)
-        input.dismissChannelTools = model.channelTools.buffer;
+        input.dismissChannelTools = model.channelTools.modesRequest;
+    if (channelDirectoryOpen_.collect(model.channelDirectory.open, next) &&
+        !model.channelDirectory.open)
+        input.dismissChannelDirectory = model.channelDirectory.request;
     for (const auto &[id, b] : model.buffers) {
         auto &local = drafts_[id].local;
         if (local.observed == b.draft)
@@ -588,6 +609,8 @@ void DesktopFrontend::apply(Model &model, DesktopUpdate &&update) {
     const bool settingsChanged = sharedSettings_ != update.settings;
     sharedSettings_ = std::move(update.settings);
     const auto &coreSettings = *sharedSettings_;
+    if (settingsChanged && model.settings.sidebar != coreSettings.sidebar)
+        model.settings.sidebar = coreSettings.sidebar;
     forSettings([&](size_t i, auto member) {
         auto &revision = settingsRevisions_[i];
         if (revision > ack || (!settingsChanged && revision == 0))
@@ -610,6 +633,7 @@ void DesktopFrontend::apply(Model &model, DesktopUpdate &&update) {
     servers_.receive(model.servers, std::move(update.servers), ack);
     activeBuffer_.receive(model.activeBuffer, std::move(update.activeBuffer), ack);
     status_.receive(model.status, std::move(update.status), ack);
+    model.credentialMigrationError = std::move(update.credentialMigrationError);
     onboardingNetwork_.receive(model.onboardingNetwork, std::move(update.onboardingNetwork), ack);
     firstRun_.receive(model.firstRun, update.firstRun, ack);
     connectionSetup_.receive(model.connectionSetup, std::move(update.connectionSetup), ack);
@@ -628,14 +652,27 @@ void DesktopFrontend::apply(Model &model, DesktopUpdate &&update) {
         whoisOpen_.revision = 0;
         whoisOpen_.observed = update.whoisProfile.open;
     }
-    if (channelToolsOpen_.revision > ack)
-        update.channelTools.open = model.channelTools.open;
-    else {
-        channelToolsOpen_.revision = 0;
-        channelToolsOpen_.observed = update.channelTools.open;
+    if (auto &tools = update.channelTools) {
+        if (channelToolsOpen_.revision > ack &&
+            tools->modesRequest == model.channelTools.modesRequest) {
+            tools->open = model.channelTools.open;
+        } else {
+            channelToolsOpen_.revision = 0;
+            channelToolsOpen_.observed = tools->open;
+        }
+        model.channelTools = std::move(*tools);
     }
     model.whoisProfile = std::move(update.whoisProfile);
-    model.channelTools = std::move(update.channelTools);
+    if (channelDirectoryOpen_.revision > ack &&
+        model.channelDirectory.request == update.channelDirectory.request) {
+        update.channelDirectory.open = model.channelDirectory.open;
+    } else {
+        channelDirectoryOpen_.revision = 0;
+        channelDirectoryOpen_.observed = update.channelDirectory.open;
+    }
+    model.channelDirectory = std::move(update.channelDirectory);
+    if (update.dcc)
+        model.dcc = *update.dcc;
     model.pendingSourceJump = std::move(update.pendingSourceJump);
     if (model.effects.empty())
         model.effects = std::move(update.effects);
@@ -755,6 +792,7 @@ DesktopUpdate DesktopProjection::publish(Model &model, uint64_t acknowledged) {
     update.networks = model.networks;
     update.activeBuffer = model.activeBuffer;
     update.status = model.status;
+    update.credentialMigrationError = model.credentialMigrationError;
     update.onboardingNetwork = model.onboardingNetwork;
     update.firstRun = model.firstRun;
     update.quit = model.quit;
@@ -764,7 +802,17 @@ DesktopUpdate DesktopProjection::publish(Model &model, uint64_t acknowledged) {
     update.cacheResetRevision = model.cacheResetRevision;
     update.settingsSaveResult = model.settingsSaveResult;
     update.whoisProfile = model.whoisProfile;
-    update.channelTools = model.channelTools;
+    const auto &tools = model.channelTools;
+    const std::array toolsStamp{tools.revision, tools.sessionGeneration, uint64_t(tools.open)};
+    if (channelToolsStamp_ != toolsStamp) {
+        channelToolsStamp_ = toolsStamp;
+        update.channelTools = tools;
+    }
+    update.channelDirectory = model.channelDirectory;
+    if (!dcc_ || *dcc_ != model.dcc) {
+        dcc_ = std::make_shared<const DccPanel>(model.dcc);
+        update.dcc = dcc_;
+    }
     update.pendingSourceJump = model.pendingSourceJump;
     update.effects.swap(model.effects);
     update.renames.swap(renames_);

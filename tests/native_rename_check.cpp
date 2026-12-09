@@ -373,6 +373,9 @@ void runComposerPaletteNativeCheck();
 void runSettingsCheck();
 void runTranscriptCheck();
 void runUiIntegrationCheck();
+void runSidebarCheck();
+void runChannelUiChecks();
+void runDccUiCheck();
 void checkMediaPreview();
 
 int main(int argc, char **argv) {
@@ -400,8 +403,14 @@ int main(int argc, char **argv) {
         runSettingsCheck();
     else if (check == "transcript")
         runTranscriptCheck();
+    else if (check == "channels")
+        runChannelUiChecks();
+    else if (check == "dcc-ui")
+        runDccUiCheck();
     else if (check == "media-preview")
         checkMediaPreview();
+    else if (check == "sidebar")
+        runSidebarCheck();
     else if (check == "shell") {
         runUiIntegrationCheck();
         isolatedLinkFocusCheck(path);

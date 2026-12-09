@@ -1,9 +1,12 @@
 #include "dialogs.hpp"
 
+#include "../irc/dcc.hpp"
 #include "../irc/protocol.hpp"
 #include "../key_bindings.hpp"
 #include "../model.hpp"
+#include "../platform/file_picker.hpp"
 #include "../spellcheck.hpp"
+#include "../platform/desktop_services.hpp"
 #include "../storage.hpp"
 #include "../theme/theme.hpp"
 #include "channel_avatar.hpp"
@@ -16,6 +19,7 @@
 #include <core/input/keybind_matcher.h>
 #include <core/log.h>
 #include <fontconfig/fontconfig.h>
+#include <gio/gio.h>
 #include <glib.h>
 #include <render/animation/animation_manager.h>
 #include <render/scene/input_dispatcher.h>
@@ -27,6 +31,7 @@
 #include <ui/controls/roving_list_nav.h>
 #include <ui/controls/scroll_view.h>
 #include <ui/controls/select.h>
+#include <ui/controls/select_popup_context.h>
 #include <ui/controls/slider.h>
 #include <ui/controls/toggle.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -35,6 +40,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <iterator>
@@ -109,6 +115,9 @@ std::string_view settingsAliases(std::string_view name) {
         {"Fools", "ignore block mute"},
         {"Direct message layout", "dm query private bubbles"},
         {"Channel message layout", "two-line bubbles"},
+        {"Message spacing (px)", "gap vertical density line spacing"},
+        {"Chat clock", "timestamp time 12-hour 24-hour"},
+        {"Date divider format", "day separator calendar"},
         {"Reduced motion", "animation accessibility"},
         {"Join, quit & nickname changes", "presence rows leave part events"},
         {"Smooth blink fade (ms)", "cursor blink speed"},
@@ -209,12 +218,17 @@ class ProfileAvatar final : public Node {
         addChild(std::move(caption));
     }
 
-    void sync(const Model &model, const std::string &nick, const std::string &server, float scale) {
+    void sync(const Model &model, const std::string &nick, const std::string &server,
+              std::string_view path, float scale) {
         const bool shown = model.settings.avatars && model.settings.avatarStyle != "none";
         setVisible(shown);
         setParticipatesInLayout(shown);
         extent = 40 * std::max(.1f, scale);
         setSize(extent, extent);
+        if (avatarPath != path) {
+            avatarPath = path;
+            markLayoutDirty();
+        }
         if (name != nick) {
             name.assign(nick);
             initials->setText(nativeAvatarInitials(nick));
@@ -252,8 +266,16 @@ class ProfileAvatar final : public Node {
     }
 
     void doLayout(Renderer &renderer) override {
-        if (useSprite && (!loaded || loadedNick != name || loadedMapping != caseMapping ||
-                          loadedColor != bodyColor)) {
+        const int pixels = std::max(1, int(std::ceil(extent * renderer.renderScale())));
+        if (loadedPath != avatarPath || (loadedSize != pixels && !avatarPath.empty())) {
+            loadedPath = avatarPath;
+            loadedSize = pixels;
+            loadChannelAvatarRaster(*image, renderer, avatarPath, pixels);
+            loaded = false;
+        }
+        const bool remote = !avatarPath.empty() && image->hasImage() && !loaded;
+        if (!remote && useSprite && (!loaded || loadedNick != name ||
+                                     loadedMapping != caseMapping || loadedColor != bodyColor)) {
             image->clear(renderer);
             setFoundryAvatar(*image, renderer, name, bodyColor, caseMapping);
             loaded = true;
@@ -261,7 +283,7 @@ class ProfileAvatar final : public Node {
             loadedMapping = caseMapping;
             loadedColor = bodyColor;
         }
-        const bool picture = useSprite && image->hasImage();
+        const bool picture = remote || (useSprite && image->hasImage());
         image->setVisible(picture);
         initials->setVisible(!picture);
         const float radius = nativeAvatarRadius(std::min(width(), height()));
@@ -280,6 +302,8 @@ class ProfileAvatar final : public Node {
     Label *initials = nullptr;
     NativeAvatarLabelPlacement placement;
     std::string name, caseMapping, loadedNick, loadedMapping;
+    std::string avatarPath, loadedPath;
+    int loadedSize = 0;
     Color bodyColor{}, loadedColor{};
     float extent = 40;
     bool useSprite = false, loaded = false;
@@ -368,6 +392,25 @@ struct Dialogs::Impl {
     Dialogs &owner;
     Model &model;
     std::function<void(std::string)> execute;
+    struct DccCard {
+        Flex *body = nullptr;
+        Label *heading = nullptr, *status = nullptr;
+        std::array<Button *, 7> actions{};
+        DccState state = DccState::Complete;
+        uint64_t revision = 0, bytes = 0;
+        std::string detail, tls, address;
+        uint16_t port = 0;
+        bool firstPeer = false, nonPublic = false;
+    };
+    std::map<uint64_t, DccCard> dccCards;
+    platform::FilePicker dccPicker;
+    platform::PickedFile dccFile;
+    std::string dccServer, dccPeer, dccFolder, dccAddress, dccPort, dccListenPeer;
+    uint64_t dccGeneration = 0;
+    bool dccSecure = false, dccPassive = false, dccPicking = false;
+    Flex *dccList = nullptr;
+    Label *dccEmpty = nullptr, *dccPicked = nullptr;
+    Button *dccChoose = nullptr, *dccSend = nullptr;
     InputDispatcher *dispatcher = nullptr;
     InputDispatcher::TabFocusSnapshot returnFocus;
     InputArea *confirmReturnFocus = nullptr;
@@ -427,10 +470,12 @@ struct Dialogs::Impl {
         Label *nick = nullptr;
         ProfileAvatar *avatar = nullptr;
         std::array<Flex *, 5> groups{};
-        std::array<Input *, 12> fields{};
+        std::array<Input *, 15> fields{};
     };
     std::vector<ProfileCard> profileCards;
     Input *profileLoading = nullptr, *profileError = nullptr;
+    Input *privateNote = nullptr, *privateNoteStatus = nullptr;
+    std::optional<std::string> pendingPrivateNote;
     std::string profileRequest;
     std::uint64_t profileRevision = 0;
     Button *recordingButton = nullptr;
@@ -499,26 +544,44 @@ struct Dialogs::Impl {
     std::function<void()> confirmAction;
     std::function<bool()> confirmCurrent;
     std::string mode, confirmation, nick, searchQuery, searchBuffer;
+    bool setupLink = false;
+    CollectionFilter globalSearchFilters, activityFilters;
+    std::string activityKind = "All activity";
     std::string topicBuffer, editedTopic;
-    std::string toolsBuffer, toolsServer, toolsTarget, serviceNick = "ChanServ", banMask,
-                                                       selectedBan;
+    std::string categoryTarget, categoryName;
+    bool renamingCategory = false;
+    std::string toolsBuffer, toolsServer, toolsTarget, serviceNick = "ChanServ";
     std::string moderationBuffer, moderationNick, moderationOperation, moderationMask, kickReason;
     std::string moderationServer;
     std::uint64_t moderationGeneration = 0;
     std::string moderationAccount;
     double moderationArrived = 0;
     std::uint64_t toolsGeneration = 0, toolsRevision = 0;
-    Label *toolsIdentity = nullptr, *toolsStatus = nullptr, *modesStatus = nullptr,
-          *bansStatus = nullptr;
-    Button *requestOperator = nullptr, *refreshBans = nullptr, *addBan = nullptr,
-           *removeBan = nullptr;
-    Button *moderationReview = nullptr;
-    Select *banSelection = nullptr;
+    Label *toolsIdentity = nullptr, *toolsStatus = nullptr, *modesStatus = nullptr;
+    Button *requestOperator = nullptr, *moderationReview = nullptr;
+    struct ToolsListControls {
+        Flex *group = nullptr;
+        Label *status = nullptr;
+        Button *refresh = nullptr, *add = nullptr, *remove = nullptr;
+        Select *selection = nullptr;
+        std::string mask, selected;
+        std::vector<ChannelMask> entries;
+    };
+    std::array<ToolsListControls, channelListKinds.size()> toolsLists;
+    ChannelDirectoryState directoryRendered;
+    std::string directoryNameFilter, directoryTopicFilter, directoryUsersFilter;
+    Label *directoryStatus = nullptr, *directoryTopic = nullptr;
+    Select *directorySelection = nullptr;
+    Button *directoryJoin = nullptr, *directoryRefresh = nullptr;
+    Button *directoryPrevious = nullptr, *directoryNext = nullptr;
+    std::vector<size_t> directoryMatches;
+    size_t directoryOffset = 0, directorySelected = size_t(-1);
+    static constexpr size_t directoryPageSize = 50;
     std::uint64_t toolsRenderedRevision = ~std::uint64_t{};
     bool toolsRenderedLive = false, toolsRenderedSelf = false;
     std::string toolsRenderedNick, toolsRenderedPrefix, toolsRenderedSupport, toolsRenderedGroups;
     std::array<Toggle *, 4> modeToggles{};
-    std::vector<std::string> banOptions, banMasks;
+    bool directoryLive = false;
     std::vector<std::string> toolsMemberNames;
     std::string toolsLookupNick, toolsLookupMapping;
     std::size_t toolsSelfIndex = std::size_t(-1);
@@ -1462,6 +1525,12 @@ struct Dialogs::Impl {
     }
 
     void beginPanel(std::string name, std::string_view title, bool tabs) {
+        if (mode == "dcc") {
+            dccPicker.cancel();
+            dccPicking = false;
+            dccFile = {};
+            dccCards.clear();
+        }
         if (setupOpen() && name != "first-run" && name != "add-connection") {
             setup = {};
             setupFromSettings = false;
@@ -1475,9 +1544,11 @@ struct Dialogs::Impl {
         }
         if (mode == "channel-tools" && name != "channel-tools")
             model.channelTools.open = false;
-        toolsIdentity = toolsStatus = modesStatus = bansStatus = nullptr;
-        requestOperator = refreshBans = addBan = removeBan = nullptr;
-        banSelection = nullptr;
+        if (mode == "channel-directory" && name != "channel-directory" &&
+            model.channelDirectory.request == directoryRendered.request)
+            model.channelDirectory.open = false;
+        toolsIdentity = toolsStatus = modesStatus = nullptr;
+        requestOperator = nullptr;
         modeToggles.fill(nullptr);
         profileCards.clear();
         profileLoading = profileError = nullptr;
@@ -1686,7 +1757,7 @@ struct Dialogs::Impl {
         feedback->setVisible(false);
         feedback->setParticipatesInLayout(false);
         auto *footer = row(*chrome, !tabs);
-        if (mode == "whois" || mode == "channel-tools") {
+        if (mode == "whois" || mode == "channel-tools" || mode == "channel-directory" || mode == "dcc") {
             footer->setVisible(false);
             footer->setParticipatesInLayout(false);
             footer->setExcludeSubtreeFromTabOrder(true);
@@ -1713,8 +1784,16 @@ struct Dialogs::Impl {
                 saveButton = button(*footer, "Continue offline", [this] { submitSetup(true); });
             else
                 button(*footer, "Cancel", [this] { dismiss(); });
+        } else if (mode == "sidebar-category") {
+            button(*footer, renamingCategory ? "Rename" : "Create",
+                   [this] { submitSidebarCategory(); }, ButtonVariant::Primary);
+            button(*footer, "Cancel", [this] { dismiss(); });
         } else if (mode == "search") {
             button(*footer, "Find", [this] { search(); }, ButtonVariant::Primary);
+            button(*footer, "Cancel", [this] { dismiss(); });
+        } else if (mode == "global-search" || mode == "activity-filter") {
+            button(*footer, mode == "global-search" ? "Find" : "Apply filters",
+                   [this] { submitCollection(); }, ButtonVariant::Primary);
             button(*footer, "Cancel", [this] { dismiss(); });
         } else if (mode == "topic") {
             auto *update =
@@ -1745,7 +1824,8 @@ struct Dialogs::Impl {
                 model.settings.nickColors.erase(nick);
                 save({}, true);
             });
-        } else if (mode != "whois" && mode != "channel-tools" && mode != "status-details") {
+        } else if (mode != "whois" && mode != "channel-tools" && mode != "channel-directory" &&
+                   mode != "status-details" && mode != "dcc") {
             button(*footer, "OK", [this] { dismiss(); }, ButtonVariant::Primary);
         }
         panel->addChild(std::move(layout));
@@ -1892,19 +1972,74 @@ struct Dialogs::Impl {
             field->setValue(statusSnapshot);
             field->selectAll();
             field->moveCaretLeft();
+        } else if (mode == "dcc") {
+            buildDcc();
         } else if (mode == "whois") {
             profileLoading = profileField(*page, "Loading", "blastirc.whois.loading");
             profileError = profileField(*page, "Error", "blastirc.whois.error");
             profileError->setTextColors(themeForegroundColor("error"), {}, {}, {});
+            const auto &profile = model.whoisProfile;
+            pendingPrivateNote.reset();
+            if (profile.privateNoteAvailable) {
+                label(*page, profile.target + " · " +
+                                 std::string(serverDisplayName(model, profile.server)), true);
+                privateNote = text(*page, "Private note (only on this device)", profile.privateNote,
+                                   {});
+                privateNote->setMultiline(true);
+                privateNote->inputArea()->setTabFocusKey("blastirc.whois.private-note");
+                metrics.back().kind = MetricKind::ProfileInput;
+                button(*page, "Save private note", [this] {
+                    if (model.whoisProfile.requestId != profileRequest)
+                        return;
+                    pendingPrivateNote = privateNote->value();
+                    model.actions.push_back({"private-note", {}, *pendingPrivateNote, profileRequest});
+                });
+            }
+            privateNoteStatus = profileField(*page, "Private note status", "blastirc.whois.note-status");
+            profileValue(*privateNoteStatus, profile.privateNoteError);
             updateProfile();
         } else if (setupOpen()) {
             setupForm();
+        } else if (mode == "sidebar-category") {
+            auto *name = text(*page, "Category name", categoryName,
+                              [this](const std::string &value) { categoryName = value; });
+            name->setOnSubmit([this](const std::string &) { submitSidebarCategory(); });
         } else if (mode == "search") {
             auto *query = text(*page, "Search", searchQuery,
                                [this](const std::string &value) { searchQuery = value; });
             query->setOnSubmit([this](const std::string &) { search(); });
             label(*page, "Searches saved messages in this conversation. A server-side search is "
                          "also requested when the network supports it.");
+        } else if (mode == "global-search" || mode == "activity-filter") {
+            auto &filters = mode == "global-search" ? globalSearchFilters : activityFilters;
+            if (mode == "global-search") {
+                auto *input = text(*page, "Message text", filters.text,
+                                   [&filters](const std::string &value) { filters.text = value; });
+                input->setOnSubmit([this](const std::string &) { submitCollection(); });
+                label(*page, "Searches saved messages, including closed conversations.");
+            } else {
+                select(*page, "Activity", {"All activity", "Mentions", "Reactions"}, activityKind,
+                       [this](std::size_t, std::string_view value) { activityKind = value; });
+            }
+            std::vector<std::string> networks{""}, names{"All networks"};
+            size_t selected = 0;
+            for (const auto &server : model.servers) {
+                if (server.name == filters.server)
+                    selected = networks.size();
+                networks.push_back(server.name);
+                names.emplace_back(serverDisplayName(model, server.name));
+                if (names.back() != server.name)
+                    names.back() += " (" + server.name + ")";
+            }
+            const auto selection = names[selected];
+            select(*page, "Network", std::move(names), selection,
+                   [&filters, networks = std::move(networks)](std::size_t index, std::string_view) {
+                       filters.server = networks[index];
+                   });
+            text(*page, "Conversation", filters.target,
+                 [&filters](const std::string &value) { filters.target = value; });
+            text(*page, mode == "global-search" ? "Sender" : "Sender or reactor", filters.sender,
+                 [&filters](const std::string &value) { filters.sender = value; });
         } else if (mode == "nick-color") {
             color(*page, nick);
             label(*page, "The override previews immediately. An empty field uses the selected nick "
@@ -1928,6 +2063,8 @@ struct Dialogs::Impl {
                          "does not automatically retry uncertain submissions.");
         } else if (mode == "channel-tools") {
             buildChannelTools();
+        } else if (mode == "channel-directory") {
+            buildChannelDirectory();
         } else if (mode == "moderation") {
             const auto source = model.buffers.find(moderationBuffer);
             label(
@@ -2096,8 +2233,31 @@ struct Dialogs::Impl {
         layoutSelect("Direct message layout", model.settings.directMessageLayout);
         label(*messages, "Conversation menus can override these defaults for individual channels "
                          "and direct messages.");
+        slider(*messages, "Message spacing (px)", model.settings.chatAppearance.spacing,
+               messageSpacingMin, messageSpacingMax, 1,
+               [this](float value) { model.settings.chatAppearance.spacing = std::lround(value); });
+        label(*messages, "Zero keeps the default spacing; negative values bring messages closer.");
         toggle(*messages, "Show timestamps", model.settings.timestamps,
                [this](bool value) { model.settings.timestamps = value; });
+        select(*messages, "Chat clock", {"24-hour", "12-hour"},
+               model.settings.chatAppearance.twelveHour ? "12-hour" : "24-hour",
+               [this](std::size_t index, std::string_view) {
+                   model.settings.chatAppearance.twelveHour = index == 1;
+               });
+        toggle(*messages, "Show seconds", model.settings.chatAppearance.seconds,
+               [this](bool value) { model.settings.chatAppearance.seconds = value; });
+        std::vector<std::string> dateLabels;
+        std::size_t dateIndex = 0;
+        for (const auto &format : chatDateFormats) {
+            if (format.id == model.settings.chatAppearance.dateFormat)
+                dateIndex = dateLabels.size();
+            dateLabels.emplace_back(format.label);
+        }
+        select(*messages, "Date divider format", dateLabels, dateLabels[dateIndex],
+               [this](std::size_t index, std::string_view) {
+                   if (index < std::size(chatDateFormats))
+                       model.settings.chatAppearance.dateFormat = chatDateFormats[index].id;
+               });
         toggle(*messages, "Show avatars", model.settings.avatars,
                [this](bool value) { model.settings.avatars = value; });
         static constexpr const char *avatarIds[] = {"sprite", "monogram", "initials", "none"};
@@ -2241,6 +2401,13 @@ struct Dialogs::Impl {
                [this](bool value) { model.settings.wordPrediction = value; });
         label(parent, "Suggests words and short phrases using English word frequencies and recent "
                       "messages you sent in this chat. All prediction stays on this device.");
+
+        constexpr std::array formats{"Off", "Markdown", "Markdown and $ tokens"};
+        select(parent, "Format typed markup", {formats.begin(), formats.end()},
+               formats[static_cast<std::size_t>(model.settings.typedFormatting)],
+               [this](std::size_t index, std::string_view) {
+                   model.settings.typedFormatting = static_cast<TypedFormatting>(index);
+               });
 
         label(parent, "Add an absolute path to a Hunspell folder or to one member of a matching "
                       ".aff/.dic pair. Saved paths are used in order before bundled dictionaries.");
@@ -2671,15 +2838,23 @@ struct Dialogs::Impl {
         };
         auto &defaults = uploadGroup("Defaults");
         std::vector<std::string> providers;
-        for (int i = 0; i <= int(UploadProvider::Soju); ++i)
+        for (int i = 0; i <= int(UploadProvider::Chibisafe); ++i)
             providers.emplace_back(uploadProviderLabel(UploadProvider(i)));
         select(defaults, "Default file host", providers,
                std::string(uploadProviderLabel(model.settings.uploads.provider)),
                [this](std::size_t index, std::string_view) {
-                   model.settings.uploads.provider = UploadProvider(index);
-                   model.settings.uploads.maxBytes =
-                       std::min(model.settings.uploads.maxBytes,
-                                uploadProviderLimit(model.settings.uploads.provider));
+                   auto &config = model.settings.uploads;
+                   const auto provider = UploadProvider(index);
+                   if (config.provider != provider &&
+                       (tokenUploadProvider(provider) || tokenUploadProvider(config.provider))) {
+                       config.customEndpoint = tokenUploadProvider(provider) ? ""
+                                                                             : UploadConfig{}.customEndpoint;
+                       config.username.clear();
+                       config.password.clear();
+                       config.passwordRef.clear();
+                   }
+                   config.provider = provider;
+                   config.maxBytes = std::min(config.maxBytes, uploadProviderLimit(provider));
                    rebuildPage();
                });
         integer(defaults, "Upload size limit (MiB)", int(model.settings.uploads.maxBytes / 1048576),
@@ -2687,6 +2862,10 @@ struct Dialogs::Impl {
                 [this](int value) { model.settings.uploads.maxBytes = uint64_t(value) * 1048576; });
         label(defaults, "Files leave this device only after you confirm the upload. "
                         "Links are never sent automatically.")
+            ->setColor(colorSpecFromRole(ColorRole::OnSurface));
+        label(defaults, "PNG, JPEG, GIF, and WebP images are prepared without identifying metadata. "
+                        "Other formats are flagged in the review. Large still images can be reduced "
+                        "when that produces a smaller file.")
             ->setColor(colorSpecFromRole(ColorRole::OnSurface));
         const auto provider = model.settings.uploads.provider;
         if (provider == UploadProvider::CrafterBin || provider == UploadProvider::Custom) {
@@ -2736,17 +2915,43 @@ struct Dialogs::Impl {
                   "independently of local chat history.")
                 ->setColor(colorSpecFromRole(ColorRole::OnSurface));
         }
-        if (provider == UploadProvider::Custom) {
+        if (provider == UploadProvider::Custom || tokenUploadProvider(provider)) {
             auto &connection = uploadGroup("Endpoint & authentication");
-            auto *endpoint = text(connection, "Custom HTTPS endpoint",
-                                  model.settings.uploads.customEndpoint, {});
-            auto *username =
-                text(connection, "Custom HTTP username", model.settings.uploads.username,
-                     [this](const std::string &value) { model.settings.uploads.username = value; });
-            auto *password = text(
-                connection, "Custom upload password", model.settings.uploads.password,
-                [this](const std::string &value) { model.settings.uploads.password = value; },
-                true);
+            auto &config = model.settings.uploads;
+            const bool token = tokenUploadProvider(provider);
+            auto *endpoint = text(connection, token ? "HTTPS instance or upload endpoint"
+                                                    : "Custom HTTPS endpoint",
+                                  config.customEndpoint, {});
+            Input *username = nullptr;
+            if (!token)
+                username = text(connection, "Custom HTTP username", config.username,
+                                [this](const std::string &value) {
+                                    model.settings.uploads.username = value;
+                                });
+            auto *password = text(connection, token ? "API token" : "Custom upload password",
+                                  config.password, {}, true);
+            if (!config.passwordRef.empty())
+                password->setPlaceholder("Saved in system keyring");
+            password->setOnChange([this, password](const std::string &value) {
+                auto next = model.settings.uploads;
+                next.password = value;
+                const bool valid = validateUploadConfig(next).empty() && value.size() <= 16384;
+                password->setInvalid(!valid);
+                if (valid) {
+                    model.settings.uploads.password = value;
+                    model.settings.uploads.passwordRef.clear();
+                    password->setPlaceholder("");
+                    invalidFields.erase(password);
+                } else
+                    invalidFields.insert(password);
+            });
+            if (!config.passwordRef.empty())
+                button(connection, token ? "Clear saved API token" : "Clear saved upload password",
+                       [this] {
+                           model.settings.uploads.password.clear();
+                           model.settings.uploads.passwordRef.clear();
+                           rebuildPage();
+                       });
             endpoint->setOnChange([this, endpoint, username, password](const std::string &value) {
                 auto &config = model.settings.uploads;
                 auto next = config;
@@ -2757,18 +2962,29 @@ struct Dialogs::Impl {
                     if (!sameUploadAuthority(config.customEndpoint, value)) {
                         config.username.clear();
                         config.password.clear();
-                        username->setValue("");
+                        config.passwordRef.clear();
+                        if (username)
+                            username->setValue("");
                         password->setValue("");
+                        password->setPlaceholder("");
+                        password->setInvalid(false);
+                        invalidFields.erase(password);
                     }
                     config.customEndpoint = value;
                     invalidFields.erase(endpoint);
                 } else
                     invalidFields.insert(endpoint);
             });
+            if (token) {
+                label(connection, provider == UploadProvider::Zipline
+                                      ? "An instance origin uses /api/upload."
+                                      : "An instance origin uses /api/v1/upload. For Chibisafe v6, "
+                                        "enter the full /api/upload endpoint.")
+                    ->setColor(colorSpecFromRole(ColorRole::OnSurface));
+            }
             label(connection, "Changing the HTTPS host or port clears saved credentials. "
-                              "Upload passwords are stored in plain text in your private "
-                              "configuration file.")
-                ->setColor(colorSpecFromRole(ColorRole::Error));
+                              "The token or password is saved in the system keyring.")
+                ->setColor(colorSpecFromRole(ColorRole::OnSurface));
         }
         auto *presence = section("chat.typing", "Typing & events");
         const char *modes[] = {"All", "Smart", "Hidden"};
@@ -2783,6 +2999,10 @@ struct Dialogs::Impl {
                [this](bool value) { model.settings.typingSend = value; });
         toggle(*presence, "Show typing indicators", model.settings.typingReceive,
                [this](bool value) { model.settings.typingReceive = value; });
+        integer(*presence, "Idle auto-away (minutes; 0 disables)", model.settings.idleAwayMinutes,
+                0, 1440, [this](int value) { model.settings.idleAwayMinutes = value; });
+        label(*presence, "Requires a Wayland compositor with idle notifications. Manual away "
+                         "status is left alone.");
         auto *people = section("chat.people", "Friends & fools");
         label(*people, "Enter nicknames separated by spaces.");
         text(*people, "Friends", joined(model.settings.friends), [this](const std::string &value) {
@@ -2830,6 +3050,59 @@ struct Dialogs::Impl {
         button(
             *history, "Clear saved chat history…", [this] { clearHistory(); },
             ButtonVariant::Destructive);
+        auto *attention = section("chat.notifications", "Highlight rules");
+        label(*attention, "Match a word or phrase without regard to case. Rules are applied to new "
+                          "messages and replay as they arrive. An exception suppresses only its rule.");
+        const auto &rules = model.settings.notifications.rules;
+        indexingSettings = false;
+        for (std::size_t i = 0; i < rules.size(); ++i) {
+            const auto &rule = rules[i];
+            auto group = column(4);
+            text(*group, "Highlight word or phrase", rule.phrase,
+                 [this, i](const std::string &value) {
+                     model.settings.notifications.rules[i].phrase = value;
+                 });
+            text(*group, "Exceptions (comma-separated words or phrases)", rule.exception,
+                 [this, i](const std::string &value) {
+                     model.settings.notifications.rules[i].exception = value;
+                 });
+            std::vector<std::string> options{"All networks"};
+            size_t selected = 0;
+            for (const auto &network : model.servers) {
+                if (rule.network == network.name)
+                    selected = options.size();
+                options.push_back(network.name);
+            }
+            if (!rule.network.empty() && !selected) {
+                selected = options.size();
+                options.push_back(rule.network);
+            }
+            auto *scope = select(*group, "Rule network", std::move(options), {},
+                                 [this, i](size_t index, std::string_view value) {
+                                     auto &rule = model.settings.notifications.rules[i];
+                                     rule.network = index ? std::string(value) : std::string{};
+                                     if (!index)
+                                         rule.target.clear();
+                                     rebuildPage(false);
+                                 });
+            scope->setSelectedIndexSilently(selected);
+            if (selected)
+                text(*group, "Channel or DM nick (optional)", rule.target,
+                     [this, i](const std::string &value) {
+                         model.settings.notifications.rules[i].target = value;
+                     });
+            button(*group, "Remove rule " + std::to_string(i + 1), [this, i] {
+                auto &rules = model.settings.notifications.rules;
+                rules.erase(rules.begin() + i);
+                rebuildPage();
+            });
+            attention->addChild(std::move(group));
+        }
+        indexingSettings = true;
+        button(*attention, "Add highlight rule", [this] {
+            model.settings.notifications.rules.emplace_back();
+            rebuildPage();
+        });
     }
 
     std::string_view networkCaption(const ServerConfig &profile) const {
@@ -2909,7 +3182,8 @@ struct Dialogs::Impl {
         return name;
     }
 
-    void openSetup(std::string_view name, bool fromSettings = false) {
+    void openSetup(std::string_view name, bool fromSettings = false,
+                   const irc::LinkDestination *link = nullptr) {
         if (pendingSaveRequest)
             return;
         setup = {};
@@ -2923,12 +3197,93 @@ struct Dialogs::Impl {
         account.sasl = "PLAIN";
         account.host.clear();
         setupSoju = name == "add-soju-account";
-        setupCustom = false;
+        setupLink = setupCustom = link != nullptr;
+        if (link) {
+            auto &draft = setup[1];
+            draft.server.host = link->host;
+            draft.server.tls = link->tls;
+            draft.port = std::to_string(link->port);
+            draft.advanced = true;
+            for (const auto &channel : link->channels) {
+                if (!draft.channels.empty())
+                    draft.channels += ' ';
+                draft.channels += channel;
+            }
+        }
         setupFromSettings = fromSettings;
         const bool first = name == "first-run";
         beginPanel(first ? "first-run" : "add-connection",
                    first ? "Welcome to BlastIRC" : "Add connection", false);
         rebuildPage();
+    }
+
+    void proxyForm(Flex &parent, const std::optional<irc::ProxyConfig> &initial,
+                   std::function<void(const std::optional<irc::ProxyConfig> &)> changed) {
+        auto draft = std::make_shared<irc::ProxyConfig>(initial.value_or(irc::ProxyConfig{}));
+        auto fields = column(8);
+        auto *form = fields.get();
+        const auto initialMode = !initial ? 0 : initial->type == irc::ProxyType::HttpConnect ? 1 : 2;
+        auto *mode = select(parent, "Proxy type", {"Direct", "HTTP CONNECT", "SOCKS5"}, {}, {});
+        mode->setSelectedIndexSilently(initialMode);
+        parent.addChild(std::move(fields));
+        auto *host = text(*form, "Proxy address", draft->host, {});
+        auto *port = text(*form, "Proxy port", draft->port ? std::to_string(draft->port) : "", {});
+        auto *user = text(*form, "Proxy username (optional)", draft->username, {});
+        auto *pass = text(*form, "Proxy password (optional)", draft->password, {}, true);
+        label(*form, "The proxy resolves the IRC server address. IRC TLS and certificate trust "
+                     "still apply to that server. Uploads, previews, remote avatars, and DCC "
+                     "are unavailable on proxied networks.");
+        label(*form, "Proxy credentials are saved in the private configuration file and sent "
+                     "unencrypted to the proxy. Use only a trusted proxy and network.");
+        const auto clear = [draft, user, pass] {
+            draft->username.clear();
+            draft->password.clear();
+            user->setValue("");
+            pass->setValue("");
+        };
+        auto chooseProxy = [draft, form, port, clear, changed](std::size_t n, std::string_view) {
+            setShown(*form, n != 0);
+            if (!n) {
+                clear();
+                changed(std::nullopt);
+                return;
+            }
+            const auto type = n == 1 ? irc::ProxyType::HttpConnect : irc::ProxyType::Socks5;
+            if (draft->type != type)
+                clear();
+            draft->type = type;
+            if (port->value().empty()) {
+                draft->port = n == 1 ? 8080 : 1080;
+                port->setValue(std::to_string(draft->port));
+            }
+            changed(*draft);
+        };
+        mode->setOnSelectionChanged(std::move(chooseProxy));
+        host->setOnChange([draft, clear, changed](const std::string &value) {
+            if (value != draft->host)
+                clear();
+            draft->host = value;
+            changed(*draft);
+        });
+        port->setOnChange([draft, clear, changed](const std::string &value) {
+            int number = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
+                number = 0;
+            if (number != draft->port)
+                clear();
+            draft->port = number;
+            changed(*draft);
+        });
+        user->setOnChange([draft, changed](const std::string &value) {
+            draft->username = value;
+            changed(*draft);
+        });
+        pass->setOnChange([draft, changed](const std::string &value) {
+            draft->password = value;
+            changed(*draft);
+        });
+        setShown(*form, initial.has_value());
     }
 
     void setupForm() {
@@ -3008,6 +3363,7 @@ struct Dialogs::Impl {
             select(*options, "Legacy bouncer", {"none", "soju", "znc"}, server.bouncer,
                    [&server](std::size_t, std::string_view value) { server.bouncer = value; });
         }
+        proxyForm(*options, server.proxy, [&server](const auto &proxy) { server.proxy = proxy; });
 
         auto *methodSelect =
             select(*auth, "Authentication method",
@@ -3103,7 +3459,7 @@ struct Dialogs::Impl {
                             });
             picker->setSelectedIndexSilently(index);
         }
-        label(*options, "Passwords are stored in plain text in your private configuration file.");
+        label(*options, "Passwords are stored in the system keyring.");
         if (setupHost) {
             setupHost->setOnFocusLoss([&draft] { draft.bindCredentials(); });
             setupHost->setOnChange([this, &draft, password, certificate, key, pass, picker,
@@ -3222,7 +3578,8 @@ struct Dialogs::Impl {
         }
         pendingSaveRequest = ++model.settingsSaveRequest;
         model.actions.push_back(
-            {offline ? "setup-offline" : "setup-connect", {}, {}, {}, pendingSaveRequest});
+            {offline ? "setup-offline" : "setup-connect", {}, {},
+             !offline && setupLink ? "irc-link" : "", pendingSaveRequest});
         setFeedback(offline ? "Saving offline setup…" : "Saving connection…", false);
         setupConnect->setEnabled(false);
         if (saveButton)
@@ -3277,7 +3634,7 @@ struct Dialogs::Impl {
     }
 
     bool hasEndpointCredentials(const ServerConfig &server) const {
-        if (!server.password.empty())
+        if (!server.password.empty() || !server.passwordRef.empty())
             return true;
         const auto identity =
             std::find_if(model.identities.begin(), model.identities.end(),
@@ -3285,7 +3642,8 @@ struct Dialogs::Impl {
         // A dormant shared credential can be activated by changing the authentication method
         // or TLS, so protect it even if the current connection does not send it.
         return identity != model.identities.end() &&
-               (!identity->password.empty() || !identity->certificate.empty() ||
+               (!identity->password.empty() || !identity->passwordRef.empty() ||
+                !identity->certificate.empty() ||
                 (server.sojuAccount && !server.sasl.empty()));
     }
 
@@ -3404,14 +3762,34 @@ struct Dialogs::Impl {
         auto *field = text(parent, name, model.identities.at(index).*member, {}, password);
         sharedIdentityFields.push_back({field, index, member});
         field->setOnChange([this, index, member](const std::string &value) {
-            model.identities.at(index).*member = value;
+            auto &identity = model.identities.at(index);
+            identity.*member = value;
+            if (member == &Identity::password)
+                identity.passwordRef.clear();
             for (const auto &other : sharedIdentityFields)
                 if (other.index == index && other.member == member &&
                     other.control->value() != value)
                     other.control->setValue(value);
             updateIdentityScope();
         });
+        if (password && !model.identities.at(index).passwordRef.empty())
+            savedPassword(parent, [this, index] {
+                auto &identity = model.identities.at(index);
+                identity.password.clear();
+                identity.passwordRef.clear();
+                for (const auto &other : sharedIdentityFields)
+                    if (other.index == index && other.member == &Identity::password)
+                        other.control->setValue("");
+            });
         return field;
+    }
+    void savedPassword(Flex &parent, std::function<void()> remove) {
+        label(parent, "Saved in the system keyring. Enter a new password to replace it.");
+        button(parent, "Remove saved password", [this, remove = std::move(remove)] {
+            remove();
+            rebuildPage();
+            setFeedback("Save to remove this password from the current configuration.");
+        });
     }
     void identityFields(Flex &parent, std::size_t index) {
         const auto &identity = model.identities.at(index);
@@ -3422,14 +3800,19 @@ struct Dialogs::Impl {
             nickname->setInvalid(!irc::validNickname(value));
             updateIdentityScope();
         });
+        text(parent, "Backup nicknames", joined(identity.backupNicks),
+             [this, index](const std::string &value) {
+                 model.identities.at(index).backupNicks = words(value);
+             });
+        label(parent, "Comma-separated, in order of preference. Direct connections may reclaim "
+                      "the preferred nickname. Bouncers manage their own nicknames.");
         sharedIdentityText(parent, "Username", index, &Identity::username);
         text(parent, "Real name", identity.realname, [this, index](const std::string &value) {
             model.identities.at(index).realname = value;
         });
         label(parent, "Shared identity credentials", true);
         sharedIdentityText(parent, "SASL password (PLAIN)", index, &Identity::password, true);
-        label(parent, "Passwords are stored in plain text in your private configuration file; "
-                      "each network selects its own authentication method. Use TLS to keep "
+        label(parent, "Each network selects its own authentication method. Use TLS to keep "
                       "passwords private in transit.");
         text(parent, "Client certificate (PEM, EXTERNAL)", identity.certificate,
              [this, index](const std::string &value) {
@@ -3619,6 +4002,23 @@ struct Dialogs::Impl {
                 callback(index, std::forward<decltype(args)>(args)...);
         };
     }
+    Input *serverPasswordField(Flex &parent, const std::shared_ptr<std::string> &source,
+                               std::string_view name, const ServerConfig &server) {
+        auto *field = text(parent, name, server.password,
+                           onServer(source, [this](std::size_t i, const std::string &value) {
+                               auto &profile = model.servers[i];
+                               profile.password = value;
+                               profile.passwordRef.clear();
+                           }),
+                           true);
+        if (!server.passwordRef.empty())
+            savedPassword(*static_cast<Flex *>(field->parent()), onServer(source, [this](std::size_t i) {
+                auto &profile = model.servers[i];
+                profile.password.clear();
+                profile.passwordRef.clear();
+            }));
+        return field;
+    }
 
     void connection() {
         auto *profiles = section("networks.saved", "Saved networks");
@@ -3658,11 +4058,91 @@ struct Dialogs::Impl {
                                    [this, source] { reviewCertificate(*source); });
         updateCertificateControls(&server);
         updateConnectionStatus(server);
+        auto *notifications = section("networks.notifications", "Notifications");
+        std::vector<std::string> notificationOptions;
+        for (auto level : notificationLevels)
+            notificationOptions.emplace_back(notificationName(level));
+        select(*notifications, "Default for this network", std::move(notificationOptions),
+               notificationName(networkNotificationLevel(model.settings, server.name)),
+               onServer(source, [this](size_t index, size_t option, std::string_view) {
+                   auto &levels = model.settings.notifications.networks;
+                   const auto &name = model.servers[index].name;
+                   if (notificationLevels[option] == NotificationLevel::Direct)
+                       levels.erase(name);
+                   else
+                       levels.insert_or_assign(name, notificationLevels[option]);
+               }));
+        label(*notifications, "DMs and highlights is the default. All also alerts for ordinary "
+                              "channel messages. Silent keeps unreads without alerts. Muted "
+                              "shows only highlight badges. Each conversation can override this.");
+        const auto addProfile = [&] {
+            if (server.sojuAccount || server.bouncer == "soju")
+                return;
+            auto *profile = section("networks.profile", "IRC profile");
+            const auto scope = profilePublicationScope(model, server);
+            auto fields = std::make_shared<map<string, string>>(server.profile);
+            auto consent = std::make_shared<string>();
+            if (!scope.empty() &&
+                (server.profileConsent == scope || server.profileConsent == "-" + scope))
+                *consent = server.profileConsent;
+            auto *publish = toggle(
+                *profile, "Publish my profile on this network",
+                !scope.empty() && *consent == scope,
+                onServer(source, [this, consent](std::size_t index, bool enabled) {
+                    const auto &network = model.servers.at(index);
+                    const auto scope = profilePublicationScope(model, network);
+                    if (!scope.empty()) {
+                        if (enabled)
+                            *consent = scope;
+                        else if (network.profileConsent == scope ||
+                                 network.profileConsent == "-" + scope)
+                            *consent = "-" + scope;
+                        else
+                            consent->clear();
+                    }
+                }));
+            publish->setEnabled(!scope.empty());
+            label(*profile, "Apply IRC profile to save and publish on supported networks. Other "
+                            "users can see published fields. Clearing a field or turning "
+                            "publication off asks the network to remove that information.");
+            constexpr const char *labels[] = {"Avatar (HTTPS URL)", "Display name",
+                                              "Color (#RGB or #RRGGBB)", "Time zone (IANA)"};
+            for (std::size_t field = 0; field < std::size(profileKeys); ++field) {
+                const auto *key = profileKeys[field];
+                const auto value = fields->find(key);
+                text(*profile, labels[field], value == fields->end() ? "" : value->second,
+                     [fields, key](const std::string &value) { (*fields)[key] = value; });
+            }
+            auto *apply = button(*profile, "Apply IRC profile",
+                                 onServer(source, [this, fields, consent](std::size_t index) {
+                if (pendingSaveRequest || !addressesReviewed())
+                    return;
+                auto &network = model.servers.at(index);
+                const auto scope = profilePublicationScope(model, network);
+                if (scope.empty() || (!consent->empty() && *consent != scope &&
+                                      *consent != "-" + scope)) {
+                    setFeedback("The network changed. Review the publication setting again.");
+                    return;
+                }
+                for (const auto &[key, value] : *fields)
+                    if (value.size() > 450 || !validProfileField(key, value)) {
+                        setFeedback("Check the display name, HTTPS avatar URL, hex color, and "
+                                    "time zone before applying.");
+                        return;
+                    }
+                network.profile = *fields;
+                network.profileConsent = *consent;
+                save();
+            }));
+            apply->setEnabled(!scope.empty());
+            if (scope.empty())
+                label(*profile, "Connect the network to review its publication scope.");
+        };
         if (!server.sojuParent.empty()) {
             label(*profiles,
                   "Managed by soju account: " + std::string(networkParentCaption(server)));
-            label(*profiles, "TLS and certificate trust for BlastIRC’s connection to Soju "
-                             "are set on the account profile.");
+            label(*profiles, "Proxy, TLS and certificate trust for BlastIRC’s connection to Soju "
+                             "are inherited from the account profile.");
             toggle(*profiles, "Attach this network locally", server.sojuEnabled,
                    [this, name = server.name](bool enabled) {
                        model.actions.push_back({"soju-set-enabled", name, enabled ? "1" : "0", {}});
@@ -3671,6 +4151,7 @@ struct Dialogs::Impl {
                    [this, parent = server.sojuParent] { open("manage-soju:" + parent); });
             label(*profiles, "Disabling local attachment does not delete or disconnect the "
                              "remote upstream network. Saved local conversations are retained.");
+            addProfile();
             return;
         }
         auto found = std::find_if(model.identities.begin(), model.identities.end(),
@@ -3709,6 +4190,14 @@ struct Dialogs::Impl {
                         draft.key() = value;
                         pendingAddresses.insert(std::move(draft));
                     }
+                    auto &notifications = model.settings.notifications;
+                    if (auto rule = notifications.networks.extract(*source); !rule.empty()) {
+                        rule.key() = value;
+                        notifications.networks.insert(std::move(rule));
+                    }
+                    for (auto &rule : notifications.rules)
+                        if (rule.network == *source)
+                            rule.network = value;
                     model.servers.at(si).name = value;
                     *source = value;
                     if (networkPicker) {
@@ -3838,16 +4327,16 @@ struct Dialogs::Impl {
         endpoint->addChild(std::move(trust));
         updateCertificateControls(&server);
         if (!server.sojuAccount) {
-            text(*endpoint, "Server password (this network only)", server.password,
-                 onServer(source,
-                          [this](std::size_t si, const std::string &value) {
-                              model.servers.at(si).password = value;
-                          }),
-                 true);
-            label(*endpoint,
-                  "This network-only password is separate from shared identity "
-                  "credentials and is stored in plain text in your private configuration file.");
+            serverPasswordField(*endpoint, source, "Server password (this network only)", server);
+            label(*endpoint, "This network-only password is separate from shared identity "
+                             "credentials and is stored in the system keyring.");
         }
+        auto *proxy = section("networks.proxy", "Proxy");
+        proxyForm(*proxy, server.proxy, onServer(source, [this](std::size_t si, const auto &value) {
+                      model.servers[si].proxy = value;
+                  }));
+        label(*proxy, "Saving a changed proxy disconnects the network. Save and connect to "
+                      "switch routes now.");
         auto *credentials = section("networks.authentication", "Authentication");
         if (!server.sojuAccount) {
             select(
@@ -3876,13 +4365,8 @@ struct Dialogs::Impl {
                 sharedIdentityText(*identity, "Account username", ii, &Identity::username);
                 auto *password = sharedIdentityText(*identity, "Account password", ii,
                                                     &Identity::password, true);
-                auto *controlPass =
-                    text(*identity, "Control connection PASS (management only)", server.password,
-                         onServer(source,
-                                  [this](std::size_t si, const std::string &value) {
-                                      model.servers.at(si).password = value;
-                                  }),
-                         true);
+                auto *controlPass = serverPasswordField(
+                    *identity, source, "Control connection PASS (management only)", server);
                 auto *authHelp = label(*identity, "");
                 const auto updateAuth = [password, controlPass, authHelp](std::string_view auth) {
                     password->setEnabled(auth == "PLAIN");
@@ -3890,8 +4374,7 @@ struct Dialogs::Impl {
                     authHelp->setText(
                         auth == "PLAIN"
                             ? "Use TLS to keep the SASL password private in transit. Account "
-                              "credentials are stored in plain text in your private configuration "
-                              "file."
+                              "passwords are stored in the system keyring."
                         : auth == "EXTERNAL"
                             ? "EXTERNAL requires TLS. Set the selected identity’s client "
                               "certificate and private key using Edit identity."
@@ -3910,6 +4393,7 @@ struct Dialogs::Impl {
                         selected.sasl = index == 0 ? "PLAIN" : index == 1 ? "EXTERNAL" : "";
                         if (!selected.sasl.empty()) {
                             selected.password.clear();
+                            selected.passwordRef.clear();
                             controlPass->setValue("");
                         }
                         updateAuth(selected.sasl);
@@ -4040,6 +4524,7 @@ struct Dialogs::Impl {
                        }),
                    ButtonVariant::Destructive);
         }
+        addProfile();
         if (server.sojuAccount)
             sojuManagement(server.name);
     }
@@ -4240,34 +4725,172 @@ struct Dialogs::Impl {
         return true;
     }
 
-    void confirmBan(std::string mask, bool remove) {
+    void confirmChannelMask(size_t index, std::string mask, bool remove) {
         const auto *source = liveToolsSource();
-        if (!source || !safeToken(mask) ||
-            channelModeGroup(model.networks.at(toolsServer), 'b') != 0 ||
+        const auto &kind = channelListKinds[index];
+        const char mode = source ? channelListMode(model.networks.at(toolsServer), kind.key) : '\0';
+        if (!source || !safeToken(mask) || !mode ||
             !Dialogs::moderationAllowed(model, toolsBuffer, model.networks.at(toolsServer).nick)) {
             setFeedback("Enter one explicit mask and use a live channel with operator privilege.");
             return;
         }
-        const auto buffer = toolsBuffer, server = toolsServer, channel = source->target;
+        const auto buffer = toolsBuffer, server = toolsServer;
         const auto generation = toolsGeneration;
+        const auto listName = settingsSearchKey(kind.name);
+        const auto item = listName.substr(0, listName.size() - 1);
+        const auto verb = std::string(remove ? "Remove " : "Add ") + item;
         const auto message =
-            channel + "\nExact mask: " + mask + "\nThe server decides whether this is allowed.";
+            source->target + "\nExact mask: " + mask + "\nThe server decides whether this is allowed.";
         confirm(
-            "channel-ban", remove ? "Remove ban?" : "Add ban?", message,
-            remove ? "Remove ban" : "Add ban",
-            [this, buffer, server, channel, generation, mask = std::move(mask), remove] {
+            "channel-mask", verb + "?", message, verb,
+            [this, buffer, server, generation, index, mode, mask = std::move(mask), remove] {
                 if (toolsBuffer != buffer || toolsServer != server ||
                     toolsGeneration != generation || !liveToolsSource() ||
-                    channelModeGroup(model.networks.at(server), 'b') != 0 ||
-                    (remove &&
-                     (!model.channelTools.bansKnown || model.channelTools.bansLoading ||
-                      std::none_of(model.channelTools.bans.begin(), model.channelTools.bans.end(),
-                                   [&](const auto &ban) { return ban.mask == mask; })))) {
-                    setFeedback("The source or selected ban is no longer current.");
+                    channelListMode(model.networks.at(server), channelListKinds[index].key) != mode ||
+                    !Dialogs::moderationAllowed(model, buffer, model.networks.at(server).nick)) {
+                    setFeedback("The channel list or your operator privilege is no longer current.");
                     return;
                 }
-                toolsCommand(std::string(remove ? "/unban " : "/ban ") + channel + " " + mask);
+                const auto &list = model.channelTools.lists[index];
+                if (list.loading || (remove && (!list.known || !list.error.empty() ||
+                                              std::ranges::find(list.entries, mask, &ChannelMask::mask) ==
+                                                  list.entries.end()))) {
+                    setFeedback("The selected mask is no longer current.");
+                    return;
+                }
+                model.actions.push_back({remove ? "channel-list-remove" : "channel-list-add",
+                                         buffer, mask, {channelListKinds[index].key, mode},
+                                         generation});
             });
+    }
+
+    void buildChannelDirectory() {
+        const auto &state = model.channelDirectory;
+        label(*page, std::string(serverDisplayName(model, state.server)), true);
+        const auto filter = [this](std::string &field) {
+            return [this, &field](const std::string &value) {
+                field = value;
+                filterChannelDirectory();
+            };
+        };
+        text(*page, "Channel name contains", directoryNameFilter, filter(directoryNameFilter));
+        text(*page, "Topic contains", directoryTopicFilter, filter(directoryTopicFilter));
+        text(*page, "Minimum users", directoryUsersFilter, filter(directoryUsersFilter));
+        directoryStatus = label(*page, "");
+        directorySelection =
+            select(*page, "Matching channels", {}, "", [this](size_t index, std::string_view) {
+                directorySelected = directoryOffset + index;
+                updateDirectorySelection();
+            });
+        directoryTopic = label(*page, "");
+        auto *navigation = row(*page, false);
+        directoryPrevious = button(*navigation, "Previous page", [this] {
+            if (directoryOffset >= directoryPageSize) {
+                directoryOffset -= directoryPageSize;
+                renderDirectoryPage();
+            }
+        });
+        directoryNext = button(*navigation, "Next page", [this] {
+            if (directoryOffset + directoryPageSize < directoryMatches.size()) {
+                directoryOffset += directoryPageSize;
+                renderDirectoryPage();
+            }
+        });
+        directoryJoin = button(*page, "Join selected channel", [this] {
+            if (directoryLive && directorySelected < directoryMatches.size())
+                model.actions.push_back({"channel-directory-join", directoryRendered.server,
+                                         directoryRendered.entries->at(
+                                             directoryMatches[directorySelected]).name,
+                                         directoryRendered.request});
+        });
+        directoryRefresh = button(*page, "Refresh directory", [this] {
+            if (directoryLive && !directoryRendered.loading)
+                model.actions.push_back({"channel-directory-refresh", directoryRendered.server, {},
+                                         directoryRendered.request});
+        });
+        directoryRendered = {};
+        updateChannelDirectory();
+    }
+
+    void updateChannelDirectory() {
+        const auto &state = model.channelDirectory;
+        const auto network = model.networks.find(state.server);
+        const bool live = network != model.networks.end() && network->second.state == "Ready" &&
+                          network->second.sessionGeneration == state.sessionGeneration;
+        if (directoryRendered.request != state.request ||
+            directoryRendered.entries != state.entries || directoryRendered.error != state.error ||
+            directoryRendered.loading != state.loading || directoryLive != live) {
+            directoryRendered = state;
+            directoryLive = live;
+            filterChannelDirectory();
+        }
+    }
+
+    void filterChannelDirectory() {
+        directoryOffset = 0;
+        directoryMatches.clear();
+        unsigned minimum = 0;
+        const auto &input = directoryUsersFilter;
+        const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), minimum);
+        if (!input.empty() && (error != std::errc{} || end != input.data() + input.size())) {
+            renderDirectoryPage("Minimum users must be a non-negative number.");
+            return;
+        }
+        const auto contains = [](std::string_view field, std::string_view query) {
+            return query.empty() ||
+                   std::search(field.begin(), field.end(), query.begin(), query.end(),
+                               [](unsigned char a, unsigned char b) {
+                                   return std::tolower(a) == std::tolower(b);
+                               }) != field.end();
+        };
+        if (const auto &entries = directoryRendered.entries)
+            for (size_t i = 0; i < entries->size(); ++i) {
+                const auto &entry = (*entries)[i];
+                if (entry.users >= minimum && contains(entry.name, directoryNameFilter) &&
+                    contains(entry.topic, directoryTopicFilter))
+                    directoryMatches.push_back(i);
+            }
+        renderDirectoryPage();
+    }
+
+    void renderDirectoryPage(const std::string &filterError = {}) {
+        const auto end = std::min(directoryMatches.size(), directoryOffset + directoryPageSize);
+        std::vector<std::string> options;
+        options.reserve(end - directoryOffset);
+        for (size_t i = directoryOffset; i < end; ++i) {
+            const auto &entry = (*directoryRendered.entries)[directoryMatches[i]];
+            options.push_back(entry.name + " · " + std::to_string(entry.users) + " users");
+        }
+        const bool matches = !options.empty();
+        directorySelection->setOptions(std::move(options));
+        directorySelection->clearSelection();
+        directorySelection->setEnabled(matches);
+        directorySelected = size_t(-1);
+        updateDirectorySelection();
+        directoryRefresh->setEnabled(directoryLive && !directoryRendered.loading);
+        directoryPrevious->setEnabled(directoryOffset >= directoryPageSize);
+        directoryNext->setEnabled(end < directoryMatches.size());
+        const auto &state = directoryRendered;
+        const auto count = state.entries ? state.entries->size() : 0;
+        auto status = state.loading ? std::string("Loading channel directory…")
+                      : !state.error.empty() ? state.error
+                      : !filterError.empty() ? filterError
+                      : matches ? std::to_string(directoryOffset + 1) + "–" +
+                                      std::to_string(end) + " of " +
+                                      std::to_string(directoryMatches.size()) + " matches"
+                      : count ? "No matching channels" : "No channels returned";
+        if (state.truncated)
+            status += " · Results limited to the first " + std::to_string(channelDirectoryLimit) +
+                      " LIST rows";
+        directoryStatus->setText(status);
+    }
+
+    void updateDirectorySelection() {
+        const bool selected = directorySelected < directoryMatches.size();
+        directoryTopic->setText(selected ? (*directoryRendered.entries)[
+                                               directoryMatches[directorySelected]].topic
+                                         : "");
+        directoryJoin->setEnabled(directoryLive && selected);
     }
 
     void buildChannelTools() {
@@ -4314,21 +4937,42 @@ struct Dialogs::Impl {
             beginPanel("topic", "Channel topic", false);
             rebuildPage();
         });
-        label(*page, "Bans", true);
-        bansStatus = label(*page, "");
-        refreshBans = button(*page, "Refresh bans", [this] {
-            if (const auto *source = liveToolsSource())
-                toolsCommand("/ban " + source->target, false);
-        });
-        banSelection =
-            select(*page, "Server ban list", {}, "", [this](std::size_t index, std::string_view) {
-                selectedBan = index < banMasks.size() ? banMasks[index] : "";
-                toolsRenderedRevision = ~std::uint64_t{};
+        for (size_t i = 0; i < toolsLists.size(); ++i) {
+            auto &controls = toolsLists[i];
+            controls = {};
+            const auto &kind = channelListKinds[i];
+            const auto name = settingsSearchKey(kind.name);
+            const auto item = name.substr(0, name.size() - 1);
+            auto group = column();
+            controls.group = group.get();
+            label(*group, kind.name, true);
+            controls.status = label(*group, "");
+            controls.refresh = button(*group, "Refresh " + name, [this, i] {
+                if (!liveToolsSource())
+                    return;
+                const auto key = channelListKinds[i].key;
+                const auto mode = channelListMode(model.networks.at(toolsServer), key);
+                if (mode)
+                    model.actions.push_back({"channel-list-refresh", toolsBuffer, {},
+                                             {key, mode}, toolsGeneration});
             });
-        text(*page, "Ban mask", banMask, [this](const std::string &value) { banMask = value; });
-        addBan = button(*page, "Add ban…", [this] { confirmBan(banMask, false); });
-        removeBan =
-            button(*page, "Remove selected ban…", [this] { confirmBan(selectedBan, true); });
+            controls.selection =
+                select(*group, "Server " + item + " list", {}, "",
+                       [this, i](size_t index, std::string_view) {
+                           auto &list = toolsLists[i];
+                           list.selected = index < list.entries.size() ? list.entries[index].mask : "";
+                           toolsRenderedRevision = ~std::uint64_t{};
+                       });
+            text(*group, item + " mask", controls.mask,
+                 [this, i](const std::string &mask) { toolsLists[i].mask = mask; });
+            controls.add = button(*group, "Add " + item + "…", [this, i] {
+                confirmChannelMask(i, toolsLists[i].mask, false);
+            });
+            controls.remove = button(*group, "Remove selected " + item + "…", [this, i] {
+                confirmChannelMask(i, toolsLists[i].selected, true);
+            });
+            page->addChild(std::move(group));
+        }
         toolsRevision = ~std::uint64_t{};
         toolsRenderedRevision = ~std::uint64_t{};
         updateChannelTools();
@@ -4407,42 +5051,61 @@ struct Dialogs::Impl {
                                        !state.modesLoading);
             modeToggles[i]->setCheckedImmediate(state.modesKnown && state.modes.contains(mode));
         }
-        bansStatus->setText(!state.bansError.empty() ? state.bansError
-                            : state.bansLoading      ? "Loading server ban list…"
-                            : !state.bansKnown ? "Ban list unknown; refresh to query the server."
-                            : state.bans.empty()
-                                ? "No server bans"
-                                : std::to_string(state.bans.size()) + " server bans");
-        const bool bansSupported = network && channelModeGroup(*network, 'b') == 0;
-        refreshBans->setEnabled(source && bansSupported && !state.bansLoading);
-        addBan->setEnabled(moderator && bansSupported);
-        removeBan->setEnabled(moderator && bansSupported && state.bansKnown && !state.bansLoading &&
-                              !selectedBan.empty());
-        banSelection->setEnabled(source && state.bansKnown && !state.bansLoading);
-        if (toolsRevision != state.revision) {
-            toolsRevision = state.revision;
-            banOptions.clear();
-            banMasks.clear();
-            for (const auto &ban : state.bans) {
-                std::string caption = ban.mask;
-                if (!ban.setter.empty())
-                    caption += " · " + ban.setter;
-                if (ban.timestamp)
-                    caption += " · " + std::to_string(ban.timestamp);
-                banOptions.push_back(std::move(caption));
-                banMasks.push_back(ban.mask);
+        for (size_t i = 0; i < toolsLists.size(); ++i) {
+            const auto &kind = channelListKinds[i];
+            auto &controls = toolsLists[i];
+            const auto &list = state.lists[i];
+            const bool supported = network && channelListMode(*network, kind.key);
+            controls.group->setVisible(supported);
+            controls.group->setParticipatesInLayout(supported);
+            controls.group->setExcludeSubtreeFromTabOrder(!supported);
+            if (toolsRevision != state.revision &&
+                !std::ranges::equal(controls.entries, list.entries,
+                                    [](const ChannelMask &a, const ChannelMask &b) {
+                                        return a.mask == b.mask && a.setter == b.setter &&
+                                               a.timestamp == b.timestamp;
+                                    })) {
+                // The native popup keeps its own row snapshot until dismissed.
+                if (auto *popup = controls.selection->popupContext();
+                    controls.selection->open() && popup)
+                    popup->closeSelectDropdown();
+                controls.entries = list.entries;
+                std::vector<std::string> options;
+                options.reserve(list.entries.size());
+                for (const auto &entry : list.entries) {
+                    std::string caption = entry.mask;
+                    if (!entry.setter.empty())
+                        caption += " · " + entry.setter;
+                    if (entry.timestamp)
+                        caption += " · " + std::to_string(entry.timestamp);
+                    options.push_back(std::move(caption));
+                }
+                controls.selection->setOptions(std::move(options));
+                const auto selected =
+                    std::ranges::find(controls.entries, controls.selected, &ChannelMask::mask);
+                if (selected != controls.entries.end())
+                    controls.selection->setSelectedIndexSilently(
+                        static_cast<size_t>(selected - controls.entries.begin()));
+                else {
+                    controls.selected.clear();
+                    controls.selection->clearSelection();
+                }
             }
-            banSelection->setOptions(banOptions);
-            const auto selected =
-                std::find_if(state.bans.begin(), state.bans.end(),
-                             [this](const auto &ban) { return ban.mask == selectedBan; });
-            if (selected != state.bans.end())
-                banSelection->setSelectedIndexSilently(std::size_t(selected - state.bans.begin()));
-            else {
-                selectedBan.clear();
-                banSelection->clearSelection();
-            }
+            if (!supported)
+                continue;
+            const auto name = settingsSearchKey(kind.name);
+            controls.status->setText(list.loading ? "Loading server list…"
+                                     : !list.error.empty() ? list.error
+                                     : !list.known ? "List unknown; refresh to query the server."
+                                     : list.entries.empty() ? "No server " + name
+                                     : std::to_string(list.entries.size()) + " server " + name);
+            const bool known = list.known && list.error.empty() && !list.loading;
+            controls.refresh->setEnabled(source && !list.loading);
+            controls.add->setEnabled(moderator && !list.loading);
+            controls.remove->setEnabled(moderator && known && !controls.selected.empty());
+            controls.selection->setEnabled(source && known && !list.entries.empty());
         }
+        toolsRevision = state.revision;
     }
 
     void reviewModeration() {
@@ -4557,6 +5220,14 @@ struct Dialogs::Impl {
             return;
         }
         model.actions.push_back({"search", searchBuffer, searchQuery, {}});
+        dismiss();
+    }
+
+    void submitCollection() {
+        const auto &filters = mode == "global-search" ? globalSearchFilters : activityFilters;
+        model.actions.push_back({mode, {}, filters.text, activityKind, 0,
+                                 {{"server", filters.server}, {"target", filters.target},
+                                  {"sender", filters.sender}}});
         dismiss();
     }
 
@@ -4692,6 +5363,11 @@ struct Dialogs::Impl {
     };
 
     void dataStorage() {
+        auto *releases = section("data.releases", "Release checks");
+        toggle(*releases, "Check GitHub for newer BlastIRC releases", model.settings.checkReleases,
+               [this](bool value) { model.settings.checkReleases = value; });
+        label(*releases, "Off by default. BlastIRC never installs updates; use your package "
+                         "manager to update.");
         auto *data =
             section("data.local", "Local data",
                     "Choose what to remove from this device. Each action asks for confirmation.");
@@ -4759,10 +5435,25 @@ struct Dialogs::Impl {
             field.setValue(value);
     }
 
+    bool matchesProfileTarget(const WhoisProfile &profile, std::string_view nick) const {
+        const auto network = model.networks.find(profile.server);
+        const std::string_view mapping = network == model.networks.end()
+                                             ? std::string_view{"rfc1459"}
+                                             : std::string_view{network->second.caseMapping};
+        return irc::casefold(nick, mapping) == irc::casefold(profile.target, mapping);
+    }
+
     void updateProfile() {
         const auto &profile = model.whoisProfile;
         profileValue(*profileLoading, profile.loading ? "Requesting " + profile.target + "…" : "");
         profileValue(*profileError, profile.error);
+        if (pendingPrivateNote && (!profile.privateNoteError.empty() ||
+                                   profile.privateNote == *pendingPrivateNote)) {
+            profileValue(*privateNoteStatus, profile.privateNoteError.empty()
+                                                 ? "Saved on this device."
+                                                 : profile.privateNoteError);
+            pendingPrivateNote.reset();
+        }
         const auto number = [](const std::string &text) -> std::optional<std::uint64_t> {
             std::uint64_t value = 0;
             const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
@@ -4772,11 +5463,13 @@ struct Dialogs::Impl {
         };
         static constexpr const char *captions[] = {
             "Nick",    "Username", "Host",   "Real name",          "Away",     "Idle",
-            "Sign-on", "Account",  "Server", "Server information", "Channels", "Details"};
+            "Sign-on", "Account",  "Server", "Server information", "Channels", "Details",
+            "Display name", "Color", "Time zone"};
         static constexpr const char *keys[] = {"nick",   "username",    "host",     "real-name",
                                                "away",   "idle",        "signon",   "account",
-                                               "server", "server-info", "channels", "details"};
-        static constexpr std::size_t groups[] = {0, 0, 0, 0, 1, 1, 1, 2, 3, 3, 4, 1};
+                                               "server", "server-info", "channels", "details",
+                                               "display-name", "color", "timezone"};
+        static constexpr std::size_t groups[] = {0, 0, 0, 0, 1, 1, 1, 2, 3, 3, 4, 1, 0, 0, 1};
         static constexpr const char *headings[] = {"Identity", "Status", "Account", "Server",
                                                    "Channels"};
         for (std::size_t index = 0; index < profile.records.size(); ++index) {
@@ -4842,13 +5535,19 @@ struct Dialogs::Impl {
                         signon = text;
                 }
             }
-            const std::array<const std::string *, 12> values = {
-                &record.nick,     &record.username,
-                &record.host,     &record.realName,
-                &record.away,     &idle,
-                &signon,          &record.account,
-                &record.server,   &record.serverInfo,
-                &record.channels, &details};
+            const bool ownCard = matchesProfileTarget(profile, record.nick);
+            const std::string empty;
+            const auto metadata = [&](const char *key) -> const std::string * {
+                if (ownCard)
+                    if (const auto it = profile.metadata.find(key); it != profile.metadata.end())
+                        return &it->second;
+                return &empty;
+            };
+            const std::array<const std::string *, 15> values = {
+                &record.nick, &record.username, &record.host, &record.realName, &record.away,
+                &idle, &signon, &record.account, &record.server, &record.serverInfo,
+                &record.channels, &details, metadata("display-name"), metadata("color"),
+                metadata("timezone")};
             std::array<bool, 5> visible{};
             for (std::size_t field = 0; field < values.size(); ++field) {
                 profileValue(*card.fields[field], *values[field]);
@@ -4868,9 +5567,247 @@ struct Dialogs::Impl {
         profileRevision = profile.revision;
     }
 
+    void submitSidebarCategory() {
+        const auto first = categoryName.find_first_not_of(" \t");
+        if (first == std::string::npos || categoryName.size() > 200) {
+            setFeedback("Use a nonempty category name up to 200 bytes.");
+            return;
+        }
+        const auto name =
+            categoryName.substr(first, categoryName.find_last_not_of(" \t") - first + 1);
+        const auto folded = irc::casefold(name, "ascii");
+        if (std::ranges::any_of(model.settings.sidebar.categories, [&](const auto &category) {
+                return (!renamingCategory || category.id != categoryTarget) &&
+                       irc::casefold(category.name, "ascii") == folded;
+            })) {
+            setFeedback("A sidebar category already has that name.");
+            return;
+        }
+        model.actions.push_back({renamingCategory ? "sidebar-category-rename"
+                                                  : "sidebar-category-create",
+                                 categoryTarget, name, {}});
+        dismiss();
+    }
+
+    void buildDcc() {
+        label(*page, "Direct file transfers reveal your IP address to the peer. The first permitted "
+                     "address to reach a listening socket can take the transfer. Secure DCC encrypts "
+                     "the link but does not verify who the peer is.");
+        label(*page, "For a passive offer the receiver listens. One side must be reachable; "
+                     "a forwarded address listens on all interfaces. You can resume from a new "
+                     "offer during this session. Resume does not verify the file contents.");
+        text(*page, "Download folder (absolute path)", dccFolder,
+             [this](const std::string &value) { dccFolder = value; });
+        text(*page, "Listen address to advertise (blank uses IRC connection address)", dccAddress,
+             [this](const std::string &value) { dccAddress = value; });
+        text(*page, "Listen port (optional)", dccPort,
+             [this](const std::string &value) { dccPort = value; });
+        text(*page, "Peer IP for a listener (blank allows public peers only)", dccListenPeer,
+             [this](const std::string &value) { dccListenPeer = value; });
+        label(*page, "Enter the peer's exact IP address to allow a non-public peer to connect. "
+                     "This limits who can connect but is not identity verification.");
+        label(*page, "File offers and transfers", true);
+        dccEmpty = label(*page, "No direct file transfers.");
+        auto list = column(10);
+        dccList = list.get();
+        page->addChild(std::move(list));
+        label(*page, "Send a file · " + std::string(serverDisplayName(model, dccServer)), true);
+        text(*page, "Recipient nickname", dccPeer,
+             [this](const std::string &value) { dccPeer = value; });
+        toggle(*page, "Secure DCC (TLS, peer identity not verified)", dccSecure,
+               [this](bool value) { dccSecure = value; });
+        toggle(*page, "Passive send (ask the recipient to listen)", dccPassive,
+               [this](bool value) {
+                   dccPassive = value;
+                   dccSend->setText(dccPassive ? "Send passive offer" : "Offer to first unauthenticated peer");
+               });
+        dccPicked = label(*page, "No file selected.");
+        auto *controls = row(*page, false);
+        dccChoose = button(*controls, "Choose file…", [this] {
+            const auto network = model.networks.find(dccServer);
+            if (network == model.networks.end() || network->second.state != "Ready")
+                return;
+            model.dcc.status.clear();
+            dccFile = {};
+            dccGeneration = network->second.transportGeneration;
+            dccPicking = dccPicker.open("Choose a local file for Direct IRC transfer");
+            if (!dccPicking)
+                model.dcc.status = "The file chooser could not start.";
+        });
+        dccSend = button(*controls, dccPassive ? "Send passive offer" : "Offer to first unauthenticated peer", [this] {
+            if (dccFile.path.empty()) return;
+            Action action{"dcc-send", dccServer, dccFile.path, {}};
+            action.attributes = {{"name", dccFile.name}, {"peer", dccPeer}, {"address", dccAddress},
+                                 {"port", dccPort}, {"generation", std::to_string(dccGeneration)},
+                                 {"listen-peer", dccListenPeer}};
+            if (dccSecure) action.attributes["secure"] = "";
+            if (dccPassive) action.attributes["passive"] = "";
+            else action.attributes["first-peer"] = "";
+            action.dccFile = dccFile.identity;
+            model.actions.push_back(std::move(action));
+        }, ButtonVariant::Primary);
+        updateDcc();
+    }
+
+    void updateDcc() {
+        if (dccPicking) {
+            if (auto pick = dccPicker.poll()) {
+                dccPicking = false;
+                if (pick->status == platform::FilePickerStatus::Picked)
+                    dccFile = std::move(pick->file);
+                else if (pick->status == platform::FilePickerStatus::Error)
+                    model.dcc.status = std::move(pick->error);
+            }
+        }
+        const auto network = model.networks.find(dccServer);
+        const bool ready = network != model.networks.end() && network->second.state == "Ready" &&
+                           !usesNetworkProxy(model, dccServer);
+        const bool current = ready && network->second.transportGeneration == dccGeneration;
+        dccChoose->setEnabled(ready && !dccPicking && !dccPicker.busy());
+        dccSend->setEnabled(current && !dccPeer.empty() && !dccFile.path.empty());
+        dccPicked->setText(dccPicking ? "Waiting for the local file chooser…" :
+                           dccFile.path.empty() ? "No file selected." :
+                           !current ? "IRC connection changed; choose the file again." :
+                           dccFile.name + " · " + std::to_string(dccFile.size) + " bytes");
+        setFeedback(model.dcc.status);
+        const auto &transfers = model.dcc.transfers;
+        dccEmpty->setVisible(transfers.empty());
+        dccEmpty->setParticipatesInLayout(transfers.empty());
+        std::erase_if(dccCards, [&](auto &entry) {
+            if (transfers.contains(entry.first)) return false;
+            detach(entry.second.body, *dccList);
+            return true;
+        });
+        for (const auto &[id, view] : transfers) {
+            auto [entry, added] = dccCards.try_emplace(id);
+            auto &card = entry->second;
+            if (added) {
+                auto body = column(6);
+                card.body = body.get();
+                card.heading = label(*body, "", true);
+                card.status = label(*body, "");
+                auto *controls = row(*body, false);
+                constexpr std::array captions = {"Accept file", "Resume partial", "Decline", "Cancel",
+                                                "Retry", "Remove", "Approve this endpoint"};
+                constexpr std::array actions = {"dcc-accept", "dcc-resume", "dcc-cancel", "dcc-cancel",
+                                               "dcc-retry", "dcc-remove", "dcc-approve-endpoint"};
+                for (std::size_t i = 0; i < actions.size(); ++i) {
+                    card.actions[i] = button(*controls, captions[i], [this, id, type = actions[i]] {
+                        const auto &shown = dccCards.at(id);
+                        Action action{type, {}, dccFolder, {}, id};
+                        action.attributes = {{"address", dccAddress}, {"port", dccPort},
+                                             {"offer", std::to_string(shown.revision)},
+                                             {"listen-peer", dccListenPeer}};
+                        const std::string_view command = type;
+                        if (shown.firstPeer && (command == "dcc-accept" || command == "dcc-resume" ||
+                                               command == "dcc-retry"))
+                            action.attributes["first-peer"] = "";
+                        if (command == "dcc-approve-endpoint" ||
+                            (shown.nonPublic && (command == "dcc-accept" || command == "dcc-resume"))) {
+                            action.attributes["peer-address"] = shown.address;
+                            action.attributes["peer-port"] = std::to_string(shown.port);
+                        }
+                        model.actions.push_back(std::move(action));
+                    });
+                    card.actions[i]->inputArea()->setTabFocusKey("blastirc.dcc." + std::to_string(id)
+                                                               + "." + std::to_string(i));
+                }
+                dccList->addChild(std::move(body));
+            }
+            if (!added && card.state == view.state && card.revision == view.offerRevision &&
+                card.bytes == view.bytes && card.detail == view.detail && card.tls == view.tls &&
+                card.address == view.address && card.port == view.port)
+                continue;
+            card.state = view.state;
+            card.revision = view.offerRevision;
+            card.bytes = view.bytes;
+            card.detail = view.detail;
+            card.tls = view.tls;
+            card.address = view.address;
+            card.port = view.port;
+            card.firstPeer = view.listener;
+            card.nonPublic = !view.listener && !view.address.empty() && !dcc::publicAddress(view.address);
+            card.heading->setText(view.name + (view.outgoing ? " → " : " ← ") + view.peer +
+                                  " · " + std::string(serverDisplayName(model, view.server)));
+            auto detail = std::string(view.secure ? "Secure DCC (TLS, unauthenticated)" : "Plain DCC") +
+                          " · " + std::to_string(view.bytes) + " / " + std::to_string(view.size) + " bytes";
+            if (!view.tls.empty()) detail += " · " + view.tls;
+            if (!view.address.empty()) {
+                detail += view.listener ? "\nAdvertised endpoint: " : "\nPeer endpoint: ";
+                detail += view.address.find(':') == std::string::npos ? view.address : '[' + view.address + ']';
+                detail += ':' + std::to_string(view.port);
+            } else if (view.state == DccState::Offered && view.listener) {
+                detail += "\nPassive offer: accepting opens a direct listener.";
+            }
+            if (!view.detail.empty()) detail += '\n' + view.detail;
+            card.status->setText(detail);
+            card.actions[0]->setText(view.listener ? "Accept first unauthenticated peer" :
+                                     card.nonPublic ? "Accept non-public endpoint" : "Accept file");
+            card.actions[1]->setText(view.listener ? "Resume with first unauthenticated peer" :
+                                     card.nonPublic ? "Resume from non-public endpoint" : "Resume partial");
+            card.actions[4]->setText(view.outgoing && view.listener ?
+                                     "Retry with first unauthenticated peer" : "Retry");
+            card.actions[5]->setText(view.state == DccState::Complete ? "Clear entry" :
+                                     view.bytes && !view.outgoing ? "Discard partial" : "Remove entry");
+            const bool offered = view.state == DccState::Offered;
+            const bool failed = view.state == DccState::Failed || view.state == DccState::Canceled;
+            const bool awaitingEndpoint = view.state == DccState::AwaitingEndpoint;
+            const std::array shown = {offered, offered && view.resumable, offered,
+                                      view.state == DccState::Waiting || view.state == DccState::Running || awaitingEndpoint,
+                                      failed, failed || view.state == DccState::Complete, awaitingEndpoint};
+            for (std::size_t i = 0; i < shown.size(); ++i) {
+                card.actions[i]->setVisible(shown[i]);
+                card.actions[i]->setParticipatesInLayout(shown[i]);
+                card.actions[i]->setExcludeSubtreeFromTabOrder(!shown[i]);
+            }
+        }
+    }
+
     void open(std::string_view name) {
         if (pendingData || (setupOpen() && pendingSaveRequest))
             return;
+        if (name.starts_with("sidebar-category-create:") ||
+            name.starts_with("sidebar-category-rename:")) {
+            renamingCategory = name.starts_with("sidebar-category-rename:");
+            categoryTarget = name.substr(name.find(':') + 1);
+            categoryName.clear();
+            if (renamingCategory) {
+                const auto &sidebar = model.settings.sidebar;
+                const auto category = sidebar.category(categoryTarget);
+                if (category == sidebar.categories.end())
+                    return;
+                categoryName = category->name;
+            }
+            beginPanel("sidebar-category", renamingCategory ? "Rename category" : "New category",
+                       false);
+            rebuildPage();
+            return;
+        }
+        if (name == "dcc" || name == "dcc-request") {
+            dccPicker.cancel();
+            dccPicking = false;
+            dccFile = {};
+            dccListenPeer.clear();
+            if (name == "dcc") {
+                const auto active = model.buffers.find(model.activeBuffer);
+                dccServer = active == model.buffers.end() ? std::string{} : active->second.server;
+                dccPeer = active != model.buffers.end() && active->second.kind == "query"
+                              ? active->second.target : std::string{};
+                dccSecure = dccPassive = false;
+            } else {
+                dccServer = model.dcc.server;
+                dccPeer = model.dcc.peer;
+                dccSecure = model.dcc.secure;
+                dccPassive = model.dcc.passive;
+            }
+            if (dccFolder.empty())
+                if (const char *downloads = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD))
+                    dccFolder = downloads;
+            model.dcc.status.clear();
+            beginPanel("dcc", "Direct file transfers", false);
+            rebuildPage();
+            return;
+        }
         if (name.starts_with("review-certificate:")) {
             reviewCertificate(name.substr(std::string_view("review-certificate:").size()));
             return;
@@ -4961,9 +5898,16 @@ struct Dialogs::Impl {
         } else if (name == "settings") {
             beginPanel("settings", "Settings", true);
         } else if (name == "search") {
+            if (model.activeBuffer == GlobalSearchBufferId || model.activeBuffer == BookmarksBufferId)
+                return open("global-search");
+            if (model.activeBuffer == GlobalMentionsBufferId)
+                return open("activity-filter");
             searchQuery.clear();
             searchBuffer = model.activeBuffer;
             beginPanel("search", "Search conversation", false);
+        } else if (name == "global-search" || name == "activity-filter") {
+            beginPanel(std::string(name),
+                       name == "global-search" ? "Global history search" : "Filter activity", false);
         } else if (name == "topic") {
             topicBuffer = model.activeBuffer;
             const auto found = model.buffers.find(topicBuffer);
@@ -5020,6 +5964,14 @@ struct Dialogs::Impl {
         if (mode == "channel-tools") {
             model.channelTools.open = false;
         }
+        if (mode == "channel-directory" && model.channelDirectory.request == directoryRendered.request)
+            model.channelDirectory.open = false;
+        if (mode == "dcc") {
+            dccPicker.cancel();
+            dccPicking = false;
+            dccFile = {};
+            dccCards.clear();
+        }
         if (dispatcher)
             dispatcher->setFocus(nullptr);
         mode.clear();
@@ -5031,7 +5983,65 @@ struct Dialogs::Impl {
         restoreReturnFocus();
     }
 
+    void desktopNotices(bool composing) {
+        if (composing || !confirmation.empty() || pendingSaveRequest || pendingData)
+            return;
+        if (!model.incomingIrcLinks.empty() && (mode.empty() || mode == "first-run")) {
+            auto url = std::move(model.incomingIrcLinks.front());
+            model.incomingIrcLinks.pop_front();
+            auto destination = irc::parseLink(url);
+            if (!destination)
+                return;
+            const auto *saved = ircLinkProfile(model, *destination);
+            const bool tls = saved ? saved->tls : destination->tls;
+            if (saved && destination->tls) {
+                model.actions.push_back({"open-irc-link", saved->name, std::move(url), {}});
+                return;
+            }
+            const auto &host = destination->host;
+            auto message = (host.find(':') == host.npos ? host : "[" + host + "]") + ":" +
+                           std::to_string(destination->port);
+            if (saved)
+                message += "\nSaved network: " + std::string(serverDisplayName(model, saved->name));
+            for (const auto &target : destination->channels)
+                message += "\n" + target;
+            message += tls ? "\nUses TLS." : "\nPlaintext may expose messages and credentials.";
+            confirm("open-irc-link", saved ? "Open IRC link?" : "Review a new IRC connection?",
+                    message, saved ? "Open" : "Review connection",
+                    [this, url = std::move(url), link = std::move(*destination),
+                     server = saved ? saved->name : std::string{}] {
+                        if (!server.empty())
+                            model.actions.push_back({"open-irc-link", server, url, {}});
+                        else
+                            openSetup(model.firstRun ? "first-run" : "add-server", false, &link);
+                    });
+        } else if (mode.empty() && model.settings.checkReleases && !model.newerRelease.empty()) {
+            const auto release = std::exchange(model.newerRelease, {});
+            confirm("new-release", "A newer BlastIRC release is available",
+                    "Release " + release + " is available. If BlastIRC was installed by a package "
+                    "manager, update it there.",
+                    "Open release page",
+                    [] {
+                        g_app_info_launch_default_for_uri_async(
+                            releasePage, nullptr, nullptr,
+                            [](GObject *, GAsyncResult *result, gpointer) {
+                                GError *error = nullptr;
+                                g_app_info_launch_default_for_uri_finish(result, &error);
+                                if (error) {
+                                    g_warning("Could not open the BlastIRC release page: %s",
+                                              error->message);
+                                    g_error_free(error);
+                                }
+                            },
+                            nullptr);
+                    },
+                    [this] { return model.settings.checkReleases; });
+        }
+    }
+
     void sync(float width, float height, float scale) {
+        if (mode == "dcc")
+            updateDcc();
         if (model.settings.reducedMotion || model.settings.fx == FxLevel::Off)
             stopOpening();
         if (confirmCurrent && !confirmCurrent())
@@ -5044,6 +6054,7 @@ struct Dialogs::Impl {
         const auto *native =
             focused ? dynamic_cast<const Input *>(focused->textInputClient()) : nullptr;
         const bool composing = native && native->composing();
+        desktopNotices(composing);
         const auto &tools = model.channelTools;
         if (mode == "moderation" && moderationReview)
             moderationReview->setEnabled(
@@ -5064,13 +6075,24 @@ struct Dialogs::Impl {
                                                             : source->second.target;
                 toolsGeneration = tools.sessionGeneration;
                 serviceNick = "ChanServ";
-                banMask.clear();
-                selectedBan.clear();
-                banOptions.clear();
                 beginPanel("channel-tools", "Channel tools", false);
                 rebuildPage();
             }
             updateChannelTools();
+        }
+        const auto &directory = model.channelDirectory;
+        if (mode == "channel-directory" && !directory.open)
+            dismiss();
+        if (directory.open && (mode.empty() || mode == "channel-directory") &&
+            confirmation.empty() && !composing) {
+            if (mode != "channel-directory" || directoryRendered.server != directory.server) {
+                directoryNameFilter.clear();
+                directoryTopicFilter.clear();
+                directoryUsersFilter.clear();
+                beginPanel("channel-directory", "Channel directory", false);
+                rebuildPage();
+            }
+            updateChannelDirectory();
         }
         if (profile.open && !profile.requestId.empty() && (mode.empty() || mode == "whois") &&
             confirmation.empty() && !composing) {
@@ -5084,9 +6106,13 @@ struct Dialogs::Impl {
         }
         if (mode == "whois")
             for (std::size_t index = 0;
-                 index < std::min(profileCards.size(), profile.records.size()); ++index)
-                profileCards[index].avatar->sync(model, profile.records[index].nick, profile.server,
-                                                 scale);
+                 index < std::min(profileCards.size(), profile.records.size()); ++index) {
+                const auto &nick = profile.records[index].nick;
+                profileCards[index].avatar->sync(
+                    model, nick, profile.server,
+                    matchesProfileTarget(profile, nick) ? std::string_view(profile.avatarPath) : "",
+                    scale);
+            }
         if (recordingButton && dispatcher &&
             dispatcher->focusedArea() != recordingButton->inputArea())
             stopRecording(false);
@@ -5319,7 +6345,8 @@ struct Dialogs::Impl {
                                           : mode == "settings"       ? 720.f
                                           : setupOpen()              ? 500.f
                                           : mode == "whois"          ? 720.f
-                                          : mode == "channel-tools"  ? 720.f
+                                          : mode == "channel-tools" || mode == "dcc" ? 720.f
+                                          : mode == "channel-directory" ? 620.f
                                           : mode == "search"         ? 270.f
                                           : mode == "status-details" ? 300.f
                                                                      : 400.f;
@@ -5482,6 +6509,8 @@ void Dialogs::remapBuffer(std::string_view oldId, std::string_view newId) {
         s.searchBuffer = newId;
     if (s.topicBuffer == oldId)
         s.topicBuffer = newId;
+    if (s.mode == "sidebar-category" && !s.renamingCategory && s.categoryTarget == oldId)
+        s.categoryTarget = newId;
     if (s.mode == "topic" && s.topicTitle && s.topicBuffer == newId) {
         const auto found = s.model.buffers.find(s.topicBuffer);
         if (found != s.model.buffers.end())

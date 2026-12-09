@@ -20,6 +20,7 @@ import threading
 import tomllib
 
 import gui_smoke as gui
+from secret_service_fixture import fake_keyring
 
 
 class UploadServer:
@@ -92,9 +93,10 @@ class UploadServer:
 
 class DesktopServices:
     """Own the bus and genuine freedesktop + GTK portal processes in the private compositor."""
-    def __init__(self, env, output, portal, backend):
+    def __init__(self, env, output, portal, backend, reuse_bus=False):
         self.env, self.output = env, output
         self.portal, self.backend = portal, backend
+        self.reuse_bus = reuse_bus
         self.children, self.streams = [], []
 
     def spawn(self, name, argv):
@@ -105,8 +107,7 @@ class DesktopServices:
         self.children.append(child)
         return child
 
-    def __enter__(self):
-        # HeadlessSway intentionally strips the host bus. Replace only its private environment.
+    def start_bus(self):
         bus_config = self.output / "private-bus.conf"
         bus_config.write_text(
             "<busconfig><type>session</type><listen>unix:tmpdir=" +
@@ -121,10 +122,14 @@ class DesktopServices:
         self.bus_process = bus
         self.children.append(bus)
         self.streams.extend((bus.stdout, bus.stderr))
+        address = bus.stdout.readline().strip()
+        assert address.startswith("unix:"), "private D-Bus did not provide an address"
+        self.env["DBUS_SESSION_BUS_ADDRESS"] = address
+
+    def __enter__(self):
         try:
-            address = bus.stdout.readline().strip()
-            assert address.startswith("unix:"), "private D-Bus did not provide an address"
-            self.env["DBUS_SESSION_BUS_ADDRESS"] = address
+            if not self.reuse_bus:
+                self.start_bus()
             self.env.update(XDG_CURRENT_DESKTOP="sway", GTK_USE_PORTAL="0", GDK_BACKEND="wayland")
             config = Path(self.env["XDG_CONFIG_HOME"]) / "xdg-desktop-portal"
             config.mkdir(parents=True, exist_ok=True)
@@ -263,9 +268,10 @@ def visible_words(window, destination, label="locator", *, region=None, psm=None
     return words
 
 
-def label_rect(window, destination, text, *, region=None, multiline=False, exact_caption=False):
+def label_rect(window, destination, text, *, region=None, multiline=False, exact_caption=False,
+               psm=None):
     wanted = text.casefold().split()
-    words = visible_words(window, destination, region=region)
+    words = visible_words(window, destination, region=region, psm=psm)
     if region is not None:
         x, y, width, height = region
         words = [word for word in words if x <= int(word["left"]) < x + width
@@ -297,9 +303,9 @@ def label_rect(window, destination, text, *, region=None, multiline=False, exact
     return max(matches, key=lambda rect: rect[1]) if matches else None
 
 
-def click_label(window, destination, text, *, region=None):
+def click_label(window, destination, text, *, region=None, psm=None):
     rect = gui.SESSION.until("rendered native control " + text,
-                             lambda: label_rect(window, destination, text, region=region))
+                             lambda: label_rect(window, destination, text, region=region, psm=psm))
     x, y, width, height = rect
     marker = gui.GUI_DEBUG[window][1].stat().st_size
     gui.click(window, x + width / 2, y + height / 2)
@@ -464,7 +470,9 @@ def set_upload_settings(proc, window, preferences, database, destination, endpoi
     saved = gui.save_settings_footer(window, saved_path=preferences, destination=destination)
     expected = {"provider": "custom", "custom_endpoint": endpoint, "username": "gui-upload",
                 "password": "private-upload-password", "expiry_hours": "12", "size_limit_mib": 2, "secret": True}
-    assert all(saved["uploads"].get(key) == value for key, value in expected.items()), "Settings roundtrip differs"
+    assert all(saved["uploads"].get(key) == value for key, value in expected.items()
+               if key != "password"), "Settings roundtrip differs"
+    assert saved["uploads"].get("password_ref") and "password" not in saved["uploads"]
     gui.close_settings_navigation(window)
     return expected
 
@@ -928,7 +936,7 @@ def configure_soju_parent(proc, window, preferences, config, destination, lab):
     parent = next(profile for profile in initial["server"] if profile["name"] == "Account")
     identity = next(row for row in initial["identity"] if row["name"] == parent["identity"])
     assert parent["sasl"] == "" and not parent["soju_enabled"]
-    assert identity["password"] == "" and len(initial["server"]) == 2
+    assert not identity.get("password") and not identity.get("password_ref") and len(initial["server"]) == 2
     gui.open_settings(window, preferences)
     gui.framed_keys(window, "shift+Tab")  # First content control -> native category navigation.
     gui.settings_category(window, 1, 5)  # Networks; existing Account is the initial profile.
@@ -982,11 +990,12 @@ def configure_soju_parent(proc, window, preferences, config, destination, lab):
         account = next(row for row in actual["identity"] if row["name"] == identity["name"])
         return actual if (profile["sasl"] == "PLAIN" and profile["soju_enabled"] and
                           account["username"] == username and
-                          account["password"] == lab.endpoints["soju"]["password"]) else False
+                          account.get("password_ref") and "password" not in account) else False
     actual = gui.SESSION.until("fresh native Save and connect writes PLAIN and shared Identity credentials", saved)
     profile = next(row for row in actual["server"] if row["name"] == "Account")
     assert profile["identity"] == identity["name"] and len(actual["identity"]) == len(initial["identity"])
-    assert not profile.get("password"), "account password was duplicated into Server PASS"
+    assert not profile.get("password") and not profile.get("password_ref"), \
+        "account password was duplicated into Server PASS"
     scroll_settings(window, destination, -1000)
     gui.capture_window(window, destination, "parent-native-connection-status")
     seek_label(window, destination, "Remote catalog received.")
@@ -1347,6 +1356,7 @@ def run():
                           {"pointer", "keyboard"} <= {device.get("type") for device in gui.SESSION.ipc("get_inputs")})
         ime = cleanup.enter_context(gui.NativeInputMethod(gui.POINTER))
         services = cleanup.enter_context(DesktopServices(env, output, args.portal, args.portal_backend))
+        cleanup.enter_context(fake_keyring(env["DBUS_SESSION_BUS_ADDRESS"]))
         fixture = cleanup.enter_context(UploadServer(lab))
         observer_endpoint = dict(lab.endpoints["direct"], nick="guiobserver", username="guiobserver")
         observer = cleanup.enter_context(gui.WireObserver(observer_endpoint, lab.ca_file, authenticate=False))

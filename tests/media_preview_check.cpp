@@ -129,6 +129,44 @@ void statusDiagnostics(Certificate &certificate, const std::string &body) {
         assert(server.requests == 1);
     }
 }
+void proxyPreviews(Certificate &certificate, const std::string &body) {
+    Server server(certificate, [&](std::string_view path) {
+        assert(path == "/before.webp" || path == "/direct.webp");
+        return Reply{body, "Content-Type: image/webp\r\n"};
+    });
+    Model model;
+    model.settings.previewAllowLocal = true;
+    model.settings.imagePreviews = PreviewMode::Automatic;
+    ServerConfig parent;
+    parent.name = "soju account";
+    parent.sojuAccount = true;
+    ServerConfig child;
+    child.name = "soju child";
+    child.sojuParent = parent.name;
+    model.servers = {parent, child, ServerConfig{}};
+    Node root;
+    MediaPreviewController controller(model, root, certificate.caPath);
+    controller.bind(1, server.endpoint + "/before.webp", true, true, child.name);
+    until([&] {
+        controller.update(800, 600, 1);
+        return controller.ready(1);
+    });
+    model.servers.front().proxy =
+        irc::ProxyConfig{irc::ProxyType::Socks5, "127.0.0.1", 1080, {}, {}};
+    controller.update(800, 600, 1);
+    assert(!controller.ready(1));
+    const auto blocked = server.endpoint + "/blocked.webp";
+    controller.bind(2, blocked, true, true, child.name);
+    assert(controller.openUrl(blocked, 2, child.name));
+    assert(!controller.active());
+    controller.bind(3, server.endpoint + "/direct.webp", true, true, model.servers.back().name);
+    until([&] {
+        controller.update(800, 600, 1);
+        return controller.ready(3);
+    });
+    assert(!controller.ready(2) && server.requests == 2);
+}
+
 void consent(Certificate &certificate) {
     Server server(certificate, [](std::string_view path) {
         assert(path == "/disguised.png");
@@ -1374,6 +1412,7 @@ void checkMediaPreview() {
     Certificate certificate(directory.path);
     const auto body = imageBody();
     statusDiagnostics(certificate, body);
+    proxyPreviews(certificate, body);
     gifConsumers(certificate, false);
     gifConsumers(certificate, true);
     captionConsumers(certificate, body);

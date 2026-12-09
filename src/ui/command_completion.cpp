@@ -78,6 +78,7 @@ class Row final : public InputArea {
         commandRow = slash;
         switch (match.source) {
         case Source::Command:
+        case Source::Argument:
             icon->setName("terminal");
             break;
         case Source::Nick:

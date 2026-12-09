@@ -49,6 +49,7 @@ class TranscriptView final : public Node {
     // Retain keyboard action focus when native message controls rematerialize.
     void setInputDispatcher(InputDispatcher &);
     void setOnNickMenu(std::function<void(std::string, std::optional<InputArea::PointerData>)>);
+    void setOnQuote(std::function<bool(std::string_view buffer, std::string_view text)>);
     // The host queued native IntoView for a specific message action, not the canvas.
     void noteFocusReveal(bool userInitiated = false);
     // A newer explicit pointer/scroll/navigation intent supersedes only our queued reveal.
@@ -70,6 +71,7 @@ class TranscriptView final : public Node {
     std::optional<TranscriptMessageTarget> selectedMessage() const;
     std::optional<TranscriptMessageTarget> resolveMessage(const TranscriptMessageTarget &) const;
     bool replyToMessage(const TranscriptMessageTarget &);
+    bool quoteToDraft(const TranscriptMessageTarget &);
     bool reactToMessage(const TranscriptMessageTarget &, std::string emoji);
     bool copySelection();
     bool copySelectedMessage();

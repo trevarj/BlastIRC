@@ -71,6 +71,7 @@
         nlohmann_json
         librsvg
         libwebp
+        zlib
         libjxl
       ];
       uiBuildInputs = [
@@ -84,6 +85,7 @@
         curl
         sqlite
         tomlplusplus
+        libsecret
         libxml2
         mpv-unwrapped
         hunspell
@@ -165,6 +167,7 @@
         ./assets/tray-icon.png
         ./noctalia-template
         ./packaging/io.github.trevarj.blastirc.desktop
+        ./packaging/io.github.trevarj.blastirc.metainfo.xml
         ./vendor/noctalia/protocols/wlr-foreign-toplevel-management-unstable-v1.xml
       ];
       blastirc = releaseStdenv.mkDerivation {
@@ -269,9 +272,14 @@
             appSources
             appCheckSources
             (pkgs.lib.fileset.fileFilter (file: file.hasExt "cpp" || file.hasExt "hpp") ./tests)
+            ./tests/secret_service_fixture.py
           ];
         };
         mesonFlags = old.mesonFlags ++ [ "-Dtests=true" ];
+        nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
+          pkgs.dbus
+          (pkgs.python3.withPackages (ps: [ ps.dbus-next ]))
+        ];
         doCheck = true;
         preCheck = ''
           export XDG_CACHE_HOME="$TMPDIR/blastirc-test-cache"
@@ -282,6 +290,13 @@
         '';
       });
       devShells.${system} = {
+        flatpak = pkgs.mkShellNoCC {
+          packages = with pkgs; [
+            flatpak
+            flatpak-builder
+            appstream
+          ];
+        };
         icon-studio = pkgs.mkShellNoCC {
           packages = [
             (pkgs.python3.withPackages (ps: [ ps.pillow ]))
@@ -300,6 +315,8 @@
               procps
               nodejs
               ffmpeg
+              dbus
+              (python3.withPackages (ps: [ ps.dbus-next ]))
             ]);
           BLASTIRC_FONT_DIR = "${appFonts}/share/fonts";
           BLASTIRC_EMOJI_DIR = "${pkgs.noto-fonts-color-emoji}/share/fonts";
@@ -326,7 +343,10 @@
             soju
             znc
             ergochat
-            (python3.withPackages (ps: [ ps.pillow ]))
+            (python3.withPackages (ps: [
+              ps.pillow
+              ps.dbus-next
+            ]))
             tesseract
             ffmpeg
             sway

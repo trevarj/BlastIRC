@@ -1,8 +1,45 @@
 // Run: meson test -C build workspace_logic --print-errorlogs
+#include "../typed_formatting.hpp"
 #include "logic.hpp"
 #include <cassert>
 #include <cmath>
 #include <limits>
+
+static void typedComposerCommands() {
+    using namespace blast;
+    constexpr std::string_view join = "/join #one,#fo,#three key";
+    const auto channel = commandArgument(join, join.find(",#three"));
+    assert(channel.argument == CommandArgument::Channel && channel.separator == '\0' &&
+           join.substr(channel.begin, channel.end - channel.begin) == "#fo");
+    const auto recipient = commandArgument("/MSG  al  hello", 7);
+    assert(recipient.argument == CommandArgument::Nick && recipient.begin == 6 &&
+           recipient.end == 8);
+    assert(commandArgument("/msg al hello world", 19).hint == "[message]");
+    assert(commandArgument("/bouncer BIND ", 14).argument == CommandArgument::Network);
+    assert(missingCommandArguments("/msg Unknown hello", "query").empty());
+    assert(missingCommandArguments("/join #never-seen", "channel").empty());
+
+    constexpr auto markdown = TypedFormatting::Markdown;
+    constexpr auto all = TypedFormatting::All;
+    assert(formatTypedBody("**bold _italic_** and **bold *italic***", all) ==
+           "\x02" "bold \x1d" "italic\x1d\x02 and \x02" "bold \x1d" "italic\x1d\x02");
+    assert(formatTypedBody(R"(\*literal\* and ``code `$b **z**`` $$5)", all) ==
+           "*literal* and \x11" "code `$b **z**\x11 $5");
+    assert(formatTypedBody("$btext$b $cred,lightgreenhere$c", all) ==
+           "\x02" "text\x02 \x03" "04,09here\x03");
+    assert(formatTypedBody("$b stays literal, _italic_", markdown) ==
+           "$b stays literal, \x1ditalic\x1d");
+    constexpr auto unformatted = "my_var 5*3 __init__.py _unfinished";
+    assert(formatTypedBody(unformatted, all) == unformatted);
+    assert(formatTypedBody("> **quoted**\n**answer**", all) ==
+           "> **quoted**\n\x02" "answer\x02");
+    assert(formatTypedBody("$bfirst\n> unstyled", all) == "\x02" "first\x0f\n> unstyled");
+    assert(serviceMessage("nIcKsErV", "SIDENTIFY **pass**") &&
+           serviceMessage("*status", "$bpass") &&
+           serviceMessage("Custom", "IDENTIFY **pass**") &&
+           serviceMessage("Custom", "hello\nSET PASSWORD **pass**") &&
+           !serviceMessage("Alice", "Hello **world**"));
+}
 
 static void friendIdentity() {
     blast::Model model;
@@ -27,6 +64,7 @@ static void friendIdentity() {
 static void sidebarNavigation() {
     using namespace blast;
     using namespace blast::ui_logic;
+    Settings settings;
     Buffer first, duplicate, query;
     first.id = "one/#same";
     first.server = "First network";
@@ -41,26 +79,30 @@ static void sidebarNavigation() {
     query.target = "alex";
     query.kind = "query";
     query.unread = 1;
-    assert(sidebarMatches(first, "SAME", SidebarFilter::All));
-    assert(sidebarMatches(duplicate, "same", SidebarFilter::All));
-    assert(sidebarMatches(first, "first", SidebarFilter::Unread));
-    assert(!sidebarMatches(duplicate, "first", SidebarFilter::All));
-    assert(!sidebarMatches(duplicate, "second", SidebarFilter::Unread));
-    assert(sidebarMatches(query, "second", SidebarFilter::Dms));
-    assert(!sidebarMatches(first, "first", SidebarFilter::Dms));
-    assert(!sidebarMatches(query, "missing", SidebarFilter::Dms));
-    assert(sidebarMatches(duplicate, "", SidebarFilter::All));
-    assert(sidebarMatches(first, "libera", SidebarFilter::All, "Libera Chat"));
-    assert(sidebarMatches(first, "first", SidebarFilter::All, "Libera Chat"));
-    assert(sidebarMatches(first, "same", SidebarFilter::All, "Libera Chat"));
-    assert(!sidebarMatches(first, "libera", SidebarFilter::Dms, "Libera Chat"));
-    assert(!sidebarMatches(first, "missing", SidebarFilter::All, "Libera Chat"));
+    assert(sidebarMatches(settings, first, "SAME", SidebarFilter::All));
+    assert(sidebarMatches(settings, duplicate, "same", SidebarFilter::All));
+    assert(sidebarMatches(settings, first, "first", SidebarFilter::Unread));
+    assert(!sidebarMatches(settings, duplicate, "first", SidebarFilter::All));
+    assert(!sidebarMatches(settings, duplicate, "second", SidebarFilter::Unread));
+    assert(sidebarMatches(settings, query, "second", SidebarFilter::Dms));
+    assert(!sidebarMatches(settings, first, "first", SidebarFilter::Dms));
+    assert(!sidebarMatches(settings, query, "missing", SidebarFilter::Dms));
+    assert(sidebarMatches(settings, duplicate, "", SidebarFilter::All));
+    assert(sidebarMatches(settings, first, "libera", SidebarFilter::All, "Libera Chat"));
+    assert(sidebarMatches(settings, first, "first", SidebarFilter::All, "Libera Chat"));
+    assert(sidebarMatches(settings, first, "same", SidebarFilter::All, "Libera Chat"));
+    assert(!sidebarMatches(settings, first, "libera", SidebarFilter::Dms, "Libera Chat"));
+    assert(!sidebarMatches(settings, first, "missing", SidebarFilter::All, "Libera Chat"));
+    first.muted = true;
+    assert(sidebarMatches(settings, first, "first", SidebarFilter::All));
+    assert(!sidebarMatches(settings, first, "first", SidebarFilter::Unread));
+    first.muted = false;
     query.archived = true;
-    assert(!sidebarMatches(query, "", SidebarFilter::All));
-    assert(!sidebarMatches(query, "", SidebarFilter::Unread));
-    assert(!sidebarMatches(query, "", SidebarFilter::Dms));
-    assert(sidebarMatches(query, "person", SidebarFilter::Archived) == false);
-    assert(sidebarMatches(query, "alex", SidebarFilter::Archived));
+    assert(!sidebarMatches(settings, query, "", SidebarFilter::All));
+    assert(!sidebarMatches(settings, query, "", SidebarFilter::Unread));
+    assert(!sidebarMatches(settings, query, "", SidebarFilter::Dms));
+    assert(!sidebarMatches(settings, query, "person", SidebarFilter::Archived));
+    assert(sidebarMatches(settings, query, "alex", SidebarFilter::Archived));
     assert(query.unread == 1);
     Model archivedModel;
     archivedModel.buffers.emplace(query.id, query);
@@ -70,12 +112,12 @@ static void sidebarNavigation() {
     assert(hints.empty());
     assert(avyHints(archivedModel, first.server).size() == 1);
     query.kind = "search";
-    assert(!sidebarMatches(query, "", SidebarFilter::Archived));
+    assert(!sidebarMatches(settings, query, "", SidebarFilter::Archived));
     query.kind = "server";
-    assert(!sidebarMatches(query, "", SidebarFilter::Archived));
+    assert(!sidebarMatches(settings, query, "", SidebarFilter::Archived));
     query.kind = "query";
     query.archived = false;
-    assert(!sidebarMatches(query, "", SidebarFilter::Archived));
+    assert(!sidebarMatches(settings, query, "", SidebarFilter::Archived));
     Message older;
     older.nick = "mia";
     older.text = "older";
@@ -458,7 +500,9 @@ static void unreadMentions() {
     live.readMarker = "local:missing";
     assert((collect() == std::vector<std::string>{"boundary", "new"}));
     live.unread = 0;
-    assert(collect().empty()); // Mark-read hides retained mentions immediately.
+    assert((collect() == std::vector<std::string>{"boundary", "new"}));
+    live.readMarker = "local:new";
+    assert(collect().empty());
 }
 
 static void draftRecovery() {
@@ -718,6 +762,7 @@ int main() {
     transcriptIdentity();
     unreadMentions();
     draftRecovery();
+    typedComposerCommands();
     clipboardAndSelection();
     // A genuine prepend removes the old first row's date/author headers. Its body,
     // including a below-top body point while the loading slot is visible, must not move.

@@ -35,8 +35,9 @@ Label *lineLabel(Node &parent) {
     label->setBaselineMode(LabelBaselineMode::InkCentered);
     return label;
 }
-bool historyEligible(const Buffer &chat) {
-    return (chat.kind == "channel" || chat.kind == "query") && !chat.archived && !chat.muted &&
+bool historyEligible(const Model &model, const Buffer &chat) {
+    return (chat.kind == "channel" || chat.kind == "query") && !chat.archived &&
+           effectiveNotificationLevel(model.settings, chat) != NotificationLevel::Muted &&
            chat.initialHistorySync != HistorySyncState::Idle;
 }
 void style(Label &label, const TextFont &font, float scale) {
@@ -67,9 +68,9 @@ void placeLabel(Label &label, Renderer &renderer, float x, float width, float he
         label.setPosition(x, (height - label.height()) / 2);
     }
 }
-bool eligible(const Buffer &chat) {
-    return (chat.kind == "channel" || chat.kind == "query") && !chat.archived && !chat.muted &&
-           chat.unread > 0;
+bool eligible(const Model &model, const Buffer &chat) {
+    return (chat.kind == "channel" || chat.kind == "query") && !chat.archived &&
+           (visibleUnreadCount(model.settings, chat) > 0 || ui_logic::hasUnreadMention(model, chat));
 }
 std::string_view activityNetwork(const Model &model, const Buffer &chat) {
     const auto display = serverDisplayName(model, chat.server);
@@ -98,7 +99,7 @@ struct ModeLine::Impl {
     struct Activity {
         std::string name, target, readMarker, caseMapping, caption, chatTitle, countText;
         size_t size = 0;
-        uint64_t revision = 0;
+        uint64_t revision = 0, highlightRevision = 0;
         int count = 0;
         bool mentioned = false, query = false;
     };
@@ -585,7 +586,8 @@ struct ModeLine::Impl {
     }
     const Buffer *eligibleBuffer(const std::string &id) const {
         const auto found = model.buffers.find(id);
-        return found != model.buffers.end() && eligible(found->second) ? &found->second : nullptr;
+        return found != model.buffers.end() && eligible(model, found->second) ? &found->second
+                                                                              : nullptr;
     }
     void activateSlot(size_t index) {
         const auto &slot = slots[index];
@@ -689,15 +691,19 @@ struct ModeLine::Impl {
                     return;
                 const auto &[id, entry] = *ordered[firstOmitted + index];
                 const auto *chat = eligibleBuffer(ids[index]);
-                if (id == ids[index] && chat && chat->unread == entry.count &&
+                if (id == ids[index] && chat && activityCount(*chat) == entry.count &&
                     chat->target == entry.target && (chat->kind == "query") == entry.query &&
                     activityNetwork(model, *chat) == entry.name &&
                     ui_logic::hasUnreadMention(model, *chat) == entry.mentioned)
                     execute("buffer:" + id);
             });
     }
+    int activityCount(const Buffer &chat) const {
+        const int unread = visibleUnreadCount(model.settings, chat);
+        return unread > 0 ? unread : ui_logic::unreadMentionCount(model, chat);
+    }
     bool matchesHistory(std::string_view id, const Buffer &chat, const HistoryRow &row) const {
-        return id == row.id && historyEligible(chat) && chat.initialHistorySync == row.state &&
+        return id == row.id && historyEligible(model, chat) && chat.initialHistorySync == row.state &&
                chat.target == row.target && (chat.kind == "query") == row.query &&
                activityNetwork(model, chat) == row.name;
     }
@@ -705,7 +711,7 @@ struct ModeLine::Impl {
         size_t count = 0;
         bool changed = false;
         for (const auto &[id, chat] : model.buffers) {
-            if (!historyEligible(chat))
+            if (!historyEligible(model, chat))
                 continue;
             if (popupHistory && !changed)
                 changed = count >= popupHistory->size() ||
@@ -726,7 +732,7 @@ struct ModeLine::Impl {
         std::vector<ContextMenuEntry> entries;
         entries.reserve(historyRemaining);
         for (const auto &[id, chat] : model.buffers) {
-            if (!historyEligible(chat))
+            if (!historyEligible(model, chat))
                 continue;
             const auto name = activityNetwork(model, chat);
             const bool query = chat.kind == "query";
@@ -932,7 +938,7 @@ void ModeLine::sync(float userScale, SidebarMode effectiveNavigation, std::strin
     bool presentationChanged = false;
     auto cached = p.activity.begin();
     for (const auto &[id, chat] : model.buffers) {
-        if (!eligible(chat))
+        if (!eligible(model, chat))
             continue;
         while (cached != p.activity.end() && cached->first < id) {
             cached = p.activity.erase(cached);
@@ -947,10 +953,13 @@ void ModeLine::sync(float userScale, SidebarMode effectiveNavigation, std::strin
         const std::string_view mapping = network == model.networks.end()
                                              ? std::string_view{"rfc1459"}
                                              : std::string_view(network->second.caseMapping);
-        const bool countChanged = entry.count != chat.unread;
+        const int count = p.activityCount(chat);
+        const bool countChanged = entry.count != count;
+        const auto highlightRevision = ui_logic::retainedMentionRows(model, chat).messagesRevision;
         const bool mentionsChanged =
             inserted || countChanged || entry.readMarker != chat.readMarker ||
             entry.size != chat.messages.size() || entry.revision != chat.messagesRevision ||
+            entry.highlightRevision != highlightRevision ||
             entry.caseMapping != mapping || foolRulesChanged;
         const bool mentioned =
             mentionsChanged ? ui_logic::hasUnreadMention(model, chat) : entry.mentioned;
@@ -961,7 +970,7 @@ void ModeLine::sync(float userScale, SidebarMode effectiveNavigation, std::strin
             if (mentioned)
                 entry.caption += '@';
             entry.caption.append(name).append(query ? "/DM " : "/").append(chat.target);
-            entry.countText = std::to_string(chat.unread);
+            entry.countText = std::to_string(count);
             entry.caption.append(": ").append(entry.countText);
             entry.chatTitle = query ? "DM " + chat.target : chat.target;
             entry.name = name;
@@ -970,7 +979,8 @@ void ModeLine::sync(float userScale, SidebarMode effectiveNavigation, std::strin
             presentationChanged = true;
         }
         if (mentionsChanged) {
-            entry.count = chat.unread;
+            entry.count = count;
+            entry.highlightRevision = highlightRevision;
             entry.readMarker = chat.readMarker;
             entry.size = chat.messages.size();
             entry.revision = chat.messagesRevision;

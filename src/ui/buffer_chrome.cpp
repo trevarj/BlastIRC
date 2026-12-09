@@ -206,7 +206,10 @@ struct BufferTitleLine::Impl {
                     if (i == 0)
                         callbacks.command(pane, "toggle-people");
                     else if (i == 1)
-                        callbacks.command(pane, "search");
+                        callbacks.command(pane, cachedBuffer == GlobalMentionsBufferId ? "activity-filter"
+                                                : cachedBuffer == GlobalSearchBufferId ||
+                                                          cachedBuffer == BookmarksBufferId
+                                                    ? "global-search" : "search");
                     else
                         callbacks.paneMenu(pane, anchor, hiddenTools, pointer);
                 });
@@ -270,6 +273,7 @@ struct BufferTitleLine::Impl {
         historySpinner->setSpinnerSize(12 * scale);
         labelStyle(*historyStatus, 11 * scale, statusInk);
         const bool nextChannel = buffer && buffer->kind == "channel";
+        const bool query = buffer && buffer->kind == "query";
         const bool serverLog = buffer && buffer->kind == "server";
         const bool changedSource =
             changedPane || cachedBuffer != state.buffer || channel != nextChannel;
@@ -286,8 +290,10 @@ struct BufferTitleLine::Impl {
             : serverLog ? std::string_view("Server log")
             : search    ? (buffer->title.empty() ? std::string_view("Search")
                                                  : std::string_view(buffer->title))
+            : query && !buffer->profileName.empty() ? std::string_view(buffer->profileName)
                         : std::string_view(buffer->target);
-        const std::string_view server = mentions ? std::string_view("All networks")
+        const std::string_view server = (mentions || (search && buffer->server.empty()))
+                                            ? std::string_view("All networks")
                                         : buffer ? serverDisplayName(model, buffer->server)
                                                  : "";
         std::string_view searchOrigin;
@@ -300,6 +306,8 @@ struct BufferTitleLine::Impl {
                     searchOrigin = source->second.target;
             }
         }
+        if (query)
+            searchOrigin = peerPresenceLabel(buffer->peerPresence);
         const std::string_view description =
             nextChannel ? std::string_view(buffer->topic) : std::string_view{};
         const bool changedIdentity = cachedTitle != name || cachedNetwork != server ||
@@ -321,6 +329,8 @@ struct BufferTitleLine::Impl {
             avatarInitials->setText(nativeAvatarInitials(cachedTitle, channel));
             owner.markLayoutDirty();
             tooltip = cachedTitle;
+            if (query && cachedTitle != buffer->target)
+                tooltip.append("\n").append(buffer->target);
             if (!cachedSearchOrigin.empty())
                 tooltip.append("\n").append(cachedSearchOrigin);
             if (!cachedNetwork.empty())
@@ -330,7 +340,8 @@ struct BufferTitleLine::Impl {
             identity->setTooltip(tooltip);
         }
         const std::string_view nextAvatarSource =
-            navigationMode != SidebarMode::Expanded && nextChannel && model.settings.avatars
+            navigationMode != SidebarMode::Expanded && (nextChannel || query) &&
+                    model.settings.avatars
                 ? std::string_view(buffer->avatarPath)
                 : std::string_view{};
         if (changedSource || avatarSource != nextAvatarSource) {
@@ -359,7 +370,9 @@ struct BufferTitleLine::Impl {
             bindings != model.settings.bindings || changedIdentity || !tools[0]->hasTooltip();
         if (hintsChanged) {
             bindings = model.settings.bindings;
-            tools[1]->hint(commandLabel(model, "Search conversation", "search"));
+            tools[1]->hint(mentions ? "Filter activity" : search && buffer->server.empty()
+                                                     ? "Global history search"
+                                                     : commandLabel(model, "Search conversation", "search"));
             tools[2]->hint("More conversation actions\n" + tooltip);
         }
         if (hintsChanged || cachedPeoplePreferred != model.settings.peopleMode ||

@@ -1,4 +1,5 @@
 #include "../src/application.hpp"
+#include "../src/desktop_model.hpp"
 #include "../src/key_bindings.hpp"
 #include "../src/model.hpp"
 #include "../src/render/graphics.hpp"
@@ -2022,7 +2023,10 @@ void sidebarAvatarCheck() {
                           rect->x() + rect->width() >= draft->x() + draft->width() &&
                           rect->y() + rect->height() >= draft->y() + draft->height();
     assert(backedDraft);
-    assert(visibleCount<Image>(*query) == 0);
+    const auto *queryAvatar = visibleNode<Image>(*query);
+    assert(queryAvatar && queryAvatar->hasImage() &&
+           queryAvatar->sourceWidth() == int(std::ceil(queryAvatar->width() * renderer.renderScale())) &&
+           queryAvatar->sourceHeight() == queryAvatar->sourceWidth());
     auto *input = inputWithText(ui.root(), "avatar draft");
     assert(input);
     auto *header = headerFor(*input);
@@ -2708,7 +2712,8 @@ void sojuFoldConsumerCheck() {
     assert(savedParent->sasl == "PLAIN" && savedParent->password.empty() &&
            restarted.identities.size() == model.identities.size() &&
            restarted.identities.front().username == "edited-account-user" &&
-           restarted.identities.front().password == "edited-account-secret");
+           restarted.identities.front().password.empty() &&
+           Storage::identityPassword(restarted.identities.front()) == "edited-account-secret");
     theme.update(restarted);
     Ui ui(restarted, clipboard);
     ui.update(1600, 1000, 1);
@@ -4593,6 +4598,122 @@ void sidebarActivityPinsCheck() {
     dispatcher.setSceneRoot(nullptr);
 }
 
+void sidebarPreferencesCheck() {
+    using namespace blast;
+    Model model;
+    model.servers = {ServerConfig{.name = "one"}, ServerConfig{.name = "two"}};
+    const auto add = [&](const char *id, const char *server, const char *target) -> Buffer & {
+        auto &buffer = model.buffers[id];
+        buffer.id = id;
+        buffer.server = server;
+        buffer.target = target;
+        return buffer;
+    };
+    auto &active = add("one/#active", "one", "#active");
+    auto &muted = add("one/#same", "one", "#same");
+    auto &other = add("two/#same", "two", "#same");
+    muted.muted = other.muted = true;
+    muted.unread = other.unread = 1;
+    auto &preferences = model.settings.sidebar;
+    preferences.hideMuted.insert("one");
+    preferences.categories = {{"shared", "Shared"}, {"empty", "Empty"}};
+    preferences.membership = {{muted.id, "shared"}, {other.id, "shared"}};
+    Theme theme;
+    theme.update(model);
+    InputDispatcher dispatcher;
+    PangoRenderer renderer;
+    MenuHost menu;
+    Sidebar sidebar(model, [](std::string) {});
+    sidebar.setPopupContext(&menu);
+    dispatcher.setSceneRoot(&sidebar);
+    const auto frame = [&](std::string_view focus) {
+        sidebar.setSize(320, 600);
+        sidebar.sync("one", focus, 320, 600, 1, SidebarMode::Expanded);
+        sidebar.layout(renderer);
+    };
+    frame(active.id);
+    auto *one = areaWithKey(sidebar, "buffer:" + muted.id);
+    auto *two = areaWithKey(sidebar, "buffer:" + other.id);
+    auto *group = areaWithKey(sidebar, "sidebar-category:shared");
+    auto *empty = areaWithKey(sidebar, "sidebar-category:empty");
+    assert(one && two && group && empty && !visible(*one) && visible(*two));
+    assert(pointerPoint(*group)[1] < pointerPoint(*two)[1] &&
+           pointerPoint(*two)[1] < pointerPoint(*empty)[1]);
+    frame(muted.id);
+    assert(visible(*one)); // Opening a hidden conversation keeps its row visible.
+    frame(active.id);
+    assert(!visible(*one));
+    model.settings.pinnedBuffers = {muted.id};
+    frame(active.id);
+    assert(visible(*one));
+    model.settings.pinnedBuffers.clear();
+    muted.messages.push_back(Message{.id = "highlight", .mention = true});
+    frame(active.id);
+    assert(visible(*one));
+    muted.readMarker = "local:highlight";
+    muted.unread = 0;
+    frame(active.id);
+    assert(!visible(*one));
+    click(dispatcher, *group);
+    assert(model.actions.back().type == "sidebar-category-fold" &&
+           model.actions.back().buffer == "shared");
+    preferences.categories[0].collapsed = true;
+    frame(active.id);
+    assert(visible(*group) && !visible(*two));
+    dispatcher.setFocus(empty);
+    dispatcher.keyEvent(XKB_KEY_Up, 0, KeyMod::Alt | KeyMod::Shift, true);
+    assert(model.actions.back().type == "sidebar-category-move" &&
+           model.actions.back().buffer == "empty" && model.actions.back().text == "shared");
+
+    preferences.categories[0].collapsed = false;
+    preferences.hideMuted.clear();
+    preferences.manualOrder = true;
+    preferences.conversations = {other.id, muted.id, active.id};
+    muted.lastChatTimestamp = 100;
+    frame(active.id);
+    assert(pointerPoint(*two)[1] < pointerPoint(*one)[1]);
+    click(dispatcher, *one, BTN_RIGHT);
+    menu.select("Move up (Alt+Shift+↑)");
+    assert(model.actions.back().type == "sidebar-move-chat" &&
+           model.actions.back().buffer == muted.id && model.actions.back().text == other.id);
+    const auto drag = [&](const Node &source, const Node &target) {
+        pointerButton(dispatcher, pointerPoint(source), BTN_LEFT, true);
+        auto end = pointerPoint(target);
+        end[1] += 3;
+        dispatcher.pointerMotion(end[0], end[1], 0);
+        pointerButton(dispatcher, end, BTN_LEFT, false);
+    };
+    drag(*two, *one);
+    assert(model.actions.back().type == "sidebar-move-chat" &&
+           model.actions.back().buffer == other.id && model.actions.back().text == muted.id &&
+           model.actions.back().extra == "after");
+    dispatcher.setFocus(nullptr);
+
+    ServerRail rail(model, [](std::string) {}, {});
+    rail.setPopupContext(&menu);
+    dispatcher.setSceneRoot(&rail);
+    rail.setSize(64, 500);
+    preferences.networks = {"two", "one"};
+    rail.sync("one", 64, 500, 1);
+    rail.layout(renderer);
+    auto *first = areaWithKey(rail, "server:two"), *second = areaWithKey(rail, "server:one");
+    assert(first && second && pointerPoint(*first)[1] < pointerPoint(*second)[1]);
+    drag(*first, *second);
+    assert(model.actions.back().type == "sidebar-move-network" &&
+           model.actions.back().buffer == "two" && model.actions.back().text == "one" &&
+           model.actions.back().extra == "after");
+    dispatcher.setFocus(second);
+    dispatcher.keyEvent(XKB_KEY_Up, 0, KeyMod::Alt | KeyMod::Shift, true);
+    assert(model.actions.back().type == "sidebar-move-network" &&
+           model.actions.back().buffer == "one" && model.actions.back().text == "two");
+    preferences.manualOrder = false;
+    rail.sync("one", 64, 500, 1);
+    rail.layout(renderer);
+    assert(pointerPoint(*second)[1] < pointerPoint(*first)[1]);
+    dispatcher.setFocus(nullptr);
+    dispatcher.setSceneRoot(nullptr);
+}
+
 void activityReorderAvySourceIdentityCheck() {
     using namespace blast;
     auto model = edgeModel();
@@ -5185,16 +5306,88 @@ void channelToolsAuthorityCheck() {
     frame();
     assert(std::count_if(model.actions.begin() + beforeBan, model.actions.end(),
                          [&](const Action &action) {
-                             return action.type == "command" && action.buffer == source.id &&
-                                    action.text == "/ban " + source.target + " " + mask;
+                             return action.type == "channel-list-add" &&
+                                    action.buffer == source.id && action.text == mask &&
+                                    action.extra == "bb" &&
+                                    action.requestId == network.sessionGeneration;
                          }) == 1);
-    assert(state.bans.empty() && !state.bansKnown);
+    assert(state.lists[0].entries.empty() && !state.lists[0].known);
     source.nicks[0].prefix.clear();
     frame();
     assert(!mode->enabled());
     source.joined = false;
     frame();
     assert(!request->enabled());
+    dispatcher.setFocus(nullptr);
+    dispatcher.setSceneRoot(nullptr);
+}
+
+void channelDirectoryFilterCheck() {
+    using namespace blast;
+    auto model = edgeModel();
+    const auto server = model.buffers.at(edgeBuffers[0]).server;
+    auto &network = model.networks[server];
+    network.state = "Ready";
+    network.sessionGeneration = 11;
+    auto &directory = model.channelDirectory;
+    directory.server = server;
+    directory.request = "directory-request";
+    directory.sessionGeneration = network.sessionGeneration;
+    directory.open = directory.loading = true;
+    Clipboard clipboard;
+    Theme theme;
+    theme.update(model);
+    InputDispatcher dispatcher;
+    PangoRenderer renderer;
+    Ui ui(model, clipboard);
+    dispatcher.setSceneRoot(&ui.root());
+    ui.setInputDispatcher(dispatcher);
+    const auto frame = [&] {
+        ui.update(1600, 1000, 1);
+        ui.root().layout(renderer);
+    };
+    frame();
+    auto *dialogs = visibleNode<Dialogs>(ui.root());
+    assert(dialogs && dialogs->active());
+    const auto input = [&](const char *name) {
+        auto *label = labelWithText(*dialogs, name);
+        auto *field = label ? visibleNode<Input>(*label->parent()) : nullptr;
+        assert(field);
+        return field;
+    };
+    auto *name = input("Channel name contains");
+    dispatcher.setFocus(name->inputArea());
+    assert(name->insertText("#dev"));
+    directory.entries = std::make_shared<const vector<ChannelDirectoryEntry>>(
+        vector<ChannelDirectoryEntry>{{"#dev-other", "Cooking", 80},
+                                      {"#workshop", "Robotics", 120},
+                                      {"#dev-quiet", "Robotics", 3},
+                                      {"#DevKit", "Field Robotics", 42}});
+    directory.loading = false;
+    model.activeBuffer = edgeBuffers[1];
+    frame();
+    assert(input("Channel name contains") == name && name->value() == "#dev");
+    assert(input("Topic contains")->insertText("robotics"));
+    assert(input("Minimum users")->insertText("10"));
+    frame();
+    auto *caption = labelWithText(*dialogs, "Matching channels");
+    auto *selection = caption ? visibleNode<Select>(*caption->parent()) : nullptr;
+    assert(selection && selection->enabled());
+    selection->setSelectedIndex(0);
+    frame();
+    assert(selection->selectedText() == "#DevKit · 42 users");
+    assert(visibleLabelContaining(*dialogs, "Field Robotics"));
+    auto *joinLabel = labelWithText(*dialogs, "Join selected channel");
+    Node *joinNode = joinLabel;
+    while (joinNode && !dynamic_cast<Button *>(joinNode))
+        joinNode = joinNode->parent();
+    auto *join = dynamic_cast<Button *>(joinNode);
+    assert(join && join->enabled());
+    click(dispatcher, *join->inputArea());
+    assert(std::ranges::any_of(model.actions, [&](const Action &action) {
+        return action.type == "channel-directory-join" && action.buffer == server &&
+               action.text == "#DevKit" && action.extra == "directory-request";
+    }));
     dispatcher.setFocus(nullptr);
     dispatcher.setSceneRoot(nullptr);
 }
@@ -7730,18 +7923,17 @@ void alphaForegroundCheck() {
                     const Color unmutedInk = label.color();
                     unread.muted = true;
                     frame();
-                    assert(!visible(*serverBadge) && visible(*accountBadge));
-                    const Color mutedFill = themeForegroundColor("surface_container_highest");
-                    assert(mutedFill != unmutedFill);
-                    assert(relativeLuminance(mutedFill) < relativeLuminance(unmutedFill));
-                    assert(label.color() ==
-                           withAlpha(themePairedForeground(
-                                         mutedFill, themeForegroundColor("on_surface_variant")),
-                                     1.f));
-                    checkBadge(*row, label, mutedFill);
-                    checkHovered(*row, label, mutedFill);
-                    checkSelected(label, mutedFill);
-                    assert(visible(label) && label.text() == text);
+                    const bool mention = text.starts_with('@');
+                    assert(visible(label) == mention && visible(*serverBadge) == mention &&
+                           visible(*accountBadge));
+                    if (mention) {
+                        const auto mutedFill = themeForegroundColor("surface_container_highest");
+                        assert(mutedFill != unmutedFill);
+                        assert(label.text() == text);
+                        checkBadge(*row, label, mutedFill);
+                        checkHovered(*row, label, mutedFill);
+                        checkSelected(label, mutedFill);
+                    }
                     assert(unread.unread == count && unread.readMarker == marker);
                     unread.muted = false;
                     frame();
@@ -11236,6 +11428,13 @@ void conversationFinderOrderNativeCheck() {
     ui.execute("buffer:" + std::string(edgeBuffers[1]));
     frame();
     assert(model.activeBuffer == edgeBuffers[1]);
+    model.settings.sidebar.hideMuted.insert("test");
+    model.buffers.at(edgeBuffers[2]).muted = true;
+    frame();
+    auto *navigation = visibleNode<Sidebar>(ui.root());
+    assert(navigation);
+    auto *hidden = areaWithKey(*navigation, "buffer:" + std::string(edgeBuffers[2]));
+    assert(hidden && !visible(*hidden));
 
     // Traffic after navigation must neither reshuffle visits nor put unvisited chats first.
     constexpr std::array timestamps{20, 10, 40, 30};
@@ -11888,6 +12087,61 @@ void runTranscriptLinkFocusCheck(
     messageLinkPickerSnapshotCheck();
 }
 
+void runSidebarCheck() {
+    codecs::installImageDecoder();
+    sidebarActivityPinsCheck();
+    sidebarPreferencesCheck();
+    conversationFinderOrderNativeCheck();
+}
+
+void runChannelUiChecks() {
+    codecs::installImageDecoder();
+    channelToolsAuthorityCheck();
+    channelDirectoryFilterCheck();
+}
+
+void runDccUiCheck() {
+    using namespace blast;
+    codecs::installImageDecoder();
+    auto core = edgeModel();
+    Model model;
+    DesktopProjection projection;
+    DesktopFrontend frontend;
+    projection.bind(core);
+    frontend.apply(model, projection.publish(core, 0));
+    Clipboard clipboard;
+    Theme theme;
+    theme.update(model);
+    InputDispatcher dispatcher;
+    PangoRenderer renderer;
+    Ui ui(model, clipboard);
+    dispatcher.setSceneRoot(&ui.root());
+    ui.setInputDispatcher(dispatcher);
+    const auto frame = [&] {
+        frontend.apply(model, projection.publish(core, 0));
+        ui.update(1600, 1000, 1);
+        ui.root().layout(renderer);
+    };
+    frame();
+    assert(!visibleLabelContaining(ui.root(), "Direct file transfers"));
+    core.dcc.server = core.buffers.at(edgeBuffers[0]).server;
+    core.dcc.peer = "Peer";
+    ++core.dcc.openRequest;
+    auto &file = core.dcc.transfers[1];
+    file.server = core.dcc.server;
+    file.peer = core.dcc.peer;
+    file.name = "report.txt";
+    file.size = 80;
+    frame();
+    assert(visibleLabelContaining(ui.root(), "report.txt") &&
+           visibleLabelContaining(ui.root(), "0 / 80 bytes"));
+    file.state = DccState::Running;
+    file.bytes = 35;
+    frame();
+    assert(visibleLabelContaining(ui.root(), "35 / 80 bytes") &&
+           !visibleLabelContaining(ui.root(), "0 / 80 bytes"));
+}
+
 void runUiIntegrationCheck() {
     codecs::installImageDecoder();
     commandShortcutCheck();
@@ -11906,9 +12160,11 @@ void runUiIntegrationCheck() {
     sidebarScrollCueCheck();
     sidebarArchiveControlsCheck();
     sidebarActivityPinsCheck();
+    sidebarPreferencesCheck();
     peopleFriendOrderingCheck();
     channelOperatorSourceCheck();
     channelToolsAuthorityCheck();
+    channelDirectoryFilterCheck();
     activityReorderAvySourceIdentityCheck();
     messagingSourceControlsCheck();
     pinnedCurrentSendCheck();

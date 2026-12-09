@@ -2,17 +2,18 @@
 #include "application_detail.hpp"
 #include "commands.hpp"
 #include "irc/protocol.hpp"
+#include "irc/sts.hpp"
+#include "typed_formatting.hpp"
 #include <algorithm>
-#include <arpa/inet.h>
 #include <array>
 #include <cctype>
 #include <charconv>
 #include <chrono>
-#include <curl/curl.h>
 #include <iostream>
 #include <limits>
 #include <openssl/sha.h>
 #include <optional>
+#include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -24,6 +25,24 @@ namespace blast {
 using namespace application_detail;
 namespace {
 constexpr char activityStatusPrefix[] = "New message in ";
+constexpr auto idleAwayReason = "Idle on desktop";
+
+void checkLinkedCertificate(const Model &model, const ServerConfig &selected) {
+    const auto host = irc::linkHostKey(selected.host);
+    const auto sts = irc::loadSts(selected.host);
+    if (!selected.tls && !sts)
+        return;
+    const int port = sts ? sts->port : selected.port;
+    if (selected.tls && selected.port == port && selected.trustedCertificate &&
+        selected.trustedCertificate->matches(selected.host, port))
+        return;
+    for (const auto &profile : model.servers)
+        if (profile.tls && profile.port == port && profile.trustedCertificate &&
+            irc::linkHostKey(profile.host) == host &&
+            profile.trustedCertificate->matches(profile.host, port))
+            throw std::runtime_error(
+                "This endpoint has a saved certificate. Open its existing network instead.");
+}
 
 int64_t epoch() {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -36,6 +55,26 @@ bool whoisNumeric(const string &command) {
            command == "318" || command == "319" || command == "320" || command == "330" ||
            command == "335" || command == "338" || command == "378" || command == "379" ||
            command == "671";
+}
+size_t channelListIndex(char key) {
+    return static_cast<size_t>(std::ranges::find(channelListKinds, key, &ChannelListKind::key) -
+                               channelListKinds.begin());
+}
+string commandQueryError(const Event &e, const string &code, const char *fallback) {
+    if (const auto error = tag(e, "error"); !error.empty())
+        return error.substr(0, 4096);
+    if (e.type == "error" || code == "FAIL" || code == "263" ||
+        (code.size() == 3 && (code.front() == '4' || code.front() == '5'))) {
+        const auto &text = e.params.empty() ? e.text : e.params.back();
+        return text.empty() ? fallback : text.substr(0, 4096);
+    }
+    return {};
+}
+bool channelMaskToken(std::string_view mask) {
+    return !mask.empty() && mask.size() <= 512 && mask.front() != ':' &&
+           std::ranges::none_of(mask, [](unsigned char c) {
+               return c <= ' ' || c == ',' || c == 127;
+           });
 }
 string lower(string value) {
     for (char &c : value)
@@ -89,17 +128,12 @@ constexpr auto lastReadIndex = std::numeric_limits<size_t>::max();
 ReadPosition timestampReadPosition(irc::Timestamp time) {
     return {{time.seconds, time.nanoseconds, lastReadOrder, lastReadOrder}, lastReadIndex};
 }
-int64_t readRowTime(const Message &row) {
-    const auto time = orderingTime(row);
-    return time > 0 ? time : markerTime(row.time);
-}
 ReadPosition readRowPosition(const Message &row, size_t index) {
-    return {{readRowTime(row), markerFraction(row.time), historyRank(row),
-             row.storageSequence > 0 ? row.storageSequence : lastReadOrder},
-            index};
+    return {messageReadKey(row), index};
 }
 bool afterReadPosition(const Message &row, size_t index, const ReadPosition &position) {
-    const auto time = readRowTime(row);
+    const auto at = orderingTime(row);
+    const auto time = at > 0 ? at : markerTime(row.time);
     const auto boundary = std::get<0>(position.first);
     return time != boundary ? time > boundary : readRowPosition(row, index) > position;
 }
@@ -153,6 +187,19 @@ std::string_view submissionRoot(std::string_view label) {
                ? label.substr(0, part)
                : label;
 }
+void resolveSojuEndpoint(ServerConfig &child, const ServerConfig &parent) {
+    child.host = parent.host;
+    child.port = parent.port;
+    child.tls = parent.tls;
+    child.trustedCertificate = parent.trustedCertificate;
+    child.proxy = parent.proxy;
+    child.identity = parent.identity;
+    child.sasl = parent.sasl;
+    child.password.clear();
+    child.passwordRef.clear();
+    child.bouncer = "soju:" + child.sojuNetworkId;
+    child.sojuTrustedFileHost = parent.sojuTrustedFileHost;
+}
 } // namespace
 
 string sojuSessionKey(const ServerConfig &config, const Identity &identity) {
@@ -161,10 +208,11 @@ string sojuSessionKey(const ServerConfig &config, const Identity &identity) {
         serialized += std::to_string(value.size()) + ":" + value;
     };
     for (const auto *value :
-         {&config.name, &config.host, &config.identity, &config.sasl, &config.password,
-          &config.bouncer, &config.sojuParent, &config.sojuNetworkId, &config.sojuTrustedFileHost,
-          &identity.username, &identity.password, &identity.nick, &identity.realname,
-          &identity.certificate, &identity.key})
+         {&config.name, &config.host, &config.identity, &config.sasl,
+          config.passwordRef.empty() ? &config.password : &config.passwordRef, &config.bouncer,
+          &config.sojuParent, &config.sojuNetworkId, &config.sojuTrustedFileHost,
+          &identity.username, identity.passwordRef.empty() ? &identity.password : &identity.passwordRef,
+          &identity.nick, &identity.realname, &identity.certificate, &identity.key})
         field(*value);
     field(std::to_string(config.port));
     field(config.tls ? "tls" : "plain");
@@ -174,11 +222,21 @@ string sojuSessionKey(const ServerConfig &config, const Identity &identity) {
         field(std::to_string(certificate.port));
         field(certificate.sha256);
     }
+    if (const auto &proxy = config.proxy) {
+        field("proxy");
+        field(proxy->type == irc::ProxyType::HttpConnect ? "http-connect" : "socks5");
+        field(proxy->host);
+        field(std::to_string(proxy->port));
+        field(proxy->username);
+        field(proxy->password);
+    }
     unsigned char digest[SHA256_DIGEST_LENGTH];
     SHA256(reinterpret_cast<const unsigned char *>(serialized.data()), serialized.size(), digest);
     return string(reinterpret_cast<const char *>(digest), sizeof(digest));
 }
 std::optional<SojuFileHostContext> sojuFileHostContext(const Model &model, const string &source) {
+    if (usesNetworkProxy(model, source))
+        return {};
     auto child = std::find_if(model.servers.begin(), model.servers.end(),
                               [&](const auto &s) { return s.name == source; });
     if (child == model.servers.end() || child->sojuParent.empty() || !child->sojuEnabled)
@@ -188,7 +246,8 @@ std::optional<SojuFileHostContext> sojuFileHostContext(const Model &model, const
     });
     auto live = model.networks.find(source);
     auto control = model.networks.find(child->sojuParent);
-    if (parent == model.servers.end() || live == model.networks.end() ||
+    if (parent == model.servers.end() || parent->sasl != "PLAIN" ||
+        live == model.networks.end() ||
         control == model.networks.end() || live->second.state != "Ready" ||
         control->second.state != "Ready" || !live->second.saslAuthenticated ||
         !control->second.saslAuthenticated || live->second.fileHost.empty())
@@ -196,64 +255,16 @@ std::optional<SojuFileHostContext> sojuFileHostContext(const Model &model, const
     auto identity = std::find_if(model.identities.begin(), model.identities.end(),
                                  [&](const auto &i) { return i.name == parent->identity; });
     if (identity == model.identities.end() || identity->username.empty() ||
-        identity->password.empty() || identity->username.find_first_of("/:\r\n") != string::npos ||
-        unsafeLine(identity->username))
+        (identity->password.empty() && identity->passwordRef.empty()) ||
+        identity->username.find_first_of("/:\r\n") != string::npos || unsafeLine(identity->username))
         return {};
     ServerConfig resolved = *child;
-    resolved.host = parent->host;
-    resolved.port = parent->port;
-    resolved.tls = parent->tls;
-    resolved.trustedCertificate = parent->trustedCertificate;
-    resolved.identity = parent->identity;
-    resolved.sasl = parent->sasl;
-    resolved.password = parent->password;
-    resolved.bouncer = "soju:" + child->sojuNetworkId;
-    resolved.sojuTrustedFileHost = parent->sojuTrustedFileHost;
+    resolveSojuEndpoint(resolved, *parent);
     if (control->second.sojuSessionKey != sojuSessionKey(*parent, *identity) ||
         live->second.sojuSessionKey != sojuSessionKey(resolved, *identity))
         return {};
-    CURLU *url = curl_url();
-    if (!url)
-        return {};
-    const auto cleanup = std::unique_ptr<CURLU, decltype(&curl_url_cleanup)>(url, curl_url_cleanup);
-    if (curl_url_set(url, CURLUPART_URL, live->second.fileHost.c_str(), 0) != CURLUE_OK)
-        return {};
-    auto part = [&](CURLUPart key) {
-        char *value = nullptr;
-        string result;
-        if (curl_url_get(url, key, &value, 0) == CURLUE_OK) {
-            result = value;
-            curl_free(value);
-        }
-        return result;
-    };
-    auto hasPart = [&](CURLUPart key) {
-        char *value = nullptr;
-        const bool present = curl_url_get(url, key, &value, 0) == CURLUE_OK;
-        curl_free(value);
-        return present;
-    };
-    auto hostname = [](string value) {
-        value = lower(std::move(value));
-        if (value.size() > 2 && value.front() == '[' && value.back() == ']')
-            value = value.substr(1, value.size() - 2);
-        return value;
-    };
-    const string host = hostname(part(CURLUPART_HOST)), physical = hostname(parent->host);
-    if (part(CURLUPART_SCHEME) != "https" || host.empty() || physical.empty() ||
-        hasPart(CURLUPART_USER) || hasPart(CURLUPART_PASSWORD) || hasPart(CURLUPART_FRAGMENT) ||
-        std::any_of(live->second.fileHost.begin(), live->second.fileHost.end(),
-                    [](unsigned char c) { return c < 32 || c == 127; }))
-        return {};
-    unsigned char address[16];
-    const bool ip = inet_pton(AF_INET, physical.c_str(), address) == 1 ||
-                    inet_pton(AF_INET6, physical.c_str(), address) == 1 ||
-                    (!physical.empty() && physical.front() == '[');
-    const bool trusted =
-        host == physical ||
-        (!ip && host.size() > physical.size() && host.ends_with("." + physical)) ||
-        (!parent->sojuTrustedFileHost.empty() && host == hostname(parent->sojuTrustedFileHost));
-    if (!trusted)
+    if (!trustedSojuUploadEndpoint(live->second.fileHost, parent->host,
+                                   parent->sojuTrustedFileHost))
         return {};
     return SojuFileHostContext{source,
                                parent->name,
@@ -264,14 +275,16 @@ std::optional<SojuFileHostContext> sojuFileHostContext(const Model &model, const
                                parent->sojuTrustedFileHost,
                                identity->password,
                                live->second.sessionGeneration,
-                               control->second.sessionGeneration};
+                               control->second.sessionGeneration,
+                               identity->passwordRef};
 }
 bool sojuFileHostContextCurrent(const Model &model, const SojuFileHostContext &context) {
     const auto current = sojuFileHostContext(model, context.source);
     return current && *current == context;
 }
 
-Application::Application(bool exclusiveWriter) : storage_(exclusiveWriter) {
+Application::Application(bool exclusiveWriter, std::stop_token credentialStop)
+    : credentialStop_(credentialStop), storage_(exclusiveWriter, std::move(credentialStop)) {
     const auto serial = std::chrono::high_resolution_clock::now().time_since_epoch().count();
     idPrefix_ = "local:" + std::to_string(serial) + ":" + std::to_string(getpid()) + ":";
     try {
@@ -286,6 +299,9 @@ Application::Application(bool exclusiveWriter) : storage_(exclusiveWriter) {
         model.identities.clear();
     }
     adoptSojuProfiles();
+    if (!model.credentialMigrationError.empty())
+        report(model.credentialMigrationError);
+    rememberProfilePublication();
     for (const auto &s : model.servers) {
         auto &n = model.networks[s.name];
         n.name = s.name;
@@ -346,13 +362,17 @@ Application::Application(bool exclusiveWriter) : storage_(exclusiveWriter) {
             connect(name);
     }
 }
-std::unique_ptr<Application> Application::restoreDesktopSession() {
-    auto app = std::make_unique<Application>(true);
+std::unique_ptr<Application> Application::restoreDesktopSession(std::stop_token credentialStop) {
+    auto app = std::make_unique<Application>(true, std::move(credentialStop));
     app->refreshMentions();
     return app;
 }
 Application::~Application() noexcept {
     shuttingDown_ = true;
+    for (auto &[id, task] : dccTasks_)
+        if (task.worker) task.worker->cancel();
+    dccTasks_.clear();
+    model.dcc.transfers.clear();
     for (auto &[name, c] : clients_) {
         try {
             c->stop();
@@ -411,7 +431,12 @@ Buffer &Application::buffer(const string &server, const string &target, const st
         value.target = target;
         value.title = target;
         value.kind = kind.empty() ? (channel(server, target) ? "channel" : "query") : kind;
+        peersDirty_ |= value.kind == "query";
         if (savingAllowed_) {
+            if (const auto stored = storage_.sourceBuffer(id)) {
+                value.setConversationNotificationLevel(stored->conversationNotificationLevel());
+                value.readMarker = stored->readMarker;
+            }
             storage_.seedChatActivity(value);
             storage_.loadHistoryState(value);
         }
@@ -469,22 +494,90 @@ void Application::clearAvatar(Buffer &b, bool metadata) {
     if (metadata)
         b.avatar.clear();
 }
+void Application::clearWhoisMetadata() {
+    clearAvatar(whoisAvatar_);
+    auto &profile = model.whoisProfile;
+    if (!profile.metadata.empty() || !profile.avatarPath.empty()) {
+        profile.metadata.clear();
+        profile.avatarPath.clear();
+        ++profile.revision;
+    }
+}
+void Application::rememberProfilePublication() {
+    savedProfiles_.clear();
+    for (const auto &config : model.servers) {
+        if (config.profileConsent.empty() || config.profile.empty())
+            continue;
+        const bool revoke = config.profileConsent.starts_with('-');
+        auto &fields = savedProfiles_[config.profileConsent.substr(revoke ? 1 : 0)];
+        for (const auto &[key, value] : config.profile)
+            fields.emplace(key, revoke ? string{} : value);
+    }
+    peersDirty_ = true;
+}
+void Application::updatePeers() {
+    if (!std::exchange(peersDirty_, false))
+        return;
+    map<string, vector<string>> peers;
+    for (const auto &[id, b] : model.buffers)
+        if (b.kind == "query" && peers[b.server].size() < 1024)
+            peers[b.server].push_back(b.target);
+    for (const auto &[server, connection] : clients_) {
+        const auto network = model.networks.find(server);
+        if (network == model.networks.end() || network->second.state != "Ready")
+            continue;
+        const auto &n = network->second;
+        try {
+            auto &targets = peers[server];
+            const auto sent = watchedPeers_.find(server);
+            if (sent == watchedPeers_.end() || sent->second != targets) {
+                connection->watchPeers(targets);
+                watchedPeers_[server] = std::move(targets);
+            }
+            if (!n.caps.contains("batch") || !n.caps.contains("draft/metadata-2"))
+                continue;
+            const auto &profile = model.whoisProfile;
+            if (profile.open && profile.server == server && profileLookup_ != profile.requestId &&
+                profile.sessionGeneration == n.sessionGeneration &&
+                irc::validNickname(profile.target)) {
+                connection->readProfile(profile.target);
+                profileLookup_ = profile.requestId;
+            }
+            const auto scope = profileScopes_.find(server);
+            const auto config = std::ranges::find(model.servers, server, &ServerConfig::name);
+            if (scope == profileScopes_.end() || scope->second.empty() ||
+                config == model.servers.end() ||
+                scope->second != profilePublicationScope(model, *config))
+                continue;
+            const auto saved = savedProfiles_.find(scope->second);
+            if (saved != savedProfiles_.end() && sentProfiles_[server] != saved->second) {
+                connection->publishProfile(saved->second);
+                sentProfiles_[server] = saved->second;
+            }
+        } catch (const std::exception &e) {
+            report(e.what(), server);
+        }
+    }
+}
 void Application::updateAvatars() {
     bool capacity = avatarLoader_.hasCapacity();
-    for (auto &[id, b] : model.buffers) {
+    auto update = [&](Buffer &b) {
+        const auto &id = b.id;
         const auto network = model.networks.find(b.server);
-        const bool eligible = model.settings.avatars && b.kind == "channel" && b.joined &&
-                              network != model.networks.end() &&
+        const bool eligible = model.settings.avatars && network != model.networks.end() &&
+                              ((b.kind == "channel" && b.joined) ||
+                               (b.kind == "query" && network->second.state == "Ready" &&
+                                model.settings.avatarStyle != "none")) &&
                               network->second.caps.contains("batch") &&
                               network->second.caps.contains("draft/metadata-2");
-        if (!eligible) {
+        if (!eligible || usesNetworkProxy(model, b.server)) {
             clearAvatar(b, false);
-            continue;
+            return;
         }
         if (b.avatar.empty() || channelAvatars_.contains(id))
-            continue;
+            return;
         if (!capacity)
-            continue; // Admission pressure defers work; failed HTTP requests are not retried.
+            return;
         auto &state = channelAvatars_[id];
         state.url = b.avatar;
         state.request = ++avatarSequence_;
@@ -500,7 +593,28 @@ void Application::updateAvatars() {
             capacity = avatarLoader_.hasCapacity();
             break;
         }
+    };
+    for (auto &[id, b] : model.buffers)
+        update(b);
+    auto &profile = model.whoisProfile;
+    const auto *query = profile.open && !whoisAvatar_.avatar.empty()
+                            ? findBuffer(profile.server + "/" + fold(profile.server, profile.target))
+                            : nullptr;
+    const bool shared = query && query->kind == "query" && query->avatar == whoisAvatar_.avatar;
+    if (profile.open && !whoisAvatar_.avatar.empty() && !shared &&
+        std::ranges::any_of(profile.records, [&](const auto &record) {
+            return fold(profile.server, record.nick) == fold(profile.server, profile.target);
+        }))
+        update(whoisAvatar_);
+    else
+        clearAvatar(whoisAvatar_, false);
+    const auto &path = shared ? query->avatarPath : whoisAvatar_.avatarPath;
+    if (profile.avatarPath != path) {
+        profile.avatarPath = path;
+        ++profile.revision;
     }
+    if (!profile.open && (!profile.metadata.empty() || !whoisAvatar_.avatar.empty()))
+        clearWhoisMetadata();
     for (auto &result : avatarLoader_.poll())
         finishAvatar(std::move(result));
 }
@@ -510,13 +624,28 @@ void Application::finishAvatar(AvatarLoader::Result result) {
             return result.request && entry.second.request == result.request;
         });
     auto b = state == channelAvatars_.end() ? nullptr : findBuffer(state->first);
+    if (!b && state != channelAvatars_.end() && state->first == whoisAvatar_.id)
+        b = &whoisAvatar_;
+    if (b && usesNetworkProxy(model, b->server)) {
+        clearAvatar(*b, false);
+        if (!result.path.empty())
+            avatarLoader_.remove(result.path);
+        return;
+    }
     const auto network = b ? model.networks.find(b->server) : model.networks.end();
-    if (b && b->avatar == state->second.url && b->joined && b->kind == "channel" &&
-        model.settings.avatars && network != model.networks.end() &&
+    if (b && b->avatar == state->second.url && model.settings.avatars &&
+        network != model.networks.end() &&
+        ((b->kind == "channel" && b->joined) ||
+         (b->kind == "query" && network->second.state == "Ready" &&
+          model.settings.avatarStyle != "none")) &&
         network->second.caps.contains("batch") &&
         network->second.caps.contains("draft/metadata-2")) {
         b->avatarPath = std::move(result.path);
         state->second.request = 0;
+        if (b == &whoisAvatar_) {
+            model.whoisProfile.avatarPath = b->avatarPath;
+            ++model.whoisProfile.revision;
+        }
     } else if (!result.path.empty())
         avatarLoader_.remove(result.path);
 }
@@ -527,6 +656,7 @@ void Application::renameBuffer(string oldId, string target) {
     const string server = old->second.server, previous = old->second.target;
     const string id = server + "/" + fold(server, target);
     const bool room = old->second.kind == "channel";
+    peersDirty_ |= old->second.kind == "query";
     auto joinIntent = [&] {
         if (!room)
             return;
@@ -655,6 +785,9 @@ void Application::renameBuffer(string oldId, string target) {
                 if (duplicate != seen.end()) {
                     auto &keep = *duplicate->second;
                     keep.own = keep.own || m.own;
+                    keep.mention |= m.mention;
+                    if (keep.mentionNick.empty())
+                        keep.mentionNick = std::move(m.mentionNick);
                     keep.pending = keep.pending && m.pending;
                     if (m.sendStatus == SendStatus::Confirmed ||
                         (keep.sendStatus != SendStatus::Confirmed &&
@@ -733,14 +866,15 @@ void Application::renameBuffer(string oldId, string target) {
         b.joined = b.joined || source.joined;
         b.loading = b.loading || source.loading;
         b.initialHistorySync = std::max(b.initialHistorySync, source.initialHistorySync);
-        b.muted = b.muted || source.muted;
+        if (b.conversationNotificationLevel() == NotificationLevel::Inherit)
+            b.setConversationNotificationLevel(source.conversationNotificationLevel());
         b.archived = b.archived && source.archived;
         b.target = target;
         b.title = target;
     }
     if (activityStatusBuffer_ == oldId)
         activityStatusBuffer_ = id;
-    if (dest->second.muted)
+    if (effectiveNotificationLevel(model.settings, dest->second) == NotificationLevel::Muted)
         clearActivityStatus(id);
     if (savingAllowed_)
         storage_.loadHistoryState(dest->second);
@@ -758,6 +892,7 @@ void Application::renameBuffer(string oldId, string target) {
     moveKey(model.settings.channelPresence);
     moveKey(model.settings.bufferFools);
     moveKey(model.settings.messageLayouts);
+    const bool sidebarChanged = model.settings.sidebar.remapBuffer(oldId, id);
     const bool pinsChanged =
         std::find(model.settings.pinnedBuffers.begin(), model.settings.pinnedBuffers.end(),
                   oldId) != model.settings.pinnedBuffers.end();
@@ -836,12 +971,16 @@ void Application::renameBuffer(string oldId, string target) {
                                           [](unsigned char c) { return c >= '0' && c <= '9'; }))))
             value = id;
     }
-    for (auto &a : model.actions)
-        if (a.buffer == oldId)
-            a.buffer = id;
+    const auto remapAction = [&](Action &action) {
+        if (action.buffer == oldId)
+            action.buffer = id;
+        if (action.type == "sidebar-move-chat" && action.text == oldId)
+            action.text = id;
+    };
+    for (auto &action : model.actions)
+        remapAction(action);
     for (size_t i = nextAction_; i < activeActions_.size(); ++i)
-        if (activeActions_[i].buffer == oldId)
-            activeActions_[i].buffer = id;
+        remapAction(activeActions_[i]);
     if (model.activeBuffer == oldId)
         model.activeBuffer = id;
     if (model.pendingSourceJump.buffer == oldId) {
@@ -862,7 +1001,7 @@ void Application::renameBuffer(string oldId, string target) {
     joinIntent();
     if (model.bufferRenamed)
         model.bufferRenamed(oldId, id);
-    if (pinsChanged && savingAllowed_)
+    if ((pinsChanged || sidebarChanged) && savingAllowed_)
         storage_.saveSettings(model.settings);
 }
 Buffer *Application::findBuffer(const string &id) {
@@ -875,6 +1014,19 @@ NetworkClient *Application::client(const string &server) {
 }
 string Application::localId() { return idPrefix_ + std::to_string(++sequence_); }
 void Application::adoptSojuProfiles() {
+    const auto samePassword = [this](const ServerConfig &a, const ServerConfig &b) {
+        if (a.passwordRef == b.passwordRef)
+            return a.password == b.password;
+        if ((a.passwordRef.empty() && a.password.empty()) ||
+            (b.passwordRef.empty() && b.password.empty()))
+            return false;
+        try {
+            return Storage::serverPassword(a, credentialStop_) ==
+                   Storage::serverPassword(b, credentialStop_);
+        } catch (const std::exception &) {
+            return false;
+        }
+    };
     for (auto &s : model.servers) {
         if (s.bouncer != "soju" || !s.sojuParent.empty())
             continue;
@@ -884,13 +1036,14 @@ void Application::adoptSojuProfiles() {
             s.sojuAccount = true;
     }
     for (auto &s : model.servers) {
-        if (!s.sojuParent.empty() || !s.bouncer.starts_with("soju:") || s.trustedCertificate)
+        if (!s.sojuParent.empty() || !s.bouncer.starts_with("soju:") || s.trustedCertificate ||
+            s.proxy)
             continue;
         vector<string> matches;
         for (const auto &parent : model.servers)
             if (parent.sojuAccount && parent.name != s.name && parent.host == s.host &&
                 parent.port == s.port && parent.tls == s.tls && parent.identity == s.identity &&
-                parent.sasl == s.sasl && parent.password == s.password)
+                parent.sasl == s.sasl && samePassword(parent, s))
                 matches.push_back(parent.name);
         if (matches.size() != 1)
             continue;
@@ -898,7 +1051,7 @@ void Application::adoptSojuProfiles() {
             std::count_if(model.servers.begin(), model.servers.end(), [&](const auto &other) {
                 return other.bouncer == s.bouncer && other.host == s.host && other.port == s.port &&
                        other.tls == s.tls && other.identity == s.identity && other.sasl == s.sasl &&
-                       other.password == s.password;
+                       samePassword(other, s);
             });
         if (duplicates != 1)
             continue;
@@ -912,6 +1065,7 @@ void Application::adoptSojuProfiles() {
             s.sojuParent = matches.front();
             s.sojuNetworkId = id;
             s.password.clear();
+            s.passwordRef.clear();
         }
     }
 }
@@ -924,7 +1078,21 @@ void Application::disconnect(string server) {
     children.push_back(server);
     for (const auto &name : children) {
         stopClient(name);
+        invalidateDcc(name);
         clients_.erase(name);
+        away_.erase(name);
+        pendingLinkChannels_.erase(name);
+        watchedPeers_.erase(name);
+        sentProfiles_.erase(name);
+        profileScopes_.erase(name);
+        if (model.whoisProfile.server == name)
+            clearWhoisMetadata();
+        for (auto &[id, b] : model.buffers)
+            if (b.server == name && b.kind == "query") {
+                b.peerPresence = PeerPresence::Unknown;
+                b.profileName.clear();
+                clearAvatar(b);
+            }
         auto runtime = model.networks.find(name);
         if (runtime != model.networks.end()) {
             auto &n = runtime->second;
@@ -943,8 +1111,12 @@ void Application::disconnect(string server) {
                 n.sojuMutationError = "Disconnected before management acknowledgement";
             n.sojuMutationPending = false;
             ++n.sessionGeneration;
+            ++n.transportGeneration;
             n.prefixModes = "(ov)@+";
             n.channelModeTypes = "b,k,l,imnpst";
+            n.banExceptionMode = 'e';
+            n.inviteExceptionMode = 'I';
+            invalidateChannelDirectory(name);
             if (model.whoisProfile.server == name)
                 finishWhois("Connection closed before WHOIS completed");
             if (model.channelTools.server == name) {
@@ -1059,15 +1231,7 @@ void Application::connect(string name, string origin) {
         if (parentIdentity == model.identities.end() ||
             control->second.sojuSessionKey != sojuSessionKey(*parent, *parentIdentity))
             return;
-        resolved.host = parent->host;
-        resolved.port = parent->port;
-        resolved.tls = parent->tls;
-        resolved.trustedCertificate = parent->trustedCertificate;
-        resolved.identity = parent->identity;
-        resolved.sasl = parent->sasl;
-        resolved.password.clear();
-        resolved.bouncer = "soju:" + resolved.sojuNetworkId;
-        resolved.sojuTrustedFileHost = parent->sojuTrustedFileHost;
+        resolveSojuEndpoint(resolved, *parent);
     }
     auto identity = std::find_if(model.identities.begin(), model.identities.end(),
                                  [&](const auto &i) { return i.name == resolved.identity; });
@@ -1075,21 +1239,26 @@ void Application::connect(string name, string origin) {
         report("Unknown identity: " + resolved.identity, name, origin);
         return;
     }
+    const string scope = profilePublicationScope(model, *config);
     if (client(name))
         disconnect(name);
     sojuSuspended_.erase(name);
+    profileScopes_[name] = scope;
     auto &n = model.networks[name];
     n.name = name;
     n.nick = identity->nick;
     n.error.clear();
     n.certificateChallenge.reset();
     n.state = "Connecting";
+    n.proxiedTransport = resolved.proxy.has_value();
     n.retrying = false;
     n.firstChannel.clear();
     n.firstChannelError.clear();
     n.caps.clear();
     n.clientTagDeny.clear();
     ++n.sessionGeneration;
+    ++n.transportGeneration;
+    invalidateChannelDirectory(name);
     n.fileHost.clear();
     n.saslAuthenticated = false;
     n.sojuDiscoveryComplete = false;
@@ -1100,7 +1269,17 @@ void Application::connect(string name, string origin) {
     n.sojuSessionKey = sojuSessionKey(resolved, *identity);
     buffer(name, "*server*", "server");
     try {
-        auto c = std::make_unique<NetworkClient>(resolved, *identity);
+        const bool sendPass = !resolved.sojuAccount || resolved.sasl.empty();
+        if (!model.credentialMigrationError.empty() &&
+            ((sendPass && !resolved.password.empty()) ||
+             (resolved.sasl == "PLAIN" && !identity->password.empty())))
+            throw std::runtime_error(model.credentialMigrationError);
+        if (sendPass && !resolved.passwordRef.empty())
+            resolved.password = Storage::serverPassword(resolved, credentialStop_);
+        auto credentials = *identity;
+        if (resolved.sasl == "PLAIN" && !credentials.passwordRef.empty())
+            credentials.password = Storage::identityPassword(credentials, credentialStop_);
+        auto c = std::make_unique<NetworkClient>(std::move(resolved), std::move(credentials));
         c->start();
         clients_[name] = std::move(c);
     } catch (const std::exception &e) {
@@ -1109,7 +1288,103 @@ void Application::connect(string name, string origin) {
         report(n.error, name, origin);
     }
 }
+void Application::updateIdleAway(const string &server) {
+    const auto runtime = model.networks.find(server);
+    auto *connection = client(server);
+    if (!connection || runtime == model.networks.end() || runtime->second.state != "Ready")
+        return;
+    auto away = away_.find(server);
+    if (away != away_.end() && away->second == AwayState::Manual)
+        return;
+    const bool idle = desktopIdle_ && model.settings.idleAwayMinutes > 0;
+    if (idle == (away != away_.end()))
+        return;
+    if (away != away_.end() && away->second == AwayState::ManualBack) {
+        away_.erase(away);
+        return;
+    }
+    if (idle && std::ranges::any_of(model.servers, [&](const auto &profile) {
+            return profile.name == server && profile.sojuAccount;
+        }))
+        return;
+    try {
+        connection->command(idle ? string("AWAY :") + idleAwayReason : "AWAY");
+        if (idle)
+            away_.emplace(server, AwayState::Automatic);
+        else
+            away_.erase(away);
+    } catch (const std::exception &error) {
+        report(error.what(), server);
+    }
+}
+
+void Application::openIrcLink(const Action &action) {
+    auto destination = irc::parseLink(action.text);
+    const auto *profile = destination ? ircLinkProfile(model, *destination) : nullptr;
+    if (!profile || profile->name != action.buffer) {
+        report("The saved network changed. Open the IRC link again.");
+        return;
+    }
+    const auto identity = std::ranges::find(model.identities, profile->identity, &Identity::name);
+    if (identity == model.identities.end()) {
+        report("The saved network has no usable identity.", profile->name);
+        return;
+    }
+    checkLinkedCertificate(model, *profile);
+    const auto server = profile->name;
+    const auto runtime = model.networks.find(server);
+    const bool matching = runtime != model.networks.end() && client(server) &&
+                          runtime->second.sojuSessionKey == sojuSessionKey(*profile, *identity);
+    if (!matching || (runtime->second.state != "Ready" && runtime->second.state != "Connecting" &&
+                      runtime->second.state != "Registering" && !runtime->second.retrying))
+        connect(server);
+    model.activeBuffer = buffer(server, "*server*", "server").id;
+    if (destination->channels.empty() || !client(server))
+        return;
+    auto &targets = pendingLinkChannels_[server];
+    for (auto &target : destination->channels)
+        if (targets.size() < 32 && std::ranges::find(targets, target) == targets.end())
+            targets.push_back(std::move(target));
+    if (model.networks.at(server).state == "Ready")
+        joinLinkedChannels(server, false);
+}
+
+void Application::joinLinkedChannels(const string &server, bool autoJoining) {
+    auto targets = pendingLinkChannels_.extract(server);
+    auto *connection = client(server);
+    if (targets.empty() || !connection)
+        return;
+    const auto saved = std::ranges::find(model.servers, server, &ServerConfig::name);
+    bool focus = model.activeBuffer == server + "/*server*";
+    set<string> joined;
+    for (const auto &target : targets.mapped()) {
+        if (!channel(server, target)) {
+            report("Unsupported channel type in IRC link: " + target, server);
+            continue;
+        }
+        if (!joined.insert(fold(server, target)).second)
+            continue;
+        auto &chat = buffer(server, target, "channel");
+        chat.archived = false;
+        if (focus) {
+            model.activeBuffer = chat.id;
+            focus = false;
+        }
+        if (!chat.joined &&
+            !(autoJoining && saved != model.servers.end() &&
+              std::ranges::any_of(saved->channels, [&](const auto &configured) {
+                  return fold(server, configured) == fold(server, target);
+              })))
+            try {
+                connection->command("JOIN " + target);
+            } catch (const std::exception &error) {
+                report(error.what(), server);
+            }
+    }
+}
+
 void Application::stopClient(string server) {
+    invalidateDcc(server);
     auto *c = client(server);
     if (c)
         c->stop();
@@ -1365,7 +1640,10 @@ void Application::effect(Event e, const Buffer &b) {
         return;
     e.target = b.target;
     e.server = b.server;
-    e.silent = e.silent || (b.muted && e.type != "state");
+    e.silent = e.silent ||
+               (e.type != "state" && !permitsNotification(
+                                         effectiveNotificationLevel(model.settings, b),
+                                         e.type == "mention", true));
     model.effects.push_back(std::move(e));
 }
 void Application::activity(const Buffer &b, const Message &m) {
@@ -1602,7 +1880,9 @@ int Application::unreadAfter(const Buffer &b, const std::optional<ReadPosition> 
     return unread;
 }
 void Application::recount(Buffer &b) {
-    b.unread = b.kind == "search" || b.messages.empty() ? 0 : unreadAfter(b, readPosition(b));
+    const auto position = b.kind == "search" ? std::nullopt : readPosition(b);
+    b.readKey = position ? std::optional(position->first) : std::nullopt;
+    b.unread = b.kind == "search" ? 0 : unreadAfter(b, position);
 }
 void Application::receive(Event e) {
     auto &network = model.networks[e.server];
@@ -1682,6 +1962,8 @@ void Application::receive(Event e) {
         annotation.timestamp = e.timestamp;
         annotation.own = e.own;
         annotation.history = e.history;
+        if (const auto id = e.tags.find("msgid"); id != e.tags.end())
+            annotation.tags["msgid"] = id->second;
         if (reaction.removing)
             annotation.tags["remove"] = "1";
         // The text row, not its reaction target, anchors this wire event in history.
@@ -1922,7 +2204,9 @@ void Application::receive(Event e) {
             return;
         }
     }
-    bool restoreArchive = b.archived && !b.muted && !e.history && !e.own &&
+    const auto notificationLevel = effectiveNotificationLevel(model.settings, b);
+    bool restoreArchive = b.archived && notificationLevel != NotificationLevel::Muted &&
+                          !e.history && !e.own &&
                           !isFool(model, b.server, e.nick) &&
                           (b.kind == "channel" || b.kind == "query");
     if (restoreArchive && savingAllowed_ && !e.id.empty())
@@ -1953,6 +2237,43 @@ void Application::receive(Event e) {
         m.mention = actualNickMention(m.text, network.nick, network.caseMapping);
         if (m.mention)
             m.mentionNick = network.nick;
+        if (!m.mention)
+            for (const auto &rule : model.settings.notifications.rules) {
+                if ((!rule.network.empty() && rule.network != b.server) ||
+                    (!rule.target.empty() && (rule.network.empty() ||
+                                              fold(b.server, rule.target) != fold(b.server, b.target))))
+                    continue;
+                if (!actualNickMention(m.text, rule.phrase, network.caseMapping))
+                    continue;
+                const bool excluded = std::ranges::any_of(
+                    rule.exception | std::views::split(','), [&](const auto &part) {
+                        auto phrase = std::string_view(part.begin(), part.end());
+                        const auto start = phrase.find_first_not_of(" \t");
+                        if (start == std::string_view::npos)
+                            return false;
+                        phrase = phrase.substr(start, phrase.find_last_not_of(" \t") - start + 1);
+                        return actualNickMention(m.text, phrase, network.caseMapping);
+                    });
+                if (!excluded) {
+                    m.mention = true;
+                    break;
+                }
+            }
+        if (!m.mention && !m.reply.empty() && m.reply != e.id &&
+            !m.reply.starts_with("local:") && !m.reply.starts_with("local-")) {
+            const auto original = std::ranges::find(b.messages, m.reply, &Message::id);
+            if (original != b.messages.end())
+                m.mention = original->own && !original->deleted && !original->presence &&
+                            !original->pending;
+            else if (savingAllowed_)
+                try {
+                    m.mention = storage_.ownReplyTarget(b.id, m.reply);
+                } catch (const std::exception &error) {
+                    if (applyingHistory_)
+                        throw;
+                    report(error.what(), b.server);
+                }
+        }
     }
     const string id = m.id;
     const bool mention = m.mention;
@@ -1964,7 +2285,7 @@ void Application::receive(Event e) {
             pending_.at(b.id + "\n" + id).originalText = raw->second;
     bool firstAdmission = false;
     const bool stored = insert(b, std::move(m), true, completedSend, e.own && !pending,
-                               reaction.text.empty() ? nullptr : &firstAdmission);
+                               &firstAdmission);
     if (queued != queuedSends_.end()) {
         queued->second.stored &= stored;
         if (stored && !completedSend.empty())
@@ -1984,24 +2305,30 @@ void Application::receive(Event e) {
                             }))
             return;
     }
+    if (!firstAdmission)
+        return;
     e.id = id;
     if (pending)
         e.type = "send";
     else if (mention && !foolish)
         e.type = "mention";
     effect(e, b);
-    if (mention && !foolish && !b.muted && !e.history && !e.own) {
+    const bool chat = (b.kind == "channel" || b.kind == "query") &&
+                      (e.type == "message" || e.type == "action" || mention);
+    if (chat && !foolish && !e.history && !e.own &&
+        permitsNotification(notificationLevel, mention, b.kind == "query")) {
         auto notification = e;
         notification.type = "notify";
         notification.sourceBuffer = b.id;
+        notification.highlight = mention;
         model.effects.push_back(std::move(notification));
     }
-    if (!b.muted && !foolish && !e.history && b.unread > previousUnread && !visible(b)) {
-        // Badges are drawn by the UI; hidden conversations never create overlay FX/sounds.
+    if (!b.archived && (notificationLevel != NotificationLevel::Muted || mention) && !foolish &&
+        !e.history && b.unread > previousUnread && !visible(b)) {
         model.status = activityStatusPrefix + b.target;
         activityStatusBuffer_ = b.id;
     }
-    if (firstAdmission)
+    if (!reaction.text.empty())
         applyAnnotation();
 }
 void Application::groupPresence(Event e, bool joins, bool explicitBatch) {
@@ -2086,6 +2413,10 @@ void Application::reduce(const Event &input) {
         return;
     auto &n = model.networks[e.server];
     n.name = e.server;
+    if (e.type == "dcc-file") {
+        dccEvent(e);
+        return;
+    }
     if (e.type == "connection-retry") {
         if (n.state == "Disconnected")
             n.retrying = true;
@@ -2169,6 +2500,7 @@ void Application::reduce(const Event &input) {
     if (e.type == "state") {
         const string old = n.state;
         n.state = e.text;
+        n.dccLocalAddress = n.state == "Ready" ? tag(e, "dcc-local-address") : string{};
         n.error = tag(e, "error");
         n.certificateChallenge.reset();
         if (n.state == "Failed" && e.tags.contains("tls-sha256")) {
@@ -2190,13 +2522,28 @@ void Application::reduce(const Event &input) {
         if (!tag(e, "nick").empty())
             n.nick = tag(e, "nick");
         if (e.text == "Connecting" || e.text == "Disconnected" || e.text == "Failed") {
+            invalidateDcc(e.server);
+            away_.erase(e.server);
+            watchedPeers_.erase(e.server);
+            sentProfiles_.erase(e.server);
+            if (model.whoisProfile.server == e.server)
+                clearWhoisMetadata();
+            for (auto &[id, b] : model.buffers)
+                if (b.server == e.server && b.kind == "query") {
+                    b.peerPresence = PeerPresence::Unknown;
+                    b.profileName.clear();
+                }
             historyClassificationSettled_.erase(e.server);
             if (searchJump_ && searchJump_->server == e.server)
                 cancelSearchJump();
             searchRequests_.erase(e.server);
             ++n.sessionGeneration;
+            ++n.transportGeneration;
             n.prefixModes = "(ov)@+";
             n.channelModeTypes = "b,k,l,imnpst";
+            n.banExceptionMode = 'e';
+            n.inviteExceptionMode = 'I';
+            invalidateChannelDirectory(e.server);
             if (model.whoisProfile.server == e.server)
                 finishWhois("Connection changed before WHOIS completed");
             if (model.channelTools.server == e.server)
@@ -2264,6 +2611,7 @@ void Application::reduce(const Event &input) {
             }
         }
         if (e.text == "Ready" && old != "Ready") {
+            peersDirty_ = true;
             const bool root =
                 std::any_of(model.servers.begin(), model.servers.end(),
                             [&](const auto &s) { return s.name == e.server && s.sojuAccount; });
@@ -2286,6 +2634,8 @@ void Application::reduce(const Event &input) {
                 if (b.server == e.server &&
                     (b.kind == "query" || (b.kind == "channel" && b.joined)))
                     requestHistory(b, "", true);
+            joinLinkedChannels(e.server, true);
+            updateIdleAway(e.server);
         }
         auto &b = buffer(e.server, "*server*", "server");
         Message m;
@@ -2304,10 +2654,20 @@ void Application::reduce(const Event &input) {
         const bool hadRead =
             n.caps.contains("draft/read-marker") || n.caps.contains("soju.im/read");
         n.caps = set<string>(e.params.begin(), e.params.end());
+        watchedPeers_.erase(e.server);
+        sentProfiles_.erase(e.server);
+        peersDirty_ = true;
+        if (model.whoisProfile.server == e.server) {
+            profileLookup_.clear();
+            if (!n.caps.contains("batch") || !n.caps.contains("draft/metadata-2"))
+                clearWhoisMetadata();
+        }
         if (!n.caps.contains("batch") || !n.caps.contains("draft/metadata-2"))
             for (auto &[id, b] : model.buffers)
-                if (b.server == e.server)
+                if (b.server == e.server) {
+                    b.profileName.clear();
                     clearAvatar(b);
+                }
         const bool hasHistory = n.caps.contains("draft/chathistory") ||
                                 n.caps.contains("chathistory") || zncPlayback(e.server);
         if (searchJump_ && searchJump_->server == e.server &&
@@ -2343,6 +2703,8 @@ void Application::reduce(const Event &input) {
     }
     if (e.type == "network") {
         auto kind = tag(e, "kind");
+        if (!e.nick.empty() && (kind == "chghost" || kind == "account" || kind == "setname"))
+            invalidateDcc(e.server, e.nick);
         if (!n.firstChannel.empty()) {
             constexpr std::array joinErrors{"403", "405", "437", "471", "473", "474",
                                             "475", "476", "477", "479", "489"};
@@ -2366,6 +2728,27 @@ void Application::reduce(const Event &input) {
             n.saslAuthenticated = flag(e, "authenticated") && tag(e, "mechanism") == "PLAIN";
             return;
         }
+        if (kind == "peer-presence") {
+            if (e.history || n.state != "Ready")
+                return;
+            const auto status = tag(e, "presence");
+            const auto presence = status == "online" ? PeerPresence::Online
+                                  : status == "away" ? PeerPresence::Away
+                                  : status == "offline" ? PeerPresence::Offline
+                                                        : PeerPresence::Unknown;
+            const auto key = fold(e.server, e.target);
+            if (auto *b = findBuffer(e.server + "/" + key); b && b->kind == "query") {
+                b->peerPresence = presence;
+                if (presence == PeerPresence::Offline) {
+                    b->profileName.clear();
+                    clearAvatar(*b);
+                }
+            }
+            if (presence == PeerPresence::Offline && model.whoisProfile.server == e.server &&
+                fold(e.server, model.whoisProfile.target) == key)
+                clearWhoisMetadata();
+            return;
+        }
         if (kind == "metadata") {
             if (e.history || !n.caps.contains("batch") || !n.caps.contains("draft/metadata-2"))
                 return;
@@ -2375,8 +2758,49 @@ void Application::reduce(const Event &input) {
                 e.params.size() < offset + (command == "766" ? 2 : 3))
                 return;
             const auto &target = e.params[offset];
-            if (!channel(e.server, target) || e.params[offset + 1] != "avatar" ||
-                (command == "761" && e.params.size() < offset + 4))
+            const std::string_view key = e.params[offset + 1];
+            const std::string_view value = command == "766" || e.params.size() == offset + 3
+                                               ? std::string_view{}
+                                               : e.params[offset + 3];
+            if (!channel(e.server, target)) {
+                if (!irc::validNickname(target) || !validProfileField(key, {}))
+                    return;
+                const auto field = validProfileField(key, value) ? value : std::string_view{};
+                const auto peer = fold(e.server, target);
+                auto setAvatar = [&](Buffer &b) {
+                    if (b.avatar != field) {
+                        clearAvatar(b);
+                        b.avatar = field;
+                    }
+                };
+                const auto b = findBuffer(e.server + "/" + peer);
+                if (b && b->kind == "query" &&
+                    (value.empty() || b->peerPresence != PeerPresence::Offline)) {
+                    if (key == "avatar")
+                        setAvatar(*b);
+                    else if (key == "display-name")
+                        b->profileName = field;
+                }
+                auto &profile = model.whoisProfile;
+                if (profile.open && profile.server == e.server &&
+                    profile.sessionGeneration == n.sessionGeneration &&
+                    fold(e.server, profile.target) == peer &&
+                    (value.empty() || !b || b->peerPresence != PeerPresence::Offline)) {
+                    if (key == "avatar") {
+                        whoisAvatar_.id = "\x01whois-avatar";
+                        whoisAvatar_.kind = "query";
+                        whoisAvatar_.server = e.server;
+                        whoisAvatar_.target = target;
+                        setAvatar(whoisAvatar_);
+                    } else if (field.empty())
+                        profile.metadata.erase(string(key));
+                    else
+                        profile.metadata[string(key)] = field;
+                    ++profile.revision;
+                }
+                return;
+            }
+            if (key != "avatar")
                 return;
             auto room =
                 std::find_if(model.buffers.begin(), model.buffers.end(), [&](const auto &entry) {
@@ -2387,9 +2811,6 @@ void Application::reduce(const Event &input) {
             if (room == model.buffers.end())
                 return;
             auto &b = room->second;
-            const std::string_view value = command == "766" || e.params.size() == offset + 3
-                                               ? std::string_view{}
-                                               : e.params[offset + 3];
             if (b.avatar != value) {
                 clearAvatar(b);
                 if (value.size() <= 2048)
@@ -2397,6 +2818,8 @@ void Application::reduce(const Event &input) {
             }
             return;
         }
+        if (kind == "bouncer" || kind == "bouncer-list")
+            peersDirty_ = true;
         if (kind == "isupport") {
             const string advertised = tag(e, "soju.im/FILEHOST");
             if (n.fileHost != advertised) {
@@ -2410,6 +2833,9 @@ void Application::reduce(const Event &input) {
                     model.whoisProfile.sessionGeneration = n.sessionGeneration;
                 if (model.channelTools.server == e.server)
                     model.channelTools.sessionGeneration = n.sessionGeneration;
+                if (model.channelDirectory.server == e.server &&
+                    model.channelDirectory.sessionGeneration + 1 == n.sessionGeneration)
+                    model.channelDirectory.sessionGeneration = n.sessionGeneration;
             }
             auto snapshot = [&](auto &values, const string &key, bool emptyIsValue = false) {
                 auto found = e.tags.find(key);
@@ -2418,10 +2844,16 @@ void Application::reduce(const Event &input) {
                 else
                     values[e.server] = found->second;
             };
+            const auto previousCaseMapping = n.caseMapping;
             snapshot(caseMapping_, "CASEMAPPING");
             n.caseMapping = caseMapping_.contains(e.server) ? caseMapping_.at(e.server) : "rfc1459";
+            if (n.caseMapping != previousCaseMapping)
+                invalidateDcc(e.server);
             snapshot(channelTypes_, "CHANTYPES", true);
             n.channelTypes = channelTypes_.contains(e.server) ? channelTypes_.at(e.server) : "#&+!";
+            std::array<char, channelListKinds.size()> oldListModes{};
+            for (size_t i = 0; i < channelListKinds.size(); ++i)
+                oldListModes[i] = channelListMode(n, channelListKinds[i].key);
             const auto prefix = e.tags.contains("PREFIX") ? tag(e, "PREFIX") : "(ov)@+";
             if (n.prefixModes != prefix) {
                 for (auto &[id, room] : model.buffers)
@@ -2436,6 +2868,14 @@ void Application::reduce(const Event &input) {
             n.prefixModes = prefix;
             n.channelModeTypes =
                 e.tags.contains("CHANMODES") ? tag(e, "CHANMODES") : "b,k,l,imnpst";
+            n.banExceptionMode = advertisedListMode(tag(e, "EXCEPTS"), 'e');
+            n.inviteExceptionMode = advertisedListMode(tag(e, "INVEX"), 'I');
+            if (auto &tools = model.channelTools; tools.server == e.server)
+                for (size_t i = 0; i < channelListKinds.size(); ++i)
+                    if (oldListModes[i] != channelListMode(n, channelListKinds[i].key)) {
+                        tools.lists[i] = {};
+                        ++tools.revision;
+                    }
             n.clientTagDeny = tag(e, "CLIENTTAGDENY");
             if (const auto refs = e.tags.find("MSGREFTYPES"); refs != e.tags.end())
                 historyReferences_[e.server] = refs->second;
@@ -2486,30 +2926,45 @@ void Application::reduce(const Event &input) {
                     value = e.params[argument++];
                 }
                 if (panel && status == string::npos && group >= 0) {
-                    if (group == 0 && mode == 'b') {
-                        if (tools.open && tools.bansKnown) {
-                            std::erase_if(tools.bans,
-                                          [&](const auto &ban) { return ban.mask == value; });
-                            if (adding)
-                                tools.bans.push_back({value, e.nick, e.timestamp});
-                            ++tools.revision;
-                        }
-                        for (auto &[id, origin] : commandOrigins_)
-                            if (id == tools.bansRequest && tools.bansLoading &&
-                                origin.channelQuery == "bans" && origin.server == e.server &&
-                                fold(e.server, origin.channelTarget) ==
-                                    fold(e.server, room.target)) {
-                                std::erase_if(origin.bans,
-                                              [&](const auto &ban) { return ban.mask == value; });
+                    if (group == 0) {
+                        for (size_t i = 0; i < channelListKinds.size(); ++i) {
+                            if (channelListMode(n, channelListKinds[i].key) != mode)
+                                continue;
+                            if (!channelMaskToken(value))
+                                break;
+                            auto &list = tools.lists[i];
+                            if (tools.open && list.known) {
+                                std::erase_if(list.entries,
+                                              [&](const auto &entry) { return entry.mask == value; });
                                 if (adding) {
-                                    origin.removedBans.erase(value);
-                                    origin.bans.push_back({value, e.nick, e.timestamp});
-                                } else
-                                    origin.removedBans.insert(value);
-                                if (origin.bans.size() + origin.removedBans.size() > 4096)
-                                    finishChannelQuery(id, "Ban list exceeds display limit");
+                                    if (list.entries.size() == channelListLimit) {
+                                        list.known = false;
+                                        list.entries.clear();
+                                        list.error = "Server list exceeds display limit";
+                                    } else {
+                                        list.entries.push_back({value, e.nick, e.timestamp});
+                                    }
+                                }
+                                ++tools.revision;
                             }
-                    } else if (tools.open && group != 0 && tools.modesKnown) {
+                            if (const auto pending = commandOrigins_.find(list.request);
+                                list.loading && pending != commandOrigins_.end()) {
+                                auto &origin = pending->second;
+                                if (adding) {
+                                    origin.removedMasks.erase(value);
+                                    origin.masks.insert_or_assign(
+                                        value, ChannelMask{{}, e.nick, e.timestamp});
+                                } else {
+                                    origin.masks.erase(value);
+                                    origin.removedMasks.insert(value);
+                                }
+                                if (origin.masks.size() + origin.removedMasks.size() >
+                                    channelListLimit)
+                                    finishChannelQuery(list.request, "Server list exceeds display limit");
+                            }
+                            break;
+                        }
+                    } else if (tools.open && tools.modesKnown) {
                         if (adding)
                             tools.modes[mode] = mode == 'k' ? "" : value;
                         else
@@ -2681,6 +3136,13 @@ void Application::reduce(const Event &input) {
             return;
         }
         const auto old = fold(e.server, e.nick), replacement = fold(e.server, e.text);
+        if (old != replacement) {
+            if (!e.nick.empty()) invalidateDcc(e.server, e.nick);
+            if (!e.text.empty()) invalidateDcc(e.server, e.text);
+        }
+        if (model.whoisProfile.server == e.server &&
+            fold(e.server, model.whoisProfile.target) == old && old != replacement)
+            clearWhoisMetadata();
         if (old == fold(e.server, n.nick))
             n.nick = e.text;
         vector<string> queries;
@@ -2716,8 +3178,14 @@ void Application::reduce(const Event &input) {
                 if (member)
                     presence(b, e, e.nick + " is now known as " + e.text);
             }
-        for (const auto &id : queries)
+        for (const auto &id : queries) {
+            if (auto *b = findBuffer(id); b && old != replacement) {
+                b->peerPresence = PeerPresence::Unknown;
+                b->profileName.clear();
+                clearAvatar(*b);
+            }
             renameBuffer(id, e.text);
+        }
         return;
     }
     if (e.type == "quit" || e.type == "away") {
@@ -2728,6 +3196,22 @@ void Application::reduce(const Event &input) {
             return;
         }
         const auto sender = fold(e.server, e.nick);
+        if (quit && !e.nick.empty())
+            invalidateDcc(e.server, e.nick);
+        if (!quit && e.own && tag(e, "command") == "AWAY") {
+            const auto previous = away_.find(e.server);
+            if (tag(e, "away") == "1") {
+                if (previous == away_.end() || previous->second != AwayState::Automatic ||
+                    e.text != idleAwayReason)
+                    away_.insert_or_assign(e.server, AwayState::Manual);
+            } else if (desktopIdle_)
+                away_.insert_or_assign(e.server, AwayState::ManualBack);
+            else
+                away_.erase(e.server);
+        }
+        if (quit && model.whoisProfile.server == e.server &&
+            fold(e.server, model.whoisProfile.target) == sender)
+            clearWhoisMetadata();
         for (auto &[id, b] : model.buffers)
             if (b.server == e.server) {
                 auto nick = std::find_if(b.nicks.begin(), b.nicks.end(), [&](const auto &value) {
@@ -3039,11 +3523,23 @@ void Application::reduce(const Event &input) {
             m->text.clear();
             m->reactions.clear();
         } else if (!m->deleted && !e.text.empty()) {
+            bool remove = flag(e, "remove");
+            if (m->own && !e.own && !e.nick.empty() && savingAllowed_ && m->storageSequence &&
+                fold(e.server, e.nick) != fold(e.server, model.networks[e.server].nick)) {
+                try {
+                    const auto activity = storage_.recordReaction(b.id, *m, e, fold(e.server, e.nick));
+                    if (!activity)
+                        return;
+                    remove = !*activity;
+                } catch (const std::exception &error) {
+                    report(error.what(), b.server);
+                }
+            }
             auto &reactors = m->reactions[e.text];
             auto who = std::find_if(reactors.begin(), reactors.end(), [&](const auto &name) {
                 return fold(e.server, name) == fold(e.server, e.nick);
             });
-            if (flag(e, "remove")) {
+            if (remove) {
                 if (who != reactors.end()) {
                     reactors.erase(who);
                     changed = true;
@@ -3105,9 +3601,10 @@ bool Application::markRead(Buffer &b, bool includeStored, std::string_view throu
     if (b.kind == "search" || b.kind == "mentions")
         return true;
     string marker;
+    std::optional<ReadPosition> position;
     int unread = 0;
     try {
-        auto position = readPosition(b);
+        position = readPosition(b);
         const Message *newest = nullptr;
         bool seen = false;
         for (size_t n = b.messages.size(); n > 0; --n) {
@@ -3148,8 +3645,10 @@ bool Application::markRead(Buffer &b, bool includeStored, std::string_view throu
         }
         if (includeStored && savingAllowed_)
             if (auto stored = storage_.latestReadBoundary(b.id);
-                stored && (!position || stored->position > position->first))
+                stored && (!position || stored->position > position->first)) {
+                position = ReadPosition{stored->position, lastReadIndex};
                 marker = std::move(stored->marker);
+            }
         if (!through.empty()) {
             if (marker == b.readMarker)
                 return true;
@@ -3166,6 +3665,7 @@ bool Application::markRead(Buffer &b, bool includeStored, std::string_view throu
     const bool advanced = marker != b.readMarker;
     b.readMarker = std::move(marker);
     b.unread = unread;
+    b.readKey = position ? std::optional(position->first) : std::nullopt;
     const auto network = model.networks.find(b.server);
     if (advanced && (b.kind == "channel" || b.kind == "query") &&
         irc::parseTimestampParts(b.readMarker) && network != model.networks.end() &&
@@ -3226,6 +3726,7 @@ void Application::clear(Buffer *b) {
             value.historyState = {};
             value.unread = 0;
             value.readMarker.clear();
+            value.readKey.reset();
         }
     if (!b) {
         activity_.clear();
@@ -3237,11 +3738,12 @@ void Application::clear(Buffer *b) {
     }
 }
 void Application::send(Buffer &b, const string &text, const string &reply, bool isAction,
-                       const string &origin, const string &fallbackNick) {
+                       const string &origin, const string &fallbackNick,
+                       std::optional<TypedFormatting> formatting, const string &commandText) {
     if (text.empty())
         return;
     const string actionText = isAction ? "/me " + text : string{};
-    const string &recovered = isAction ? actionText : text;
+    const string &recovered = !commandText.empty() ? commandText : isAction ? actionText : text;
     auto *c = client(b.server);
     if (!c || model.networks[b.server].state != "Ready") {
         restoreDraft(b, recovered, true);
@@ -3258,16 +3760,24 @@ void Application::send(Buffer &b, const string &text, const string &reply, bool 
         report("Cannot reply until this message has a server ID", b.server, origin);
         return;
     }
+    const auto mode = formatting.value_or(model.settings.typedFormatting);
+    std::optional<string> formatted;
+    if (mode != TypedFormatting::Off &&
+        text.find_first_of(mode == TypedFormatting::All ? "\\*_~`$" : "\\*_~`") != text.npos &&
+        (b.kind != "query" || !serviceMessage(b.target, text)))
+        formatted = formatTypedBody(text, mode);
+    const string &body = formatted ? *formatted : text;
     const string label = localId();
     queuedSends_.emplace(label, QueuedSend{b.id, recovered, sequence_});
     try {
-        queuedSends_.at(label).preserveRaw = !fallbackNick.empty();
+        queuedSends_.at(label).preserveRaw =
+            !fallbackNick.empty() || !commandText.empty() || (formatted && *formatted != text);
         if (savingAllowed_)
             storage_.queueSend(b, label, recovered);
         if (isAction)
-            c->command("/me " + b.target + " " + text, label);
+            c->command("/me " + b.target + " " + body, label);
         else
-            c->send(b.target, text, reply, label, fallbackNick);
+            c->send(b.target, body, reply, label, fallbackNick);
     } catch (const std::exception &error) {
         Event failed;
         failed.server = b.server;
@@ -3285,7 +3795,7 @@ void Application::send(Buffer &b, const string &text, const string &reply, bool 
         }
 }
 void Application::enqueueCommand(const Buffer &b, const string &line, const string &channelQuery,
-                                 const string &channelTarget) {
+                                 const string &channelTarget, char listMode) {
     auto c = client(b.server);
     if (!c)
         return;
@@ -3302,7 +3812,9 @@ void Application::enqueueCommand(const Buffer &b, const string &line, const stri
         finishChannelQuery(oldest->first, "Channel query retired");
         commandOrigins_.erase(oldest);
     }
-    const auto id = (channelQuery == "modes" ? "channel-modes-" : "command-") + localId();
+    const auto id = (channelQuery == "directory" ? "channel-directory-"
+                     : channelQuery.empty()      ? "command-"
+                                                 : "channel-snapshot-") + localId();
     const auto wire = irc::parse(line, irc::incomingCoreLimit);
     const string target =
         wire && wire->command == "WHOIS" && !wire->params.empty() ? wire->params.back() : string{};
@@ -3312,31 +3824,36 @@ void Application::enqueueCommand(const Buffer &b, const string &line, const stri
         auto &origin = commandOrigins_.at(id);
         origin.channelQuery = channelQuery;
         origin.channelTarget = channelTarget;
-        auto &tools = model.channelTools;
-        if (tools.open && tools.server == b.server && tools.sessionGeneration == generation) {
-            const auto source = findBuffer(tools.buffer);
-            if (source && fold(b.server, source->target) == fold(b.server, channelTarget)) {
-                auto &request = channelQuery == "modes" ? tools.modesRequest : tools.bansRequest;
-                request = id;
-                (channelQuery == "modes" ? tools.modesLoading : tools.bansLoading) = true;
-                (channelQuery == "modes" ? tools.modesError : tools.bansError).clear();
-                ++tools.revision;
+        origin.listMode = listMode;
+        if (channelQuery == "directory") {
+            model.channelDirectory.request = id;
+        } else {
+            auto &tools = model.channelTools;
+            if (channelQuery == "modes") {
+                tools.modesRequest = id;
+                tools.modesLoading = true;
+                tools.modesError.clear();
+            } else {
+                auto &list = tools.lists[channelListIndex(channelQuery.front())];
+                list.request = id;
+                list.loading = true;
+                list.error.clear();
             }
+            ++tools.revision;
         }
     }
-    if (!target.empty()) {
-        const auto revision = model.whoisProfile.revision + 1;
-        model.whoisProfile = {};
-        auto &profile = model.whoisProfile;
-        profile.requestId = id;
-        profile.server = b.server;
-        profile.target = target;
-        profile.sessionGeneration = generation;
-        profile.revision = revision;
-        profile.open = profile.loading = true;
-    }
+    if (!target.empty())
+        openWhoisProfile(b, target, id, true);
     try {
         c->command(line, {}, id);
+        if (wire && wire->command == "AWAY") {
+            if (!wire->params.empty() && !wire->params.front().empty())
+                away_.insert_or_assign(b.server, AwayState::Manual);
+            else if (desktopIdle_)
+                away_.insert_or_assign(b.server, AwayState::ManualBack);
+            else
+                away_.erase(b.server);
+        }
     } catch (...) {
         finishChannelQuery(id, "Unable to send channel query");
         commandOrigins_.erase(id);
@@ -3352,27 +3869,106 @@ void Application::finishChannelQuery(const string &id, const string &error) {
         tools.modesError = error;
         ++tools.revision;
     }
-    if (id == tools.bansRequest && tools.bansLoading) {
-        tools.bansLoading = false;
-        tools.bansError = error;
-        ++tools.revision;
+    for (auto &list : tools.lists)
+        if (id == list.request && list.loading) {
+            list.loading = false;
+            list.error = error;
+            ++tools.revision;
+        }
+    auto &directory = model.channelDirectory;
+    if (id == directory.request && directory.loading) {
+        directory.loading = false;
+        directory.error = error;
     }
 }
 void Application::invalidateChannelTools(const string &error) {
     auto &tools = model.channelTools;
     finishChannelQuery(tools.modesRequest, error);
-    finishChannelQuery(tools.bansRequest, error);
-    tools.modesKnown = tools.bansKnown = false;
+    tools.modesKnown = false;
     tools.modes.clear();
-    tools.bans.clear();
+    tools.lists = {};
     ++tools.revision;
+}
+void Application::invalidateChannelDirectory(const string &server) {
+    auto &directory = model.channelDirectory;
+    if (directory.server != server)
+        return;
+    finishChannelQuery(directory.request, "Connection changed before LIST completed");
+    directory.entries.reset();
+    directory.truncated = false;
+    directory.error = "Connection changed; reopen the channel directory to search again.";
+}
+void Application::openChannelDirectory(const Buffer &b, const string &arguments) {
+    auto &directory = model.channelDirectory;
+    const auto &network = model.networks[b.server];
+    if (directory.loading && directory.server == b.server &&
+        directory.sessionGeneration == network.sessionGeneration &&
+        (directory.arguments == arguments || !network.caps.contains("labeled-response"))) {
+        directory.open = true;
+        return;
+    }
+    if (directory.loading)
+        commandOrigins_.erase(directory.request);
+    directory = {};
+    directory.open = true;
+    directory.server = b.server;
+    directory.arguments = arguments;
+    directory.sessionGeneration = network.sessionGeneration;
+    if (!client(b.server) || network.state != "Ready") {
+        directory.error = "Connect to this network before requesting its channel directory.";
+        directory.request = localId();
+        return;
+    }
+    directory.loading = true;
+    enqueueCommand(buffer(b.server, "*server*", "server"),
+                   arguments.empty() ? "LIST" : "LIST " + arguments, "directory");
+}
+void Application::updateChannelDirectory(const Event &e, CommandOrigin &origin) {
+    auto &directory = model.channelDirectory;
+    const auto id = tag(e, "command-id");
+    if (!directory.loading || directory.request != id ||
+        directory.sessionGeneration != origin.sessionGeneration || directory.server != e.server)
+        return;
+    const auto code = tag(e, "command");
+    if (const auto error = commandQueryError(e, code, "Server refused LIST"); !error.empty()) {
+        finishChannelQuery(id, error);
+        return;
+    }
+    if (code == "322") {
+        auto &entries = origin.directoryEntries;
+        const auto &network = model.networks.at(e.server);
+        if (flag(e, "directory-truncated") || entries.size() >= channelDirectoryLimit) {
+            origin.directoryTruncated = true;
+        } else if (e.params.size() >= 3 && channelDirectoryName(network, e.params[1])) {
+            const auto &count = e.params[2];
+            unsigned users = 0;
+            const auto [end, error] = std::from_chars(count.data(), count.data() + count.size(), users);
+            if (error == std::errc{} && end == count.data() + count.size()) {
+                auto topic = e.params.size() > 3 ? e.params[3].substr(0, 1024) : string{};
+                std::replace_if(topic.begin(), topic.end(),
+                                [](unsigned char c) { return c < ' ' || c == 127; }, ' ');
+                entries.push_back({e.params[1], std::move(topic), users});
+            }
+        }
+    } else if (code == "323" && !e.params.empty()) {
+        directory.entries =
+            std::make_shared<const vector<ChannelDirectoryEntry>>(std::move(origin.directoryEntries));
+        directory.truncated = origin.directoryTruncated;
+        finishChannelQuery(id, {});
+        return;
+    }
+    if (flag(e, "command-complete"))
+        finishChannelQuery(id, "Server did not return a complete channel directory.");
 }
 void Application::updateChannelQuery(const Event &e, CommandOrigin &origin) {
     auto &tools = model.channelTools;
     const auto id = tag(e, "command-id");
     const bool modes = origin.channelQuery == "modes";
+    const auto index = modes ? channelListKinds.size() : channelListIndex(origin.channelQuery.front());
+    auto *list = modes ? nullptr : &tools.lists[index];
     if (tools.server != e.server || tools.sessionGeneration != origin.sessionGeneration ||
-        id != (modes ? tools.modesRequest : tools.bansRequest))
+        id != (modes ? tools.modesRequest : list->request) ||
+        !(modes ? tools.modesLoading : list->loading))
         return;
     const auto source = findBuffer(tools.buffer);
     if (!source || !source->joined || source->server != e.server ||
@@ -3381,17 +3977,19 @@ void Application::updateChannelQuery(const Event &e, CommandOrigin &origin) {
         return;
     }
     const auto code = tag(e, "command");
-    if (e.type == "error" || code == "FAIL" || !tag(e, "error").empty() ||
-        (code.size() == 3 && (code.front() == '4' || code.front() == '5'))) {
-        auto error = tag(e, "error");
-        if (error.empty())
-            error = e.params.empty() ? e.text : e.params.back();
-        finishChannelQuery(id, error.empty() ? "Channel query failed" : error.substr(0, 4096));
+    if (const auto error = commandQueryError(e, code, "Channel query failed"); !error.empty()) {
+        finishChannelQuery(id, error);
         return;
     }
     const bool matching =
         e.params.size() >= 2 && fold(e.server, e.params[1]) == fold(e.server, origin.channelTarget);
-    if (!tools.open && ((matching && ((modes && code == "324") || (!modes && code == "368"))) ||
+    const auto maskIndex = !modes && channelListKinds[index].key == 'q' ? 3u : 2u;
+    const bool listReply = !modes && matching &&
+                           (maskIndex == 2 || (e.params.size() >= 3 && e.params[2] == "q")) &&
+                           channelListMode(model.networks.at(e.server), channelListKinds[index].key) ==
+                               origin.listMode;
+    if (!tools.open && ((matching && modes && code == "324") ||
+                        (listReply && code == channelListKinds[index].end) ||
                         flag(e, "command-complete"))) {
         finishChannelQuery(id, "Channel tools closed before snapshot completed");
         return;
@@ -3425,53 +4023,71 @@ void Application::updateChannelQuery(const Event &e, CommandOrigin &origin) {
         tools.modes = std::move(snapshot);
         tools.modesKnown = true;
         finishChannelQuery(id, {});
-    } else if (!modes && code == "367" && matching && e.params.size() >= 3 && tools.bansLoading) {
-        if (origin.removedBans.contains(e.params[2]))
-            return;
-        if (origin.bans.size() >= 4096) {
-            finishChannelQuery(id, "Ban list exceeds display limit");
+    } else if (listReply && code == channelListKinds[index].row && e.params.size() > maskIndex) {
+        const auto &mask = e.params[maskIndex];
+        if (!channelMaskToken(mask) || origin.removedMasks.contains(mask) ||
+            origin.masks.contains(mask)) {
+            if (flag(e, "command-complete"))
+                finishChannelQuery(id, "Server did not return a complete channel snapshot");
             return;
         }
-        ChannelBan ban{e.params[2], e.params.size() > 3 ? e.params[3] : ""};
-        if (e.params.size() > 4)
-            std::from_chars(e.params[4].data(), e.params[4].data() + e.params[4].size(),
-                            ban.timestamp);
-        if (std::none_of(origin.bans.begin(), origin.bans.end(),
-                         [&](const auto &item) { return item.mask == ban.mask; }))
-            origin.bans.push_back(std::move(ban));
-    } else if (!modes && code == "368" && matching && tools.bansLoading) {
-        tools.bans = std::move(origin.bans);
-        tools.bansKnown = true;
+        if (origin.masks.size() + origin.removedMasks.size() >= channelListLimit) {
+            finishChannelQuery(id, "Server list exceeds display limit");
+            return;
+        }
+        ChannelMask entry{{}, e.params.size() > maskIndex + 1
+                                  ? e.params[maskIndex + 1].substr(0, 512)
+                                  : ""};
+        if (e.params.size() > maskIndex + 2) {
+            const auto &value = e.params[maskIndex + 2];
+            const auto [end, error] =
+                std::from_chars(value.data(), value.data() + value.size(), entry.timestamp);
+            if (error != std::errc{} || end != value.data() + value.size() || entry.timestamp < 0)
+                entry.timestamp = 0;
+        }
+        origin.masks.emplace(mask, std::move(entry));
+    } else if (listReply && code == channelListKinds[index].end) {
+        vector<ChannelMask> entries;
+        entries.reserve(origin.masks.size());
+        while (!origin.masks.empty()) {
+            auto node = origin.masks.extract(origin.masks.begin());
+            node.mapped().mask = std::move(node.key());
+            entries.push_back(std::move(node.mapped()));
+        }
+        list->entries = std::move(entries);
+        list->known = true;
         finishChannelQuery(id, {});
     }
-    if (flag(e, "command-complete") && (modes ? tools.modesLoading : tools.bansLoading))
+    if (flag(e, "command-complete") && (modes ? tools.modesLoading : list->loading))
         finishChannelQuery(id, "Server did not return a complete channel snapshot");
 }
 bool Application::commandResponse(const Event &e) {
     const bool whois = tag(e, "command-name") == "WHOIS" || whoisNumeric(tag(e, "command"));
     const auto id = tag(e, "command-id");
+    const bool privateQuery = id.starts_with("channel-directory-") ||
+                              id.starts_with("channel-snapshot-");
     if (id.empty())
         return whois;
     auto found = commandOrigins_.find(id);
     if (found == commandOrigins_.end())
-        return whois || id.starts_with("channel-modes-");
+        return whois || privateQuery;
     const auto &origin = found->second;
     // A wrong-server event cannot consume the genuine route.
     if (origin.server != e.server)
-        return whois || !origin.whoisTarget.empty() || origin.channelQuery == "modes";
+        return whois || !origin.whoisTarget.empty() || privateQuery;
     const bool valid = model.now - origin.started < 120 &&
                        origin.sessionGeneration == model.networks[e.server].sessionGeneration;
     auto b = valid ? findBuffer(origin.buffer) : nullptr;
     if (!origin.channelQuery.empty()) {
-        if (valid && b && b->server == e.server)
-            updateChannelQuery(e, found->second);
-        else
+        if (!valid || !b || b->server != e.server)
             finishChannelQuery(id, "Channel query source changed");
-        if (origin.channelQuery == "modes") {
-            if (flag(e, "command-complete") || !valid)
-                commandOrigins_.erase(found);
-            return true;
-        }
+        else if (origin.channelQuery == "directory")
+            updateChannelDirectory(e, found->second);
+        else
+            updateChannelQuery(e, found->second);
+        if (flag(e, "command-complete") || !valid)
+            commandOrigins_.erase(found);
+        return true;
     }
     if (!origin.whoisTarget.empty()) {
         if (valid && b && b->server == e.server)
@@ -3605,6 +4221,24 @@ void Application::updateWhois(const Event &e, const CommandOrigin &origin) {
         finishWhois({});
 }
 void Application::command(Buffer &b, const string &input) {
+    std::string_view formattedBody = input;
+    if (formattedBody.starts_with('/'))
+        formattedBody.remove_prefix(1);
+    const auto formatCommand = commandWord(formattedBody);
+    const bool format = commandEqual(formatCommand, "format");
+    if (format || commandEqual(formatCommand, "plain")) {
+        if (input.find('\0') != string::npos || input.find('\r') != string::npos ||
+            formattedBody.find_first_not_of(" \t\n") == formattedBody.npos ||
+            (b.kind != "channel" && b.kind != "query")) {
+            restoreDraft(b, input, true);
+            report("Usage: /" + lower(string(formatCommand)) + " message (in a conversation)",
+                   b.server, b.id);
+            return;
+        }
+        send(b, string(formattedBody), {}, false, b.id, {},
+             format ? TypedFormatting::All : TypedFormatting::Off, input);
+        return;
+    }
     if (unsafeLine(input)) {
         restoreDraft(b, input, true);
         report("Commands cannot contain NUL or line breaks", b.server, b.id);
@@ -3612,6 +4246,10 @@ void Application::command(Buffer &b, const string &input) {
     }
     auto [name, args] = word(input.starts_with('/') ? input.substr(1) : input);
     name = upper(name);
+    if (name == "DCC") {
+        dccCommand(b, args);
+        return;
+    }
     const auto required = missingCommandArguments(
         input, b.kind, channelTypes_.contains(b.server) ? channelTypes_.at(b.server) : "#&+!");
     const auto info =
@@ -3661,6 +4299,7 @@ void Application::command(Buffer &b, const string &input) {
         return;
     }
     if (name == "QUIT") {
+        invalidateDcc({});
         model.quit = true;
         for (auto &[server, connection] : clients_)
             try {
@@ -3722,6 +4361,10 @@ void Application::command(Buffer &b, const string &input) {
                 model.activeBuffer = buffer(s.name, "*server*", "server").id;
                 break;
             }
+        return;
+    }
+    if (name == "LIST") {
+        openChannelDirectory(b, args);
         return;
     }
     if (name == "JOIN") {
@@ -3873,13 +4516,16 @@ void Application::command(Buffer &b, const string &input) {
         }
         const bool quiet = name == "QUIET" || name == "UNQUIET";
         const char mode = quiet ? 'q' : 'b';
-        if (channelModeGroup(network, mode) != 0 ||
-            (quiet && channelStatusSupported(network, 'q'))) {
+        if (!channelListMode(network, mode)) {
             fail("This server does not advertise that list mode");
             return;
         }
         if (name == "BAN" && value.empty()) {
-            enqueueCommand(b, "MODE " + target + " +b", "bans", target);
+            const auto &tools = model.channelTools;
+            const bool panel = tools.open && tools.buffer == source->first &&
+                               tools.sessionGeneration == network.sessionGeneration;
+            if (!panel || !tools.lists[0].loading)
+                enqueueCommand(b, "MODE " + target + " +b", panel ? "b" : "", target, 'b');
             return;
         }
         if (!maskValid(value) || !extra.empty()) {
@@ -3972,10 +4618,13 @@ void Application::setupConnection(const Action &a) {
             if (const auto error = validateServerProfile(profiles, profiles.servers.size() - 1);
                 !error.empty())
                 throw std::runtime_error(error);
+            if (a.extra == "irc-link")
+                checkLinkedCertificate(model, profiles.servers.back());
         }
         storage_.saveProfiles(profiles);
         model.identities = std::move(profiles.identities);
         model.servers = std::move(profiles.servers);
+        rememberProfilePublication();
         model.firstRun = false;
     } catch (const std::exception &error) {
         result = {a.requestId, false, error.what()};
@@ -3986,6 +4635,11 @@ void Application::setupConnection(const Action &a) {
         model.onboardingNetwork = model.servers.back().name;
         model.activeBuffer = buffer(model.onboardingNetwork, "*server*", "server").id;
         connect(model.onboardingNetwork);
+        if (a.extra == "irc-link" && !model.servers.back().channels.empty()) {
+            model.activeBuffer =
+                buffer(model.onboardingNetwork, model.servers.back().channels.front(), "channel").id;
+            model.onboardingNetwork.clear();
+        }
     }
 }
 
@@ -4041,6 +4695,7 @@ void Application::clearLoaded(Buffer &b, bool preserveRecovery) {
     b.lastChatId.clear();
     b.unread = 0;
     b.readMarker.clear();
+    b.readKey.reset();
 }
 
 void Application::clearLocalData(const Action &a) {
@@ -4063,6 +4718,9 @@ void Application::clearLocalData(const Action &a) {
         if (scope == "connections" || scope == "all") {
             if (scope == "all")
                 storage_.preflightLocalReset();
+            invalidateDcc({});
+            dccTasks_.clear();
+            model.dcc.transfers.clear();
             while (!clients_.empty())
                 disconnect(clients_.begin()->first);
             if (scope == "all") {
@@ -4143,6 +4801,7 @@ void Application::clearLocalData(const Action &a) {
         } else if (scope == "cache") {
             for (auto &[id, b] : model.buffers)
                 clearAvatar(b, false);
+            clearAvatar(whoisAvatar_, false);
             ++model.cacheResetRevision;
         } else {
             throw std::runtime_error("Unknown local data category.");
@@ -4183,6 +4842,46 @@ void Application::action(const Action &a) {
     }
     if (localResetInProgress_)
         return;
+    if (a.type == "desktop-idle") {
+        if (desktopIdle_ != (a.text == "idle")) {
+            desktopIdle_ = a.text == "idle";
+            for (const auto &[server, client] : clients_)
+                updateIdleAway(server);
+        }
+        return;
+    }
+    if (a.type == "open-irc-link") {
+        openIrcLink(a);
+        return;
+    }
+    if (a.type == "channel-directory-join" || a.type == "channel-directory-refresh") {
+        const auto &directory = model.channelDirectory;
+        const auto network = model.networks.find(a.buffer);
+        if (!directory.open || directory.loading || directory.request != a.extra ||
+            directory.server != a.buffer || network == model.networks.end() ||
+            network->second.state != "Ready" ||
+            directory.sessionGeneration != network->second.sessionGeneration || !client(a.buffer))
+            return;
+        auto &source = buffer(a.buffer, "*server*", "server");
+        if (a.type == "channel-directory-refresh") {
+            const auto arguments = directory.arguments;
+            openChannelDirectory(source, arguments);
+        } else if (directory.entries && channelDirectoryName(network->second, a.text) &&
+                   std::ranges::find(*directory.entries, a.text, &ChannelDirectoryEntry::name) !=
+                       directory.entries->end()) {
+            if (const auto *joined = findBuffer(a.buffer + "/" + fold(a.buffer, a.text));
+                joined && joined->joined)
+                model.activeBuffer = joined->id;
+            else
+                command(source, "/join " + a.text);
+            model.channelDirectory.open = false;
+        }
+        return;
+    }
+    if (a.type.starts_with("dcc-")) {
+        dccAction(a);
+        return;
+    }
     if (a.type == "setup-connect" || a.type == "setup-offline") {
         setupConnection(a);
         return;
@@ -4218,11 +4917,73 @@ void Application::action(const Action &a) {
             report(n.error, a.buffer);
             return;
         }
+        auto linked = pendingLinkChannels_.extract(endpoint->name);
         connect(endpoint->name);
+        if (!linked.empty())
+            pendingLinkChannels_.insert(std::move(linked));
         return;
     }
     if (a.type == "onboarding-join") {
         firstJoin(a);
+        return;
+    }
+    if (a.type == "private-note") {
+        savePrivateNote(a);
+        return;
+    }
+    if (a.type == "global-search" || a.type == "bookmarks" || a.type == "activity-filter") {
+        auto value = [&](const char *name) {
+            const auto field = a.attributes.find(name);
+            return field == a.attributes.end() ? string{} : field->second;
+        };
+        cancelSearchJump();
+        if (a.type == "activity-filter") {
+            activityFilter_ = {{}, value("server"), value("target"), value("sender")};
+            activityKind_ = a.extra;
+            model.activeBuffer = GlobalMentionsBufferId;
+        } else {
+            const bool search = a.type == "global-search";
+            if (search)
+                globalSearchFilter_ = {a.text, value("server"), value("target"), value("sender")};
+            auto &feed = model.buffers[search ? GlobalSearchBufferId : BookmarksBufferId];
+            feed.id = search ? GlobalSearchBufferId : BookmarksBufferId;
+            feed.kind = "search";
+            feed.title = feed.target = search ? "Global history search" : "Message bookmarks";
+            model.activeBuffer = feed.id;
+        }
+        ++mentionsLiveRevision_;
+        refreshMentions();
+        return;
+    }
+    if (a.type == "bookmark" || a.type == "remove-bookmark") {
+        const auto *origin = findBuffer(a.buffer);
+        if (!savingAllowed_ || !origin)
+            return;
+        const auto row = std::find_if(origin->messages.begin(), origin->messages.end(),
+                                      [&](const Message &m) { return m.id == a.text; });
+        if (row == origin->messages.end() || row->deleted || row->presence || row->pending)
+            return;
+        const string &id = row->sourceBuffer.empty() ? a.buffer : row->sourceBuffer;
+        const string &messageId = row->sourceBuffer.empty() ? row->id : row->sourceId;
+        auto source = storage_.sourceBuffer(id);
+        auto message = storage_.message(id, messageId);
+        if (!source || !message || message->deleted || message->presence || message->pending ||
+            (!row->sourceBuffer.empty() &&
+             (source->server != row->sourceServer || source->target != row->sourceTarget)) ||
+            !sourceBodyVisible(model, *source, message->nick, message->own) ||
+            !collectionUnredacted(id, messageId))
+            return;
+        const auto saved = storage_.toggleBookmark(id, messageId, a.type == "remove-bookmark");
+        activityStatusBuffer_.clear();
+        model.status = saved ? "Message bookmarked" : "Bookmark removed";
+        refreshMentions();
+        return;
+    }
+    if (a.type == "close_buffer" && (a.buffer == GlobalSearchBufferId || a.buffer == BookmarksBufferId)) {
+        model.buffers.erase(a.buffer);
+        if (model.activeBuffer == a.buffer)
+            model.activeBuffer = model.buffers.empty() ? "" : model.buffers.begin()->first;
+        ++mentionsLiveRevision_;
         return;
     }
     if (a.type == "search-jump") {
@@ -4238,6 +4999,137 @@ void Application::action(const Action &a) {
     }
     if (a.type == "source-jump") {
         jumpSource(a.buffer, a.text);
+        return;
+    }
+    if (a.type.starts_with("sidebar-")) {
+        if (!savingAllowed_) {
+            report("Configuration errors must be fixed before saving; original files are unchanged");
+            return;
+        }
+        auto sidebar = model.settings.sidebar;
+        const auto isChat = [&](const string &id) {
+            const auto found = model.buffers.find(id);
+            return found != model.buffers.end() &&
+                   (found->second.kind == "channel" || found->second.kind == "query");
+        };
+        const auto profile = [&](const string &id) {
+            return std::ranges::find(model.servers, id, &ServerConfig::name);
+        };
+        const auto isNetwork = [&](const string &id) {
+            return profile(id) != model.servers.end() || model.networks.contains(id);
+        };
+        const auto appendNetworks = [&] {
+            set<string> seen(sidebar.networks.begin(), sidebar.networks.end());
+            for (const auto &config : model.servers)
+                if (seen.insert(config.name).second)
+                    sidebar.networks.push_back(config.name);
+            for (const auto &[name, network] : model.networks)
+                if (seen.insert(name).second)
+                    sidebar.networks.push_back(name);
+        };
+        if (a.type == "sidebar-hide-muted" && isNetwork(a.buffer)) {
+            if (a.text == "on")
+                sidebar.hideMuted.insert(a.buffer);
+            else
+                sidebar.hideMuted.erase(a.buffer);
+        } else if (a.type == "sidebar-manual-order") {
+            sidebar.manualOrder = a.text == "on";
+            if (sidebar.manualOrder) {
+                appendNetworks();
+                set<string> seen(sidebar.conversations.begin(), sidebar.conversations.end());
+                for (const auto &pin : model.settings.pinnedBuffers)
+                    if (seen.insert(pin).second)
+                        sidebar.conversations.push_back(pin);
+                vector<const Buffer *> chats;
+                for (const auto &[id, buffer] : model.buffers)
+                    if ((buffer.kind == "channel" || buffer.kind == "query") && !seen.contains(id))
+                        chats.push_back(&buffer);
+                std::sort(chats.begin(), chats.end(), [](const Buffer *left, const Buffer *right) {
+                    return chatActivityBefore(*left, *right);
+                });
+                for (const auto *chat : chats)
+                    sidebar.conversations.push_back(chat->id);
+            }
+        } else if (a.type == "sidebar-move-network" && sidebar.manualOrder &&
+                   isNetwork(a.buffer) && isNetwork(a.text)) {
+            const auto parent = [&](const string &id) -> std::string_view {
+                const auto config = profile(id);
+                if (config != model.servers.end() && !config->sojuAccount &&
+                    !config->sojuParent.empty()) {
+                    const auto group = profile(config->sojuParent);
+                    if (group != model.servers.end() && group->sojuAccount)
+                        return config->sojuParent;
+                }
+                return {};
+            };
+            if (parent(a.buffer) != parent(a.text))
+                return;
+            appendNetworks();
+            if (!moveSidebarEntry(sidebar.networks, a.buffer, a.text, a.extra == "after",
+                                  std::identity{}))
+                return;
+        } else if (a.type == "sidebar-move-chat" && sidebar.manualOrder &&
+                   isChat(a.buffer) && isChat(a.text)) {
+            set<string> seen(sidebar.conversations.begin(), sidebar.conversations.end());
+            for (const auto &[id, buffer] : model.buffers)
+                if ((buffer.kind == "channel" || buffer.kind == "query") && seen.insert(id).second)
+                    sidebar.conversations.push_back(id);
+            if (!moveSidebarEntry(sidebar.conversations, a.buffer, a.text, a.extra == "after",
+                                  std::identity{}))
+                return;
+        } else if (a.type == "sidebar-category-select" && isChat(a.buffer)) {
+            if (a.text.empty())
+                sidebar.membership.erase(a.buffer);
+            else if (sidebar.category(a.text) != sidebar.categories.end())
+                sidebar.membership[a.buffer] = a.text;
+        } else {
+            const auto found = std::ranges::find(sidebar.categories, a.buffer, &SidebarCategory::id);
+            if (a.type == "sidebar-category-create" || a.type == "sidebar-category-rename") {
+                const auto first = a.text.find_first_not_of(" \t");
+                if (first == string::npos || unsafeLine(a.text) || a.text.size() > 200) {
+                    report("Use a nonempty category name up to 200 bytes.");
+                    return;
+                }
+                const auto name = a.text.substr(first, a.text.find_last_not_of(" \t") - first + 1);
+                const auto folded = irc::casefold(name, "ascii");
+                const bool create = a.type == "sidebar-category-create";
+                if (std::ranges::any_of(sidebar.categories, [&](const auto &category) {
+                        return (create || category.id != a.buffer) &&
+                               irc::casefold(category.name, "ascii") == folded;
+                    })) {
+                    report("A sidebar category already has that name.");
+                    return;
+                }
+                if (create) {
+                    auto id = localId();
+                    if (isChat(a.buffer))
+                        sidebar.membership[a.buffer] = id;
+                    sidebar.categories.push_back({std::move(id), name});
+                } else if (found != sidebar.categories.end()) {
+                    found->name = name;
+                }
+            } else if (found == sidebar.categories.end()) {
+                return;
+            } else if (a.type == "sidebar-category-fold") {
+                found->collapsed = !found->collapsed;
+            } else if (a.type == "sidebar-category-delete") {
+                sidebar.categories.erase(found);
+                std::erase_if(sidebar.membership,
+                              [&](const auto &entry) { return entry.second == a.buffer; });
+            } else if (a.type == "sidebar-category-move") {
+                moveSidebarEntry(sidebar.categories, a.buffer, a.text, a.extra == "after",
+                                 &SidebarCategory::id);
+            }
+        }
+        if (sidebar != model.settings.sidebar) {
+            std::swap(sidebar, model.settings.sidebar);
+            try {
+                storage_.saveSettings(model.settings);
+            } catch (const std::exception &error) {
+                std::swap(sidebar, model.settings.sidebar);
+                report(error.what());
+            }
+        }
         return;
     }
     Buffer *b = findBuffer(a.buffer);
@@ -4270,36 +5162,82 @@ void Application::action(const Action &a) {
         }
         return;
     }
-    if (a.type == "mute_buffer" || a.type == "archive_buffer") {
-        // These commands require their captured origin, never the current selection.
+    if (a.type == "notification_network") {
+        const auto level = notificationLevel(a.text);
+        if (!level || std::none_of(model.servers.begin(), model.servers.end(),
+                                   [&](const auto &profile) { return profile.name == a.buffer; }))
+            return;
+        if (!savingAllowed_) {
+            report("Configuration errors must be fixed before saving; original files are unchanged",
+                   a.buffer);
+            return;
+        }
+        auto &levels = model.settings.notifications.networks;
+        const auto found = levels.find(a.buffer);
+        const auto previous = found == levels.end() ? std::nullopt : std::optional(found->second);
+        if (*level == NotificationLevel::Direct)
+            levels.erase(a.buffer);
+        else
+            levels.insert_or_assign(a.buffer, *level);
+        try {
+            storage_.saveSettings(model.settings);
+        } catch (const std::exception &error) {
+            if (previous)
+                levels.insert_or_assign(a.buffer, *previous);
+            else
+                levels.erase(a.buffer);
+            report(error.what(), a.buffer);
+        }
+        return;
+    }
+    if (a.type == "notification_buffer" || a.type == "mute_buffer" || a.type == "archive_buffer") {
         const auto origin = model.buffers.find(a.buffer);
         if (origin == model.buffers.end() ||
-            (origin->second.kind != "channel" && origin->second.kind != "query") ||
-            (a.text != "on" && a.text != "off"))
+            (origin->second.kind != "channel" && origin->second.kind != "query"))
             return;
+        const bool archive = a.type == "archive_buffer";
+        auto level = notificationLevel(a.text).value_or(NotificationLevel::Inherit);
+        if (a.type == "notification_buffer") {
+            if (level == NotificationLevel::Inherit && a.text != notificationName(level))
+                return;
+        } else {
+            if (a.text != "on" && a.text != "off")
+                return;
+            if (a.type == "mute_buffer")
+                level = a.text == "on"
+                            ? NotificationLevel::Muted
+                            : networkNotificationLevel(model.settings, origin->second.server) ==
+                                      NotificationLevel::Muted
+                                  ? NotificationLevel::Direct
+                                  : NotificationLevel::Inherit;
+        }
         if (!savingAllowed_) {
             report("Configuration errors must be fixed before saving; original files are unchanged",
                    origin->second.server);
             return;
         }
         auto &chat = origin->second;
-        bool &flag = a.type == "mute_buffer" ? chat.muted : chat.archived;
-        const bool previous = flag;
+        const bool previousArchive = chat.archived;
+        const auto previousLevel = chat.conversationNotificationLevel();
         const string previousActive = model.activeBuffer;
-        flag = a.text == "on";
-        if (a.type == "archive_buffer" && chat.archived && model.activeBuffer == chat.id)
+        if (archive)
+            chat.archived = a.text == "on";
+        else
+            chat.setConversationNotificationLevel(level);
+        if (archive && chat.archived && model.activeBuffer == chat.id)
             model.activeBuffer = buffer(chat.server, "*server*", "server").id;
         try {
             // This transaction includes the flags and selection, without unrelated
             // queued-send recovery or a second post-commit maintenance pass.
             storage_.save(model);
         } catch (const std::exception &error) {
-            flag = previous;
+            chat.archived = previousArchive;
+            chat.setConversationNotificationLevel(previousLevel);
             model.activeBuffer = previousActive;
             report(error.what(), chat.server);
             return;
         }
-        if (a.type == "mute_buffer" && chat.muted)
+        if (!archive && effectiveNotificationLevel(model.settings, chat) == NotificationLevel::Muted)
             clearActivityStatus(chat.id);
         return;
     }
@@ -4374,6 +5312,7 @@ void Application::action(const Action &a) {
         profile->bouncer = "soju:" + a.extra;
         profile->password.clear();
         profile->trustedCertificate.reset();
+        profile->proxy.reset();
         const string name = profile->name;
         save();
         connect(name);
@@ -4433,6 +5372,7 @@ void Application::action(const Action &a) {
         return;
     }
     if (a.type == "quit") {
+        invalidateDcc({});
         model.quit = true;
         save();
         return;
@@ -4515,11 +5455,9 @@ void Application::action(const Action &a) {
             tools.modesKnown = false;
             tools.modes.clear();
             tools.modesError.clear();
-            if (!tools.bansLoading) {
-                tools.bansKnown = false;
-                tools.bans.clear();
-                tools.bansError.clear();
-            }
+            for (auto &list : tools.lists)
+                if (!list.loading)
+                    list = {};
         } else {
             tools = {};
             tools.buffer = b->id;
@@ -4529,6 +5467,43 @@ void Application::action(const Action &a) {
         tools.revision = revision;
         tools.open = true;
         enqueueCommand(*b, "MODE " + b->target, "modes", b->target);
+        return;
+    }
+    if (a.type == "channel-list-refresh" || a.type == "channel-list-add" ||
+        a.type == "channel-list-remove") {
+        auto &tools = model.channelTools;
+        const auto network = model.networks.find(b->server);
+        if (!tools.open || tools.buffer != b->id || !b->joined || !c ||
+            network == model.networks.end() || network->second.state != "Ready" ||
+            tools.sessionGeneration != network->second.sessionGeneration ||
+            tools.sessionGeneration != a.requestId || a.extra.size() != 2)
+            return;
+        const auto index = channelListIndex(a.extra.front());
+        if (index == channelListKinds.size())
+            return;
+        const char mode = channelListMode(network->second, a.extra.front());
+        auto &list = tools.lists[index];
+        if (!mode || mode != a.extra[1] || list.loading)
+            return;
+        if (a.type == "channel-list-refresh") {
+            enqueueCommand(*b, "MODE " + b->target + " +" + mode, a.extra.substr(0, 1),
+                           b->target, mode);
+            return;
+        }
+        const auto self = std::ranges::find_if(b->nicks, [&](const Nick &nick) {
+            return fold(b->server, nick.name) == fold(b->server, network->second.nick);
+        });
+        const bool remove = a.type == "channel-list-remove";
+        if (!channelMaskToken(a.text) || self == b->nicks.end() ||
+            !channelHasPrivilege(network->second, *self, 'o') ||
+            (remove && (!list.known || !list.error.empty() ||
+                        std::ranges::find(list.entries, a.text, &ChannelMask::mask) ==
+                            list.entries.end()))) {
+            report("The list, exact mask, or channel privileges are no longer current", b->server,
+                   b->id);
+            return;
+        }
+        enqueueCommand(*b, "MODE " + b->target + (remove ? " -" : " +") + mode + " " + a.text);
         return;
     }
     if (a.type == "command") {
@@ -4565,7 +5540,14 @@ void Application::action(const Action &a) {
         return;
     }
     if (a.type == "whois") {
-        command(*b, "/whois " + a.text);
+        if (b->server.empty())
+            return;
+        if (!c || model.networks[b->server].state != "Ready") {
+            if (!a.text.empty() && !unsafeLine(a.text) && a.text.find(' ') == string::npos)
+                openWhoisProfile(*b, a.text, "local-whois-" + localId(), false);
+        } else {
+            command(*b, "/whois " + a.text);
+        }
         return;
     }
     if (a.type == "react" || a.type == "redact") {
@@ -4807,6 +5789,7 @@ void Application::action(const Action &a) {
             messageCount_ -= b->messages.size();
         clearAvatar(*b);
         model.buffers.erase(id);
+        peersDirty_ = true;
         ++mentionsLiveRevision_;
         if (model.pendingSourceJump.buffer == id) {
             model.pendingSourceJump.buffer.clear();
@@ -4830,6 +5813,73 @@ void Application::action(const Action &a) {
     }
     report("Unknown UI action: " + a.type, server);
 }
+void Application::openWhoisProfile(const Buffer &source, const string &nick, const string &request,
+                                   bool loading) {
+    clearWhoisMetadata();
+    peersDirty_ = true;
+    const auto revision = model.whoisProfile.revision + 1;
+    auto &profile = model.whoisProfile;
+    profile = {};
+    profile.requestId = request;
+    profile.server = source.server;
+    profile.target = nick;
+    if (const auto network = model.networks.find(source.server); network != model.networks.end())
+        profile.sessionGeneration = network->second.sessionGeneration;
+    profile.revision = revision;
+    profile.open = true;
+    profile.loading = loading;
+    if (!loading)
+        profile.error = "WHOIS is unavailable while disconnected.";
+    if (savingAllowed_ && !profile.server.empty())
+        try {
+            profile.privateNote = storage_.nickNote(profile.server, fold(profile.server, nick));
+            profile.privateNoteAvailable = true;
+        } catch (const std::exception &error) {
+            profile.privateNoteError = error.what();
+        }
+}
+
+void Application::savePrivateNote(const Action &a) {
+    auto &profile = model.whoisProfile;
+    if (profile.requestId != a.extra || !profile.privateNoteAvailable ||
+        !savingAllowed_)
+        return;
+    profile.privateNoteError.clear();
+    try {
+        if (a.text.size() > 16384)
+            throw std::invalid_argument("Private notes are limited to 16 KiB.");
+        storage_.saveNickNote(profile.server, fold(profile.server, profile.target), a.text);
+        profile.privateNote = a.text;
+    } catch (const std::exception &error) {
+        profile.privateNoteError = error.what();
+    }
+    ++profile.revision;
+}
+
+bool Application::collectionUnredacted(const string &id, std::string_view messageId) const {
+    const auto source = unsavedSources_.find(id);
+    return source == unsavedSources_.end() ||
+           std::none_of(source->second.messages.begin(), source->second.messages.end(),
+                        [&](const Message &m) { return m.id == messageId && m.deleted; });
+}
+
+void Application::refreshCollection(Buffer &feed, Collection kind, const CollectionFilter &filter) {
+    vector<Message> rows;
+    try {
+        if (savingAllowed_)
+            rows = storage_.collection(model, kind, filter,
+                                       [&](const string &id, std::string_view messageId) {
+                                           return collectionUnredacted(id, messageId);
+                                       });
+    } catch (const std::exception &error) {
+        report(error.what());
+    }
+    if (!std::ranges::equal(feed.messages, rows)) {
+        feed.messages.assign(std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
+        reviseMessages(feed);
+    }
+}
+
 void Application::refreshMentions() {
     if (model.buffers.empty() && model.activeBuffer != GlobalMentionsBufferId)
         return;
@@ -4838,6 +5888,12 @@ void Application::refreshMentions() {
         networkKey += std::to_string(name.size()) + ":" + name +
                       std::to_string(network.nick.size()) + ":" + network.nick +
                       network.caseMapping;
+    networkKey += ":" + std::to_string(int(model.settings.foolDisplay)) + ":" +
+                  std::to_string(model.settings.retentionDays);
+    for (const auto &nick : model.settings.fools)
+        networkKey += std::to_string(nick.size()) + ":" + nick;
+    for (const auto &[id, shown] : model.settings.bufferFools)
+        networkKey += std::to_string(id.size()) + ":" + id + (shown ? "+" : "-");
     if (mentionsStorageRevision_ == storage_.revision() &&
         mentionsBuiltRevision_ == mentionsLiveRevision_ && networkKey == mentionsNetworkKey_)
         return;
@@ -4848,13 +5904,22 @@ void Application::refreshMentions() {
     } catch (const std::exception &error) {
         model.mentionSources.clear();
         model.mentionSourcesRevision = ++messageRevision_;
-        if (auto feed = model.buffers.find(GlobalMentionsBufferId); feed != model.buffers.end()) {
-            feed->second.messages.clear();
-            reviseMessages(feed->second);
-        }
+        for (const auto id : {GlobalMentionsBufferId, GlobalSearchBufferId, BookmarksBufferId})
+            if (auto *feed = findBuffer(id)) {
+                feed->messages.clear();
+                reviseMessages(*feed);
+            }
         report(error.what());
         return;
     }
+    if (auto *search = findBuffer(GlobalSearchBufferId))
+        refreshCollection(*search, Collection::Search, globalSearchFilter_);
+    if (auto *bookmarks = findBuffer(BookmarksBufferId))
+        refreshCollection(*bookmarks, Collection::Bookmarks, {});
+    Buffer reactions;
+    reactions.kind = "mentions";
+    if (activityKind_ != "Mentions")
+        refreshCollection(reactions, Collection::Reactions, activityFilter_);
     set<std::pair<string, string>> tombstones;
     for (const auto &[id, source] : unsavedSources_)
         for (const auto &row : source.messages)
@@ -4906,25 +5971,25 @@ void Application::refreshMentions() {
         merge(source);
     for (const auto &[id, live] : model.buffers)
         merge(live);
-    set<string> searchedSources;
-    if (savingAllowed_)
-        for (const auto &[id, results] : model.buffers) {
-            if (results.kind != "search")
-                continue;
-            for (const auto &row : results.messages) {
-                if (row.sourceBuffer.empty() || sources.contains(row.sourceBuffer) ||
-                    !searchedSources.insert(row.sourceBuffer).second)
-                    continue;
-                try {
-                    auto source = storage_.sourceBuffer(row.sourceBuffer);
-                    if (source && source->server == row.sourceServer &&
-                        source->target == row.sourceTarget)
-                        sources.emplace(row.sourceBuffer, std::move(*source));
-                } catch (const std::exception &error) {
-                    report(error.what(), results.server);
-                }
-            }
+    auto retainContext = [&](const Message &row) {
+        if (row.sourceBuffer.empty() || sources.contains(row.sourceBuffer))
+            return;
+        try {
+            auto source = storage_.sourceBuffer(row.sourceBuffer);
+            if (source && source->server == row.sourceServer && source->target == row.sourceTarget)
+                sources.emplace(row.sourceBuffer, std::move(*source));
+        } catch (const std::exception &error) {
+            report(error.what(), row.sourceServer);
         }
+    };
+    if (savingAllowed_) {
+        for (const auto &[id, results] : model.buffers)
+            if (results.kind == "search")
+                for (const auto &row : results.messages)
+                    retainContext(row);
+        for (const auto &row : reactions.messages)
+            retainContext(row);
+    }
     const auto cutoff = epoch() - int64_t(std::max(0, model.settings.retentionDays)) * 86400;
     auto older = [](const Message &a, const Message &b) {
         const auto at = a.orderingTimestamp > 0 ? a.orderingTimestamp : a.timestamp;
@@ -4992,18 +6057,21 @@ void Application::refreshMentions() {
     feed.kind = "mentions";
     feed.title = feed.target = "Mentions";
     feed.server.clear();
-    feed.messages.clear();
-    for (const auto &[id, source] : model.mentionSources)
-        for (const auto &message : source.messages) {
-            auto row = message;
-            row.sourceBuffer = id;
-            row.sourceId = message.id;
-            row.sourceServer = source.server;
-            row.sourceTarget = source.target;
-            row.id = std::to_string(id.size()) + ":" + id + message.id;
-            row.history = true;
-            feed.messages.push_back(std::move(row));
-        }
+    feed.messages = std::move(reactions.messages);
+    if (activityKind_ != "Reactions")
+        for (const auto &[id, source] : model.mentionSources)
+            for (const auto &message : source.messages) {
+                if (!collectionMatches(model, activityFilter_, source, message.nick))
+                    continue;
+                auto row = message;
+                row.sourceBuffer = id;
+                row.sourceId = message.id;
+                row.sourceServer = source.server;
+                row.sourceTarget = source.target;
+                row.id = std::to_string(id.size()) + ":" + id + message.id;
+                row.history = true;
+                feed.messages.push_back(std::move(row));
+            }
     std::stable_sort(feed.messages.begin(), feed.messages.end(),
                      [&](const auto &a, const auto &b) { return older(b, a); });
     reviseMessages(feed);
@@ -5045,14 +6113,26 @@ void Application::cancelSearchJump() {
 
 void Application::jumpSearch(const string &searchId, const string &rowId) {
     cancelSearchJump();
+    if (searchId == GlobalSearchBufferId || searchId == BookmarksBufferId ||
+        searchId == GlobalMentionsBufferId)
+        refreshMentions();
     const auto *search = findBuffer(searchId);
-    if (!search || search->kind != "search")
+    if (!search || (search->kind != "search" && search->kind != "mentions"))
         return;
     const auto rowIt = std::find_if(search->messages.begin(), search->messages.end(),
                                     [&](const Message &row) { return row.id == rowId; });
     if (rowIt == search->messages.end())
         return;
     const Message row = *rowIt;
+    if (searchId == GlobalSearchBufferId || searchId == BookmarksBufferId ||
+        (searchId == GlobalMentionsBufferId && !row.reactionActor.empty())) {
+        const auto source = savingAllowed_ ? storage_.sourceBuffer(row.sourceBuffer) : std::nullopt;
+        if (source && source->server == row.sourceServer && source->target == row.sourceTarget &&
+            sourceBodyVisible(model, *source, row.nick, row.own) &&
+            (row.reactionActor.empty() || sourceBodyVisible(model, *source, row.reactionActor)))
+            jumpSource(row.sourceBuffer, row.sourceId);
+        return;
+    }
     auto *liveSource = findBuffer(row.sourceBuffer);
     std::optional<Buffer> durableSource;
     if (!liveSource && savingAllowed_)
@@ -5073,8 +6153,7 @@ void Application::jumpSearch(const string &searchId, const string &rowId) {
         (source->kind != "channel" && source->kind != "query") || row.deleted || row.presence ||
         row.pending || row.nick.empty())
         return;
-    if (isFool(model, source->server, row.nick) &&
-        effectiveFoolDisplay(model.settings, source->id, source->target) == FoolDisplay::Hidden)
+    if (!sourceBodyVisible(model, *source, row.nick, row.own))
         return;
     if (model.settings.retentionDays > 0 && row.timestamp > 0 &&
         row.timestamp < epoch() - int64_t(model.settings.retentionDays) * 86400)
@@ -5161,6 +6240,7 @@ void Application::jumpSource(const string &id, const string &messageId) {
                 message = &row;
                 break;
             }
+    const bool loaded = message != nullptr;
     try {
         if (const auto unsaved = unsavedSources_.find(id); unsaved != unsavedSources_.end())
             for (const auto &row : unsaved->second.messages)
@@ -5189,19 +6269,29 @@ void Application::jumpSource(const string &id, const string &messageId) {
             if (source != model.mentionSources.end())
                 context = &source->second;
         }
-        if (!context || !message || message->deleted || context->server.empty() ||
-            context->target.empty() || (context->kind != "channel" && context->kind != "query"))
-            return;
-        if (isFool(model, context->server, message->nick) &&
-            effectiveFoolDisplay(model.settings, id, context->target) == FoolDisplay::Hidden)
+        if (!context || !message || message->deleted || message->presence || message->pending ||
+            !sourceBodyVisible(model, *context, message->nick, message->own))
             return;
         const auto orderedAt =
             message->orderingTimestamp > 0 ? message->orderingTimestamp : message->timestamp;
         if (model.settings.retentionDays > 0 && orderedAt > 0 &&
             orderedAt < epoch() - int64_t(model.settings.retentionDays) * 86400)
             return;
+        const auto activate = [&] {
+            model.activeBuffer = id;
+            model.pendingSourceJump.buffer = id;
+            model.pendingSourceJump.message = messageId;
+            sourceJumpProtectedUntil_ = model.now;
+            ++model.pendingSourceJump.revision;
+        };
+        if (loaded) {
+            activate();
+            return;
+        }
         const Message selected = *message;
-        auto history = savingAllowed_ ? storage_.history(id, -1) : vector<Message>{};
+        auto history = savingAllowed_ && (durableMessage || live == model.buffers.end())
+                           ? storage_.historyAround(id, selected)
+                           : vector<Message>{};
         if (live == model.buffers.end()) {
             Buffer reopened;
             reopened.id = id;
@@ -5210,7 +6300,8 @@ void Application::jumpSource(const string &id, const string &messageId) {
             reopened.title = context->title;
             reopened.kind = context->kind;
             reopened.topic = context->topic;
-            reopened.muted = context->muted;
+            reopened.setConversationNotificationLevel(context->conversationNotificationLevel());
+            reopened.readMarker = context->readMarker;
             reopened.archived = context->archived;
             if (savingAllowed_)
                 storage_.seedChatActivity(reopened);
@@ -5259,11 +6350,7 @@ void Application::jumpSource(const string &id, const string &messageId) {
         for (size_t i = 0; i < target.messages.size(); ++i)
             target.sourceMessageIndex.emplace(target.messages[i].id, i);
         reviseMessages(target);
-        model.activeBuffer = id;
-        model.pendingSourceJump.buffer = id;
-        model.pendingSourceJump.message = messageId;
-        sourceJumpProtectedUntil_ = model.now;
-        ++model.pendingSourceJump.revision;
+        activate();
     } catch (const std::exception &error) {
         report(error.what());
     }
@@ -5345,6 +6432,9 @@ bool Application::save() {
         return false;
     }
     try {
+        if (!dccTasks_.empty())
+            for (const auto &[name, network] : model.networks)
+                if (usesNetworkProxy(model, name)) invalidateDcc(name);
         for (auto queued = queuedSends_.begin(); queued != queuedSends_.end();) {
             auto *b = findBuffer(queued->second.buffer);
             if (!b) {
@@ -5414,6 +6504,22 @@ bool Application::save() {
             source = unsavedSources_.erase(source);
         }
         storage_.save(model);
+        vector<string> proxyChanged;
+        for (const auto &profile : model.servers) {
+            const auto *connection = client(profile.name);
+            if (!connection)
+                continue;
+            const auto parent = std::ranges::find(model.servers, profile.sojuParent,
+                                                  &ServerConfig::name);
+            const auto &endpoint = parent != model.servers.end() ? *parent : profile;
+            if (!connection->matchesProxy(endpoint.proxy))
+                proxyChanged.push_back(profile.name);
+        }
+        for (const auto &name : proxyChanged)
+            if (client(name)) {
+                disconnect(name);
+                report("Proxy settings changed. Reconnect to use the new route.", name);
+            }
         if (model.firstRun && model.servers.empty() && !model.identities.empty()) {
             storage_.saveProfiles(model);
             model.firstRun = false;
@@ -5422,6 +6528,7 @@ bool Application::save() {
         for (auto &[id, value] : model.buffers)
             storage_.loadHistoryState(value);
         storage_.takeHistoryInvalidations();
+        rememberProfilePublication();
         return true;
     } catch (const std::exception &e) {
         report(e.what());
@@ -5471,11 +6578,18 @@ void Application::tick(double now) {
             tools.open = false;
         }
     }
-    for (const auto *id : {&tools.modesRequest, &tools.bansRequest}) {
-        const auto request = commandOrigins_.find(*id);
+    const auto expireQuery = [&](const string &id) {
+        const auto request = commandOrigins_.find(id);
         if (request == commandOrigins_.end() || model.now - request->second.started >= 120)
-            finishChannelQuery(*id, "Channel query timed out");
-    }
+            finishChannelQuery(id, "Channel query timed out");
+    };
+    if (tools.modesLoading)
+        expireQuery(tools.modesRequest);
+    for (const auto &list : tools.lists)
+        if (list.loading)
+            expireQuery(list.request);
+    if (model.channelDirectory.loading)
+        expireQuery(model.channelDirectory.request);
     if (model.whoisProfile.loading) {
         const auto request = commandOrigins_.find(model.whoisProfile.requestId);
         if (request == commandOrigins_.end() || model.now - request->second.started >= 120)
@@ -5518,6 +6632,7 @@ void Application::tick(double now) {
     dispatchActions();
     if (localResetInProgress_)
         return;
+    tickDcc();
     for (auto &[server, network] : model.networks)
         if (!network.firstChannel.empty() && model.now - network.firstChannelStarted >= 30) {
             network.firstChannelError =
@@ -5527,6 +6642,7 @@ void Application::tick(double now) {
     // Drain local echoes already produced by the worker; later ticks collect the rest.
     drainClients(eventDeadline);
     scheduleHistory();
+    updatePeers();
     updateAvatars();
     for (auto i = pending_.begin(); i != pending_.end();) {
         auto b = findBuffer(i->second.buffer);

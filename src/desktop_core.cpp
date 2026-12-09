@@ -8,6 +8,7 @@
 #include <iterator>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -27,6 +28,7 @@ struct DesktopCore::Impl {
     std::exception_ptr failure;
     bool preload = false;
     bool reconcileRequested = false;
+    std::stop_source credentialStop;
     std::jthread worker{[this](std::stop_token stop) { run(stop); }};
 
     double now() const { return std::chrono::duration<double>(Clock::now() - start).count(); }
@@ -42,7 +44,7 @@ struct DesktopCore::Impl {
     void run(std::stop_token stop) {
         try {
             DesktopProjection projection;
-            auto app = Application::restoreDesktopSession();
+            auto app = Application::restoreDesktopSession(credentialStop.get_token());
             auto &model = app->model;
             projection.bind(model);
             uint64_t acknowledged = 0;
@@ -159,6 +161,7 @@ struct DesktopCore::Impl {
     void stop() {
         if (!worker.joinable())
             return;
+        credentialStop.request_stop();
         {
             std::lock_guard lock(mutex);
             worker.request_stop();
@@ -195,6 +198,8 @@ bool DesktopCore::exchange(Model &model, bool preload) {
 
 void DesktopCore::finish(Model &model, std::function<void()> reconcile) {
     auto &core = *impl_;
+    // Reconciliation can wait for an in-flight tick, so cancel keyring work before draining.
+    core.credentialStop.request_stop();
     try {
         if (core.worker.joinable() && core.ready) {
             auto input = core.frontend.collect(model);

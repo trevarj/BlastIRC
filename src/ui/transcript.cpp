@@ -164,42 +164,83 @@ std::string localDate(int64_t timestamp, const char *format) {
         return {};
     const std::time_t value = timestamp;
     std::tm local{};
-    localtime_r(&value, &local);
-    char text[128]{};
-    std::strftime(text, sizeof(text), format, &local);
+    char text[128];
+    if (!localtime_r(&value, &local) || !std::strftime(text, sizeof(text), format, &local))
+        return {};
     return text;
 }
-std::string clockText(const Message &message) {
-    return message.timestamp           ? localDate(message.timestamp, "%H:%M")
-           : message.time.size() >= 16 ? message.time.substr(11, 5)
-                                       : "--:--";
+constexpr std::string_view activityClockPrefix = "· ";
+int64_t displayDay(int64_t timestamp) {
+    const std::time_t value = timestamp;
+    std::tm local{};
+    return timestamp && localtime_r(&value, &local) ? int64_t(local.tm_year) * 512 + local.tm_yday
+                                                   : std::numeric_limits<int64_t>::min();
+}
+int clockPair(std::string_view time, size_t offset, int maximum) {
+    if (time.size() < offset + 2 || time[offset] < '0' || time[offset] > '9' ||
+        time[offset + 1] < '0' || time[offset + 1] > '9')
+        return -1;
+    const int value = (time[offset] - '0') * 10 + time[offset + 1] - '0';
+    return value <= maximum ? value : -1;
+}
+std::string clockText(const Message &message, bool twelveHour, bool seconds) {
+    const std::time_t value = message.timestamp;
+    std::tm local{};
+    int hour = -1, minute = -1, second = -1;
+    if (message.timestamp && localtime_r(&value, &local)) {
+        hour = local.tm_hour;
+        minute = local.tm_min;
+        second = local.tm_sec;
+    } else if (message.time.size() >= 16 && message.time[10] == 'T' && message.time[13] == ':') {
+        hour = clockPair(message.time, 11, 23);
+        minute = clockPair(message.time, 14, 59);
+        if (seconds && message.time.size() >= 19 && message.time[16] == ':')
+            second = clockPair(message.time, 17, 60);
+    }
+    if (hour < 0 || minute < 0)
+        return seconds ? "--:--:--" : "--:--";
+    const int displayedHour = twelveHour ? (hour + 11) % 12 + 1 : hour;
+    char text[16];
+    std::snprintf(text, sizeof(text), "%02d:%02d", displayedHour, minute);
+    std::string result(text);
+    if (seconds) {
+        if (second < 0)
+            result += ":--";
+        else {
+            std::snprintf(text, sizeof(text), ":%02d", second);
+            result += text;
+        }
+    }
+    if (twelveHour)
+        result += hour < 12 ? " AM" : " PM";
+    return result;
+}
+int64_t displayMinute(const Message &message) {
+    if (message.timestamp) {
+        const std::time_t seconds = message.timestamp;
+        std::tm local{};
+        if (!localtime_r(&seconds, &local))
+            return -1;
+        return (int64_t(local.tm_year) + 1900) * 100000000 + (local.tm_mon + 1) * 1000000 +
+               local.tm_mday * 10000 + local.tm_hour * 100 + local.tm_min;
+    }
+    const std::string_view time = message.time;
+    if (time.size() < 16 || time[4] != '-' || time[7] != '-' || time[10] != 'T' ||
+        time[13] != ':' || time.substr(11, 2) > "23" || time.substr(14, 2) > "59")
+        return -1;
+    int64_t result = 0;
+    for (const std::size_t i : {0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15}) {
+        if (time[i] < '0' || time[i] > '9')
+            return -1;
+        result = result * 10 + (time[i] - '0');
+    }
+    return result;
 }
 bool sameDisplayMinute(const Message &left, const Message &right) {
     if (left.timestamp && left.timestamp == right.timestamp)
         return true;
-    const auto minute = [](const Message &message) -> int64_t {
-        if (message.timestamp) {
-            const std::time_t seconds = message.timestamp;
-            std::tm local{};
-            if (!localtime_r(&seconds, &local))
-                return -1;
-            return (int64_t(local.tm_year) + 1900) * 100000000 + (local.tm_mon + 1) * 1000000 +
-                   local.tm_mday * 10000 + local.tm_hour * 100 + local.tm_min;
-        }
-        const std::string_view time = message.time;
-        if (time.size() < 16 || time[4] != '-' || time[7] != '-' || time[10] != 'T' ||
-            time[13] != ':' || time.substr(11, 2) > "23" || time.substr(14, 2) > "59")
-            return -1;
-        int64_t result = 0;
-        for (const std::size_t i : {0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15}) {
-            if (time[i] < '0' || time[i] > '9')
-                return -1;
-            result = result * 10 + (time[i] - '0');
-        }
-        return result;
-    };
-    const auto value = minute(left);
-    return value >= 0 && value == minute(right);
+    const auto value = displayMinute(left);
+    return value >= 0 && value == displayMinute(right);
 }
 bool sendIndicator(const Message &message) {
     return message.own &&
@@ -718,7 +759,10 @@ struct Geometry {
     float scale = 1, font = 16, controlFont = 14, metadataFont = 14, activityFont = 12, timeFont = 11,
           timeGutter = 0, nickGutter = 0, clockWidth = 0, chatWidth = 0, cornerRadius = 0;
     float activityClockWidth = 0;
-    TextFont nickStyle, timeStyle;
+    TextFont nickStyle, timeStyle, dateStyle;
+    const char *dateFormat = chatDateFormats[0].pattern;
+    float messageSpacing = 0;
+    bool twelveHour = false, seconds = false;
     float header = 20, footer = 14, quote = 24, reaction = 29, day = 36, unread = 30;
     float bodyLine = 0, nickLine = 0, nickHeader = 0, activityLine = 0, metadataHeader = 0;
     float verticalPadding = 0, proseWidth = std::numeric_limits<float>::infinity();
@@ -727,8 +771,9 @@ struct Geometry {
     std::string key;
     bool groupsByMinute() const { return conversation && !inlineChannel; }
     bool dense() const { return !bubbles; }
-    float rowGap(bool presence, bool) const {
-        return (presence ? 2.f : metrics.groupedGap) * scale;
+    float spacing(bool presence) const { return presence ? 0 : messageSpacing; }
+    float rowGap(bool presence) const {
+        return (presence ? 2.f : metrics.groupedGap) * scale + spacing(presence);
     }
     float groupGap(bool presence, bool grouped) const {
         return !presence && !grouped ? (metrics.rowGap - metrics.groupedGap) * scale : 0;
@@ -889,24 +934,44 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     } else
         result.footer = 0;
     result.timestamps = model.settings.timestamps;
+    const auto &appearance = model.settings.chatAppearance;
+    result.messageSpacing = std::clamp(appearance.spacing, messageSpacingMin, messageSpacingMax) *
+                            result.scale;
+    result.twelveHour = appearance.twelveHour;
+    result.seconds = appearance.seconds;
+    const auto date = std::ranges::find(chatDateFormats, appearance.dateFormat, &ChatDateFormat::id);
+    if (date != std::end(chatDateFormats))
+        result.dateFormat = date->pattern;
+    result.dateStyle = themeMessageFont();
+    result.dateStyle.weight = FontWeight::Medium;
     result.avatars = model.settings.avatars && model.settings.avatarStyle != "none";
     if (result.tight && result.avatars)
         result.nickHeader = std::max(result.nickHeader, result.metrics.avatarSize * result.scale);
-    if (result.timestamps)
+    if (result.timestamps) {
         for (const auto digit : std::string_view("0123456789-")) {
-            const std::string text = std::string(2, digit) + ":" + std::string(2, digit);
-            result.activityClockWidth =
-                std::max(result.activityClockWidth,
-                         std::ceil(renderer
-                                       .measureText("· " + text, result.activityClockFont(),
-                                                    result.timeStyle)
-                                       .width));
-            result.clockWidth = std::max(
-                result.clockWidth,
-                std::ceil(renderer.measureText(text, result.timeFont, result.timeStyle).width));
-            result.timeGutter = std::max(
-                {result.timeGutter, 44 * result.scale, result.clockWidth + 8 * result.scale});
+            std::string text(activityClockPrefix);
+            text += {digit, digit, ':', digit, digit};
+            if (result.seconds)
+                text += ":" + std::string(2, digit);
+            const auto measureClock = [&] {
+                const auto clock = std::string_view(text).substr(activityClockPrefix.size());
+                result.activityClockWidth = std::max(
+                    result.activityClockWidth,
+                    std::ceil(renderer.measureText(text, result.activityClockFont(), result.timeStyle)
+                                  .width));
+                result.clockWidth = std::max(
+                    result.clockWidth,
+                    std::ceil(renderer.measureText(clock, result.timeFont, result.timeStyle).width));
+            };
+            if (result.twelveHour && digit != '-') {
+                text += " AM";
+                measureClock();
+                text[text.size() - 2] = 'P';
+            }
+            measureClock();
         }
+        result.timeGutter = std::max(44 * result.scale, result.clockWidth + 8 * result.scale);
+    }
     result.header = std::max((result.dense() ? 18 : result.metrics.headerHeight) * result.scale,
                              renderer.fontRowExtent(result.controlFont, themeMessageFont()));
     result.metadataHeader =
@@ -965,6 +1030,9 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     result.key += "|" + model.settings.nickPalette + "|" + std::to_string(themeRevision()) + "|" +
                   std::to_string(model.settings.messageWrapColumns) + "|" +
                   model.settings.avatarStyle;
+    result.key += "|" + std::to_string(result.messageSpacing) + "|" +
+                  std::to_string(result.twelveHour) + "|" + std::to_string(result.seconds) +
+                  "|" + result.dateFormat;
     if (const auto network = model.networks.find(buffer.server); network != model.networks.end())
         result.key += "|" + network->second.caseMapping + "|" + network->second.nick;
     for (const auto &[nick, color] : model.settings.nickColors)
@@ -998,7 +1066,8 @@ std::vector<NickAnnotation> annotateNicks(const Model &model, const Buffer &buff
 
 struct TranscriptView::Impl {
     struct Row {
-        std::string key, id, footerText;
+        std::string key, id, clockLabel, dateLabel;
+        float dateWidth = 0, dateHeight = 0;
         double height = 32;
         float gapHeight = 0;
         size_t signature = 0;
@@ -1011,6 +1080,7 @@ struct TranscriptView::Impl {
         std::array<Color, 2> backdrop, bodyInk, metadataInk;
         bool footerStacked = false;
         bool showClock = true;
+        bool presence = false;
         bool foolOpen = false;
         bool projected = false, hiddenActivity = false, activitySummary = false,
              activityExpanded = false, activityOpen = false;
@@ -1219,6 +1289,7 @@ struct TranscriptView::Impl {
         MessageLayout layout;
         PresenceMode presence;
         int wrapColumns;
+        ChatAppearance chatAppearance;
         bool timestamps, avatars, foolUnread, motion, historyReady, historyPending;
         bool operator==(const LayoutInputs &) const = default;
     };
@@ -1243,6 +1314,7 @@ struct TranscriptView::Impl {
     std::string jumpTarget;
     std::shared_ptr<int> alive = std::make_shared<int>(0);
     std::function<void(std::string, std::optional<InputArea::PointerData>)> onNickMenu;
+    std::function<bool(std::string_view, std::string_view)> onQuote;
     void nickMenu(const std::string &buffer, const std::string &nick,
                   std::optional<InputArea::PointerData> pointer = {}, uint64_t identity = 0) {
         if (buffer != active || !readableIdentity(identity))
@@ -1752,10 +1824,16 @@ struct TranscriptView::Impl {
             return source->second;
         return buffer;
     }
+    static bool sourceCaptionVisible(const Buffer &buffer) {
+        return buffer.kind == "mentions" || buffer.id == GlobalSearchBufferId ||
+               buffer.id == BookmarksBufferId;
+    }
     const Buffer *sourceContext(const Buffer &buffer, const Message &entry) const {
         const bool metadata = !entry.sourceBuffer.empty() || !entry.sourceId.empty() ||
                               !entry.sourceServer.empty() || !entry.sourceTarget.empty();
-        if (buffer.kind == "search" && metadata) {
+        const bool collection = buffer.id == GlobalSearchBufferId || buffer.id == BookmarksBufferId ||
+                                !entry.reactionActor.empty();
+        if ((buffer.kind == "search" || collection) && metadata) {
             const Buffer *source = nullptr;
             if (const auto live = model.buffers.find(entry.sourceBuffer);
                 live != model.buffers.end())
@@ -1786,6 +1864,10 @@ struct TranscriptView::Impl {
                 if (original && original->deleted)
                     return nullptr;
             }
+            if (collection && (!source || !sourceBodyVisible(model, *source, entry.nick, entry.own) ||
+                               (!entry.reactionActor.empty() &&
+                                !sourceBodyVisible(model, *source, entry.reactionActor))))
+                return nullptr;
             return source && (source->kind == "channel" || source->kind == "query") &&
                            source->server == entry.sourceServer &&
                            source->target == entry.sourceTarget
@@ -1843,9 +1925,7 @@ struct TranscriptView::Impl {
             if (index < buffer.messages.size())
                 return readable(buffer, index);
         }
-        const auto policy = effectiveFoolDisplay(model.settings, source->id, source->target);
-        return quote.own || !isFool(model, source->server, quote.nick) ||
-               policy == FoolDisplay::Shown || policy == FoolDisplay::Dimmed;
+        return sourceBodyVisible(model, *source, quote.nick, quote.own);
     }
     std::string privacyPolicy(const Buffer &buffer) const {
         std::string result = std::to_string(int(model.settings.foolDisplay));
@@ -1881,7 +1961,7 @@ struct TranscriptView::Impl {
         if (bufferId != active || pane.buffer != active || found == model.buffers.end() || !entry ||
             !cache || !cache->keys.contains(key) || !readable(found->second, cache->keys.at(key)))
             return;
-        if (found->second.kind == "search") {
+        if (found->second.kind == "search" || !entry->reactionActor.empty()) {
             model.actions.push_back({"search-jump", bufferId, entry->id, {}});
             return;
         }
@@ -2725,6 +2805,21 @@ struct TranscriptView::Impl {
         reply(buffer.id, cache->rows[index].key);
         return true;
     }
+    bool quoteToDraft(const TranscriptMessageTarget &target) {
+        const size_t index = targetIndex(target);
+        if (!onQuote || index == absent)
+            return false;
+        const auto &buffer = model.buffers.at(active);
+        const auto &entry = buffer.messages[index];
+        if ((buffer.kind != "channel" && buffer.kind != "query") || !quotable(buffer, entry))
+            return false;
+        const auto document = parseIrcFormatting(entry.text, themeForegroundColor("on_surface"),
+                                                 themeSurfaceColor("surface_container"));
+        if (!onQuote(buffer.id, document.text))
+            return false;
+        focus(pane.id);
+        return true;
+    }
     bool reactToMessage(const TranscriptMessageTarget &target, std::string emoji) {
         const size_t index = targetIndex(target);
         if (index == absent)
@@ -3009,9 +3104,16 @@ struct TranscriptView::Impl {
     }
     void launch(std::string url, uint64_t identity, bool preview = true) {
         const auto *buffer = current();
-        if (!buffer || !readable(*buffer, identityIndex(identity)) || !allowedUrl(url))
+        const auto index = identityIndex(identity);
+        if (!buffer || !readable(*buffer, index) || !allowedUrl(url))
             return;
-        if (preview && mediaController && mediaController->openUrl(url, identity))
+        const auto &server = sourceServer(*buffer, buffer->messages[index]);
+        if (usesNetworkProxy(model, server)) {
+            model.status = "Opening links is disabled for proxied networks. Copy the URL to "
+                           "open it outside BlastIRC.";
+            return;
+        }
+        if (preview && mediaController && mediaController->openUrl(url, identity, server))
             return;
         if (urlOpeners.size() >= 16) {
             model.status = "Too many URL open requests are still running.";
@@ -3247,9 +3349,35 @@ struct TranscriptView::Impl {
                                  [this, bufferId, key] { openOriginal(bufferId, key); });
             entries.push_back(actionEntry("arrow-up-right"));
         }
+        const auto *bookmarkSource = sourceContext(found->second, *entry);
+        if (bookmarkSource && sourceBodyVisible(model, *bookmarkSource, entry->nick, entry->own) &&
+            !entry->presence && !entry->deleted && !entry->pending && !entry->nick.empty() &&
+            (entry->storageSequence || !entry->sourceId.empty())) {
+            const bool remove = bufferId == BookmarksBufferId;
+            actions.emplace_back(remove ? "Remove bookmark" : "Toggle bookmark",
+                                 [this, bufferId, key, remove] {
+                const auto found = model.buffers.find(bufferId);
+                const auto *current = message(bufferId, key);
+                if (bufferId == active && found != model.buffers.end() && current && cache &&
+                    cache->keys.contains(key) && readable(found->second, cache->keys.at(key)))
+                    model.actions.push_back({remove ? "remove-bookmark" : "bookmark",
+                                             bufferId, current->id, {}});
+            });
+            entries.push_back(actionEntry("bookmark"));
+        }
         if (quotable(found->second, *entry)) {
             actions.emplace_back("Reply", [this, bufferId, key] { reply(bufferId, key); });
             entries.push_back(actionEntry("arrow-back-up"));
+            if (onQuote && (found->second.kind == "channel" || found->second.kind == "query")) {
+                const auto identity = cache->rows[cache->keys.at(key)].focusIdentity;
+                actions.emplace_back("Quote into draft", [this, bufferId, identity] {
+                    TranscriptMessageTarget target{};
+                    target.buffer = bufferId;
+                    target.identity = identity;
+                    quoteToDraft(target);
+                });
+                entries.push_back(actionEntry("blockquote"));
+            }
         }
         if (referenceable(found->second, *entry)) {
             ContextMenuEntry reactions;
@@ -3301,7 +3429,8 @@ struct TranscriptView::Impl {
                 deletion = actionEntry("trash");
             }
         }
-        if (found->second.kind != "mentions" && !entry->nick.empty()) {
+        if (found->second.kind != "mentions" && !found->second.server.empty() &&
+            !entry->nick.empty()) {
             const auto nick = entry->nick;
             actions.emplace_back("Whois " + nick, [this, bufferId, key, nick] {
                 const auto *source = message(bufferId, key);
@@ -3349,22 +3478,20 @@ struct TranscriptView::Impl {
         }
         if (previous >= buffer.messages.size())
             return true;
-        const auto day = [](const Message &entry) {
-            return entry.timestamp           ? localDate(entry.timestamp, "%Y-%m-%d")
-                   : entry.time.size() >= 16 ? entry.time.substr(0, 10)
-                                             : std::string{};
-        };
-        return row.day || day(buffer.messages[index]) != day(buffer.messages[previous]) ||
-               clockText(buffer.messages[index]) != clockText(buffer.messages[previous]);
+        const auto &entry = buffer.messages[index];
+        const auto &prior = buffer.messages[previous];
+        return row.day || ((entry.timestamp != prior.timestamp || !entry.timestamp) &&
+                           displayMinute(entry) != displayMinute(prior));
     }
     void rowState(Row &row, const Buffer &buffer, size_t index) {
         const auto &entry = buffer.messages[index];
+        row.presence = entry.presence;
         if (!row.projected)
             row.unread = index == cache->divider;
         const size_t previous = row.projected ? row.previousVisible : index ? index - 1 : absent;
-        row.day =
-            previous == absent || localDate(entry.timestamp, "%Y-%m-%d") !=
-                                      localDate(buffer.messages[previous].timestamp, "%Y-%m-%d");
+        row.day = previous == absent ||
+                  (entry.timestamp != buffer.messages[previous].timestamp &&
+                   displayDay(entry.timestamp) != displayDay(buffer.messages[previous].timestamp));
         const auto &g = cache->geometry;
         row.grouped = false;
         if (buffer.kind != "mentions" && buffer.kind != "search" &&
@@ -3432,12 +3559,12 @@ struct TranscriptView::Impl {
                          g.groupGap(entry.presence, row.grouped) +
                          (!collapsed && g.authorHeader(row.grouped, entry.presence) ? header : 0) +
                          (entry.reply.empty() ? 0 : g.quote) +
-                         (buffer.kind == "mentions" ? g.metadataHeader : 0);
+                         (sourceCaptionVisible(buffer) ? g.metadataHeader : 0);
         const float footer = g.footerVisible(entry, row.showClock)
                                  ? g.footerExtent(entry, bodyWidth, row.showClock) + g.footerGap()
                                  : 0;
         row.height = row.bodyOffset + row.bodyHeight + footer + paddingY +
-                     g.rowGap(entry.presence, row.grouped);
+                     g.rowGap(entry.presence);
         if (!entry.reactions.empty())
             row.height += g.reaction;
         row.height += row.gapHeight;
@@ -3604,7 +3731,7 @@ struct TranscriptView::Impl {
                                            : index + 1;
             size_t end = retainedEnd;
             size_t count = retainedEnd > index + 1 ? c.rows[index].activityCount : 1;
-            const auto day = localDate(entry.timestamp, "%Y-%m-%d");
+            const auto day = displayDay(entry.timestamp);
             while (end < c.rows.size()) {
                 const auto &next = buffer.messages[end];
                 if (next.presence && next.own && next.activity == ActivityKind::Join) {
@@ -3613,7 +3740,7 @@ struct TranscriptView::Impl {
                 }
                 if (end == c.divider || !typedActivity(next) || foolish(buffer, next) ||
                     (mode == PresenceMode::Smart && !smartEligible[end]) ||
-                    localDate(next.timestamp, "%Y-%m-%d") != day)
+                    displayDay(next.timestamp) != day)
                     break;
                 ++count;
                 ++end;
@@ -3707,7 +3834,13 @@ struct TranscriptView::Impl {
             const float fontRatio = c.geometry.font > 0 ? g.font / c.geometry.font : 1;
             c.heights.clear();
             for (auto &row : c.rows) {
-                row.height = std::max(double(24 * g.scale), row.height * widthRatio * fontRatio);
+                if (!row.hiddenActivity) {
+                    row.height -= c.geometry.spacing(row.presence);
+                    if (widthRatio != 1 || fontRatio != 1)
+                        row.height =
+                            std::max(double(24 * g.scale), row.height * widthRatio * fontRatio);
+                    row.height += g.spacing(row.presence);
+                }
                 row.measured = false;
                 row.fragments.clear();
                 row.lines.clear();
@@ -4039,6 +4172,18 @@ struct TranscriptView::Impl {
             return 0;
         const double oldHeight = row.height;
         row.signature = fingerprint;
+        row.clockLabel = row.showClock ? clockText(entry, g.twelveHour, g.seconds) : "";
+        if (row.showClock && notice)
+            row.clockLabel.insert(0, activityClockPrefix);
+        row.dateLabel.clear();
+        if (row.day) {
+            row.dateLabel = localDate(entry.timestamp, g.dateFormat);
+            if (row.dateLabel.empty())
+                row.dateLabel = "Undated history";
+            const auto metrics = renderer.measureText(row.dateLabel, 12 * g.scale, g.dateStyle, 0, 1);
+            row.dateWidth = metrics.width + 16 * g.scale;
+            row.dateHeight = metrics.bottom - metrics.top + 8 * g.scale;
+        }
         row.id = entry.id;
         c.ids[row.id] = index;
         row.friendAuthor = friendAuthor;
@@ -4098,7 +4243,7 @@ struct TranscriptView::Impl {
         if (mediaController)
             mediaController->bind(row.focusIdentity, row.previewUrl,
                                   readable(buffer, index) && !entry.presence && !entry.deleted,
-                                  !foolish(buffer, entry));
+                                  !foolish(buffer, entry), sourceServer(buffer, entry));
         row.bodyHeight = layout.height;
         row.fragmentsReady = true;
         row.selectionGeometryReady = false;
@@ -4148,7 +4293,7 @@ struct TranscriptView::Impl {
                     std::max({row.authorHeader, size, row.authorOffset + chipHeight + 3 * g.scale});
             }
         }
-        row.footerText = g.bubbles && !entry.presence && row.showClock ? clockText(entry) : "";
+        const bool footerClock = g.bubbles && !entry.presence && row.showClock;
         const bool status = g.bubbles && !entry.presence && sendIndicator(entry);
         const float statusSize = status ? g.statusSize() : 0;
         const float naturalFooter =
@@ -4209,12 +4354,12 @@ struct TranscriptView::Impl {
         }
         if (mediaController && !row.previewUrl.empty() && readable(buffer, index))
             row.contentWidth = std::min(bodyMax, std::max(row.contentWidth, 320 * g.scale));
-        row.footerStacked = !row.footerText.empty() && status && naturalFooter > row.contentWidth;
-        row.clockWidth = row.footerText.empty() ? 0 : std::min(g.clockWidth, row.contentWidth);
+        row.footerStacked = footerClock && status && naturalFooter > row.contentWidth;
+        row.clockWidth = footerClock ? std::min(g.clockWidth, row.contentWidth) : 0;
         TextMetrics footerMetrics{};
-        if (!row.footerText.empty())
+        if (footerClock)
             footerMetrics =
-                renderer.measureText(row.footerText, g.timeFont, g.timeStyle, row.clockWidth, 0,
+                renderer.measureText(row.clockLabel, g.timeFont, g.timeStyle, row.clockWidth, 0,
                                      TextAlign::End, TextEllipsize::End, false);
         row.footerAscent = -footerMetrics.top;
         row.clockHeight = footerMetrics.bottom - footerMetrics.top;
@@ -4272,9 +4417,9 @@ struct TranscriptView::Impl {
                 include(entry.nick, nickWidth - marker, align, true);
             }
             if (row.showClock) {
-                const auto clock = clockText(entry);
+                const auto &clock = row.clockLabel;
                 if (notice)
-                    include("· " + clock, g.activityClockWidth, TextAlign::Start, false);
+                    include(clock, g.activityClockWidth, TextAlign::Start, false);
                 else
                     include(clock,
                             g.channel && !g.inlineChannel && !stackedEmote && !entry.presence
@@ -4307,7 +4452,7 @@ struct TranscriptView::Impl {
             row.bodyOffset +=
                 g.channel ? row.prefixHeight + g.stackedHeaderGap() : row.authorHeader;
         row.bodyOffset += row.quoteHeight;
-        if (buffer.kind == "mentions")
+        if (sourceCaptionVisible(buffer))
             row.bodyOffset += g.metadataHeader;
         if (!collapsed && ((emote && (g.bubbles || stackedEmote)) ||
                            (g.channel && g.inlineChannel && !entry.presence && row.prefixHeight > 0) ||
@@ -4384,7 +4529,7 @@ struct TranscriptView::Impl {
                                             metrics.avatarSize * g.scale));
         if (g.footerVisible(entry, row.showClock))
             row.footerOffset = float(row.height) - paddingY - row.footerHeight;
-        row.height += g.rowGap(entry.presence, row.grouped);
+        row.height += g.rowGap(entry.presence);
         row.height += row.gapHeight;
         row.measured = true;
         row.revision = ++c.revision;
@@ -4561,7 +4706,8 @@ struct TranscriptView::Impl {
         const float friendExtent = row.friendAuthor ? 18 * g.scale : 0;
         slot.index = index;
         slot.area->setPosition(0, float(c.header + c.heights.prefix(index) + row.gapHeight));
-        slot.area->setSize(c.width, float(row.height - row.gapHeight));
+        slot.area->setSize(c.width, float(row.height - row.gapHeight) -
+                                        std::max(0.f, g.spacing(entry.presence)));
         slot.area->setVisible(true);
         const bool rowReadable = readable(buffer, index);
         slot.area->setFocusable(rowReadable || row.activitySummary);
@@ -4592,7 +4738,7 @@ struct TranscriptView::Impl {
             }
         const auto avatarColor = nickColor(model, entry.nick, sourceServer(buffer, entry));
         std::string_view sourceCaption;
-        if (buffer.kind == "mentions")
+        if (sourceCaptionVisible(buffer))
             if (const auto *source = sourceContext(buffer, entry))
                 sourceCaption = serverDisplayName(model, source->server);
         if (!rebound && !focusRebound && slot.revision == row.revision &&
@@ -4650,16 +4796,16 @@ struct TranscriptView::Impl {
         addRowPaint(*slot.area, std::move(decorations));
         auto rowClip = std::make_unique<Node>();
         slot.rowClip = rowClip.get();
-        rowClip->setSize(c.width, float(row.height - row.gapHeight));
+        rowClip->setSize(c.width, slot.area->height());
         rowClip->setClipChildren(!g.bubbles);
         addRowPaint(*slot.area, std::move(rowClip));
         auto content = std::make_unique<Node>();
         slot.content = content.get();
-        slot.content->setSize(c.width, float(row.height - row.gapHeight));
+        slot.content->setSize(c.width, slot.area->height());
         // Traditional entrances stay inside their stable row and the scroller viewport.
         slot.area->setClipChildren(false);
         slot.rowClip->addChild(std::move(content));
-        const float gap = g.rowGap(entry.presence, row.grouped);
+        const float gap = g.rowGap(entry.presence);
         const float padding = notice ? g.activityPadding() : g.padding(entry.presence);
         const float avatarLane = g.avatarLane(entry.presence);
         const auto senderInk = [&](const Message &sender) {
@@ -4717,15 +4863,11 @@ struct TranscriptView::Impl {
         }
         float separatorY = 0;
         if (row.day) {
-            const auto date =
-                entry.timestamp ? localDate(entry.timestamp, "%A, %B %e, %Y") : "Undated history";
-            auto font = themeMessageFont();
-            font.weight = FontWeight::Medium;
+            const auto &date = row.dateLabel;
             const float fontSize = 12 * g.scale;
-            const auto metrics = renderer.measureText(date, fontSize, font, 0, 1);
-            const float width = std::min(metrics.width + 16 * g.scale,
+            const float width = std::min(row.dateWidth,
                                          std::max(1.f, 2 * c.width - view.width() - 8 * g.scale));
-            const float height = metrics.bottom - metrics.top + 8 * g.scale;
+            const float height = row.dateHeight;
             auto chip = std::make_unique<InputArea>();
             chip->setPosition((view.width() - width) * .5f, (g.day - height) * .5f);
             chip->setSize(width, height);
@@ -4743,9 +4885,10 @@ struct TranscriptView::Impl {
                       themePairedForeground(over(themeConversationBackdrop(),
                                                  themeSurfaceColor("surface_container_high")),
                                             themeForegroundColor("on_surface_variant")),
-                      font);
+                      g.dateStyle);
             day->setMinWidth(std::max(1.f, width - 16 * g.scale));
             day->setTextAlign(TextAlign::Center);
+            day->setEllipsize(TextEllipsize::End);
             day->setHitTestVisible(false);
             slot.decorations->addChild(std::move(chip));
             separatorY += g.day;
@@ -4902,20 +5045,20 @@ struct TranscriptView::Impl {
                 slot.content->addChild(std::move(hit));
             };
             if (row.showClock && notice) {
-                prefix("· " + clockText(entry), x + row.contentWidth + g.activityClockGap(),
+                prefix(row.clockLabel, x + row.contentWidth + g.activityClockGap(),
                        g.activityClockWidth, false);
             } else if (row.showClock && !stacked)
-                prefix(clockText(entry), surfaceX + padding, g.timeGutter - 4 * g.scale, false);
+                prefix(row.clockLabel, surfaceX + padding, g.timeGutter - 4 * g.scale, false);
             if (!stackedEmote && g.nickVisible(row.grouped, entry.presence))
                 prefix(entry.nick, surfaceX + padding + (stacked ? 0 : g.timeGutter),
                        g.channelNickWidth(row.showClock), true);
             if (row.showClock && stacked)
-                prefix(clockText(entry), clusterEnd + 8 * g.scale, g.clockWidth, false);
+                prefix(row.clockLabel, clusterEnd + 8 * g.scale, g.clockWidth, false);
             if (stacked && g.nickVisible(row.grouped, entry.presence))
                 y += row.prefixHeight + g.stackedHeaderGap();
         }
         if (g.dense() && !g.channel && !entry.presence && row.showClock)
-            slot.labelInk.emplace_back(label(*slot.content, clockText(entry), surfaceX, y,
+            slot.labelInk.emplace_back(label(*slot.content, row.clockLabel, surfaceX, y,
                                              std::max(1.f, row.prefixWidth - 4 * g.scale),
                                              g.timeFont, row.metadataInk[0], g.timeStyle,
                                              entry.time),
@@ -5001,14 +5144,25 @@ struct TranscriptView::Impl {
             });
             y += row.authorHeader;
         }
-        if (buffer.kind == "mentions") {
+        if (sourceCaptionVisible(buffer)) {
             const auto *source = sourceContext(buffer, entry);
             std::string context;
-            if (source)
-                context = slot.sourceCaption + " / " + source->target;
+            if (source) {
+                context = slot.sourceCaption;
+                if (buffer.kind != "mentions" || !entry.reactionActor.empty()) {
+                    if (context == "Network")
+                        context = source->server;
+                    else if (context != source->server)
+                        context += " (" + source->server + ")";
+                }
+                context += " / " + source->target;
+            }
+            if (!entry.reactionActor.empty())
+                context = entry.reactionActor + " reacted " + entry.reactionEmoji + " · " + context;
             float contextX = x;
             float contextWidth = row.contentWidth;
-            if (!g.bubbles && readable(buffer, index)) {
+            if (buffer.kind == "mentions" && entry.reactionActor.empty() &&
+                !g.bubbles && readable(buffer, index)) {
                 auto actorFont = themeMessageFont();
                 actorFont.weight = FontWeight::Bold;
                 const float actorWidth =
@@ -5230,7 +5384,8 @@ struct TranscriptView::Impl {
             preview->setOpenLink([this](std::string url, uint64_t identity) {
                 launch(std::move(url), identity, false);
             });
-            preview->bind(row.focusIdentity, row.previewUrl, true, !this->foolish(buffer, entry));
+            preview->bind(row.focusIdentity, row.previewUrl, true, !this->foolish(buffer, entry),
+                          sourceServer(buffer, entry));
             preview->setPosition(x, row.previewOffset);
             preview->setSize(row.contentWidth, row.previewHeight);
             preview->sync(renderer, row.contentWidth, g.scale);
@@ -5259,10 +5414,10 @@ struct TranscriptView::Impl {
             slot.reactions.push_back({button.get(), x + reaction.x, reaction.y + 3 * g.scale});
             addRowPaint(*slot.content, std::move(button));
         }
-        if (!row.footerText.empty()) {
+        if (g.bubbles && !entry.presence && row.showClock) {
             auto time = std::make_unique<TextNode>();
             slot.bubbleTime = time.get();
-            time->setText(row.footerText);
+            time->setText(row.clockLabel);
             time->setFontSize(g.timeFont);
             setTextFont(*time, g.timeStyle);
             time->setMaxLines(0);
@@ -5722,6 +5877,7 @@ struct TranscriptView::Impl {
         const auto &entry = buffer.messages[index];
         size_t result = signature(entry, index ? &buffer.messages[index - 1] : nullptr);
         result ^= size_t(row.showClock) << 17 | size_t(row.grouped) << 19;
+        result ^= size_t(row.day) << 20;
         result ^= size_t(friendAuthor) << 18;
         if (row.activitySummary && !row.activityExpanded)
             result ^= std::hash<std::string>{}(row.activityLabel);
@@ -5761,6 +5917,7 @@ struct TranscriptView::Impl {
                                 messageLayout(settings, presentation),
                                 effectivePresenceMode(settings, buffer.id, buffer.target),
                                 settings.messageWrapColumns,
+                                settings.chatAppearance,
                                 settings.timestamps,
                                 settings.avatars,
                                 settings.foolUnread,
@@ -5919,8 +6076,9 @@ struct TranscriptView::Impl {
         history->setText(buffer->loading ? "Loading history…" : "Load older messages");
         empty->setVisible(buffer->messages.empty());
         empty->setText(buffer->loading           ? "Loading messages…"
+                       : buffer->id == BookmarksBufferId ? "No saved bookmarks."
                        : buffer->kind == "search"   ? "No matching messages."
-                       : buffer->kind == "mentions" ? "No mentions yet."
+                       : buffer->kind == "mentions" ? "No matching activity."
                                                     : "No messages yet");
         size_t typerCount = 0;
         bool typersChanged = false;
@@ -6315,7 +6473,8 @@ struct TranscriptView::Impl {
                 }
                 if (key.pressed && !key.preedit && !key.modifiers && key.sym == XKB_KEY_Return &&
                     !slot.area->excludeSubtreeFromTabOrder())
-                    if (const auto *buffer = current(); buffer && buffer->kind == "search") {
+                    if (const auto *buffer = current();
+                        buffer && (buffer->kind == "search" || sourceCaptionVisible(*buffer))) {
                         openOriginal(slot.buffer, slot.key);
                         return;
                     }
@@ -6368,8 +6527,9 @@ struct TranscriptView::Impl {
                 captured->index = index;
                 captured->area->setPosition(
                     0, float(c.header + c.heights.prefix(index) + c.rows[index].gapHeight));
-                captured->area->setSize(c.width,
-                                        float(c.rows[index].height - c.rows[index].gapHeight));
+                captured->area->setSize(
+                    c.width, float(c.rows[index].height - c.rows[index].gapHeight) -
+                                 std::max(0.f, g.spacing(buffer->messages[index].presence)));
             }
         }
         for (size_t i = 0; i < slots.size(); ++i)
@@ -6889,6 +7049,10 @@ void TranscriptView::setOnNickMenu(
     std::function<void(std::string, std::optional<InputArea::PointerData>)> callback) {
     impl->onNickMenu = std::move(callback);
 }
+void TranscriptView::setOnQuote(
+    std::function<bool(std::string_view, std::string_view)> callback) {
+    impl->onQuote = std::move(callback);
+}
 void TranscriptView::setInputDispatcher(InputDispatcher &dispatcher) {
     if (impl->dispatcher != &dispatcher) {
         impl->cancelFocusReveal();
@@ -6930,6 +7094,9 @@ TranscriptView::resolveMessage(const TranscriptMessageTarget &target) const {
 }
 bool TranscriptView::replyToMessage(const TranscriptMessageTarget &target) {
     return impl->replyToMessage(target);
+}
+bool TranscriptView::quoteToDraft(const TranscriptMessageTarget &target) {
+    return impl->quoteToDraft(target);
 }
 bool TranscriptView::reactToMessage(const TranscriptMessageTarget &target, std::string emoji) {
     return impl->reactToMessage(target, std::move(emoji));

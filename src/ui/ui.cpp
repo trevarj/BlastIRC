@@ -25,6 +25,7 @@
 #include <bitset>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <core/input/key_chord.h>
 #include <core/input/key_modifiers.h>
@@ -36,6 +37,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <filesystem>
+#include <future>
 #include <iterator>
 #include <optional>
 #include <render/animation/animation_manager.h>
@@ -49,6 +51,7 @@
 #include <span>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <thread>
 #include <ui/builders.h>
 #include <ui/controls/button.h>
 #include <ui/controls/context_menu.h>
@@ -412,6 +415,7 @@ class UploadPreview final : public Box {
     }
 
     void showForReview(bool show) { setVisible(show && (pending_ || image_)); }
+    bool previewUnavailable() const { return !path_.empty() && !pending_ && !image_; }
 
     void prepare(Renderer &renderer, float width, float heightCap, float scale) {
         if (pending_) {
@@ -971,47 +975,9 @@ struct Ui::Impl {
     std::map<std::uint32_t, std::string> repeatCommands;
     std::uint32_t titleClickTime = 0;
     platform::FilePicker filePicker;
+    uint64_t dccOpenRequest = 0;
     // Declared before the uploader so its worker stops before private source cleanup.
-    struct PrivateUpload {
-        std::string path;
-        ~PrivateUpload() { clear(); }
-        void clear() {
-            if (!path.empty())
-                ::unlink(path.c_str());
-            path.clear();
-        }
-        bool create(std::string_view bytes, std::uint64_t cap, std::string_view mime) {
-            clear();
-            if (bytes.empty() || bytes.size() > cap)
-                return false;
-            const std::string_view suffix = mime == "image/png"    ? ".png"
-                                            : mime == "image/jpeg" ? ".jpg"
-                                            : mime == "image/webp" ? ".webp"
-                                            : mime == "image/gif"  ? ".gif"
-                                                                   : ".txt";
-            std::string name = "/tmp/blast-upload-XXXXXX" + std::string(suffix);
-            const int fd = ::mkstemps(name.data(), static_cast<int>(suffix.size()));
-            if (fd < 0)
-                return false;
-            path = std::move(name);
-            bool ok = ::fchmod(fd, S_IRUSR | S_IWUSR) == 0;
-            std::size_t done = 0;
-            while (ok && done < bytes.size()) {
-                const auto count = ::write(fd, bytes.data() + done, bytes.size() - done);
-                if (count < 0 && errno == EINTR)
-                    continue;
-                if (count <= 0)
-                    ok = false;
-                else
-                    done += static_cast<std::size_t>(count);
-            }
-            if (::close(fd) != 0)
-                ok = false;
-            if (!ok)
-                clear();
-            return ok;
-        }
-    } privateUpload;
+    StagedUpload privateUpload;
     Clipboard *payloadClipboard = dynamic_cast<Clipboard *>(&clipboard);
     std::uint64_t uploadPayloadRequest = 0;
     enum class UploadSource { File, Text, Clipboard, Image };
@@ -1021,11 +987,15 @@ struct Ui::Impl {
     Input *uploadText = nullptr;
     UploadPreview *uploadPreview = nullptr;
     bool uploadFocusRequested = false;
+    bool uploadDraftChanged = false;
+    std::future<UploadRequest> uploadCredentialResult;
+    std::jthread uploadCredentialWorker;
     Uploader uploader;
     enum class UploadStage {
         Closed,
         Choosing,
         Reading,
+        Preparing,
         Editing,
         Review,
         Uploading,
@@ -1049,7 +1019,7 @@ struct Ui::Impl {
           *uploadDetail = nullptr, *uploadHostTitle = nullptr, *uploadHostAddress = nullptr,
           *uploadVisibility = nullptr, *uploadCredentials = nullptr, *uploadNotice = nullptr,
           *uploadResult = nullptr;
-    std::array<Button *, 7> uploadButtons{};
+    std::array<Button *, 8> uploadButtons{};
     std::uint64_t uploadMenuGeneration = 0;
     Node *uploadMenuAnchor = nullptr;
     bool uploadMenuDismissed = false;
@@ -1379,12 +1349,13 @@ struct Ui::Impl {
     void updateRegularPanelModes();
     void layoutPanels(WorkspaceRect area, float railWidth, float navigationWidth, float peopleWidth,
                       bool panelResize);
-    static bool isUnreadChat(const Buffer &buffer) {
-        return buffer.unread > 0 && !buffer.muted &&
-               (buffer.kind == "channel" || buffer.kind == "query");
+    bool isUnreadChat(const Buffer &buffer) const {
+        return (buffer.kind == "channel" || buffer.kind == "query") &&
+               (visibleUnreadCount(model.settings, buffer) > 0 ||
+                ui_logic::hasUnreadMention(model, buffer));
     }
     bool hasUnreadChat() const {
-        return std::any_of(model.buffers.begin(), model.buffers.end(), [](const auto &entry) {
+        return std::any_of(model.buffers.begin(), model.buffers.end(), [this](const auto &entry) {
             return isUnreadChat(entry.second);
         });
     }
@@ -1439,15 +1410,21 @@ struct Ui::Impl {
     void selectServer(std::string_view name);
     void persistShell();
     bool uploadTrustCurrent() const {
+        if (usesNetworkProxy(model, uploadSource))
+            return false;
         if (uploadAuthorizationRevoked)
             return false;
         if (uploadConfig.provider == UploadProvider::Soju)
             return uploadSojuAvailable();
-        if (uploadConfig.provider == UploadProvider::Custom) {
+        if (uploadConfig.provider == UploadProvider::Custom ||
+            tokenUploadProvider(uploadConfig.provider)) {
             const auto &current = model.settings.uploads;
-            return current.customEndpoint == uploadConfig.customEndpoint &&
+            return (uploadConfig.provider == UploadProvider::Custom ||
+                    current.provider == uploadConfig.provider) &&
+                   current.customEndpoint == uploadConfig.customEndpoint &&
                    current.username == uploadConfig.username &&
-                   current.password == uploadConfig.password;
+                   current.password == uploadConfig.password &&
+                   current.passwordRef == uploadConfig.passwordRef;
         }
         return true;
     }
@@ -1499,6 +1476,10 @@ struct Ui::Impl {
             finishReactionPicker();
             media->invalidate();
             queue(model, "save");
+            return true;
+        }
+        if (command.starts_with("notification-level:")) {
+            queue(model, "notification_buffer", std::string(buffer), std::string(command.substr(19)));
             return true;
         }
         const bool mute = command == "mute-buffer" || command == "unmute-buffer";
@@ -1593,6 +1574,9 @@ struct Ui::Impl::PaneView final : Node {
             [this](std::string command, std::optional<InputArea::PointerData> pointer) {
                 ui.run(std::move(command), std::move(pointer));
             });
+        transcript->setOnQuote([this](std::string_view buffer, std::string_view text) {
+            return ui.editors.prependQuote(pane, buffer, text);
+        });
         if (ui.dispatcher) {
             titleLine->setInputDispatcher(*ui.dispatcher);
             transcript->setInputDispatcher(*ui.dispatcher);
@@ -2393,12 +2377,14 @@ void Ui::Impl::createUploadPanel() {
     uploadText->setPlaceholder("Type or paste text…");
     uploadText->setVisible(false);
     uploadText->setOnChange([this](const std::string &) {
+        if (uploadStage == UploadStage::Preparing && uploadMime == "text/plain")
+            uploadDraftChanged = true;
         if ((uploadStage == UploadStage::Review || uploadStage == UploadStage::Error) &&
             uploadMime == "text/plain" && !uploadFile.path.empty()) {
             uploadStage = UploadStage::Editing;
             uploadFile = {};
             uploadFileIdentity.reset();
-            privateUpload.clear();
+            privateUpload = {};
             uploadPreview->reset();
             uploadMessage = "Text changed; review again before uploading";
         }
@@ -2418,10 +2404,10 @@ void Ui::Impl::createUploadPanel() {
     auto actions = ui::row({.justify = FlexJustify::End, .fillWidth = true});
     uploadActions = actions.get();
     actions->setWrap(true);
-    static constexpr std::array<std::string_view, 7> commands = {
+    static constexpr std::array<std::string_view, 8> commands = {
         "upload-start",       "upload-insert",  "upload-copy", "upload-close",
-        "upload-review-text", "upload-default", "upload-host"};
-    for (const std::size_t i : {6u, 5u, 3u, 2u, 1u, 4u, 0u}) {
+        "upload-review-text", "upload-default", "upload-host", "upload-reduce"};
+    for (const std::size_t i : {6u, 5u, 3u, 2u, 1u, 7u, 4u, 0u}) {
         auto button = std::make_unique<Button>();
         button->setVariant(i == 0 || i == 1 || i == 4 ? ButtonVariant::Primary
                            : i == 2 || i == 6         ? ButtonVariant::Outline
@@ -2430,9 +2416,11 @@ void Ui::Impl::createUploadPanel() {
         button->setTabStop(true);
         button->inputArea()->setTabFocusKey(std::string(commands[i]));
         button->inputArea()->setFocusOnPointerPress(false);
-        button->setOnClick(
-            [this, command = std::string(commands[i])] { pending.push_back(command); });
-        auto &row = i >= 5 ? *hostActions : *actions;
+        button->setOnClick([this, command = std::string(commands[i]), i] {
+            pending.push_back(i == 0 && privateUpload.requiresOriginalConsent ? "upload-original"
+                                                                              : command);
+        });
+        auto &row = i == 5 || i == 6 ? *hostActions : *actions;
         uploadButtons[i] = static_cast<Button *>(row.addChild(std::move(button)));
     }
     host->addChild(std::move(hostActions));
@@ -2453,6 +2441,10 @@ void Ui::Impl::showUploadMenu(std::uint64_t pane, const std::string &buffer, Nod
     const auto source = model.buffers.find(buffer);
     if (!origin || source == model.buffers.end() || !anchor.popupContext())
         return;
+    if (usesNetworkProxy(model, source->second.server)) {
+        model.status = "Uploads are disabled for proxied networks.";
+        return;
+    }
     uploadOrigin = *origin;
     uploadSource = source->second.server;
     uploadSourceTarget = source->second.kind == "server" ? "Server log" : source->second.target;
@@ -2511,11 +2503,11 @@ void Ui::Impl::showUploadHosts() {
     const auto generation = ++uploadMenuGeneration;
     uploadMenuDismissed = false;
     std::vector<ContextMenuEntry> entries;
-    static constexpr std::array<std::string_view, 8> providerIcons = {
-        "clipboard", "upload", "cloud", "clock", "cat", "network", "link", "server"};
-    for (auto provider : {UploadProvider::CrafterBin, UploadProvider::X0At, UploadProvider::Uguu,
-                          UploadProvider::Litterbox, UploadProvider::Catbox, UploadProvider::CNet,
-                          UploadProvider::Custom, UploadProvider::Soju}) {
+    static constexpr std::array<std::string_view, 10> providerIcons = {
+        "clipboard", "upload", "cloud", "clock", "cat", "network", "link", "server", "server",
+        "server"};
+    for (std::size_t index = 0; index < providerIcons.size(); ++index) {
+        const auto provider = static_cast<UploadProvider>(index);
         ContextMenuEntry entry{};
         entry.value = static_cast<std::size_t>(provider);
         entry.label = std::string(uploadProviderLabel(provider));
@@ -2525,15 +2517,19 @@ void Ui::Impl::showUploadHosts() {
         if (provider == UploadProvider::Soju)
             entry.enabled = uploadSojuAvailable();
         else if (provider == UploadProvider::Custom)
-            entry.enabled = safeUploadUrl(model.settings.uploads.customEndpoint) &&
+            entry.enabled = !tokenUploadProvider(model.settings.uploads.provider) &&
+                            safeUploadUrl(model.settings.uploads.customEndpoint) &&
                             !model.settings.uploads.customEndpoint.contains('#');
+        else if (tokenUploadProvider(provider))
+            entry.enabled = model.settings.uploads.provider == provider &&
+                            !uploadEndpoint(model.settings.uploads).empty();
         if (!entry.enabled)
             entry.label += provider == UploadProvider::Soju ? " — unavailable for this source"
                                                             : " — configure in Settings";
         entries.push_back(std::move(entry));
     }
     ContextMenuEntry settings{};
-    settings.value = 8;
+    settings.value = providerIcons.size();
     settings.label = "Web host settings…";
     settings.icon = "settings";
     entries.push_back(std::move(settings));
@@ -2549,7 +2545,7 @@ void Ui::Impl::showUploadHosts() {
     request.maxMenuWidth = 440 * scale;
     request.fontSize = 14 * scale;
     request.font = themeUiFont();
-    request.maxVisibleOptions = 10;
+    request.maxVisibleOptions = 11;
     request.selectedIndex = static_cast<std::size_t>(uploadConfig.provider);
     request.menu = std::move(entries);
     SelectPopupContext::DropdownCallbacks callbacks{};
@@ -2571,18 +2567,23 @@ void Ui::Impl::selectUploadHost(std::size_t value) {
         return;
     ++uploadMenuGeneration;
     uploadMenuAnchor = nullptr;
-    if (value == 8) {
+    if (value == static_cast<std::size_t>(UploadProvider::Chibisafe) + 1) {
         pending.push_back("settings-uploads");
         return;
     }
-    if (value > static_cast<std::size_t>(UploadProvider::Soju))
+    if (value > static_cast<std::size_t>(UploadProvider::Chibisafe))
         return;
     auto next = model.settings.uploads;
     next.provider = static_cast<UploadProvider>(value);
     next.maxBytes = std::min(next.maxBytes, uploadProviderLimit(next.provider));
-    if (next.provider != UploadProvider::Custom) {
+    const auto configured = model.settings.uploads.provider;
+    if ((tokenUploadProvider(next.provider) && next.provider != configured) ||
+        (next.provider == UploadProvider::Custom && tokenUploadProvider(configured)))
+        return;
+    if (next.provider != UploadProvider::Custom && !tokenUploadProvider(next.provider)) {
         next.username.clear();
         next.password.clear();
+        next.passwordRef.clear();
     }
     std::string authority;
     if (next.provider != UploadProvider::Soju)
@@ -2676,36 +2677,39 @@ void Ui::Impl::beginUploadSource() {
 
 void Ui::Impl::prepareUploadBytes() {
     const bool editing = uploadStage == UploadStage::Editing;
-    const auto cap = std::min(uploadConfig.maxBytes, uploadProviderLimit(uploadConfig.provider));
-    uploadFile = {};
-    uploadFileIdentity.reset();
-    if (!privateUpload.create(uploadBytes, cap, uploadMime)) {
+    if (uploadBytes.empty() || (editing && uploadBytes.size() > uploadConfig.maxBytes)) {
         uploadBytes.clear();
         uploadStage = editing ? UploadStage::Editing : UploadStage::Error;
-        uploadMessage = "Source is empty, exceeds the host limit, or could not be staged privately";
+        uploadMessage = "The source is empty or exceeds the host limit.";
         return;
     }
-    uploadBytes.clear();
-    const auto identity = inspectUploadFile(privateUpload.path);
-    if (!identity || identity->size > cap) {
-        privateUpload.clear();
-        uploadStage = editing ? UploadStage::Editing : UploadStage::Error;
-        uploadMessage = "Private source could not be reviewed";
-        return;
+    UploadPreparation request;
+    request.bytes = std::move(uploadBytes);
+    request.mime = uploadMime;
+    if (uploader.prepare(std::move(request))) {
+        uploadStage = UploadStage::Preparing;
+        uploadDraftChanged = false;
+        uploadCancelRequested = false;
+        uploadMessage.clear();
     }
-    uploadFile.path = privateUpload.path;
-    uploadFile.mime = uploadMime;
-    uploadFile.name = uploadMime.starts_with("image/") ? "Clipboard image" : "Text paste";
-    uploadFile.identity = *identity;
-    uploadFile.size = identity->size;
-    uploadFileIdentity = *identity;
-    if (uploadMime.starts_with("image/"))
-        uploadPreview->reset(uploadFile.path, uploadFileIdentity);
-    uploadStage = UploadStage::Review;
-    uploadMessage.clear();
 }
 
 void Ui::Impl::uploadAction(std::string_view action) {
+    if (action == "upload-reduce" &&
+        (uploadStage == UploadStage::Review || uploadStage == UploadStage::Error) &&
+        privateUpload.canReduce && uploadFileIdentity && uploadTrustCurrent()) {
+        UploadPreparation request;
+        request.path = uploadFile.path;
+        request.mime = uploadFile.mime;
+        request.identity = uploadFileIdentity;
+        request.reduce = true;
+        if (uploader.prepare(std::move(request))) {
+            uploadStage = UploadStage::Preparing;
+            uploadCancelRequested = false;
+            uploadMessage.clear();
+        }
+        return;
+    }
     if (action == "upload-host" &&
         (uploadStage == UploadStage::Editing || uploadStage == UploadStage::Review ||
          uploadStage == UploadStage::Error)) {
@@ -2719,6 +2723,13 @@ void Ui::Impl::uploadAction(std::string_view action) {
     }
     if (action == "upload-default" && uploadTrustCurrent() && uploadStage != UploadStage::Closed &&
         uploadStage != UploadStage::Uploading) {
+        if (tokenUploadProvider(model.settings.uploads.provider) &&
+            model.settings.uploads.provider != uploadConfig.provider) {
+            model.settings.uploads.customEndpoint = UploadConfig{}.customEndpoint;
+            model.settings.uploads.username.clear();
+            model.settings.uploads.password.clear();
+            model.settings.uploads.passwordRef.clear();
+        }
         model.settings.uploads.provider = uploadConfig.provider;
         model.settings.uploads.maxBytes =
             std::min(model.settings.uploads.maxBytes, uploadProviderLimit(uploadConfig.provider));
@@ -2738,19 +2749,24 @@ void Ui::Impl::uploadAction(std::string_view action) {
     }
     if (action == "upload-close") {
         if (uploadStage == UploadStage::Uploading) {
+            uploadCredentialWorker.request_stop();
             uploader.cancel();
             uploadCancelRequested = true;
             uploadMessage = "Cancelling upload…";
         } else if (uploadStage == UploadStage::Choosing) {
             filePicker.cancel();
             uploadMessage = "Closing file chooser…";
+        } else if (uploadStage == UploadStage::Preparing) {
+            uploader.cancel();
+            uploadCancelRequested = true;
+            uploadMessage = "Cancelling preparation…";
         } else {
             retireSubtreePointerCapture(*uploadPanel);
             ++uploadMenuGeneration;
             if (payloadClipboard && uploadPayloadRequest)
                 payloadClipboard->cancelPayload(uploadPayloadRequest);
             uploadPayloadRequest = 0;
-            privateUpload.clear();
+            privateUpload = {};
             uploadFile = {};
             uploadFileIdentity.reset();
             uploadPreview->reset();
@@ -2764,6 +2780,7 @@ void Ui::Impl::uploadAction(std::string_view action) {
             uploadHostAuthority.clear();
             uploadSoju.reset();
             uploadConfig.password.clear();
+            uploadConfig.passwordRef.clear();
         }
         return;
     }
@@ -2778,7 +2795,7 @@ void Ui::Impl::uploadAction(std::string_view action) {
             uploadMessage = "Finish composition and collapse selection in the original draft, or "
                             "Copy the retained link";
         }
-    } else if (action == "upload-start" &&
+    } else if (action == (privateUpload.requiresOriginalConsent ? "upload-original" : "upload-start") &&
                (uploadStage == UploadStage::Review || uploadStage == UploadStage::Error) &&
                !uploadFile.path.empty() && uploadFile.size <= uploadConfig.maxBytes &&
                !uploadHostAuthority.empty()) {
@@ -2802,22 +2819,52 @@ void Ui::Impl::uploadAction(std::string_view action) {
         UploadRequest request;
         request.config = uploadConfig;
         request.path = uploadFile.path;
+        request.filename = privateUpload.filename;
         request.mime = uploadFile.mime;
         request.reviewedFile = uploadFileIdentity;
         if (uploadConfig.provider == UploadProvider::Soju) {
             request.endpoint = uploadSoju->endpoint;
             request.config.username = uploadSoju->account;
             request.config.password = uploadSoju->password;
+            request.config.passwordRef = uploadSoju->passwordRef;
             request.credentialHost = uploadSoju->physicalHost;
             request.trustedFileHost = uploadSoju->trustedHost;
+        } else if (!Storage::hasUploadPassword(uploadConfig)) {
+            request.config.password.clear();
+            request.config.passwordRef.clear();
+        } else if (!model.credentialMigrationError.empty() && !uploadConfig.password.empty()) {
+            uploadStage = UploadStage::Error;
+            uploadMessage = model.credentialMigrationError;
+            return;
         }
-        if (uploader.start(std::move(request))) {
-            uploadStage = UploadStage::Uploading;
-            uploadPanel->scroll->requestScrollToOffset(0);
-            uploadCancelRequested = false;
-            uploadMessage.clear();
-            uploadProgress = {};
+        try {
+            if (!request.config.passwordRef.empty()) {
+                std::packaged_task<UploadRequest(std::stop_token)> resolve(
+                    [request = std::move(request)](std::stop_token stop) mutable {
+                        auto &config = request.config;
+                        config.password = config.provider == UploadProvider::Soju
+                                              ? Storage::identityPassword(
+                                                    config.password, config.passwordRef, stop)
+                                              : Storage::uploadPassword(config, stop);
+                        config.passwordRef.clear();
+                        return std::move(request);
+                    });
+                auto result = resolve.get_future();
+                uploadCredentialWorker = std::jthread(std::move(resolve));
+                uploadCredentialResult = std::move(result);
+            } else if (!uploader.start(std::move(request))) {
+                return;
+            }
+        } catch (const std::exception &error) {
+            uploadStage = UploadStage::Error;
+            uploadMessage = error.what();
+            return;
         }
+        uploadStage = UploadStage::Uploading;
+        uploadPanel->scroll->requestScrollToOffset(0);
+        uploadCancelRequested = false;
+        uploadMessage = uploadCredentialResult.valid() ? "Resolving the saved password…" : "";
+        uploadProgress = {};
     }
 }
 
@@ -2831,31 +2878,66 @@ void Ui::Impl::pollUpload() {
                 uploadStage = UploadStage::Error;
                 uploadMessage = result->error;
             } else {
-                uploadFile = std::move(result->file);
-                uploadFileIdentity = uploadFile.identity;
-                uploadFile.size = uploadFile.identity.size;
-                const auto currentFile = inspectUploadFile(uploadFile.path);
-                if (!currentFile || *currentFile != *uploadFileIdentity) {
-                    uploadFile = {};
-                    uploadFileIdentity.reset();
-                    uploadStage = UploadStage::Error;
-                    uploadMessage = "The selected file changed before review; choose it again";
-                    return;
-                }
-                uploadStage = UploadStage::Review;
-                uploadMessage.clear();
-                uploadPreview->reset(uploadFile.path, uploadFileIdentity);
-                if (uploadFile.size > uploadConfig.maxBytes) {
-                    uploadStage = UploadStage::Error;
-                    uploadMessage = "This host accepts up to " + uploadSize(uploadConfig.maxBytes) +
-                                    ". Choose a different host or a smaller file.";
+                auto &file = result->file;
+                UploadPreparation request;
+                request.path = std::move(file.path);
+                request.mime = std::move(file.mime);
+                request.filename = std::move(file.name);
+                request.identity = file.identity;
+                if (uploader.prepare(std::move(request))) {
+                    uploadStage = UploadStage::Preparing;
+                    uploadCancelRequested = false;
+                    uploadMessage.clear();
                 }
             }
+        }
+    }
+    if (auto prepared = uploader.takePreparation(); prepared && uploadStage == UploadStage::Preparing) {
+        if (uploadCancelRequested) {
+            uploadStage = UploadStage::Error;
+            uploadAction("upload-close");
+        } else if (uploadTrustCurrent()) {
+            if (uploadMime == "text/plain" && uploadDraftChanged) {
+                uploadStage = UploadStage::Editing;
+                uploadMessage = "Text changed; review again before uploading";
+                return;
+            }
+            uploadStage = UploadStage::Review;
+            if (prepared->identity) {
+                privateUpload = std::move(*prepared);
+                uploadFile.path = privateUpload.path;
+                uploadFile.name = privateUpload.filename;
+                uploadFile.mime = privateUpload.mime;
+                uploadFile.identity = *privateUpload.identity;
+                uploadFile.size = privateUpload.identity->size;
+                uploadFileIdentity = privateUpload.identity;
+                if (uploadFile.mime.starts_with("image/"))
+                    uploadPreview->reset(uploadFile.path, uploadFileIdentity);
+                else
+                    uploadPreview->reset();
+                uploadMessage.clear();
+            } else {
+                uploadMessage = std::move(prepared->error);
+                if (!uploadFileIdentity)
+                    uploadStage = uploadMime == "text/plain" ? UploadStage::Editing : UploadStage::Error;
+            }
+            if (uploadFileIdentity && uploadFile.size > uploadConfig.maxBytes) {
+                uploadStage = UploadStage::Error;
+                if (!uploadMessage.empty())
+                    uploadMessage += "\n";
+                uploadMessage += "This host accepts up to " + uploadSize(uploadConfig.maxBytes) +
+                                 ". Reduce image size if available, or choose another host.";
+            }
+        } else {
+            uploadAuthorizationRevoked = true;
+            uploadStage = UploadStage::Error;
+            uploadMessage = "Host authorization or source session changed. Close and start again.";
         }
     }
     if (auto progress = uploader.takeProgress())
         uploadProgress = *progress;
     if (uploadStage == UploadStage::Uploading && !uploadTrustCurrent()) {
+        uploadCredentialWorker.request_stop();
         uploader.cancel();
         uploadCancelRequested = true;
         uploadAuthorizationRevoked = true;
@@ -2870,7 +2952,26 @@ void Ui::Impl::pollUpload() {
         if (uploadStage != UploadStage::Choosing)
             uploadStage = UploadStage::Error;
     }
-    if (auto result = uploader.takeResult()) {
+    auto result = uploader.takeResult();
+    if (uploadCredentialResult.valid() &&
+        uploadCredentialResult.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        // Never start the transfer with an authorization revoked during the keyring lookup.
+        if (uploadCancelRequested) {
+            uploadCredentialResult = {};
+            result = UploadResult{UploadError::Cancelled, {}, {}};
+        } else {
+            try {
+                auto request = uploadCredentialResult.get();
+                if (uploader.start(std::move(request)))
+                    uploadMessage.clear();
+                else
+                    result = UploadResult{UploadError::InvalidRequest, {}, "Uploader is busy."};
+            } catch (const std::exception &error) {
+                result = UploadResult{UploadError::InvalidRequest, {}, error.what()};
+            }
+        }
+    }
+    if (result) {
         if (!uploadOrigin.state) {
             uploadStage = UploadStage::Error;
             uploadAction("upload-close");
@@ -2920,6 +3021,7 @@ void Ui::Impl::syncUploadPanel() {
     const bool sending = uploadStage == UploadStage::Uploading;
     const bool choosing = uploadStage == UploadStage::Choosing;
     const bool reading = uploadStage == UploadStage::Reading;
+    const bool preparing = uploadStage == UploadStage::Preparing;
     const bool hasFile = !uploadFile.path.empty();
     const bool textReview = uploadMime == "text/plain" && hasFile && (reviewing || failed);
     const bool showText = editing || textReview;
@@ -2959,6 +3061,7 @@ void Ui::Impl::syncUploadPanel() {
                                    : reviewing ? "Review attachment"
                                    : choosing  ? "Choose a file"
                                    : reading   ? "Reading clipboard"
+                                   : preparing ? "Preparing attachment"
                                    : sending   ? "Uploading attachment"
                                    : complete  ? "Link ready"
                                                : "Upload not completed";
@@ -2978,6 +3081,7 @@ void Ui::Impl::syncUploadPanel() {
     const std::string_view notice = !uploadMessage.empty() ? std::string_view(uploadMessage)
                                     : choosing ? "Select a file in the desktop file chooser."
                                     : reading  ? "Getting the selected text or image."
+                                    : preparing ? "Preparing the bytes for your review."
                                     : editing  ? "Review your text before sending it to the host."
                                     : sending  ? std::string_view(progress)
                                                : std::string_view{};
@@ -2993,6 +3097,10 @@ void Ui::Impl::syncUploadPanel() {
     if (showFile && !sending) {
         detail = uploadFile.mime.empty() ? "File" : uploadFile.mime;
         detail += " · " + uploadSize(uploadFile.size);
+        if (!privateUpload.notice.empty())
+            detail += "\n" + privateUpload.notice;
+        if (uploadFile.mime.starts_with("image/") && uploadPreview->previewUnavailable())
+            detail += "\nNo visual preview is available.";
         if (textReview)
             detail += "\nEditing the text requires a new review.";
     }
@@ -3023,26 +3131,32 @@ void Ui::Impl::syncUploadPanel() {
             visibility += " Requested retention: " + uploadConfig.expiryHours + " hours.";
         if (provider == UploadProvider::Soju)
             credentials = "This host receives your soju account username and password via HTTPS.";
+        else if (uploadProviderToken(provider) == "zipline" ||
+                 uploadProviderToken(provider) == "chibisafe")
+            credentials = "This host receives your API token via HTTPS.";
         else if (provider == UploadProvider::Custom && !uploadConfig.username.empty())
             credentials =
-                uploadConfig.password.empty()
+                !Storage::hasUploadPassword(uploadConfig)
                     ? "This host receives your HTTP Basic username via HTTPS."
                     : "This host receives your HTTP Basic username and password. The same "
                       "password is included as the upload password. Both use HTTPS.";
-        else if (provider == UploadProvider::Custom && !uploadConfig.password.empty())
+        else if (provider == UploadProvider::Custom && Storage::hasUploadPassword(uploadConfig))
             credentials = "This host receives your upload password via HTTPS.";
     }
     label(uploadVisibility, visibility, 12, hostInk);
     label(uploadCredentials, credentials, 12, hostInk, true);
 
-    uploadButtons[0]->setText(failed ? "Retry upload" : "Upload");
+    uploadButtons[0]->setText(privateUpload.requiresOriginalConsent ? "Upload original"
+                              : failed                            ? "Retry upload"
+                                                                  : "Upload");
     uploadButtons[1]->setText("Insert into draft");
     uploadButtons[2]->setText("Copy");
-    uploadButtons[3]->setText(sending || choosing || reading ? "Cancel" : "Close");
+    uploadButtons[3]->setText(sending || choosing || reading || preparing ? "Cancel" : "Close");
     uploadButtons[4]->setText("Review text");
     uploadButtons[5]->setText("Make default");
     uploadButtons[6]->setText("Choose host…");
-    const std::array<bool, 7> shown = {showConsent && uploadFile.size <= uploadConfig.maxBytes &&
+    uploadButtons[7]->setText("Reduce image size");
+    const std::array<bool, 8> shown = {showConsent && uploadFile.size <= uploadConfig.maxBytes &&
                                            (!textReview || !uploadText->composing()),
                                        complete,
                                        complete,
@@ -3050,7 +3164,8 @@ void Ui::Impl::syncUploadPanel() {
                                        editing,
                                        canChangeHost && trusted &&
                                            provider != model.settings.uploads.provider,
-                                       canChangeHost};
+                                       canChangeHost,
+                                       showConsent && privateUpload.canReduce};
     for (std::size_t i = 0; i < uploadButtons.size(); ++i) {
         auto *button = uploadButtons[i];
         if (!shown[i] && button->visible())
@@ -3684,7 +3799,9 @@ void Ui::Impl::paneMenu(std::uint64_t id, Node &anchor, bool includeHiddenTools,
     navigation.children.push_back(
         menuLeaf(commands, commandLabel(model, "Jump on selected network", "jump-channel"), "scan",
                  "jump-channel"));
-    navigation.children.push_back(menuLeaf(commands, "Global mentions", "at", "global-mentions"));
+    navigation.children.push_back(menuLeaf(commands, "Mentions and reactions", "at", "global-mentions"));
+    navigation.children.push_back(menuLeaf(commands, "Global history search…", "search", "global-search"));
+    navigation.children.push_back(menuLeaf(commands, "Message bookmarks", "bookmark", "bookmarks"));
     const auto nextNavigation = nextSidebarChoice(workspace.navigationMode, navigationRegularMode);
     navigation.children.push_back(
         menuLeaf(commands,
@@ -3698,6 +3815,7 @@ void Ui::Impl::paneMenu(std::uint64_t id, Node &anchor, bool includeHiddenTools,
                  "toggle-navigation"));
     entries.push_back(std::move(navigation));
     if (source != model.buffers.end() && source->second.kind == "mentions") {
+        entries.push_back(menuLeaf(commands, "Filter activity…", "filter", "activity-filter"));
         menu(anchor, std::move(entries), std::move(commands), std::move(pointer));
         return;
     }
@@ -3727,9 +3845,28 @@ void Ui::Impl::paneMenu(std::uint64_t id, Node &anchor, bool includeHiddenTools,
             entries.push_back(menuLeaf(
                 commands, commandLabel(model, shown ? "Hide fools" : "Show fools", "toggle-fools"),
                 shown ? "eye-off" : "eye", prefix + (shown ? "hide-fools" : "show-fools")));
-            entries.push_back(menuLeaf(commands, buffer.muted ? "Unmute" : "Mute",
-                                       buffer.muted ? "bell" : "bell-off",
-                                       prefix + (buffer.muted ? "unmute-buffer" : "mute-buffer")));
+            const auto notificationOverride = buffer.conversationNotificationLevel();
+            const bool muted = effectiveNotificationLevel(model.settings, buffer) ==
+                               NotificationLevel::Muted;
+            entries.push_back(menuLeaf(commands, muted ? "Unmute" : "Mute",
+                                       muted ? "bell" : "bell-off",
+                                       prefix + (muted ? "unmute-buffer" : "mute-buffer")));
+            ContextMenuEntry notifications{};
+            notifications.label = "Notifications";
+            notifications.icon = "bell";
+            const auto addLevel = [&](NotificationLevel level, std::string caption) {
+                notifications.children.push_back(menuRadio(
+                    commands, std::move(caption), "", prefix + "notification-level:" +
+                        std::string(notificationName(level)), notificationOverride == level));
+            };
+            addLevel(NotificationLevel::Inherit,
+                     "Use network default (" +
+                         std::string(notificationName(networkNotificationLevel(model.settings,
+                                                                               buffer.server))) +
+                         ")");
+            for (auto level : notificationLevels)
+                addLevel(level, std::string(notificationName(level)));
+            entries.push_back(std::move(notifications));
             entries.push_back(
                 menuLeaf(commands, buffer.archived ? "Unarchive" : "Archive",
                          buffer.archived ? "archive-off" : "archive",
@@ -3788,6 +3925,9 @@ void Ui::Impl::paneMenu(std::uint64_t id, Node &anchor, bool includeHiddenTools,
         if (buffer.kind == "channel")
             entries.push_back(
                 menuLeaf(commands, "Channel tools…", "settings", prefix + "channel-tools"));
+        if (!buffer.server.empty() && buffer.kind != "mentions")
+            entries.push_back(
+                menuLeaf(commands, "Channel directory…", "list", prefix + "channel-directory"));
         if (buffer.kind != "server") {
             ContextMenuEntry separator{};
             separator.separator = true;
@@ -3972,6 +4112,11 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
             dialogs->open(command);
         return;
     }
+    if (command.starts_with("sidebar-category-create:") ||
+        command.starts_with("sidebar-category-rename:")) {
+        dialogs->open(command);
+        return;
+    }
     if (command.starts_with("status-")) {
         if (!statusControlsAvailable())
             return;
@@ -4016,6 +4161,11 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
         if (const auto pane = workspace.panes.find(workspace.focused);
             pane != workspace.panes.end())
             editors.execute("prefill-command:" + command, pane->second);
+        return;
+    }
+    if (command == "direct-transfers") {
+        if (uploadStage == UploadStage::Closed && !media->active())
+            dialogs->open("dcc");
         return;
     }
     if (command.starts_with("upload-")) {
@@ -4063,6 +4213,13 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
             changeBuffer(GlobalMentionsBufferId);
         else
             queue(model, "global-mentions");
+        return;
+    }
+    if (command == "bookmarks") {
+        if (model.buffers.contains(BookmarksBufferId))
+            changeBuffer(BookmarksBufferId);
+        else
+            queue(model, "bookmarks");
         return;
     }
     for (const auto &[route, dialog] :
@@ -4129,6 +4286,10 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
             return;
         if (!insertNick && std::string_view(command).substr(split + 1) == "channel-tools") {
             queue(model, "channel-tools-open", buffer);
+            return;
+        }
+        if (!insertNick && std::string_view(command).substr(split + 1) == "channel-directory") {
+            queue(model, "command", buffer, "/list");
             return;
         }
         if (!insertNick && chatControl(std::string_view(command).substr(split + 1), buffer))
@@ -4302,6 +4463,7 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
             found->second.focusComposer = true;
         }
     } else if (command == "settings" || command == "search" || command == "add-server" ||
+               command == "global-search" || command == "activity-filter" ||
                command == "add-soju-account" || command == "first-run" ||
                command == "clear-history" || command == "config-error" ||
                command == "manage-networks" || command.starts_with("server:") ||
@@ -4758,6 +4920,10 @@ void Ui::Impl::refresh(ShellResize resize) {
     }
     windowButtons[0]->selected(navigationRegularMode != SidebarMode::Hidden);
     windowButtons[0]->sync(scale, motionEnabled());
+    if (dccOpenRequest != model.dcc.openRequest && statusControlsAvailable()) {
+        dccOpenRequest = model.dcc.openRequest;
+        dialogs->open("dcc-request");
+    }
     dialogs->sync(width, height, scale);
     if (reactionPicker)
         reactionPicker->sync(width, height, scale, motionEnabled());

@@ -15,19 +15,22 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 namespace blast {
 namespace {
-constexpr std::array tokens{"crafterbin", "x0at", "uguu",   "litterbox",
-                            "catbox",     "cnet", "custom", "soju"};
-constexpr std::array labels{"CrafterBin", "x0.at",           "Uguu",   "Litterbox",
-                            "Catbox",     "paste.c-net.org", "Custom", "Soju"};
+constexpr std::array tokens{"crafterbin", "x0at", "uguu", "litterbox", "catbox", "cnet", "custom",
+                            "soju", "zipline", "chibisafe"};
+constexpr std::array labels{"CrafterBin", "x0.at", "Uguu", "Litterbox", "Catbox", "paste.c-net.org",
+                            "Custom", "Soju", "Zipline", "Chibisafe"};
 constexpr std::array endpoints{"https://crafterbin.glennstack.dev",
                                "https://x0.at",
                                "https://uguu.se/upload",
                                "https://litterbox.catbox.moe/resources/internals/api.php",
                                "https://catbox.moe/user/api.php",
                                "https://paste.c-net.org",
+                               "",
+                               "",
                                "",
                                ""};
 bool clean(std::string_view s) {
@@ -115,13 +118,23 @@ std::optional<UploadProvider> parseUploadProvider(std::string_view token) {
 std::string uploadEndpoint(const UploadConfig &c) {
     if (c.provider == UploadProvider::Custom)
         return c.customEndpoint;
+    if (tokenUploadProvider(c.provider)) {
+        if (!safeUploadUrl(c.customEndpoint) || c.customEndpoint.find_first_of("?#") != std::string::npos)
+            return {};
+        Url url(c.customEndpoint);
+        auto path = url.part(CURLUPART_PATH);
+        if (path == "/")
+            return uploadAuthority(c.customEndpoint) +
+                   (c.provider == UploadProvider::Zipline ? "/api/upload" : "/api/v1/upload");
+        return c.customEndpoint;
+    }
     auto i = static_cast<unsigned>(c.provider);
     return i < endpoints.size() ? endpoints[i] : "";
 }
 std::uint64_t uploadProviderLimit(UploadProvider p) {
-    return (p == UploadProvider::X0At     ? 1024ULL
-            : p == UploadProvider::Custom ? 512ULL
-                                          : 25ULL) *
+    return (p == UploadProvider::X0At                          ? 1024ULL
+            : p == UploadProvider::Custom || tokenUploadProvider(p) ? 512ULL
+                                                                    : 25ULL) *
            1024 * 1024;
 }
 static bool verifyUploadUrl(std::string_view value, bool httpsOnly, std::string *authority) {
@@ -172,21 +185,26 @@ bool sameUploadAuthority(std::string_view a, std::string_view b) {
 }
 bool trustedSojuUploadEndpoint(std::string_view endpoint, std::string_view accountHost,
                                std::string_view trusted) {
-    if (!safeUploadUrl(endpoint) || accountHost.empty() || !clean(accountHost))
+    if (!safeUploadUrl(endpoint) || endpoint.find('#') != endpoint.npos || accountHost.empty() ||
+        !clean(accountHost))
         return false;
-    Url u(endpoint);
-    auto host = lower(u.part(CURLUPART_HOST)), base = lower(std::string(accountHost));
-    if (host == base || (!trusted.empty() && host == lower(std::string(trusted))))
+    const auto normalize = [](std::string value) {
+        if (value.starts_with('[') && value.ends_with(']'))
+            value = value.substr(1, value.size() - 2);
+        if (in6_addr address{}; inet_pton(AF_INET6, value.c_str(), &address) == 1) {
+            char buffer[INET6_ADDRSTRLEN];
+            if (inet_ntop(AF_INET6, &address, buffer, sizeof(buffer)))
+                return std::string(buffer);
+        }
+        return lower(std::move(value));
+    };
+    const auto host = normalize(Url(endpoint).part(CURLUPART_HOST));
+    const auto base = normalize(std::string(accountHost));
+    if (host == base || (!trusted.empty() && host == normalize(std::string(trusted))))
         return true;
     in_addr ipv4{};
-    in6_addr ipv6{};
-    auto address = base;
-    if (address.starts_with('[') && address.ends_with(']'))
-        address = address.substr(1, address.size() - 2);
-    if (inet_pton(AF_INET, address.c_str(), &ipv4) == 1 ||
-        inet_pton(AF_INET6, address.c_str(), &ipv6) == 1)
-        return false;
-    return host.size() > base.size() + 1 && host.ends_with("." + base);
+    return base.find(':') == base.npos && inet_pton(AF_INET, base.c_str(), &ipv4) != 1 &&
+           host.size() > base.size() + 1 && host.ends_with("." + base);
 }
 std::string validateUploadConfig(const UploadConfig &c) {
     if (uploadProviderToken(c.provider).empty())
@@ -203,11 +221,18 @@ std::string validateUploadConfig(const UploadConfig &c) {
     if (c.provider == UploadProvider::Custom &&
         (!safeUploadUrl(c.customEndpoint) || c.customEndpoint.find('#') != c.customEndpoint.npos))
         return "Custom endpoint must be HTTPS without URL credentials, fragments or controls.";
+    if (tokenUploadProvider(c.provider) && !c.customEndpoint.empty() && uploadEndpoint(c).empty())
+        return "Upload endpoint must be HTTPS without URL credentials, query or fragment.";
+    if (tokenUploadProvider(c.provider) && !clean(c.password))
+        return "Invalid API token: whitespace and control characters are not allowed.";
     if (c.username.find(':') != std::string::npos || (!c.username.empty() && !clean(c.username)))
         return "Invalid upload username.";
     if (c.username.find('\0') != c.username.npos || c.password.find('\0') != c.password.npos)
         return "Invalid upload credentials.";
     return {};
+}
+namespace detail {
+StagedUpload prepareUpload(UploadPreparation, const std::atomic<bool> &);
 }
 struct Uploader::State {
     std::mutex mutex;
@@ -215,7 +240,20 @@ struct Uploader::State {
     bool busy = false;
     std::optional<UploadProgress> progress;
     std::optional<UploadResult> result;
+    std::optional<StagedUpload> prepared;
     std::thread worker;
+    bool launch(auto job) {
+        std::lock_guard lock(mutex);
+        if (busy)
+            return false;
+        if (worker.joinable())
+            worker.join();
+        busy = true;
+        cancelled = false;
+        progress.reset();
+        worker = std::thread(std::move(job));
+        return true;
+    }
     void publish(std::uint64_t sent, std::uint64_t total, bool complete = false) {
         std::lock_guard lock(mutex);
         progress = UploadProgress{sent, total, complete};
@@ -328,6 +366,12 @@ struct Uploader::State {
             !sameUploadAuthority(c.customEndpoint, endpoint))
             return fail(UploadError::InvalidRequest,
                         "Custom upload credentials belong to a different endpoint authority.");
+        if (tokenUploadProvider(c.provider) &&
+            (c.password.empty() || !sameUploadAuthority(uploadEndpoint(c), endpoint) ||
+             Url(uploadEndpoint(c)).part(CURLUPART_PATH) != Url(endpoint).part(CURLUPART_PATH) ||
+             endpoint.find('?') != endpoint.npos))
+            return fail(UploadError::InvalidRequest,
+                        "A matching upload endpoint and API token are required.");
         if (request.mime.empty() || !clean(request.mime))
             return fail(UploadError::InvalidRequest, "Invalid file media type.");
         if (request.path.find('\0') != request.path.npos)
@@ -346,9 +390,12 @@ struct Uploader::State {
             return fail(UploadError::File, "Selected file changed since review; select it again.");
         if (static_cast<std::uint64_t>(initial.st_size) > c.maxBytes)
             return fail(UploadError::Size, "File exceeds the configured upload size limit.");
-        auto name = request.path.substr(request.path.find_last_of('/') + 1);
+        auto name = request.filename.empty() ? request.path.substr(request.path.find_last_of('/') + 1)
+                                             : request.filename;
         if (name.empty() || std::any_of(name.begin(), name.end(),
-                                        [](unsigned char x) { return x < 32 || x == 127; }))
+                                        [](unsigned char x) {
+                                            return x < 32 || x == 127 || x == '/';
+                                        }))
             return fail(UploadError::File, "File name contains unsafe control characters.");
         static const auto global = curl_global_init(CURL_GLOBAL_DEFAULT);
         if (global != CURLE_OK)
@@ -404,6 +451,13 @@ struct Uploader::State {
             h.headers = curl_slist_append(h.headers, s.c_str());
         };
         header("Expect:");
+        if (tokenUploadProvider(c.provider)) {
+            header((c.provider == UploadProvider::Zipline ? "Authorization: " : "X-API-Key: ") +
+                   c.password);
+            header("Accept: application/json");
+        }
+        const bool legacyChibi = c.provider == UploadProvider::Chibisafe &&
+                                 Url(endpoint).part(CURLUPART_PATH).ends_with("/api/upload");
         if (c.provider == UploadProvider::CNet || c.provider == UploadProvider::Soju) {
             curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
             curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST,
@@ -435,7 +489,7 @@ struct Uploader::State {
                 curl_mime_data(p, value.data(), value.size());
             };
             auto *part = curl_mime_addpart(h.mime);
-            curl_mime_name(part, c.provider == UploadProvider::Uguu ? "files[]"
+            curl_mime_name(part, legacyChibi ? "file[]" : c.provider == UploadProvider::Uguu ? "files[]"
                                  : (c.provider == UploadProvider::Catbox ||
                                     c.provider == UploadProvider::Litterbox)
                                      ? "fileToUpload"
@@ -490,7 +544,8 @@ struct Uploader::State {
         if (code != CURLE_OK)
             return fail(UploadError::Network,
                         "Upload connection failed or timed out; retry explicitly.");
-        bool customRedirect = c.provider == UploadProvider::Custom && status >= 300 && status < 400;
+        const bool customRedirect = c.provider == UploadProvider::Custom &&
+                                    (status == 302 || status == 303);
         if ((!customRedirect && (status < 200 || status >= 300)) ||
             (c.provider == UploadProvider::Soju && status != 201))
             return fail(UploadError::Http,
@@ -523,7 +578,8 @@ struct Uploader::State {
             }
         } else if (c.provider == UploadProvider::Soju || customRedirect)
             return fail(UploadError::Response, "Upload response is missing Location.");
-        else if (c.provider == UploadProvider::Uguu || c.provider == UploadProvider::CNet) {
+        else if (c.provider == UploadProvider::Uguu || c.provider == UploadProvider::CNet ||
+                 tokenUploadProvider(c.provider)) {
             auto json = nlohmann::json::parse(
                 t.body,
                 [](int depth, nlohmann::json::parse_event_t, nlohmann::json &) {
@@ -533,14 +589,34 @@ struct Uploader::State {
                 },
                 false);
             if (!json.is_discarded()) {
-                if (c.provider == UploadProvider::CNet && json.is_object() &&
-                    json.contains("url") && json["url"].is_string())
-                    result = json["url"].get<std::string>();
-                if (c.provider == UploadProvider::Uguu && json.is_object() &&
-                    json.contains("files") && json["files"].is_array() && !json["files"].empty()) {
-                    auto &f = json["files"][0];
-                    if (f.is_object() && f.contains("url") && f["url"].is_string())
-                        result = f["url"].get<std::string>();
+                auto url = [](const auto &v) -> std::string {
+                    if (v.is_string())
+                        return v.template get<std::string>();
+                    if (v.is_object() && v.contains("url") && v["url"].is_string())
+                        return v["url"].template get<std::string>();
+                    return {};
+                };
+                if (c.provider == UploadProvider::CNet || c.provider == UploadProvider::Chibisafe) {
+                    if (json.contains("url") && json["url"].is_string())
+                        result = url(json);
+                    else if (c.provider == UploadProvider::Chibisafe && !legacyChibi &&
+                             json.contains("filename") && json["filename"].is_string()) {
+                        const auto &name = json["filename"].get_ref<const std::string &>();
+                        if (!name.empty() && name.size() <= 255 && name != "." && name != ".." &&
+                            name.find_first_of("/\\") == name.npos &&
+                            std::none_of(name.begin(), name.end(),
+                                         [](unsigned char ch) { return ch < 32 || ch == 127; })) {
+                            if (auto *escaped = curl_easy_escape(curl, name.data(), name.size())) {
+                                result = uploadAuthority(endpoint) + "/" + escaped;
+                                curl_free(escaped);
+                            }
+                        }
+                    }
+                } else if (json.contains("files") && json["files"].is_array() &&
+                           !json["files"].empty()) {
+                    const auto &file = json["files"][0];
+                    if (c.provider == UploadProvider::Zipline || file.is_object())
+                        result = url(file);
                 }
             }
         } else {
@@ -571,15 +647,7 @@ Uploader::~Uploader() {
         state_->worker.join();
 }
 bool Uploader::start(UploadRequest request) {
-    std::lock_guard lock(state_->mutex);
-    if (state_->busy)
-        return false;
-    if (state_->worker.joinable())
-        state_->worker.join();
-    state_->busy = true;
-    state_->cancelled = false;
-    state_->progress.reset();
-    state_->worker = std::thread([s = state_.get(), request = std::move(request)] {
+    return state_->launch([s = state_.get(), request = std::move(request)] {
         UploadResult result;
         try {
             result = s->run(request);
@@ -590,7 +658,25 @@ bool Uploader::start(UploadRequest request) {
         std::lock_guard guard(s->mutex);
         s->result = std::move(result);
     });
-    return true;
+}
+bool Uploader::prepare(UploadPreparation request) {
+    return state_->launch([s = state_.get(), request = std::move(request)]() mutable {
+        StagedUpload result;
+        try {
+            result = detail::prepareUpload(std::move(request), s->cancelled);
+        } catch (const std::exception &) {
+            result.error = "Unable to prepare the attachment privately.";
+        }
+        std::lock_guard guard(s->mutex);
+        s->prepared = std::move(result);
+    });
+}
+std::optional<StagedUpload> Uploader::takePreparation() {
+    std::lock_guard lock(state_->mutex);
+    auto result = std::exchange(state_->prepared, std::nullopt);
+    if (result)
+        state_->busy = false;
+    return result;
 }
 void Uploader::cancel() { state_->cancelled = true; }
 std::optional<UploadProgress> Uploader::takeProgress() {

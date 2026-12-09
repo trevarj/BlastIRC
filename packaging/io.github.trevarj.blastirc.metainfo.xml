@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.trevarj.blastirc</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>BlastIRC</name>
+  <summary>Native IRCv3 chat for Wayland desktops</summary>
+  <developer id="io.github.trevarj">
+    <name>Trevor Arjeski</name>
+  </developer>
+  <description>
+    <p>Chat on IRC with Emacs-style navigation and configurable workspaces. Connect directly or through a bouncer, search your local history, and choose how conversations and notifications are displayed.</p>
+  </description>
+  <launchable type="desktop-id">io.github.trevarj.blastirc.desktop</launchable>
+  <url type="homepage">https://github.com/trevarj/BlastIRC</url>
+  <url type="bugtracker">https://github.com/trevarj/BlastIRC/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/trevarj/BlastIRC/8e337b4313fd3b2d1ebd7799585a370f49ee5d43/assets/screenshot.png</image>
+      <caption>Channel conversation with grouped messages</caption>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+    <content_attribute id="social-audio">none</content_attribute>
+    <content_attribute id="social-contacts">intense</content_attribute>
+  </content_rating>
+</component>

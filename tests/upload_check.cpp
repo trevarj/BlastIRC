@@ -9,13 +9,18 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <render/codecs/codecs.h>
+#include <render/core/image_orientation.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <zlib.h>
 using namespace blast;
 namespace {
 struct Temp {
@@ -189,6 +194,11 @@ UploadRequest request(Temp &file, Certificate &cert, Server &server, UploadProvi
     r.reviewedFile = inspectUploadFile(r.path);
     if (provider == UploadProvider::Custom)
         r.config.customEndpoint = server.endpoint;
+    if (tokenUploadProvider(provider)) {
+        r.config.customEndpoint = uploadAuthority(server.endpoint);
+        r.config.password = "scoped-api-token";
+        r.endpoint.clear();
+    }
     if (provider == UploadProvider::Soju) {
         r.credentialHost = "localhost";
         r.config.username = "account";
@@ -202,6 +212,133 @@ void contains(const std::string &text, std::string_view value) {
 void absent(const std::string &text, std::string_view value) {
     assert(text.find(value) == std::string::npos);
 }
+StagedUpload prepare(Uploader &uploader, UploadPreparation request) {
+    assert(uploader.prepare(std::move(request)));
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (auto result = uploader.takePreparation())
+            return std::move(*result);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    assert(false && "image preparation failed to settle");
+    return {};
+}
+std::string read(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+std::string big(std::uint32_t n) {
+    return {char(n >> 24), char(n >> 16), char(n >> 8), char(n)};
+}
+std::string chunk(std::string type, const std::string &data) {
+    type += data;
+    return big(data.size()) + type + big(crc32(0, reinterpret_cast<const Bytef *>(type.data()), type.size()));
+}
+std::string pngWithGps() {
+    constexpr int width = 1620, height = 4;
+    std::string exif("MM\0*\0\0\0\x08\0\x02\x01\x12\0\x03\0\0\0\x01\0\x06\0\0"
+                     "\x88\x25\0\x04\0\0\0\x01\0\0\0\x26\0\0\0\0"
+                     "\0\x01\0\x01\0\x02\0\0\0\x02N\0\0\0\0\0\0\0",
+                     56);
+    std::string raw((width * 3 + 1) * height, '\0');
+    std::vector<Bytef> compressed(compressBound(raw.size()));
+    uLong size = compressed.size();
+    assert(compress2(compressed.data(), &size, reinterpret_cast<const Bytef *>(raw.data()), raw.size(), 0) == Z_OK);
+    return "\x89PNG\r\n\x1a\n" +
+           chunk("IHDR", big(width) + big(height) + std::string("\x08\x02\0\0\0", 5)) +
+           chunk("eXIf", exif) + chunk("tEXt", std::string("Author\0private-name", 19)) +
+           chunk("IDAT", {reinterpret_cast<const char *>(compressed.data()), size}) + chunk("IEND", {});
+}
+void checkPrivateImages(Uploader &uploader, Certificate &cert, const std::string &link) {
+    const auto original = pngWithGps();
+    Temp file(original);
+    auto reviewed = prepare(uploader, {.path = file.path, .mime = "application/octet-stream",
+                                       .filename = "camera-owner.png", .identity = inspectUploadFile(file.path)});
+    assert(reviewed.temporary && reviewed.canReduce && reviewed.path != file.path);
+    assert(reviewed.filename == "image.png");
+    struct stat access{};
+    assert(stat(reviewed.path.c_str(), &access) == 0 && (access.st_mode & 0777) == 0600);
+    auto clean = read(reviewed.path);
+    absent(clean, "private-name");
+    absent(clean, std::string_view("\x88\x25", 2)); // GPS IFD pointer
+    assert(exifOrientation(reinterpret_cast<const std::uint8_t *>(clean.data()), clean.size()) ==
+           ImageOrientation::Rotate90);
+    assert(read(file.path) == original);
+    auto resized = prepare(uploader, {.path = reviewed.path, .mime = reviewed.mime,
+                                      .identity = reviewed.identity, .reduce = true});
+    assert(resized.temporary && resized.identity && resized.identity->size < clean.size());
+    const auto reduced = read(resized.path);
+    auto decoded = codecs::decodeRasterImage(reinterpret_cast<const std::uint8_t *>(reduced.data()), reduced.size());
+    assert(decoded && decoded->height == 1600 && decoded->width < decoded->height);
+    assert(read(reviewed.path) == clean);
+    Server server(cert, response(link));
+    auto outgoing = request(file, cert, server, UploadProvider::CrafterBin);
+    outgoing.path = resized.path;
+    outgoing.reviewedFile = resized.identity;
+    outgoing.filename = resized.filename;
+    outgoing.mime = resized.mime;
+    assert(uploader.start(outgoing) && finish(uploader));
+    server.join();
+    contains(server.wire, "\r\n\r\n" + reduced + "\r\n--");
+    contains(server.wire, "filename=\"image.webp\"");
+    absent(server.wire, "camera-owner");
+
+    const std::string prefix("GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff", 19);
+    const std::string frame("\x21\xf9\x04\0\x0a\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0", 23);
+    const std::string gif = prefix + std::string("\x21\xfe\x07private\0", 11) + frame + frame + ";";
+    auto animation = prepare(uploader, {.mime = "image/gif", .bytes = gif});
+    assert(animation.temporary && !animation.canReduce && read(animation.path) == prefix + frame + frame + ";");
+    auto apng = original;
+    const auto idat = apng.find("IDAT") - 4;
+    const auto iend = apng.find("IEND") - 4;
+    const auto frameControl = big(1620) + big(4) + big(0) + big(0) +
+                              std::string("\0\x01\0\x0a\0\0", 6);
+    auto animationStart = chunk("acTL", big(2) + big(0)) + chunk("fcTL", big(0) + frameControl);
+    auto secondFrame = chunk("fcTL", big(1) + frameControl) +
+                       chunk("fdAT", big(2) + apng.substr(idat + 8, iend - idat - 12));
+    apng.insert(iend, secondFrame);
+    apng.insert(idat, animationStart);
+    auto pngAnimation = prepare(uploader, {.mime = "image/png", .bytes = std::move(apng)});
+    assert(pngAnimation.temporary && !pngAnimation.canReduce);
+    const auto stagedApng = read(pngAnimation.path);
+    contains(stagedApng, animationStart);
+    contains(stagedApng, secondFrame);
+    absent(stagedApng, "private-name");
+    auto unchanged = prepare(uploader, {.mime = "image/svg+xml", .bytes = "<svg>metadata</svg>"});
+    assert(unchanged.temporary && unchanged.requiresOriginalConsent &&
+           read(unchanged.path) == "<svg>metadata</svg>");
+    contains(unchanged.notice, "Metadata was not removed");
+    auto malformed = prepare(uploader, {.mime = "application/octet-stream", .bytes = "\x89PNG\r\n\x1a\n"});
+    assert(!malformed.identity && malformed.path.empty());
+    contains(malformed.error, "Could not remove metadata");
+    Temp mislabelled("not a WebP image");
+    auto invalidWebp = prepare(uploader, {.path = mislabelled.path, .mime = "image/webp",
+                                         .identity = inspectUploadFile(mislabelled.path)});
+    assert(!invalidWebp.identity && invalidWebp.path.empty());
+    contains(invalidWebp.error, "Could not remove metadata");
+    constexpr std::string_view reviewedBytes = "reviewed document contents";
+    Temp document(reviewedBytes);
+    const auto selected = inspectUploadFile(document.path);
+    auto staged = prepare(uploader, {.path = document.path, .mime = "application/octet-stream",
+                                     .filename = "document.bin",
+                                     .identity = selected});
+    assert(staged.temporary && staged.identity && !staged.requiresOriginalConsent &&
+           staged.path != document.path);
+    std::ofstream(document.path, std::ios::binary | std::ios::trunc) << "unreviewed contents";
+    auto changed = prepare(uploader, {.path = document.path, .mime = "application/octet-stream",
+                                       .identity = selected});
+    assert(!changed.identity && changed.path.empty());
+    contains(changed.error, "changed before review");
+    Server documentServer(cert, response(link));
+    auto sendDocument = request(document, cert, documentServer, UploadProvider::CrafterBin);
+    sendDocument.path = staged.path;
+    sendDocument.reviewedFile = staged.identity;
+    sendDocument.filename = staged.filename;
+    assert(uploader.start(sendDocument) && finish(uploader));
+    documentServer.join();
+    contains(documentServer.wire, "\r\n\r\n" + std::string(reviewedBytes) + "\r\n--");
+    absent(documentServer.wire, "unreviewed contents");
+}
 } // namespace
 int main() {
     signal(SIGPIPE, SIG_IGN);
@@ -213,7 +350,7 @@ int main() {
         c.customEndpoint = "https://example.org/#upload";
         assert(!validateUploadConfig(c).empty());
     }
-    for (int i = 0; i != 8; ++i)
+    for (int i = 0; i <= static_cast<int>(UploadProvider::Chibisafe); ++i)
         assert(parseUploadProvider(uploadProviderToken(static_cast<UploadProvider>(i))) ==
                static_cast<UploadProvider>(i));
     assert(!safeUploadUrl("https://user:secret@example.org/a"));
@@ -232,8 +369,15 @@ int main() {
     assert(!trustedSojuUploadEndpoint("https://example.org.evil/x", "example.org"));
     assert(trustedSojuUploadEndpoint("https://private.test/x", "example.org", "private.test"));
     assert(!trustedSojuUploadEndpoint("https://evil.127.0.0.1/x", "127.0.0.1"));
+    assert(trustedSojuUploadEndpoint("https://[::1]/x", "0:0:0:0:0:0:0:1"));
+    assert(!trustedSojuUploadEndpoint("https://[::2]/x", "::1"));
+    assert(!trustedSojuUploadEndpoint("https://files.example.org/x#section", "example.org"));
     assert(!sameUploadAuthority("https://example.org", "https://example.org:444"));
     Certificate cert;
+    {
+        Uploader uploader;
+        checkPrivateImages(uploader, cert, "https://files.example.org/private");
+    }
     Temp file("streamed-file-data\n");
     const std::string link = "https://files.example.org/result";
     // Every provider gets a real TLS exchange; inspect protocol fields and actual streamed bytes.
@@ -328,7 +472,47 @@ int main() {
         assert(uploader.start(r));
         return finish(uploader);
     };
+    for (auto provider : {UploadProvider::Zipline, UploadProvider::Chibisafe}) {
+        const auto body = provider == UploadProvider::Zipline ? "{\"files\":[{\"url\":\"" + link + "\"}]}"
+                                                              : "{\"filename\":\"fixture.png\"}";
+        Server server(cert, response(body));
+        Uploader uploader;
+        auto r = request(file, cert, server, provider);
+        assert(uploader.start(r));
+        auto uploaded = finish(uploader);
+        server.join();
+        assert(uploaded && uploaded.url == (provider == UploadProvider::Zipline
+                                                ? link : uploadAuthority(server.endpoint) + "/fixture.png"));
+        contains(server.wire, provider == UploadProvider::Zipline ? "POST /api/upload "
+                                                                    : "POST /api/v1/upload ");
+        contains(server.wire, "name=\"file\"");
+        contains(server.wire, provider == UploadProvider::Zipline ? "Authorization: scoped-api-token\r\n"
+                                                                    : "X-API-Key: scoped-api-token\r\n");
+        absent(server.wire, "name=\"uploader_password\"");
+        r.endpoint = "https://localhost:1/api/upload";
+        assert(uploader.start(r));
+        assert(finish(uploader).error == UploadError::InvalidRequest);
+    }
+    {
+        Server server(cert, response("{\"url\":\"" + link + "\"}"));
+        Uploader uploader;
+        auto r = request(file, cert, server, UploadProvider::Chibisafe);
+        r.config.customEndpoint += "/api/upload";
+        assert(uploader.start(r) && finish(uploader).url == link);
+        server.join();
+        contains(server.wire, "POST /api/upload ");
+        contains(server.wire, "name=\"file[]\"");
+    }
+    assert(exchange(UploadProvider::Zipline, "{\"files\":[\"" + link + "\"]}", "", 200).url == link);
+    assert(exchange(UploadProvider::Zipline, "{\"files\":[{\"url\":\"http://example.org/a\"}]}",
+                    "", 200).error == UploadError::Response);
+    assert(exchange(UploadProvider::Chibisafe, "{\"filename\":\"../../other\"}", "", 200).error ==
+           UploadError::Response);
+    assert(exchange(UploadProvider::Zipline, "", "Location: https://unrelated.invalid/\r\n", 307).error ==
+           UploadError::Http);
     auto result = exchange(UploadProvider::Custom, "", "Location: /upload/slug\r\n", 303);
+    assert(result && result.url.ends_with("/file/slug"));
+    result = exchange(UploadProvider::Custom, "", "Location: /upload/slug\r\n", 302);
     assert(result && result.url.ends_with("/file/slug"));
     result =
         exchange(UploadProvider::Custom, "", "Location: https://evil.invalid/upload/slug\r\n", 302);
@@ -336,8 +520,10 @@ int main() {
     absent(result.message, "evil.invalid");
     result = exchange(UploadProvider::Custom, "", "Location: /incorrect\r\n", 302);
     assert(result.error == UploadError::Http);
-    result = exchange(UploadProvider::Custom, "", "Location: /other\r\n", 307);
-    assert(result.error == UploadError::Response);
+    for (int status : {301, 304, 307, 308}) {
+        result = exchange(UploadProvider::Custom, "", "Location: /upload/slug\r\n", status);
+        assert(result.error == UploadError::Http);
+    }
     result = exchange(UploadProvider::Soju, "", "Location: /relative\r\n", 201);
     assert(result && result.url.ends_with("/relative"));
     result = exchange(UploadProvider::Soju, "", "Location: /relative\r\n", 200);
@@ -435,10 +621,10 @@ int main() {
     result = exchange(UploadProvider::CrafterBin, link, "", 200, {},
                       [&] { assert(truncate(file.path.c_str(), 0) == 0); });
     assert(result.error == UploadError::File);
-    {
+    for (const auto provider : {UploadProvider::CrafterBin, UploadProvider::Zipline, UploadProvider::Chibisafe}) {
         Server server(cert, "", Server::Reply::Stall);
         Uploader uploader;
-        auto r = request(file, cert, server, UploadProvider::CrafterBin);
+        auto r = request(file, cert, server, provider);
         assert(uploader.start(r));
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (!server.gotBody && std::chrono::steady_clock::now() < deadline)

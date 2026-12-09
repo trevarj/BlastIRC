@@ -15,6 +15,7 @@
 #include <cmath>
 #include <core/input/key_symbols.h>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <render/animation/animation_manager.h>
 #include <render/scene/input_area.h>
@@ -53,15 +54,6 @@ template <class T, class... Args> T *child(Node &parent, Args &&...args) {
     return result;
 }
 
-int countUnreadMentions(const Model &model, const Buffer &buffer) {
-    int count = 0;
-    ui_logic::forEachUnreadMention(model, buffer, buffer, [&](const Message &) {
-        ++count;
-        return true;
-    });
-    return count;
-}
-
 std::string countBadge(int unread, int mentions, int cap) {
     const int count = mentions ? mentions : unread;
     if (count <= 0)
@@ -84,6 +76,72 @@ void labelFont(Label &label, float size, bool emphasized = false) {
 
 bool menuKey(const InputArea::KeyData &key) {
     return key.sym == XKB_KEY_Menu || (key.sym == XKB_KEY_F10 && (key.modifiers & KeyMod::Shift));
+}
+
+struct SidebarReorder {
+    std::function<void(int)> step;
+    std::function<void(const InputArea::PointerData &)> drop;
+    std::optional<float> startY;
+    bool enabled = false, dragged = false;
+
+    void press(const InputArea::PointerData &event) {
+        if (event.button != BTN_LEFT)
+            return;
+        if (event.pressed) {
+            dragged = false;
+            if (enabled && drop)
+                startY = event.sceneY;
+        } else if (startY) {
+            dragged = std::abs(event.sceneY - *startY) >= 6;
+            startY.reset();
+            if (dragged && enabled && drop)
+                drop(event);
+        }
+    }
+
+    bool key(const InputArea::KeyData &key) const {
+        if (!enabled || !step || key.modifiers != (KeyMod::Alt | KeyMod::Shift) ||
+            (key.sym != XKB_KEY_Up && key.sym != XKB_KEY_Down))
+            return false;
+        step(key.sym == XKB_KEY_Up ? -1 : 1);
+        return true;
+    }
+};
+
+template <class T, class Eligible, class Move>
+void stepSidebarRow(const std::vector<T *> &rows, const T &source, int step,
+                    Eligible eligible, Move move) {
+    const auto found = std::ranges::find(rows, &source);
+    if (found == rows.end())
+        return;
+    if (step < 0) {
+        for (auto it = std::make_reverse_iterator(found); it != rows.rend(); ++it)
+            if (eligible(**it)) {
+                move(**it, false);
+                break;
+            }
+    } else {
+        for (auto it = found + 1; it != rows.end(); ++it)
+            if (eligible(**it)) {
+                move(**it, true);
+                break;
+            }
+    }
+}
+
+template <class T, class Eligible, class Move>
+void dropSidebarRow(const std::vector<T *> &rows, const ScrollView &scroll,
+                    const InputArea::PointerData &event, Eligible eligible, Move move) {
+    if (!scroll.containsScenePoint(event.sceneX, event.sceneY))
+        return;
+    for (auto *row : rows) {
+        if (!eligible(*row) || !row->containsScenePoint(event.sceneX, event.sceneY))
+            continue;
+        float x, y;
+        if (Node::mapFromScene(row, event.sceneX, event.sceneY, x, y))
+            move(*row, y >= row->height() / 2);
+        return;
+    }
 }
 
 void expandedInteraction(Node &node, bool eligible, const std::function<void(Node &)> &retire) {
@@ -138,11 +196,11 @@ class Row final : public InputArea {
             if (data.button == BTN_RIGHT) {
                 if (menu)
                     menu(*this, data);
-            } else if (activate)
+            } else if (!reorder.dragged && activate)
                 activate(*this);
         });
         setOnKeyDown([this](const KeyData &key) {
-            if (!key.pressed)
+            if (!key.pressed || reorder.key(key))
                 return;
             if (menuKey(key)) {
                 if (menu)
@@ -151,7 +209,11 @@ class Row final : public InputArea {
                 activate(*this);
         });
         setOnEnter([this](const PointerData &) { paint(); });
-        setOnPress([this](const PointerData &) { paint(); });
+        setOnPress([this](const PointerData &event) {
+            reorder.press(event);
+            paint();
+        });
+        setOnCancel([this] { reorder.startY.reset(); });
         setOnLeave([this] { paint(); });
         setOnFocusGain([this] {
             paint();
@@ -540,6 +602,9 @@ class Row final : public InputArea {
         badge->setPosition(badgeX + (badgeExtent - badge->width()) / 2,
                            (height() - badge->height()) / 2);
     }
+  public:
+    SidebarReorder reorder;
+    Row *categoryHeader = nullptr;
 
   private:
     struct FontHeight {
@@ -599,6 +664,11 @@ ContextMenuEntry menuEntry(std::string_view label, std::string_view icon,
     return entry;
 }
 
+void addSidebarMoves(ContextMenuEntry &menu, std::size_t up, std::size_t down) {
+    menu.children.push_back(menuEntry("Move up (Alt+Shift+↑)", "arrow-up", up));
+    menu.children.push_back(menuEntry("Move down (Alt+Shift+↓)", "arrow-down", down));
+}
+
 struct Popup {
     Node &owner;
     std::shared_ptr<int> alive = std::make_shared<int>(0);
@@ -656,7 +726,8 @@ struct Popup {
 
 void serverMenu(Model &model, Popup &popup, Node &anchor, float scale, const std::string &name,
                 const std::function<void(std::string)> &execute,
-                std::optional<InputArea::PointerData> pointer = {}) {
+                std::optional<InputArea::PointerData> pointer = {},
+                std::function<void(int)> move = {}) {
     const auto connectionState = [](const Model &model, const std::string &name) {
         const auto network = model.networks.find(name);
         if (network == model.networks.end())
@@ -700,11 +771,40 @@ void serverMenu(Model &model, Popup &popup, Node &anchor, float scale, const std
         menu.push_back(menuEntry("Edit remote network…", "settings", 6));
         menu.push_back(menuEntry("Delete remote network…", "trash", 7));
     }
+    auto sidebar = menuEntry("Sidebar", "panel-left");
+    const bool hideMuted = model.settings.sidebar.hideMuted.contains(name);
+    const bool manual = model.settings.sidebar.manualOrder;
+    if (!account)
+        sidebar.children.push_back(menuEntry(hideMuted ? "Show muted conversations"
+                                                       : "Hide muted until highlighted",
+                                              hideMuted ? "bell" : "bell-off", 100));
+    sidebar.children.push_back(menuEntry(manual ? "Use automatic order" : "Use manual order",
+                                          "list-ordered", 101));
+    sidebar.children.push_back(menuEntry("New category…", "folder-plus", 102));
+    if (manual && move)
+        addSidebarMoves(sidebar, 103, 104);
+    menu.push_back(std::move(sidebar));
+    if (profile != model.servers.end()) {
+        auto notifications = menuEntry("Notifications", "bell");
+        const auto selected = networkNotificationLevel(model.settings, name);
+        for (auto level : notificationLevels) {
+            auto entry = menuEntry(std::string(notificationName(level)), {},
+                                   200 + static_cast<size_t>(level));
+            entry.radio = true;
+            entry.toggleState = selected == level ? 1 : 0;
+            notifications.children.push_back(std::move(entry));
+        }
+        menu.push_back(std::move(notifications));
+    }
     popup.show(
         anchor, scale, std::move(menu),
         [&model, execute, name, connected, connectionState, state = std::string(state),
-         session](std::size_t index) {
-            if (index == 3)
+         session, hideMuted, manual, move = std::move(move)](std::size_t index) {
+            if (index > 200 && index <= 205) {
+                const auto level = static_cast<NotificationLevel>(index - 200);
+                model.actions.push_back(
+                    {"notification_network", name, std::string(notificationName(level)), {}});
+            } else if (index == 3)
                 execute("open-server-log:" + name);
             else if (index == (connected ? 2u : 1u))
                 execute("server:" + name);
@@ -718,6 +818,14 @@ void serverMenu(Model &model, Popup &popup, Node &anchor, float scale, const std
                 execute("soju-delete:" + name);
             else if (index == 8)
                 execute("review-certificate:" + name);
+            else if (index == 100)
+                model.actions.push_back({"sidebar-hide-muted", name, hideMuted ? "off" : "on", {}});
+            else if (index == 101)
+                model.actions.push_back({"sidebar-manual-order", {}, manual ? "off" : "on", {}});
+            else if (index == 102)
+                execute("sidebar-category-create:");
+            else if ((index == 103 || index == 104) && move)
+                move(index == 103 ? -1 : 1);
             else if (index <= (connected ? 1u : 0u)) {
                 const auto [latestState, latestSession] = connectionState(model, name);
                 if (latestState == state && latestSession == session &&
@@ -760,11 +868,11 @@ class Avatar final : public InputArea {
             if (data.button == BTN_RIGHT) {
                 if (menu)
                     menu(*this, data);
-            } else if (activate)
+            } else if (!reorder.dragged && activate)
                 activate(*this);
         });
         setOnKeyDown([this](const KeyData &event) {
-            if (!event.pressed)
+            if (!event.pressed || reorder.key(event))
                 return;
             if (menuKey(event)) {
                 if (menu)
@@ -774,7 +882,11 @@ class Avatar final : public InputArea {
         });
         setOnEnter([this](const PointerData &) { paint(); });
         setOnLeave([this] { paint(); });
-        setOnPress([this](const PointerData &) { paint(); });
+        setOnPress([this](const PointerData &event) {
+            reorder.press(event);
+            paint();
+        });
+        setOnCancel([this] { reorder.startY.reset(); });
         setOnFocusGain([this] {
             paint();
             if (reveal)
@@ -795,7 +907,7 @@ class Avatar final : public InputArea {
         unreadMention = mentions > 0;
         hiddenError = childError;
         unreadBadge->setText(countBadge(unread, mentions, 99));
-        unreadBadge->setVisible(unread > 0);
+        unreadBadge->setVisible(!unreadBadge->text().empty());
         if (alias->text() != caption) {
             alias->setText(caption);
             initials->setText(nativeAvatarInitials(caption));
@@ -838,6 +950,7 @@ class Avatar final : public InputArea {
     }
 
     std::string key;
+    SidebarReorder reorder;
     std::function<void(Avatar &)> activate, reveal;
     std::function<void(Avatar &, std::optional<PointerData>)> menu;
 
@@ -988,6 +1101,7 @@ struct ServerRail::Impl {
         int unread = 0, mentions = 0;
         bool account = false;
         std::uint64_t seen = 0, placed = 0;
+        const ServerConfig *profile = nullptr;
     };
     ServerRail &owner;
     Model &model;
@@ -997,6 +1111,8 @@ struct ServerRail::Impl {
     Node *canvas = nullptr;
     std::map<std::string, Entry> servers;
     std::vector<std::string> order;
+    std::vector<Entry *> projected;
+    std::vector<Avatar *> presented;
     std::uint64_t epoch = 0;
     float zoom = 1;
 
@@ -1006,6 +1122,36 @@ struct ServerRail::Impl {
         scroll->setViewportPaddingH(0);
         scroll->setViewportPaddingV(0);
         canvas = child<Node>(*scroll->content());
+    }
+
+    void moveNetwork(const std::string &name, int step,
+                     const InputArea::PointerData *event = nullptr) {
+        if (!model.settings.sidebar.manualOrder)
+            return;
+        const auto source = servers.find(name);
+        if (source == servers.end() || source->second.placed != epoch ||
+            !source->second.avatar->visible())
+            return;
+        const auto parent = [&](const std::string &key) -> std::string_view {
+            const auto config = std::ranges::find(model.servers, key, &ServerConfig::name);
+            if (config != model.servers.end() && !config->sojuParent.empty()) {
+                const auto group = servers.find(config->sojuParent);
+                if (group != servers.end() && group->second.account)
+                    return config->sojuParent;
+            }
+            return {};
+        };
+        const auto eligible = [&](const Avatar &other) {
+            return other.key != name && parent(other.key) == parent(name);
+        };
+        const auto move = [&](const Avatar &other, bool after) {
+            model.actions.push_back(
+                {"sidebar-move-network", name, other.key, after ? "after" : ""});
+        };
+        if (event)
+            dropSidebarRow(presented, *scroll, *event, eligible, move);
+        else
+            stepSidebarRow(presented, *source->second.avatar, step, eligible, move);
     }
     Entry &entry(const std::string &name) {
         auto [it, inserted] = servers.try_emplace(name);
@@ -1023,11 +1169,19 @@ struct ServerRail::Impl {
             };
             result.avatar->menu = [this](Avatar &avatar,
                                          std::optional<InputArea::PointerData> pointer) {
-                serverMenu(model, popup, avatar, zoom, avatar.key, execute, pointer);
+                serverMenu(model, popup, avatar, zoom, avatar.key, execute, pointer,
+                           [this, name = avatar.key](int step) { moveNetwork(name, step); });
             };
             result.avatar->reveal = [this](Avatar &avatar) {
                 scroll->requestScrollIntoView(&avatar);
             };
+            result.avatar->reorder.step = [this, avatar = result.avatar](int step) {
+                moveNetwork(avatar->key, step);
+            };
+            result.avatar->reorder.drop =
+                [this, avatar = result.avatar](const InputArea::PointerData &event) {
+                    moveNetwork(avatar->key, 0, &event);
+                };
         }
         return result;
     }
@@ -1043,17 +1197,42 @@ struct ServerRail::Impl {
             item.unread = 0;
             item.mentions = 0;
             item.account = false;
+            item.profile = nullptr;
         }
-        for (const auto &config : model.servers)
-            entry(config.name).account = config.sojuAccount;
+        projected.clear();
+        presented.clear();
+        for (const auto &config : model.servers) {
+            auto &item = entry(config.name);
+            item.account = config.sojuAccount;
+            item.profile = &config;
+            projected.push_back(&item);
+        }
         for (const auto &[name, network] : model.networks)
             entry(name);
+        for (const auto &name : order) {
+            auto &item = servers.at(name);
+            if (item.seen == epoch && !item.profile)
+                projected.push_back(&item);
+        }
+        if (model.settings.sidebar.manualOrder) {
+            auto next = projected.begin();
+            for (const auto &name : model.settings.sidebar.networks) {
+                if (next == projected.end())
+                    break;
+                const auto found = std::find_if(next, projected.end(), [&](const Entry *item) {
+                    return item->avatar->key == name;
+                });
+                if (found != projected.end()) {
+                    std::rotate(next, found, found + 1);
+                    ++next;
+                }
+            }
+        }
         for (const auto &[id, buffer] : model.buffers) {
             const auto item = servers.find(buffer.server);
-            if (item != servers.end() && buffer.kind != "server" && !buffer.muted &&
-                buffer.unread > 0) {
-                item->second.unread += buffer.unread;
-                item->second.mentions += countUnreadMentions(model, buffer);
+            if (item != servers.end() && (buffer.kind == "channel" || buffer.kind == "query")) {
+                item->second.unread += visibleUnreadCount(model.settings, buffer);
+                item->second.mentions += ui_logic::unreadMentionCount(model, buffer);
             }
         }
         const float padding = railPadding * scale, gap = 6 * scale;
@@ -1073,6 +1252,8 @@ struct ServerRail::Impl {
                 return;
             item.placed = epoch;
             auto &node = *item.avatar;
+            presented.push_back(&node);
+            node.reorder.enabled = model.settings.sidebar.manualOrder;
             node.setVisible(true);
             node.setExcludeSubtreeFromTabOrder(false);
             const auto network = model.networks.find(node.key);
@@ -1104,10 +1285,15 @@ struct ServerRail::Impl {
                       ? "\nLocally disabled; remote upstream network is unchanged"
                       : "");
         };
-        for (const auto &config : model.servers) {
+        for (auto *projectedItem : projected) {
+            auto &item = *projectedItem;
+            if (!item.profile) {
+                place(item, serverDisplayName(model, item.avatar->key), {}, railBackdrop);
+                continue;
+            }
+            const auto &config = *item.profile;
             if (grouped(config))
                 continue;
-            auto &item = entry(config.name);
             if (!config.sojuAccount) {
                 placeProfile(config, railBackdrop);
                 continue;
@@ -1158,10 +1344,13 @@ struct ServerRail::Impl {
             place(item, serverDisplayName(model, config.name), config.avatar, capsuleBackdrop,
                   collapsed, collapsed && hiddenSelected, collapsed ? aggregateUnread : item.unread,
                   collapsed ? aggregateMentions : item.mentions, childStatus, childError);
-            for (const auto &configChild : model.servers) {
-                if (configChild.sojuAccount || configChild.sojuParent != config.name)
+            for (auto *projectedChild : projected) {
+                const auto *childProfile = projectedChild->profile;
+                if (!childProfile || childProfile->sojuAccount ||
+                    childProfile->sojuParent != config.name)
                     continue;
-                auto &childItem = entry(configChild.name);
+                const auto &configChild = *childProfile;
+                auto &childItem = *projectedChild;
                 if (collapsed) {
                     childItem.placed = epoch;
                     childItem.avatar->setVisible(false);
@@ -1173,12 +1362,6 @@ struct ServerRail::Impl {
             item.capsule->setPosition(0, groupTop);
             item.capsule->setSize(inner, std::max(0.f, y - gap + 3 * scale - groupTop));
             y += 3 * scale;
-        }
-        // ponytail: retain first-seen live-network order; configured profiles keep saved order.
-        for (const auto &name : order) {
-            auto &item = servers.at(name);
-            if (item.seen == epoch)
-                place(item, serverDisplayName(model, name), {}, railBackdrop);
         }
         for (auto it = servers.begin(); it != servers.end();) {
             if (it->second.seen != epoch) {
@@ -1230,6 +1413,12 @@ struct Sidebar::Impl {
         std::size_t pinRank = SIZE_MAX;
         std::string friendTarget;
     };
+    struct CategoryRows {
+        Row *header = nullptr;
+        std::vector<Row *> members;
+        bool collapsed = false;
+        std::uint64_t seen = 0;
+    };
 
     Sidebar &owner;
     Model &model;
@@ -1248,6 +1437,11 @@ struct Sidebar::Impl {
     Label *empty = nullptr;
     std::map<std::string, Group> groups;
     std::map<std::string, Conversation> conversations;
+    std::map<std::string, CategoryRows> categories;
+    std::vector<Row *> presentedChats, presentedCategories;
+    std::vector<std::string> cachedManualOrder;
+    std::map<std::string, std::size_t> manualRanks;
+    bool manual = false;
     std::vector<std::string> cachedPins;
     decltype(Settings::fools) cachedFools;
     decltype(Settings::friends) cachedFriends;
@@ -1498,18 +1692,141 @@ struct Sidebar::Impl {
         serverMenu(model, popup, row, zoom, row.key, execute, pointer);
     }
 
+    void moveRow(Row &row, int step, const InputArea::PointerData *event = nullptr) {
+        const auto chat = model.buffers.find(row.key);
+        const bool category = !row.unreadCountBadge;
+        if (!row.reorder.enabled || hintsActive || (!category && chat == model.buffers.end()))
+            return;
+        const auto &rows = category ? presentedCategories : presentedChats;
+        const auto eligible = [&](const Row &other) {
+            if (&other == &row)
+                return false;
+            if (category)
+                return true;
+            const auto buffer = model.buffers.find(other.key);
+            return buffer != model.buffers.end() && other.reorder.enabled &&
+                   row.categoryHeader == other.categoryHeader &&
+                   (row.categoryHeader || buffer->second.server == chat->second.server) &&
+                   row.pinned == other.pinned &&
+                   (row.pinned || row.friendNick == other.friendNick);
+        };
+        const auto move = [&](const Row &other, bool after) {
+            model.actions.push_back({category ? "sidebar-category-move" : "sidebar-move-chat",
+                                     row.key, other.key, after ? "after" : ""});
+        };
+        if (event)
+            dropSidebarRow(rows, *scroll, *event, eligible, move);
+        else
+            stepSidebarRow(rows, row, step, eligible, move);
+    }
+
+    void enableReordering(Row &row) {
+        row.reorder.step = [this, &row](int step) { moveRow(row, step); };
+        row.reorder.drop =
+            [this, &row](const InputArea::PointerData &event) { moveRow(row, 0, &event); };
+    }
+
+    void syncCategories() {
+        for (const auto &category : model.settings.sidebar.categories) {
+            auto &rows = categories[category.id];
+            rows.members.clear();
+            rows.collapsed = category.collapsed;
+            rows.seen = epoch;
+            if (!rows.header) {
+                rows.header = child<Row>(*canvas, "chevron-down");
+                rows.header->key = category.id;
+                rows.header->setTabFocusKey("sidebar-category:" + category.id);
+                rows.header->emphasized = true;
+                rows.header->inlineSubtitle = true;
+                rows.header->activate = [this](Row &row) {
+                    model.actions.push_back({"sidebar-category-fold", row.key, {}, {}});
+                };
+                rows.header->menu = [this](Row &row, std::optional<InputArea::PointerData> pointer) {
+                    const auto id = row.key;
+                    auto options = menuEntry("Category", "folder");
+                    options.children.push_back(menuEntry(
+                        categories.at(id).collapsed ? "Expand" : "Collapse", "folder", 0));
+                    options.children.push_back(menuEntry("Rename…", "pencil", 1));
+                    addSidebarMoves(options, 2, 3);
+                    options.children.push_back(menuEntry("Delete category (keep chats)", "trash", 4));
+                    options.children.push_back(menuEntry("New category…", "folder-plus", 5));
+                    popup.show(
+                        row, zoom, {std::move(options)},
+                        [this, id](std::size_t index) {
+                            const auto found = categories.find(id);
+                            if (found == categories.end())
+                                return;
+                            if (index == 0 || index == 4)
+                                model.actions.push_back({index == 0 ? "sidebar-category-fold"
+                                                                     : "sidebar-category-delete",
+                                                         id, {}, {}});
+                            else if (index == 1)
+                                execute("sidebar-category-rename:" + id);
+                            else if (index == 2 || index == 3)
+                                moveRow(*found->second.header, index == 2 ? -1 : 1);
+                            else if (index == 5)
+                                execute("sidebar-category-create:");
+                        },
+                        pointer);
+                };
+                rows.header->reveal = [this](Row &row) { scroll->requestScrollIntoView(&row); };
+                enableReordering(*rows.header);
+            }
+            auto &row = *rows.header;
+            row.reorder.enabled = !hintsActive;
+            row.setVisible(!hintsActive);
+            row.setExcludeSubtreeFromTabOrder(hintsActive);
+            row.title->setText(category.name);
+            row.subtitle->setText(category.collapsed ? "Collapsed" : "Expanded");
+            row.scratch.assign(category.name);
+            row.scratch.append(category.collapsed ? "\nExpand category" : "\nCollapse category");
+            row.tooltip(row.scratch);
+            row.style(zoom);
+        }
+        std::erase_if(categories, [&](const auto &entry) {
+            if (entry.second.seen == epoch)
+                return false;
+            canvas->removeChild(entry.second.header);
+            return true;
+        });
+    }
+
+    bool chatBefore(const Row *a, const Row *b) const {
+        const auto left = conversations.at(a->key).pinRank;
+        const auto right = conversations.at(b->key).pinRank;
+        if (a->pinned != b->pinned)
+            return a->pinned;
+        if (!a->pinned && a->friendNick != b->friendNick)
+            return a->friendNick;
+        if (manual) {
+            const auto l = manualRanks.find(a->key), r = manualRanks.find(b->key);
+            const auto rankA = l == manualRanks.end() ? SIZE_MAX : l->second;
+            const auto rankB = r == manualRanks.end() ? SIZE_MAX : r->second;
+            if (rankA != rankB)
+                return rankA < rankB;
+        }
+        if (left != right)
+            return left < right;
+        if (manual)
+            return a->key < b->key;
+        return chatActivityBefore(model.buffers.at(a->key), model.buffers.at(b->key));
+    }
+
     void bufferMenu(Row &row, std::optional<InputArea::PointerData> pointer) {
         const std::string id = row.key;
         const auto buffer = model.buffers.find(id);
         if (buffer == model.buffers.end())
             return;
         const bool chat = buffer->second.kind == "channel" || buffer->second.kind == "query";
-        const bool mute = !buffer->second.muted, archive = !buffer->second.archived;
+        const bool mute =
+            effectiveNotificationLevel(model.settings, buffer->second) != NotificationLevel::Muted;
+        const bool archive = !buffer->second.archived;
         const bool pinned =
             std::find(model.settings.pinnedBuffers.begin(), model.settings.pinnedBuffers.end(),
                       id) != model.settings.pinnedBuffers.end();
         std::vector<ContextMenuEntry> menu;
         menu.reserve(buffer->second.kind == "server" ? 3 : 5);
+        constexpr std::size_t categoryMenuChoice = 1000;
         auto conversation = menuEntry("Conversation", "messages");
         conversation.children.push_back(menuEntry("Open conversation", "message-circle", 0));
         if (chat)
@@ -1518,6 +1835,8 @@ struct Sidebar::Impl {
         if (chat) {
             conversation.children.push_back(
                 menuEntry(pinned ? "Unpin chat" : "Pin chat", pinned ? "unpin" : "pin", 6));
+            if (row.reorder.enabled)
+                addSidebarMoves(conversation, 100, 101);
         }
         menu.push_back(std::move(conversation));
         auto history = menuEntry("History", "history");
@@ -1525,10 +1844,40 @@ struct Sidebar::Impl {
         menu.push_back(std::move(history));
         auto notifications = menuEntry("Notifications", "bell");
         notifications.children.push_back(menuEntry("Mark read", "circle-check", 2));
-        if (chat)
+        if (chat) {
             notifications.children.push_back(
                 menuEntry(mute ? "Mute" : "Unmute", mute ? "bell-off" : "bell", 4));
+            const auto selected = buffer->second.conversationNotificationLevel();
+            const auto addLevel = [&](NotificationLevel level, std::string label) {
+                auto entry = menuEntry(std::move(label), {}, 200 + static_cast<size_t>(level));
+                entry.radio = true;
+                entry.toggleState = selected == level ? 1 : 0;
+                notifications.children.push_back(std::move(entry));
+            };
+            const auto network = networkNotificationLevel(model.settings, buffer->second.server);
+            addLevel(NotificationLevel::Inherit,
+                     "Use network default (" + std::string(notificationName(network)) + ")");
+            for (auto level : notificationLevels)
+                addLevel(level, std::string(notificationName(level)));
+        }
         menu.push_back(std::move(notifications));
+        std::vector<std::string> categoryChoices;
+        if (chat) {
+            auto category = menuEntry("Sidebar category", "folder");
+            category.children.push_back(menuEntry("New category…", "folder-plus", 102));
+            const auto current = model.settings.sidebar.membership.find(id);
+            if (current != model.settings.sidebar.membership.end())
+                category.children.push_back(menuEntry("Remove from category", "folder-minus", 103));
+            for (const auto &group : model.settings.sidebar.categories) {
+                if (current != model.settings.sidebar.membership.end() &&
+                    current->second == group.id)
+                    continue;
+                category.children.push_back(menuEntry(group.name, "folder",
+                                                      categoryMenuChoice + categoryChoices.size()));
+                categoryChoices.push_back(group.id);
+            }
+            menu.push_back(std::move(category));
+        }
         if (buffer->second.kind != "server") {
             ContextMenuEntry separator;
             separator.separator = true;
@@ -1537,10 +1886,33 @@ struct Sidebar::Impl {
         }
         popup.show(
             row, zoom, std::move(menu),
-            [this, id, mute, archive, pinned](std::size_t index) {
+            [this, id, mute, archive, pinned,
+             categoryChoices = std::move(categoryChoices)](std::size_t index) {
                 const auto current = model.buffers.find(id);
                 if (current == model.buffers.end())
                     return;
+                if (index == 100 || index == 101) {
+                    if (const auto found = conversations.find(id); found != conversations.end())
+                        moveRow(*found->second.row, index == 100 ? -1 : 1);
+                    return;
+                }
+                if (index == 102) {
+                    execute("sidebar-category-create:" + id);
+                    return;
+                }
+                if (index == 103 ||
+                    (index >= categoryMenuChoice && index - categoryMenuChoice < categoryChoices.size())) {
+                    model.actions.push_back(
+                        {"sidebar-category-select", id,
+                         index == 103 ? std::string{} : categoryChoices[index - categoryMenuChoice], {}});
+                    return;
+                }
+                if (index >= 200 && index <= 205) {
+                    const auto level = static_cast<NotificationLevel>(index - 200);
+                    model.actions.push_back(
+                        {"notification_buffer", id, std::string(notificationName(level)), {}});
+                    return;
+                }
                 if (index == 6) {
                     if (current->second.kind == "channel" || current->second.kind == "query") {
                         model.actions.push_back({"pin_buffer", id, pinned ? "off" : "on", {}});
@@ -1588,8 +1960,10 @@ struct Sidebar::Impl {
                 .append(serverDisplayName(model, buffer.server))
                 .append("\n")
                 .append(row.preview);
-            if (buffer.unread > 0)
-                row.scratch.append("\nUnread: ").append(std::to_string(buffer.unread));
+            if (buffer.kind == "query")
+                row.scratch.append("\n").append(peerPresenceLabel(buffer.peerPresence));
+            if (const auto unread = visibleUnreadCount(model.settings, buffer); unread > 0)
+                row.scratch.append("\nUnread: ").append(std::to_string(unread));
             if (row.mentions)
                 row.scratch.append("\nUnread mentions: ").append(std::to_string(row.mentions));
             if (row.muted)
@@ -1706,20 +2080,13 @@ struct Sidebar::Impl {
             group.order.reserve(group.buffers.size());
             for (auto &[id, row] : group.buffers)
                 group.order.push_back(row);
-            std::sort(group.order.begin(), group.order.end(), [this](const Row *a, const Row *b) {
-                const auto left = conversations.at(a->key).pinRank;
-                const auto right = conversations.at(b->key).pinRank;
-                if (left != right)
-                    return left < right;
-                if (left == SIZE_MAX && a->friendNick != b->friendNick)
-                    return a->friendNick;
-                return chatActivityBefore(model.buffers.at(a->key), model.buffers.at(b->key));
-            });
+            std::sort(group.order.begin(), group.order.end(),
+                      [this](const Row *a, const Row *b) { return chatBefore(a, b); });
             group.orderDirty = false;
         }
         bool friendsPlaced = false, conversationsPlaced = false;
         for (auto *row : group.order) {
-            if (!row->matched || row->pinnedCurrent)
+            if (!row->matched || row->pinnedCurrent || row->categoryHeader)
                 continue;
             if (row->friendNick && !row->pinned && !friendsPlaced) {
                 friendsPlaced = true;
@@ -1736,6 +2103,7 @@ struct Sidebar::Impl {
                 }
             }
             ++matched;
+            presentedChats.push_back(row);
             place(*row, y, conversationHeight(), expanded ? 4 * zoom : 0);
         }
         group.friendsHeader->setVisible(details && friendsPlaced);
@@ -1856,9 +2224,11 @@ struct Sidebar::Impl {
         const bool shortHeader = height < 360 * scale;
         int unreadInArchive = 0;
         for (const auto &[id, buffer] : model.buffers)
-            if (buffer.archived && !buffer.muted && buffer.server == selected &&
-                (buffer.kind == "channel" || buffer.kind == "query"))
-                unreadInArchive += buffer.unread;
+            if (buffer.archived && buffer.server == selected &&
+                (buffer.kind == "channel" || buffer.kind == "query")) {
+                const auto unread = visibleUnreadCount(model.settings, buffer);
+                unreadInArchive += unread > 0 ? unread : ui_logic::unreadMentionCount(model, buffer);
+            }
         if (archivedUnread != unreadInArchive) {
             archivedUnread = unreadInArchive;
             const auto label = archivedUnread ? "Archived · " + std::to_string(archivedUnread)
@@ -1900,6 +2270,7 @@ struct Sidebar::Impl {
                                      std::pair{dms, ui_logic::SidebarFilter::Dms},
                                      std::pair{archived, ui_logic::SidebarFilter::Archived}})
             button->setSelected(filter == value);
+        syncCategories();
         for (auto it = conversations.begin(); it != conversations.end();) {
             const auto buffer = model.buffers.find(it->first);
             if (buffer == model.buffers.end() || buffer->second.kind == "server") {
@@ -1914,6 +2285,19 @@ struct Sidebar::Impl {
             group(server.name);
         for (const auto &[name, network] : model.networks)
             group(name);
+        const auto &order = model.settings.sidebar.conversations;
+        if (manual != model.settings.sidebar.manualOrder ||
+            (manual && cachedManualOrder != order)) {
+            manual = model.settings.sidebar.manualOrder;
+            manualRanks.clear();
+            if (manual) {
+                cachedManualOrder = order;
+                for (std::size_t i = 0; i < order.size(); ++i)
+                    manualRanks.emplace(order[i], i);
+            }
+            for (auto &[name, value] : groups)
+                value.orderDirty = true;
+        }
         if (cachedPins != model.settings.pinnedBuffers) {
             cachedPins = model.settings.pinnedBuffers;
             pinRanks.clear();
@@ -1962,6 +2346,7 @@ struct Sidebar::Impl {
                         scroll->requestScrollIntoView(&row);
                     }
                 };
+                enableReordering(*conversation.row);
                 target.buffers.emplace(id, conversation.row);
                 target.orderDirty = true;
             } else if (conversation.server != buffer.server) {
@@ -1985,32 +2370,26 @@ struct Sidebar::Impl {
                 target.orderDirty = true;
             }
             const auto caption = buffer.kind == "search" ? std::string_view("Search")
-                                                         : std::string_view(buffer.target);
+                                 : !buffer.profileName.empty() ? std::string_view(buffer.profileName)
+                                                               : std::string_view(buffer.target);
             const bool isTarget = buffer.kind == "channel" || buffer.kind == "query";
-            const bool filterMatch =
-                !hintsActive && buffer.server == selected && (expanded || isTarget) &&
-                ui_logic::sidebarMatches(buffer, search->value(), filter,
-                                         serverDisplayName(model, buffer.server));
-            const bool pin =
-                !buffer.archived && filter != ui_logic::SidebarFilter::Archived && id == focused;
-            row.pinnedCurrent = !hintsActive && pin && !filterMatch;
-            row.matched = hintsActive
-                              ? !buffer.archived && buffer.server == selected && isTarget &&
-                                    std::binary_search(hintCandidates.begin(),
-                                                       hintCandidates.begin() + hintCount, id)
-                              : filterMatch || pin;
-            if (row.pinnedCurrent) {
-                pinnedCurrent = &row;
-                row.subtitle->setText("Current");
-            } else
-                row.subtitle->setText("");
-            row.setVisible(row.matched);
-            row.setExcludeSubtreeFromTabOrder(!row.matched);
+            CategoryRows *category = nullptr;
+            if (!hintsActive && isTarget) {
+                const auto member = model.settings.sidebar.membership.find(id);
+                if (member != model.settings.sidebar.membership.end()) {
+                    const auto found = categories.find(member->second);
+                    if (found != categories.end())
+                        category = &found->second;
+                }
+            }
+            row.categoryHeader = category ? category->header : nullptr;
             row.title->setText(caption);
             row.draft = !buffer.draft.empty();
-            if (row.muted != buffer.muted || row.pinned != (conversation.pinRank != SIZE_MAX))
+            const bool muted =
+                effectiveNotificationLevel(model.settings, buffer) == NotificationLevel::Muted;
+            if (row.muted != muted || row.pinned != (conversation.pinRank != SIZE_MAX))
                 row.markLayoutDirty();
-            row.muted = buffer.muted;
+            row.muted = muted;
             row.pinned = conversation.pinRank != SIZE_MAX;
             row.avatarOnly = !expanded;
             const auto network = model.networks.find(buffer.server);
@@ -2038,14 +2417,50 @@ struct Sidebar::Impl {
                 conversation.revision = buffer.messagesRevision;
                 conversation.readMarker = buffer.readMarker;
                 conversation.caseMapping = mapping;
-                row.mentions = countUnreadMentions(model, buffer);
+                row.mentions = ui_logic::unreadMentionCount(model, buffer);
             }
-            row.syncAvatar(buffer.kind == "channel" && model.settings.avatars
+            const bool decluttered =
+                !hintsActive && ui_logic::sidebarDecluttered(model, buffer, id == focused,
+                                                             row.pinned, row.mentions > 0);
+            const auto matchingFilter = filter == ui_logic::SidebarFilter::Unread && row.mentions
+                                            ? ui_logic::SidebarFilter::All
+                                            : filter;
+            const bool filterMatch =
+                !hintsActive && !decluttered &&
+                (category ? !category->collapsed : buffer.server == selected) &&
+                (expanded || isTarget) &&
+                ui_logic::sidebarMatches(model.settings, buffer, search->value(), matchingFilter,
+                                         serverDisplayName(model, buffer.server));
+            const bool pin =
+                !buffer.archived && filter != ui_logic::SidebarFilter::Archived && id == focused;
+            row.pinnedCurrent = !hintsActive && pin && !filterMatch;
+            row.matched = hintsActive
+                              ? !buffer.archived && buffer.server == selected && isTarget &&
+                                    std::binary_search(hintCandidates.begin(),
+                                                       hintCandidates.begin() + hintCount, id)
+                              : filterMatch || pin;
+            row.reorder.enabled = manual && isTarget && filterMatch;
+            if (row.pinnedCurrent) {
+                pinnedCurrent = &row;
+                row.subtitle->setText("Current");
+            } else if (category) {
+                row.subtitle->setText(serverDisplayName(model, buffer.server));
+                if (filterMatch)
+                    category->members.push_back(&row);
+            } else {
+                row.subtitle->setText(buffer.kind == "query"
+                                          ? peerPresenceLabel(buffer.peerPresence)
+                                          : "");
+            }
+            row.setVisible(row.matched);
+            row.setExcludeSubtreeFromTabOrder(!row.matched);
+            row.syncAvatar(isTarget && model.settings.avatars
                                ? std::string_view(buffer.avatarPath)
                                : std::string_view{},
-                           caption);
-            row.emphasized = buffer.unread > 0;
-            row.badge->setText(countBadge(buffer.unread, row.mentions, expanded ? 0 : 9));
+                           isTarget ? std::string_view(buffer.target) : caption);
+            const auto unread = visibleUnreadCount(model.settings, buffer);
+            row.emphasized = unread > 0 || row.mentions > 0;
+            row.badge->setText(countBadge(unread, row.mentions, expanded ? 0 : 9));
             row.style(scale, id == focused);
         }
         if (!hintsActive) {
@@ -2070,6 +2485,8 @@ struct Sidebar::Impl {
         }
         float y = 0;
         canvasOrder = 0;
+        presentedChats.clear();
+        presentedCategories.clear();
         std::size_t matched = 0;
         if (pinnedCurrent)
             place(*pinnedCurrent, y, conversationHeight(), expanded ? 4 * zoom : 0);
@@ -2084,9 +2501,24 @@ struct Sidebar::Impl {
                 row->setExcludeSubtreeFromTabOrder(true);
             }
         }
+        if (!hintsActive) {
+            for (const auto &category : model.settings.sidebar.categories) {
+                auto &rows = categories.at(category.id);
+                presentedCategories.push_back(rows.header);
+                place(*rows.header, y, std::max(32.f, 36 * zoom));
+                std::sort(rows.members.begin(), rows.members.end(),
+                          [this](const Row *a, const Row *b) { return chatBefore(a, b); });
+                for (auto *row : rows.members) {
+                    ++matched;
+                    presentedChats.push_back(row);
+                    place(*row, y, conversationHeight(), expanded ? 4 * zoom : 0);
+                }
+                y += 6 * zoom;
+            }
+        }
         const bool hasSelected = groups.contains(selectedServer);
         const bool noNetworks = groups.empty();
-        const bool showEmpty = expanded && !hintsActive && !matched;
+        const bool showEmpty = expanded && !hintsActive && !matched && presentedCategories.empty();
         empty->setVisible(showEmpty);
         const bool showClear =
             showEmpty && (!search->value().empty() || filter != ui_logic::SidebarFilter::All);
@@ -2105,6 +2537,8 @@ struct Sidebar::Impl {
                     ? (pinnedCurrent ? "No other conversations are shown for this network "
                                        "selection. Show Networks to choose a network."
                                      : "Show Networks to select a network.")
+                : !showClear && model.settings.sidebar.hideMuted.contains(selectedServer)
+                    ? "No conversations shown. Use the quick switcher to find hidden chats."
                 : !showClear ? "No conversations yet. Join a channel with /join #channel."
                     : std::string(pinnedCurrent ? "No other conversations match "
                                                 : "No conversations match ") +
@@ -2295,6 +2729,7 @@ void Sidebar::remapBuffer(std::string_view oldId, std::string_view newId) {
         popupContext()->closeSelectDropdown();
     s.popup.open = false;
     if (oldId != newId) {
+        s.presentedChats.clear();
         s.hintRectCache.clear();
         if (s.lastPinnedBuffer == oldId)
             s.lastPinnedBuffer.assign(newId);

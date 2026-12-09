@@ -6,7 +6,11 @@
 #include <string_view>
 
 namespace blast {
-enum class UploadProvider { CrafterBin, X0At, Uguu, Litterbox, Catbox, CNet, Custom, Soju };
+enum class UploadProvider { CrafterBin, X0At, Uguu, Litterbox, Catbox, CNet, Custom, Soju,
+                            Zipline, Chibisafe };
+constexpr bool tokenUploadProvider(UploadProvider provider) {
+    return provider == UploadProvider::Zipline || provider == UploadProvider::Chibisafe;
+}
 struct UploadConfig {
     UploadProvider provider = UploadProvider::CrafterBin;
     std::string customEndpoint = "https://crafterbin.glennstack.dev";
@@ -15,6 +19,7 @@ struct UploadConfig {
     bool secret = true;
     std::uint64_t maxBytes = 25ULL * 1024 * 1024;
     std::string username, password;
+    std::string passwordRef;
 };
 std::string_view uploadProviderToken(UploadProvider provider);
 std::optional<UploadProvider> parseUploadProvider(std::string_view token);
@@ -37,6 +42,7 @@ std::optional<UploadFileIdentity> inspectUploadFile(const std::string &path);
 struct UploadRequest {
     UploadConfig config;
     std::string endpoint; // Effective endpoint snapshot; empty resolves config defaults.
+    std::string filename; // Name sent to the host; empty uses the path's basename.
     std::string path;
     std::optional<UploadFileIdentity>
         reviewedFile; // Required: capture when displaying review metadata.
@@ -65,6 +71,20 @@ struct UploadProgress {
     std::uint64_t sent = 0, total = 0;
     bool complete = false; // True only after the successful response URL has been validated.
 };
+struct StagedUpload {
+    std::string path, mime, filename, notice, error;
+    std::optional<UploadFileIdentity> identity;
+    bool temporary = false, canReduce = false, requiresOriginalConsent = false;
+    ~StagedUpload();
+    StagedUpload() = default;
+    StagedUpload(StagedUpload &&) noexcept;
+    StagedUpload &operator=(StagedUpload &&) noexcept;
+};
+struct UploadPreparation {
+    std::string path, mime, filename, bytes;
+    std::optional<UploadFileIdentity> identity;
+    bool reduce = false;
+};
 class Uploader {
   public:
     Uploader();
@@ -72,6 +92,8 @@ class Uploader {
     Uploader(const Uploader &) = delete;
     Uploader &operator=(const Uploader &) = delete;
     bool start(UploadRequest request); // One job; false until its result has been consumed.
+    bool prepare(UploadPreparation request);
+    std::optional<StagedUpload> takePreparation();
     void cancel();
     std::optional<UploadProgress> takeProgress(); // One coalesced slot, at most 10Hz plus final.
     std::optional<UploadResult> takeResult();

@@ -3,6 +3,7 @@
 #include "model.hpp"
 #include "platform/capture.hpp"
 #include "platform/clipboard.hpp"
+#include "platform/desktop_services.hpp"
 #include "platform/tray.hpp"
 #include "platform/window.hpp"
 #include "theme/theme.hpp"
@@ -77,10 +78,21 @@ class Notifications {
     std::optional<Destination> takeActivation() { return std::exchange(activation_, {}); }
 
     void update(const blast::Model &model, bool focused, Clock::time_point now) {
-        if (focused || !std::getenv("DBUS_SESSION_BUS_ADDRESS"))
+        if (focused) {
+            clear();
+            return;
+        }
+        if (!std::getenv("DBUS_SESSION_BUS_ADDRESS"))
             return;
 
         for (auto it = pending_.begin(); it != pending_.end();) {
+            const auto buffer = model.buffers.find(it->first);
+            if (buffer == model.buffers.end() ||
+                blast::effectiveNotificationLevel(model.settings, buffer->second) !=
+                    it->second.level) {
+                it = pending_.erase(it);
+                continue;
+            }
             if (it->second.deadline > now) {
                 ++it;
                 continue;
@@ -90,16 +102,25 @@ class Notifications {
             it = pending_.erase(it);
         }
         for (const auto &event : model.effects) {
-            if (event.type != "notify" || event.history)
+            if (event.type != "notify" || event.history || event.own)
+                continue;
+            const auto buffer = model.buffers.find(event.sourceBuffer);
+            if (buffer == model.buffers.end() ||
+                !blast::permitsNotification(
+                    blast::effectiveNotificationLevel(model.settings, buffer->second),
+                    event.highlight, buffer->second.kind == "query"))
                 continue;
             auto &burst = pending_[event.sourceBuffer];
             if (burst.count++ == 0) {
                 burst.deadline = now + std::chrono::milliseconds(700);
                 burst.target = event.target;
                 burst.nick = event.nick;
+                burst.direct = buffer->second.kind == "query";
+                burst.level = blast::effectiveNotificationLevel(model.settings, buffer->second);
             }
             burst.text = event.text;
             burst.message = event.id;
+            burst.allHighlights &= event.highlight;
         }
     }
 
@@ -111,6 +132,8 @@ class Notifications {
         Clock::time_point deadline;
         std::string target, nick, text, message;
         std::size_t count = 0;
+        blast::NotificationLevel level = blast::NotificationLevel::Direct;
+        bool direct = false, allHighlights = true;
     };
     struct Delivery {
         Notifications *notifications;
@@ -200,14 +223,20 @@ class Notifications {
     void send(const std::string &buffer, Burst &burst) {
         static constexpr auto appId = "io.github.trevarj.blastirc";
         static const std::string icon = [] {
+            if (g_getenv("FLATPAK_ID"))
+                return std::string(appId);
             std::error_code error;
             const auto iconPath = std::filesystem::canonical(paths::assetPath("icon.png"), error);
             return !error && std::filesystem::is_regular_file(iconPath, error) ? iconPath.string()
                                                                                : std::string(appId);
         }();
-        const std::string title =
-            burst.count == 1 ? burst.nick + " in " + burst.target
-                             : std::to_string(burst.count) + " mentions in " + burst.target;
+        const std::string title = burst.direct
+            ? burst.count == 1 ? "Direct message from " + burst.nick
+                               : std::to_string(burst.count) + " direct messages from " + burst.target
+            : burst.count == 1 ? burst.nick + " in " + burst.target
+                               : std::to_string(burst.count) +
+                                     (burst.allHighlights ? " mentions in " : " messages in ") +
+                                     burst.target;
         if (!g_utf8_validate(title.c_str(), -1, nullptr) ||
             !g_utf8_validate(burst.text.c_str(), -1, nullptr) || !connectBus())
             return;
@@ -236,6 +265,8 @@ struct Options {
     int frames = 0;
     std::uint32_t width = 1440, height = 940;
     std::string screenshot;
+    std::optional<std::filesystem::path> profile;
+    blast::DesktopActivation activation;
 };
 
 Options options(int argc, char **argv) {
@@ -244,8 +275,9 @@ Options options(int argc, char **argv) {
         const std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
             std::cout
-                << "BlastIRC\nUsage: blastirc [--frames N] [--size WIDTHxHEIGHT] [--screenshot "
-                   "FILE.bmp]\n"
+                << "BlastIRC\nUsage: blastirc [--profile-dir DIRECTORY] [--frames N] "
+                   "[--size WIDTHxHEIGHT] [--screenshot FILE.bmp] [IRC-URL …]\n"
+                   "--profile-dir keeps configuration, data, and cache under DIRECTORY.\n"
                    "Native Wayland IRCv3 client. C-x j jumps on the selected network; "
                    "C-x b switches buffers globally; M-x lists commands.\n"
                    "Defaults: C-p/C-n select messages; C-r replies; C-e opens reaction search. "
@@ -253,6 +285,10 @@ Options options(int argc, char **argv) {
                    "--frames closes after N rendered frames; --screenshot captures the last "
                    "rendered native framebuffer on quit (also without --frames).\n";
             std::exit(0);
+        } else if (arg == "--profile-dir" && i + 1 < argc) {
+            if (result.profile || !*argv[i + 1])
+                throw std::runtime_error("--profile-dir requires one directory");
+            result.profile = argv[++i];
         } else if (arg == "--frames" && i + 1 < argc) {
             const std::string value = argv[++i];
             const auto [end, error] =
@@ -277,10 +313,18 @@ Options options(int argc, char **argv) {
             result.screenshot = argv[++i];
             if (result.screenshot.empty())
                 throw std::runtime_error("--screenshot requires a file path");
+        } else if (arg.find("://") != arg.npos) {
+            if (!blast::irc::parseLink(arg))
+                throw std::runtime_error("Invalid IRC link (expected IRC or IRCS without credentials)");
+            if (result.activation.links.size() == 16)
+                throw std::runtime_error("Open at most 16 IRC links at once");
+            result.activation.links.push_back(arg);
         } else {
-            throw std::runtime_error("Unknown or incomplete argument: " + arg);
+            throw std::runtime_error("Unknown or incomplete argument; see --help");
         }
     }
+    if (const auto *token = std::getenv("XDG_ACTIVATION_TOKEN"))
+        result.activation.token = token;
     return result;
 }
 
@@ -334,7 +378,11 @@ struct SceneBindings {
 
 int main(int argc, char **argv) {
     try {
-        const Options opts = options(argc, argv);
+        auto opts = options(argc, argv);
+        blast::ProfileActivation profile(opts.profile);
+        if (profile.forward(opts.activation))
+            return 0;
+        unsetenv("XDG_ACTIVATION_TOKEN");
         std::signal(SIGUSR1, SIG_IGN);
         std::signal(SIGINT, stop);
         std::signal(SIGTERM, stop);
@@ -417,6 +465,16 @@ int main(int argc, char **argv) {
             restoreRequested = true;
             nextTick = Clock::now();
         };
+        const auto admitActivation = [&](blast::DesktopActivation activation) {
+            for (auto &link : activation.links)
+                if (model.incomingIrcLinks.size() < 32)
+                    model.incomingIrcLinks.push_back(std::move(link));
+            activateWindow(std::move(activation.token));
+        };
+        if (!opts.activation.links.empty() || !opts.activation.token.empty())
+            admitActivation(std::move(opts.activation));
+        blast::ReleaseCheck releaseCheck;
+        bool desktopIdle = false;
         Notifications notifications;
         std::optional<blast::Tray> tray;
         bool quitRequested = false;
@@ -696,6 +754,8 @@ int main(int argc, char **argv) {
                 }
                 if (quitting())
                     break;
+                for (auto &activation : profile.receive())
+                    admitActivation(std::move(activation));
                 if (auto destination = notifications.takeActivation()) {
                     model.actions.push_back({"source-jump",
                                              std::move(destination->buffer),
@@ -778,8 +838,6 @@ int main(int argc, char **argv) {
                                     window.activated() && !window.suspended();
                 if (view)
                     view->setWindowActive(active);
-                if (active)
-                    notifications.clear();
                 clipboard.dispatchPoll(fds);
                 connection.repeatTick();
                 TimerManager::instance().tick();
@@ -798,6 +856,16 @@ int main(int argc, char **argv) {
                 }
                 if (tickDue && view && !quitting()) {
                     UiPhaseScope phase(UiPhase::Update);
+                    const auto idle = window.desktopIdle(model.settings.idleAwayMinutes * 60'000u);
+                    if (const bool next = idle.value_or(false); next != desktopIdle) {
+                        desktopIdle = next;
+                        model.actions.push_back({"desktop-idle", {}, next ? "idle" : "active", {}});
+                    }
+                    if (auto release = releaseCheck.update(model.settings.checkReleases);
+                        !release.empty())
+                        model.newerRelease = std::move(release);
+                    if (!model.settings.checkReleases)
+                        model.newerRelease.clear();
                     if (tray)
                         tray->update();
                     notifications.update(model, active, now);

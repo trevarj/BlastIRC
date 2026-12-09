@@ -2,8 +2,9 @@
 Type=Application
 Name=BlastIRC
 Comment=Graphical IRCv3 chat with Emacs-style workspaces
-Exec=blastirc
+Exec=blastirc %U
 Icon=io.github.trevarj.blastirc
 Terminal=false
 Categories=Network;IRCClient;Chat;
+MimeType=x-scheme-handler/irc;x-scheme-handler/ircs;
 StartupWMClass=io.github.trevarj.blastirc

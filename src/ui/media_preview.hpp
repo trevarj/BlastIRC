@@ -26,7 +26,7 @@ class MediaPreviewController {
     void setWindowActive(bool active);
     void update(float width, float height, float scale,
                 const std::function<bool()> &makeCurrent = {});
-    bool openUrl(std::string_view, std::uint64_t messageId = 0);
+    bool openUrl(std::string_view, std::uint64_t messageId = 0, const std::string &server = {});
     bool handleKey(const InputArea::KeyData &);
     bool active() const;
     bool ready(std::uint64_t messageId = 0) const;
@@ -39,7 +39,7 @@ class MediaPreviewController {
     void retainMessages(std::span<const std::uint64_t>);
     // No network for unreadable rows. One first URL per stable message identity.
     void bind(std::uint64_t messageId, std::string_view firstUrl, bool readable,
-              bool automaticAllowed = true);
+              bool automaticAllowed = true, const std::string &server = {});
     float measure(Renderer &, std::uint64_t messageId, float actualWidth, float scale) const;
 
   private:
@@ -55,7 +55,7 @@ class MediaPreviewCard final : public Node {
     void setReadable(std::function<bool(std::uint64_t)>);
     void setBackdrop(Color);
     void bind(std::uint64_t messageId, std::string_view firstUrl, bool readable,
-              bool automaticAllowed = true);
+              bool automaticAllowed = true, const std::string &server = {});
     float measure(Renderer &, float actualWidth, float scale) const;
     void sync(Renderer &, float width, float scale);
 

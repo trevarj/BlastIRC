@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <iterator>
+#include <libsecret/secret.h>
 #include <limits>
 #include <optional>
 #include <pwd.h>
@@ -42,6 +43,186 @@ int64_t nowSeconds() {
 [[noreturn]] void fail(const string &text) {
     throw std::runtime_error("BlastIRC storage: " + text);
 }
+const SecretSchema passwordSchema = {
+    "io.github.trevarj.blastirc.Password",
+    SECRET_SCHEMA_NONE,
+    {{"reference", SECRET_SCHEMA_ATTRIBUTE_STRING}, {nullptr, SECRET_SCHEMA_ATTRIBUTE_STRING}},
+    0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+constexpr const char *serverScope = "server-pass:";
+constexpr const char *identityScope = "identity-password:";
+
+bool uploadUsesPassword(UploadProvider provider) {
+    const auto token = uploadProviderToken(provider);
+    return provider == UploadProvider::Custom || token == "zipline" || token == "chibisafe";
+}
+string uploadPasswordScope(const UploadConfig &config) {
+    const auto provider = uploadUsesPassword(config.provider) ? config.provider
+                                                            : UploadProvider::Custom;
+    return "upload:" + string(uploadProviderToken(provider)) + ":" +
+           uploadAuthority(config.customEndpoint) + ":";
+}
+bool passwordRefMatches(const string &reference, std::string_view scope) {
+    return reference.size() == scope.size() + 36 && reference.starts_with(scope) &&
+           g_uuid_string_is_valid(reference.c_str() + scope.size());
+}
+
+// libsecret cancels a prompt by asking the service to dismiss it, which can still
+// wait indefinitely. Require the user to unlock the keyring before retrying instead.
+struct BlastKeyringService {
+    SecretService parent;
+};
+struct BlastKeyringServiceClass {
+    SecretServiceClass parent;
+};
+G_DEFINE_TYPE(BlastKeyringService, blast_keyring_service, SECRET_TYPE_SERVICE)
+void blast_keyring_service_init(BlastKeyringService *) {}
+void blast_keyring_service_class_init(BlastKeyringServiceClass *klass) {
+    klass->parent.prompt_async = [](SecretService *service, SecretPrompt *, const GVariantType *,
+                                   GCancellable *cancel, GAsyncReadyCallback callback, gpointer data) {
+        GTask *task = g_task_new(service, cancel, callback, data);
+        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                                "System keyring requires interaction.");
+        g_object_unref(task);
+    };
+    klass->parent.prompt_finish = [](SecretService *, GAsyncResult *done, GError **error) {
+        return static_cast<GVariant *>(g_task_propagate_pointer(G_TASK(done), error));
+    };
+}
+
+auto keyringAttributes(const string &reference) {
+    return std::unique_ptr<GHashTable, decltype(&g_hash_table_unref)>(
+        secret_attributes_build(&passwordSchema, "reference", reference.c_str(), nullptr),
+        g_hash_table_unref);
+}
+
+struct KeyringOperation {
+    std::stop_token stop;
+    gint64 deadline = 0;
+    std::unique_ptr<GMainContext, decltype(&g_main_context_unref)> context{nullptr,
+                                                                         g_main_context_unref};
+    std::unique_ptr<SecretService, decltype(&g_object_unref)> service{nullptr, g_object_unref};
+
+    void check() const {
+        if (stop.stop_requested())
+            fail("System keyring operation cancelled.");
+        if (g_get_monotonic_time() >= deadline)
+            fail("System keyring operation timed out. Unlock the keyring and try again.");
+    }
+
+    auto run(auto begin) {
+        // One deadline across every store and verification in a save or migration.
+        if (!deadline)
+            deadline = g_get_monotonic_time() + 3 * G_TIME_SPAN_SECOND;
+        check();
+
+        std::unique_ptr<GCancellable, decltype(&g_object_unref)> cancel(g_cancellable_new(),
+                                                                     g_object_unref);
+        std::stop_callback stopped(stop, [&] { g_cancellable_cancel(cancel.get()); });
+        if (!context)
+            context.reset(g_main_context_new());
+        GSource *timeout = g_timeout_source_new(0);
+        g_source_set_ready_time(timeout, deadline);
+        g_source_set_callback(timeout, [](gpointer data) -> gboolean {
+            g_cancellable_cancel(G_CANCELLABLE(data));
+            return G_SOURCE_REMOVE;
+        }, cancel.get(), nullptr);
+        g_source_attach(timeout, context.get());
+
+        GAsyncResult *done = nullptr;
+        g_main_context_push_thread_default(context.get());
+        begin(cancel.get(), [](GObject *, GAsyncResult *result, gpointer data) {
+            *static_cast<GAsyncResult **>(data) = G_ASYNC_RESULT(g_object_ref(result));
+        }, &done);
+        while (!done)
+            g_main_context_iteration(context.get(), TRUE);
+        g_main_context_pop_thread_default(context.get());
+        g_source_destroy(timeout);
+        g_source_unref(timeout);
+        std::unique_ptr<GAsyncResult, decltype(&g_object_unref)> result(done, g_object_unref);
+        check();
+        return result;
+    }
+
+    SecretService *getService() {
+        if (!service) {
+            const auto result = run([](auto cancel, auto done, auto data) {
+                secret_service_open(blast_keyring_service_get_type(), nullptr,
+                                    SECRET_SERVICE_OPEN_SESSION, cancel, done, data);
+            });
+            service.reset(secret_service_open_finish(result.get(), nullptr));
+            if (!service)
+                fail("Could not open the system keyring. Unlock or start it and try again.");
+        }
+        return service.get();
+    }
+};
+
+string keyringPassword(KeyringOperation &operation, const string &reference,
+                      std::string_view scope, const char *label) {
+    if (!passwordRefMatches(reference, scope))
+        fail(string(label) + " is not stored for this account or upload host. Re-enter it in "
+                             "Settings and save.");
+    auto *service = operation.getService();
+    const auto attributes = keyringAttributes(reference);
+    const auto result = operation.run([&](auto cancel, auto done, auto data) {
+        secret_service_lookup(service, &passwordSchema, attributes.get(), cancel, done, data);
+    });
+    GError *error = nullptr;
+    std::unique_ptr<SecretValue, decltype(&secret_value_unref)> value(
+        secret_service_lookup_finish(service, result.get(), &error), secret_value_unref);
+    g_clear_error(&error);
+    if (!value)
+        fail(string(label) + " is missing or locked in the system keyring. Unlock the keyring "
+                             "and retry, or re-enter the password in Settings and save.");
+    gsize length = 0;
+    const char *bytes = secret_value_get(value.get(), &length);
+    if (length == 0 || length > 16384 || std::memchr(bytes, '\0', length))
+        fail(string(label) + " is invalid in the system keyring. Re-enter it in Settings.");
+    return string(bytes, length);
+}
+
+struct PasswordWrites {
+    explicit PasswordWrites(KeyringOperation &operation) : keyring(operation) {}
+    KeyringOperation &keyring;
+
+    struct Change {
+        string *password, *reference;
+        string next;
+    };
+    vector<Change> changes;
+
+    const string &stage(string &password, string &reference, std::string_view scope,
+                        const char *label) {
+        if (password.empty())
+            return reference;
+        auto *service = keyring.getService();
+        std::unique_ptr<char, decltype(&g_free)> uuid(g_uuid_string_random(), g_free);
+        string next(scope);
+        next += uuid.get();
+        std::unique_ptr<SecretValue, decltype(&secret_value_unref)> value(
+            secret_value_new(password.data(), password.size(), "application/octet-stream"),
+            secret_value_unref);
+        const auto attributes = keyringAttributes(next);
+        const auto result = keyring.run([&](auto cancel, auto done, auto data) {
+            secret_service_store(service, &passwordSchema, attributes.get(),
+                                 SECRET_COLLECTION_DEFAULT, label, value.get(), cancel, done, data);
+        });
+        GError *error = nullptr;
+        const bool stored = secret_service_store_finish(service, result.get(), &error);
+        g_clear_error(&error);
+        if (!stored || keyringPassword(keyring, next, scope, label) != password)
+            fail(string("Could not verify ") + label + " in the system keyring. Unlock or start "
+                 "the keyring and try saving again.");
+        return changes.emplace_back(&password, &reference, std::move(next)).next;
+    }
+
+    void commit() {
+        for (auto &[password, reference, next] : changes) {
+            *reference = std::move(next);
+            password->clear();
+        }
+    }
+};
 [[noreturn]] void systemFail(const string &operation, const fs::path &path) {
     const int error = errno;
     fail(operation + " " + path.string() + ": " + std::strerror(error));
@@ -572,7 +753,8 @@ void range(float value, float low, float high, const char *name) {
 void validate(const Settings &settings) {
     if (const auto error = validateUploadConfig(settings.uploads); !error.empty())
         invalid("uploads", error);
-    if (!safeUploadUrl(settings.uploads.customEndpoint))
+    if (!(tokenUploadProvider(settings.uploads.provider) && settings.uploads.customEndpoint.empty()) &&
+        !safeUploadUrl(settings.uploads.customEndpoint))
         invalid("uploads.custom_endpoint", "an HTTPS URL without credentials or controls");
     if (settings.uploads.password.find('\0') != string::npos ||
         settings.uploads.password.size() > 16384)
@@ -601,6 +783,8 @@ void validate(const Settings &settings) {
     if (settings.presence == PresenceMode::Global)
         invalid("presence.mode", "all, smart, or hidden");
     presenceName(settings.presence);
+    if (settings.idleAwayMinutes < 0 || settings.idleAwayMinutes > 1440)
+        invalid("desktop.idle_away_minutes", "an integer from 0 through 1440");
     const auto asciiAlnum = [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
     };
@@ -611,6 +795,8 @@ void validate(const Settings &settings) {
                       [&](unsigned char c) { return asciiAlnum(c) || c == '_' || c == '-'; })))
         invalid("composer.spellcheck_language",
                 "auto, *, or a dictionary basename (letters, digits, _ or -)");
+    if (static_cast<std::size_t>(settings.typedFormatting) >= typedFormattingNames.size())
+        invalid("composer.typed_formatting", "off, markdown, or all");
     if (!std::ranges::all_of(settings.spellcheckDictionaryPaths, Spellcheck::validDictionaryPath))
         invalid("composer.spellcheck_dictionary_paths", "absolute paths without NUL, CR, or LF");
     if (settings.cursorShape != "line" && settings.cursorShape != "box" &&
@@ -629,6 +815,12 @@ void validate(const Settings &settings) {
     range(settings.opacity, 0, 1, "appearance.opacity");
     range(settings.scale, .7f, 2.f, "appearance.scale");
     range(settings.messageScale, .7f, 2.f, "appearance.message_scale");
+    if (settings.chatAppearance.spacing < messageSpacingMin ||
+        settings.chatAppearance.spacing > messageSpacingMax)
+        invalid("appearance.message_spacing", "an integer from -3 through 24");
+    if (std::ranges::find(chatDateFormats, settings.chatAppearance.dateFormat,
+                          &ChatDateFormat::id) == std::end(chatDateFormats))
+        invalid("appearance.date_divider_format", "long, iso, day-first, or month-first");
     for (const auto &[weight, name] :
          {std::pair{settings.uiFontWeight, "appearance.ui_font_weight"},
           std::pair{settings.messageFontWeight, "appearance.message_font_weight"}})
@@ -683,6 +875,10 @@ std::string_view identityFieldsError(const Identity &identity) {
         return "Identity profile names are required.";
     if (!irc::validNickname(identity.nick))
         return "Choose a nickname without spaces, controls or IRC separators (maximum 505 bytes).";
+    if (identity.backupNicks.size() > 10 ||
+        std::ranges::any_of(identity.backupNicks,
+                            [](const auto &nick) { return !irc::validNickname(nick); }))
+        return "Choose at most ten valid backup nicknames.";
     if (!profileToken(identity.username) || identity.username.size() > 512)
         return "Username must be a nonempty IRC token without spaces or controls.";
     if (profileFraming(identity.realname) || identity.realname.size() > 4096)
@@ -708,6 +904,14 @@ std::string_view serverFieldsError(const ServerConfig &server, const Identity *i
         return "The server address cannot contain spaces or controls, or exceed 253 bytes.";
     if (server.port < 1 || server.port > 65535)
         return "Port must be between 1 and 65535.";
+    if (server.proxy) {
+        if (!server.sojuParent.empty())
+            return "Soju children inherit the proxy from their account.";
+        if (!irc::proxyHostValid(server.host))
+            return "An IRC origin reached through a proxy must be a hostname or IP address.";
+        if (const auto error = irc::proxyConfigError(*server.proxy); !error.empty())
+            return error;
+    }
     if (!identity)
         return "Choose an existing identity for this network.";
     if (server.sojuAccount && identity->username.find('/') != string::npos)
@@ -733,7 +937,8 @@ std::string_view serverFieldsError(const ServerConfig &server, const Identity *i
     if (!server.sojuNetworkId.empty() && !profileToken(server.sojuNetworkId))
         return "A soju remote network ID must be an IRC token.";
     if (!server.sojuParent.empty() &&
-        (server.bouncer != "soju:" + server.sojuNetworkId || !server.password.empty()))
+        (server.bouncer != "soju:" + server.sojuNetworkId || !server.password.empty() ||
+         !server.passwordRef.empty()))
         return "Soju children must bind their remote ID and inherit credentials without stored "
                "passwords.";
     if (const auto &pin = server.trustedCertificate) {
@@ -750,6 +955,10 @@ std::string_view serverFieldsError(const ServerConfig &server, const Identity *i
              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != string::npos ||
          server.sojuTrustedFileHost.front() == '.' || server.sojuTrustedFileHost.back() == '.'))
         return "Trusted file host must be one exact hostname without scheme, path or port.";
+    for (const auto &[key, value] : server.profile)
+        if (value.size() > 450 || !validProfileField(key, value))
+            return "Use a short display name, an HTTPS avatar URL, a hex color, and a time zone "
+                   "such as Europe/Berlin.";
     for (const auto &channel : server.channels)
         if (profileFraming(channel))
             return "Auto-join channels cannot contain NUL or line breaks.";
@@ -798,7 +1007,20 @@ void validateProfiles(const Model &model) {
         }
     }
 }
-void parseProfiles(const toml::table &document, Model &model) {
+bool parsePassword(const toml::table &row, string &password, string &reference) {
+    exactField(row, "password_ref", reference);
+    if (reference.empty())
+        exactField(row, "password", password);
+    return !password.empty() || (!reference.empty() && row.contains("password"));
+}
+void migratePassword(toml::table &row, string &password, string &reference,
+                     PasswordWrites &passwords, const string &scope, const char *label) {
+    const auto &next = passwords.stage(password, reference, scope, label);
+    if (!next.empty())
+        row.insert_or_assign("password_ref", next);
+    row.erase("password");
+}
+void parseProfiles(const toml::table &document, Model &model, bool &migrate) {
     schemaVersion(document);
     auto readRows = [&](const char *key, auto &&visitor) {
         if (const auto *node = document.get(key)) {
@@ -819,9 +1041,11 @@ void parseProfiles(const toml::table &document, Model &model) {
         field(row, "nick", identity.nick);
         field(row, "username", identity.username);
         field(row, "realname", identity.realname);
-        field(row, "password", identity.password);
+        migrate |= parsePassword(row, identity.password, identity.passwordRef);
         field(row, "certificate", identity.certificate);
         field(row, "key", identity.key);
+        if (const auto *nicks = row.get("backup_nicks"))
+            identity.backupNicks = stringArray(*nicks, "identity.backup_nicks");
         model.identities.push_back(std::move(identity));
     });
     if (model.identities.empty())
@@ -836,13 +1060,40 @@ void parseProfiles(const toml::table &document, Model &model) {
         field(row, "tls", server.tls);
         field(row, "identity", server.identity);
         field(row, "sasl", server.sasl);
-        field(row, "password", server.password);
+        migrate |= parsePassword(row, server.password, server.passwordRef);
         field(row, "bouncer", server.bouncer);
         exactField(row, "soju_account", server.sojuAccount);
         exactField(row, "soju_parent", server.sojuParent);
         exactField(row, "soju_network_id", server.sojuNetworkId);
         exactField(row, "soju_enabled", server.sojuEnabled);
         exactField(row, "soju_trusted_file_host", server.sojuTrustedFileHost);
+        if (const auto *rowProxy = table(row, "proxy")) {
+            for (const auto &[key, value] : *rowProxy)
+                if (key != "type" && key != "host" && key != "port" && key != "username" &&
+                    key != "password")
+                    invalid("server.proxy", "a table with type, host, port and optional credentials");
+            auto &proxy = server.proxy.emplace();
+            string type;
+            exactField(*rowProxy, "type", type);
+            if (type == "http-connect")
+                proxy.type = irc::ProxyType::HttpConnect;
+            else if (type == "socks5")
+                proxy.type = irc::ProxyType::Socks5;
+            else
+                invalid("server.proxy.type", "http-connect or socks5");
+            exactField(*rowProxy, "host", proxy.host);
+            exactField(*rowProxy, "port", proxy.port);
+            exactField(*rowProxy, "username", proxy.username);
+            exactField(*rowProxy, "password", proxy.password);
+        }
+        exactField(row, "profile_consent", server.profileConsent);
+        if (const auto *profile = table(row, "profile"))
+            for (const auto &[key, value] : *profile) {
+                const auto text = value.value<string>();
+                if (!text)
+                    invalid("server.profile", "a table of profile strings");
+                server.profile.emplace(key.str(), *text);
+            }
         if (const auto *pin = table(row, "trusted_certificate")) {
             if (pin->size() != 3)
                 invalid("server.trusted_certificate", "a table with host, port, and sha256");
@@ -860,8 +1111,41 @@ void parseProfiles(const toml::table &document, Model &model) {
         if (!matchedCertificate(server))
             server.trustedCertificate.reset();
 }
-void parseSettings(const toml::table &document, Settings &settings) {
+void parseSettings(const toml::table &document, Settings &settings, bool &migrate) {
     schemaVersion(document);
+    if (const auto *row = table(document, "notifications")) {
+        if (const auto *networks = table(*row, "networks"))
+            for (const auto &[name, value] : *networks) {
+                const auto token = value.value<string>();
+                const auto level = token ? notificationLevel(*token) : std::nullopt;
+                if (!level)
+                    invalid("notifications.networks." + string(name.str()),
+                            "DMs and highlights, All, Highlights, Silent, or Muted");
+                settings.notifications.networks.emplace(string(name.str()), *level);
+            }
+        if (const auto *node = row->get("rules")) {
+            const auto *rules = node->as_array();
+            if (!rules)
+                invalid("notifications.rules", "an array of highlight rules");
+            for (const auto &entry : *rules) {
+                const auto *rule = entry.as_table();
+                if (!rule)
+                    invalid("notifications.rules", "a table for each highlight rule");
+                HighlightRule value;
+                exactField(*rule, "phrase", value.phrase);
+                exactField(*rule, "exception", value.exception);
+                exactField(*rule, "network", value.network);
+                exactField(*rule, "target", value.target);
+                if (!value.target.empty() && value.network.empty())
+                    invalid("notifications.rules.network", "a network for the conversation");
+                settings.notifications.rules.push_back(std::move(value));
+            }
+        }
+    }
+    if (const auto *row = table(document, "desktop")) {
+        exactField(*row, "idle_away_minutes", settings.idleAwayMinutes);
+        exactField(*row, "check_releases", settings.checkReleases);
+    }
     if (const auto *row = table(document, "uploads")) {
         auto &uploads = settings.uploads;
         string provider(uploadProviderToken(uploads.provider));
@@ -875,7 +1159,7 @@ void parseSettings(const toml::table &document, Settings &settings) {
         exactField(*row, "litterbox_expiry", uploads.litterboxExpiry);
         exactField(*row, "secret", uploads.secret);
         exactField(*row, "username", uploads.username);
-        exactField(*row, "password", uploads.password);
+        migrate |= parsePassword(*row, uploads.password, uploads.passwordRef);
         int64_t limit = static_cast<int64_t>(uploads.maxBytes / (1024 * 1024));
         exactField(*row, "size_limit_mib", limit);
         if (limit < 1 || limit > 1024 * 1024)
@@ -932,6 +1216,10 @@ void parseSettings(const toml::table &document, Settings &settings) {
         exactField(*row, "ui_font_weight", settings.uiFontWeight);
         exactField(*row, "message_font_weight", settings.messageFontWeight);
         field(*row, "timestamps", settings.timestamps);
+        exactField(*row, "message_spacing", settings.chatAppearance.spacing);
+        exactField(*row, "clock_12_hour", settings.chatAppearance.twelveHour);
+        exactField(*row, "clock_seconds", settings.chatAppearance.seconds);
+        exactField(*row, "date_divider_format", settings.chatAppearance.dateFormat);
         field(*row, "avatars", settings.avatars);
         field(*row, "avatar_style", settings.avatarStyle);
         field(*row, "theme_source", settings.themeSource);
@@ -979,6 +1267,43 @@ void parseSettings(const toml::table &document, Settings &settings) {
                     settings.pinnedBuffers.push_back(id);
         }
     }
+    if (const auto *row = table(document, "sidebar")) {
+        auto &sidebar = settings.sidebar;
+        exactField(*row, "manual_order", sidebar.manualOrder);
+        const auto readIDs = [&](const char *key, auto add) {
+            if (const auto *values = row->get(key)) {
+                set<string> seen;
+                for (auto &id : stringArray(*values, string("sidebar.") + key))
+                    if (!id.empty() && seen.insert(id).second)
+                        add(std::move(id));
+            }
+        };
+        readIDs("hide_muted", [&](string id) { sidebar.hideMuted.insert(std::move(id)); });
+        readIDs("networks", [&](string id) { sidebar.networks.push_back(std::move(id)); });
+        readIDs("conversations",
+                [&](string id) { sidebar.conversations.push_back(std::move(id)); });
+        if (const auto *node = row->get("categories")) {
+            const auto *categories = node->as_array();
+            if (!categories)
+                invalid("sidebar.categories", "an array of tables");
+            set<string> ids;
+            for (const auto &value : *categories) {
+                const auto *category = value.as_table();
+                if (!category)
+                    invalid("sidebar.categories", "an array of tables");
+                SidebarCategory entry;
+                exactField(*category, "id", entry.id);
+                exactField(*category, "name", entry.name);
+                exactField(*category, "collapsed", entry.collapsed);
+                if (entry.id.empty() || entry.name.empty() || !ids.insert(entry.id).second)
+                    invalid("sidebar.categories", "unique non-empty IDs and non-empty names");
+                sidebar.categories.push_back(std::move(entry));
+            }
+            stringMap(*row, "membership", sidebar.membership);
+            std::erase_if(sidebar.membership,
+                          [&](const auto &entry) { return !ids.contains(entry.second); });
+        }
+    }
     if (const auto *row = table(document, "composer")) {
         exactField(*row, "spellcheck", settings.spellcheck);
         exactField(*row, "spellcheck_language", settings.spellcheckLanguage);
@@ -986,6 +1311,14 @@ void parseSettings(const toml::table &document, Settings &settings) {
             settings.spellcheckDictionaryPaths =
                 stringArray(*paths, "composer.spellcheck_dictionary_paths");
         exactField(*row, "word_prediction", settings.wordPrediction);
+        string formatting = "off";
+        exactField(*row, "typed_formatting", formatting);
+        const auto mode = std::find(typedFormattingNames.begin(), typedFormattingNames.end(),
+                                    formatting);
+        if (mode == typedFormattingNames.end())
+            invalid("composer.typed_formatting", "off, markdown, or all");
+        settings.typedFormatting =
+            static_cast<TypedFormatting>(mode - typedFormattingNames.begin());
     }
     if (const auto *row = table(document, "cursor")) {
         exactField(*row, "shape", settings.cursorShape);
@@ -1163,17 +1496,24 @@ string formatted(const toml::table &document) {
     output << document;
     return output.str() + "\n";
 }
-toml::table profileDocument(const Model &model) {
+toml::table profileDocument(Model &model, PasswordWrites &passwords) {
     toml::array identities, servers;
-    for (const auto &identity : model.identities)
-        identities.push_back(toml::table{{"name", identity.name},
-                                         {"nick", identity.nick},
-                                         {"username", identity.username},
-                                         {"realname", identity.realname},
-                                         {"password", identity.password},
-                                         {"certificate", identity.certificate},
-                                         {"key", identity.key}});
-    for (const auto &server : model.servers) {
+    for (auto &identity : model.identities) {
+        toml::table row{{"name", identity.name},
+                        {"nick", identity.nick},
+                        {"username", identity.username},
+                        {"realname", identity.realname},
+                        {"certificate", identity.certificate},
+                        {"key", identity.key}};
+        const auto &reference = passwords.stage(identity.password, identity.passwordRef,
+                                                identityScope, "Identity password");
+        if (!reference.empty())
+            row.insert("password_ref", reference);
+        if (!identity.backupNicks.empty())
+            row.insert("backup_nicks", array(identity.backupNicks));
+        identities.push_back(std::move(row));
+    }
+    for (auto &server : model.servers) {
         toml::table row{{"name", server.name},
                         {"alias", server.alias},
                         {"avatar", server.avatar},
@@ -1182,7 +1522,6 @@ toml::table profileDocument(const Model &model) {
                         {"tls", server.tls},
                         {"identity", server.identity},
                         {"sasl", server.sasl},
-                        {"password", server.password},
                         {"bouncer", server.bouncer},
                         {"soju_account", server.sojuAccount},
                         {"soju_parent", server.sojuParent},
@@ -1190,17 +1529,43 @@ toml::table profileDocument(const Model &model) {
                         {"soju_enabled", server.sojuEnabled},
                         {"soju_trusted_file_host", server.sojuTrustedFileHost},
                         {"channels", array(server.channels)}};
+        const auto &reference =
+            passwords.stage(server.password, server.passwordRef, serverScope, "Server PASS");
+        if (!reference.empty())
+            row.insert("password_ref", reference);
+        if (!server.profile.empty())
+            row.insert("profile", mapping(server.profile));
+        if (!server.profileConsent.empty())
+            row.insert("profile_consent", server.profileConsent);
         if (const auto *pin = matchedCertificate(server))
             row.insert(
                 "trusted_certificate",
                 toml::table{{"host", pin->host}, {"port", pin->port}, {"sha256", pin->sha256}});
+        if (const auto &proxy = server.proxy) {
+            toml::table settings{
+                {"type", proxy->type == irc::ProxyType::HttpConnect ? "http-connect" : "socks5"},
+                {"host", proxy->host},
+                {"port", proxy->port}};
+            if (!proxy->username.empty()) {
+                settings.insert("username", proxy->username);
+                settings.insert("password", proxy->password);
+            }
+            row.insert("proxy", std::move(settings));
+        }
         servers.push_back(std::move(row));
     }
     return toml::table{
         {"schema_version", 1}, {"identity", std::move(identities)}, {"server", std::move(servers)}};
 }
-toml::table settingsDocument(const Settings &settings) {
+toml::table settingsDocument(Settings &settings, PasswordWrites &passwords) {
     toml::table cues, channels, bufferFools, messageLayouts;
+    toml::table notificationNetworks;
+    for (const auto &[name, level] : settings.notifications.networks)
+        notificationNetworks.insert(name, notificationName(level));
+    toml::array highlightRules;
+    for (const auto &rule : settings.notifications.rules)
+        highlightRules.push_back(toml::table{{"phrase", rule.phrase}, {"exception", rule.exception},
+                                            {"network", rule.network}, {"target", rule.target}});
     for (const auto &[name, cue] : settings.cues) {
         toml::table row{{"enabled", cue.enabled}, {"volume", cue.volume}, {"pitch", cue.pitch}};
         const auto sound = std::size_t(cue.sound);
@@ -1222,18 +1587,33 @@ toml::table settingsDocument(const Settings &settings) {
     auto workspace = mapping(settings.workspace);
     workspace.erase("people_visible");
     workspace.insert_or_assign("people_mode", peopleModeName(settings.peopleMode));
+    const auto &sidebar = settings.sidebar;
+    toml::array categories;
+    for (const auto &category : sidebar.categories)
+        categories.push_back(toml::table{{"id", category.id}, {"name", category.name},
+                                         {"collapsed", category.collapsed}});
+    auto &config = settings.uploads;
+    toml::table uploads{
+        {"provider", string(uploadProviderToken(config.provider))},
+        {"custom_endpoint", config.customEndpoint},
+        {"expiry_hours", config.expiryHours},
+        {"litterbox_expiry", config.litterboxExpiry},
+        {"secret", config.secret},
+        {"size_limit_mib", static_cast<int64_t>(config.maxBytes / (1024 * 1024))},
+        {"username", config.username}};
+    const auto &reference =
+        config.password.empty() ? config.passwordRef :
+        passwords.stage(config.password, config.passwordRef, uploadPasswordScope(config),
+                        "Upload password");
+    if (!reference.empty())
+        uploads.insert("password_ref", reference);
     return toml::table{
         {"schema_version", 1},
-        {"uploads",
-         toml::table{
-             {"provider", string(uploadProviderToken(settings.uploads.provider))},
-             {"custom_endpoint", settings.uploads.customEndpoint},
-             {"expiry_hours", settings.uploads.expiryHours},
-             {"litterbox_expiry", settings.uploads.litterboxExpiry},
-             {"secret", settings.uploads.secret},
-             {"size_limit_mib", static_cast<int64_t>(settings.uploads.maxBytes / (1024 * 1024))},
-             {"username", settings.uploads.username},
-             {"password", settings.uploads.password}}},
+        {"uploads", std::move(uploads)},
+        {"notifications", toml::table{{"networks", std::move(notificationNetworks)},
+                                      {"rules", std::move(highlightRules)}}},
+        {"desktop", toml::table{{"idle_away_minutes", settings.idleAwayMinutes},
+                                {"check_releases", settings.checkReleases}}},
         {"friends", array(settings.friends)},
         {"fools",
          toml::table{{"names", array(settings.fools)}, {"buffers", std::move(bufferFools)}}},
@@ -1256,6 +1636,10 @@ toml::table settingsDocument(const Settings &settings) {
                                    {"ui_font_weight", settings.uiFontWeight},
                                    {"message_font_weight", settings.messageFontWeight},
                                    {"timestamps", settings.timestamps},
+                                   {"message_spacing", settings.chatAppearance.spacing},
+                                   {"clock_12_hour", settings.chatAppearance.twelveHour},
+                                   {"clock_seconds", settings.chatAppearance.seconds},
+                                   {"date_divider_format", settings.chatAppearance.dateFormat},
                                    {"avatars", settings.avatars},
                                    {"avatar_style", settings.avatarStyle},
                                    {"theme_source", settings.themeSource},
@@ -1276,11 +1660,19 @@ toml::table settingsDocument(const Settings &settings) {
                                                          "presentation.direct_message_layout")},
              {"message_layouts", std::move(messageLayouts)},
              {"pinned_buffers", array(settings.pinnedBuffers)}}},
+        {"sidebar", toml::table{{"manual_order", sidebar.manualOrder},
+                                 {"hide_muted", array(sidebar.hideMuted)},
+                                 {"networks", array(sidebar.networks)},
+                                 {"conversations", array(sidebar.conversations)},
+                                 {"categories", std::move(categories)},
+                                 {"membership", mapping(sidebar.membership)}}},
         {"composer",
          toml::table{{"spellcheck", settings.spellcheck},
                      {"spellcheck_language", settings.spellcheckLanguage},
                      {"spellcheck_dictionary_paths", array(settings.spellcheckDictionaryPaths)},
-                     {"word_prediction", settings.wordPrediction}}},
+                     {"word_prediction", settings.wordPrediction},
+                     {"typed_formatting",
+                      typedFormattingNames[static_cast<std::size_t>(settings.typedFormatting)]}}},
         {"cursor", toml::table{{"shape", settings.cursorShape},
                                {"blink", settings.cursorBlink},
                                {"smooth_blink_ms", settings.cursorSmoothBlinkMs},
@@ -1396,6 +1788,7 @@ struct Storage::Impl {
     fs::path data = xdgDirectory("XDG_DATA_HOME", ".local/share");
     WriterLock configWriter, dataWriter;
     sqlite3 *db = nullptr;
+    std::stop_token credentialStop;
     int retentionDays = 30, maxMessages = 100000;
     unsigned historyWriteDepth = 0;
     vector<string> historyInvalidations;
@@ -1412,7 +1805,7 @@ struct Storage::Impl {
             fail("save refused after a configuration load failure; fix the configuration and "
                  "reload before saving (existing files were preserved)");
     }
-    explicit Impl(bool exclusiveWriter) {
+    explicit Impl(bool exclusiveWriter, std::stop_token stop) : credentialStop(std::move(stop)) {
         privateDirectory(config);
         privateDirectory(data);
         if (exclusiveWriter) {
@@ -1457,7 +1850,7 @@ struct Storage::Impl {
                 if (query.step())
                     version = query.integer(0);
             }
-            if (version > 12)
+            if (version > 13)
                 fail("database schema " + std::to_string(version) +
                      " is newer than this BlastIRC supports; schema was not modified");
             if (version < 1)
@@ -1552,6 +1945,30 @@ struct Storage::Impl {
             if (version < 12)
                 execute(db, "ALTER TABLE messages ADD mention_nick TEXT NOT NULL DEFAULT '';"
                             "PRAGMA user_version=12;");
+            if (version < 13)
+                execute(db,
+                        "CREATE TABLE IF NOT EXISTS bookmarks(message INTEGER PRIMARY KEY "
+                        "REFERENCES messages(seq) ON DELETE CASCADE,saved_at INTEGER NOT NULL);"
+                        "CREATE TABLE IF NOT EXISTS reaction_events(seq INTEGER PRIMARY KEY "
+                        "AUTOINCREMENT,message INTEGER NOT NULL REFERENCES messages(seq) "
+                        "ON DELETE CASCADE,event_key TEXT,UNIQUE(message,event_key));"
+                        "CREATE TABLE IF NOT EXISTS reaction_activity(message INTEGER NOT NULL "
+                        "REFERENCES messages(seq) ON DELETE CASCADE,emoji TEXT NOT NULL,"
+                        "actor_key TEXT NOT NULL,actor TEXT NOT NULL,active INTEGER NOT NULL,"
+                        "event_at INTEGER NOT NULL,event_time TEXT NOT NULL,event_seq INTEGER NOT NULL,"
+                        "added_at INTEGER NOT NULL,added_time TEXT NOT NULL,added_seq INTEGER NOT NULL,"
+                        "PRIMARY KEY(message,emoji,actor_key));"
+                        "CREATE INDEX IF NOT EXISTS reaction_activity_order ON reaction_activity("
+                        "added_at DESC,server_nanoseconds(added_time) DESC,added_seq DESC) "
+                        "WHERE active=1;"
+                        "CREATE TABLE IF NOT EXISTS nick_notes(server TEXT NOT NULL,"
+                        "nick TEXT NOT NULL,note TEXT NOT NULL,PRIMARY KEY(server,nick));"
+                        "CREATE TRIGGER IF NOT EXISTS redact_collections AFTER UPDATE OF deleted "
+                        "ON messages WHEN NEW.deleted=1 AND OLD.deleted=0 BEGIN "
+                        "DELETE FROM bookmarks WHERE message=NEW.seq;"
+                        "DELETE FROM reaction_events WHERE message=NEW.seq;"
+                        "DELETE FROM reaction_activity WHERE message=NEW.seq; END;"
+                        "PRAGMA user_version=13;");
             if (version < 10) {
                 // Keep legacy cache intact, but establish its pre-network tail before a
                 // new live event can become the fallback boundary of an offline gap.
@@ -1649,7 +2066,8 @@ struct Storage::Impl {
         write.bind(7, buffer.topic);
         write.bind(8, buffer.readMarker);
         write.bind(9, static_cast<int64_t>(std::max(0, buffer.unread)));
-        write.bind(10, static_cast<int64_t>(buffer.muted));
+        // The former boolean mute column encodes Inherit (0) and Muted (1) unchanged.
+        write.bind(10, static_cast<int64_t>(buffer.conversationNotificationLevel()));
         write.bind(11, static_cast<int64_t>(buffer.archived));
         write.step();
     }
@@ -2231,16 +2649,51 @@ std::optional<string> Storage::historyDiscarded(const string &buffer) {
     return {};
 }
 
-Storage::Storage(bool exclusiveWriter) : impl(std::make_unique<Impl>(exclusiveWriter)) {}
+Storage::Storage(bool exclusiveWriter, std::stop_token credentialStop)
+    : impl(std::make_unique<Impl>(exclusiveWriter, std::move(credentialStop))) {}
 Storage::~Storage() = default;
 string Storage::configDir() const { return impl->config.string(); }
+string Storage::serverPassword(const ServerConfig &server, std::stop_token stop) {
+    if (server.passwordRef.empty())
+        return server.password;
+    KeyringOperation operation{std::move(stop)};
+    auto password = keyringPassword(operation, server.passwordRef, serverScope, "Server PASS");
+    if (profileFraming(password) ||
+        5 + password.size() + (profileTrailing(password) ? 1 : 0) > 510)
+        fail("Server PASS in the system keyring is not a valid IRC password. Re-enter it in "
+             "Settings.");
+    return password;
+}
+string Storage::identityPassword(const Identity &identity, std::stop_token stop) {
+    return identityPassword(identity.password, identity.passwordRef, std::move(stop));
+}
+string Storage::identityPassword(const string &password, const string &reference,
+                                 std::stop_token stop) {
+    if (reference.empty())
+        return password;
+    KeyringOperation operation{std::move(stop)};
+    return keyringPassword(operation, reference, identityScope, "Identity password");
+}
+bool Storage::hasUploadPassword(const UploadConfig &config) {
+    return uploadUsesPassword(config.provider) &&
+           (!config.passwordRef.empty() || !config.password.empty());
+}
+string Storage::uploadPassword(const UploadConfig &config, std::stop_token stop) {
+    if (!uploadUsesPassword(config.provider))
+        return {};
+    if (config.passwordRef.empty())
+        return config.password;
+    KeyringOperation operation{std::move(stop)};
+    return keyringPassword(operation, config.passwordRef, uploadPasswordScope(config),
+                           "Upload password");
+}
 uint64_t Storage::revision() const {
     return static_cast<uint64_t>(sqlite3_total_changes64(impl->db));
 }
 std::optional<Buffer> Storage::sourceBuffer(const string &id) {
-    Statement query(impl->db, "SELECT id,server,target,title,kind FROM buffers WHERE id=? "
-                              "AND server<>'' AND target<>'' AND kind IN ('channel','query') "
-                              "AND target<>'*server*'");
+    Statement query(impl->db, "SELECT id,server,target,title,kind,muted,archived,read_marker FROM "
+                              "buffers WHERE id=? AND server<>'' AND target<>'' AND "
+                              "kind IN ('channel','query') AND target<>'*server*'");
     query.bind(1, id);
     if (!query.step())
         return {};
@@ -2250,8 +2703,179 @@ std::optional<Buffer> Storage::sourceBuffer(const string &id) {
     buffer.target = query.text(2);
     buffer.title = query.text(3);
     buffer.kind = query.text(4);
+    buffer.setConversationNotificationLevel(static_cast<NotificationLevel>(query.integer(5)));
+    buffer.archived = query.integer(6) != 0;
+    buffer.readMarker = query.text(7);
     return buffer;
 }
+vector<Message> Storage::collection(
+    const Model &model, Collection kind, const CollectionFilter &filter,
+    const std::function<bool(const string &, std::string_view)> &unredacted) {
+    const bool reactions = kind == Collection::Reactions;
+    string sql =
+        "SELECT m.seq,COALESCE(m.id,'local:' || m.seq),m.nick,m.text,m.time,m.reply,m.label,"
+        "m.timestamp,m.own,m.pending,m.deleted,m.mention,m.action,m.presence,m.local_echo,"
+        "m.activity,m.activity_target,m.sort_time,m.tie_order,m.mention_nick,"
+        "b.id,b.server,b.target,b.kind";
+    if (reactions)
+        sql += ",r.actor,r.emoji,r.added_at,r.added_time,r.added_seq";
+    sql += " FROM messages m JOIN buffers b ON b.id=m.buffer ";
+    if (kind == Collection::Bookmarks)
+        sql += "JOIN bookmarks k ON k.message=m.seq ";
+    if (reactions)
+        sql += "JOIN reaction_activity r ON r.message=m.seq AND r.active=1 ";
+    sql += "WHERE b.kind IN ('channel','query') AND b.server<>'' AND b.target<>'' "
+           "AND b.target<>'*server*' AND m.deleted=0 AND m.presence=0 AND m.pending=0 "
+           "AND NOT (m.own=1 AND m.local_echo=1) AND m.nick<>'' "
+           "AND (?1='' OR b.server=?1) AND m.sort_time>=?2 ";
+    if (kind == Collection::Search)
+        sql += "AND (?3='' OR instr(lower(m.text),lower(?3))>0) ";
+    sql += reactions ? "AND m.own=1 ORDER BY r.added_at DESC,"
+                       "server_nanoseconds(r.added_time) DESC,r.added_seq DESC"
+           : kind == Collection::Bookmarks ? "ORDER BY k.saved_at DESC,m.seq DESC"
+           : "ORDER BY m.sort_time DESC,server_nanoseconds(m.time) DESC,m.tie_order DESC,m.seq DESC";
+    Statement query(impl->db, sql.c_str());
+    query.bind(1, filter.server);
+    query.bind(2, model.settings.retentionDays > 0
+                      ? nowSeconds() - int64_t(model.settings.retentionDays) * 86400
+                      : std::numeric_limits<int64_t>::min());
+    if (kind == Collection::Search)
+        query.bind(3, filter.text);
+    vector<Message> rows;
+    Buffer source;
+    while (rows.size() < 500 && query.step()) {
+        source.id.assign(query.textView(20));
+        source.server.assign(query.textView(21));
+        source.target.assign(query.textView(22));
+        source.kind.assign(query.textView(23));
+        const auto sender = query.textView(reactions ? 24 : 2);
+        if (!collectionMatches(model, filter, source, sender) ||
+            !sourceBodyVisible(model, source, query.textView(2), query.integer(8) != 0) ||
+            (reactions && !sourceBodyVisible(model, source, sender)) ||
+            (unredacted && !unredacted(source.id, query.textView(1))))
+            continue;
+        auto row = storedMessage(impl->db, query);
+        row.sourceId = std::move(row.id);
+        row.sourceBuffer = source.id;
+        row.sourceServer = source.server;
+        row.sourceTarget = source.target;
+        row.id = std::to_string(row.sourceBuffer.size()) + ":" + row.sourceBuffer + row.sourceId;
+        if (reactions) {
+            row.reactionActor.assign(sender);
+            row.reactionEmoji = query.text(25);
+            row.historyOrder = query.integer(28);
+            row.id = "reaction:" + std::to_string(row.historyOrder);
+            row.timestamp = row.orderingTimestamp = query.integer(26);
+            row.time = query.text(27);
+        }
+        row.sendStatus = SendStatus::None;
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+bool Storage::toggleBookmark(const string &buffer, const string &id, bool removeOnly) {
+    const auto row = messagePosition(buffer, id);
+    if (!row)
+        return false;
+    Transaction transaction(impl->db);
+    Statement remove(impl->db, "DELETE FROM bookmarks WHERE message=?");
+    remove.bind(1, row->first);
+    remove.step();
+    const bool add = !removeOnly && !sqlite3_changes(impl->db);
+    bool saved = false;
+    if (add) {
+        Statement insert(impl->db, "INSERT INTO bookmarks SELECT seq,? FROM messages WHERE seq=? "
+                                   "AND deleted=0 AND presence=0 AND pending=0 AND nick<>'' "
+                                   "AND NOT (own=1 AND local_echo=1)");
+        insert.bind(1, nowSeconds());
+        insert.bind(2, row->first);
+        insert.step();
+        saved = sqlite3_changes(impl->db) != 0;
+    }
+    transaction.commit();
+    return saved;
+}
+
+std::optional<bool> Storage::recordReaction(const string &buffer, const Message &message,
+                                            const Event &event, const string &actorKey) {
+    const auto position = messagePosition(buffer, message.id);
+    if (!position)
+        return {};
+    const auto sequence = position->first;
+    const auto removal = event.tags.find("remove");
+    const bool active = removal == event.tags.end() ||
+                        (removal->second != "1" && removal->second != "true");
+    const auto parsed = irc::parseTimestampParts(event.time);
+    const auto at = parsed ? parsed->seconds
+                    : event.timestamp > 0 ? event.timestamp
+                    : event.history ? 0 : nowSeconds();
+    const string time = parsed ? event.time : string{};
+    string key;
+    if (auto id = event.tags.find("msgid"); id != event.tags.end() && !id->second.empty())
+        key = "id:" + id->second;
+    else if (parsed || event.timestamp > 0)
+        key = "time:" + std::to_string(at) + ":" +
+              std::to_string(parsed ? parsed->nanoseconds : 0) + ":" + (active ? "1" : "0") +
+              ":" + std::to_string(actorKey.size()) + ":" + actorKey + event.text;
+    else if (event.history)
+        return {};
+    Transaction transaction(impl->db);
+    Statement seen(impl->db, "INSERT OR IGNORE INTO reaction_events(message,event_key) VALUES(?,?)");
+    seen.bind(1, sequence);
+    if (key.empty())
+        seen.null(2);
+    else
+        seen.bind(2, key);
+    seen.step();
+    if (!sqlite3_changes(impl->db))
+        return {};
+    const auto eventSequence = sqlite3_last_insert_rowid(impl->db);
+    Statement write(
+        impl->db, "INSERT INTO reaction_activity VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?6,?7,?8) "
+                  "ON CONFLICT(message,emoji,actor_key) DO UPDATE SET "
+                  "actor=CASE WHEN active<>excluded.active THEN excluded.actor ELSE actor END,"
+                  "added_at=CASE WHEN active<>excluded.active THEN excluded.added_at ELSE added_at END,"
+                  "added_time=CASE WHEN active<>excluded.active THEN excluded.added_time ELSE added_time END,"
+                  "added_seq=CASE WHEN active<>excluded.active THEN excluded.added_seq ELSE added_seq END,"
+                  "active=excluded.active,event_at=excluded.event_at,event_time=excluded.event_time,"
+                  "event_seq=excluded.event_seq "
+                  "WHERE (excluded.event_at,server_nanoseconds(excluded.event_time),excluded.event_seq) > "
+                  "(event_at,server_nanoseconds(event_time),event_seq)");
+    write.bind(1, sequence);
+    write.bind(2, event.text);
+    write.bind(3, actorKey);
+    write.bind(4, event.nick);
+    write.bind(5, int64_t(active));
+    write.bind(6, at);
+    write.bind(7, time);
+    write.bind(8, eventSequence);
+    write.step();
+    const bool accepted = sqlite3_changes(impl->db) != 0;
+    transaction.commit();
+    if (!accepted)
+        return {};
+    return active;
+}
+
+string Storage::nickNote(const string &server, const string &nickKey) {
+    Statement read(impl->db, "SELECT note FROM nick_notes WHERE server=? AND nick=?");
+    read.bind(1, server);
+    read.bind(2, nickKey);
+    return read.step() ? read.text(0) : string{};
+}
+
+void Storage::saveNickNote(const string &server, const string &nickKey, const string &note) {
+    Statement write(impl->db, note.empty() ? "DELETE FROM nick_notes WHERE server=? AND nick=?"
+                                          : "INSERT INTO nick_notes VALUES(?,?,?) ON CONFLICT "
+                                            "(server,nick) DO UPDATE SET note=excluded.note");
+    write.bind(1, server);
+    write.bind(2, nickKey);
+    if (!note.empty())
+        write.bind(3, note);
+    write.step();
+}
+
 map<string, Buffer> Storage::mentionSources(const map<string, Network> &networks) {
     map<string, Buffer> sources;
     vector<std::pair<string, Impl::MentionScan>> scans;
@@ -2324,6 +2948,8 @@ void Storage::load(Model &model) {
     const fs::path profiles = impl->config / "config.toml",
                    preferences = impl->config / "settings.toml";
     impl->configSafe = false;
+    bool migrateProfiles = false, migrateSettings = false;
+    toml::table profileInput, settingsInput;
     try {
         loaded.firstRun = !fs::exists(profiles);
         const bool hasPreferences = fs::exists(preferences);
@@ -2331,14 +2957,17 @@ void Storage::load(Model &model) {
             systemFail("secure configuration", profiles);
         if (hasPreferences && ::chmod(preferences.c_str(), 0600) != 0)
             systemFail("secure settings", preferences);
-        if (!loaded.firstRun)
-            parseProfiles(toml::parse_file(profiles.string()), loaded);
-        else {
+        if (!loaded.firstRun) {
+            profileInput = toml::parse_file(profiles.string());
+            parseProfiles(profileInput, loaded, migrateProfiles);
+        } else {
             loaded.identities.emplace_back();
             loaded.servers.emplace_back();
         }
-        if (hasPreferences)
-            parseSettings(toml::parse_file(preferences.string()), loaded.settings);
+        if (hasPreferences) {
+            settingsInput = toml::parse_file(preferences.string());
+            parseSettings(settingsInput, loaded.settings, migrateSettings);
+        }
         validate(loaded.settings);
     } catch (const toml::parse_error &error) {
         std::ostringstream detail;
@@ -2346,6 +2975,40 @@ void Storage::load(Model &model) {
         fail("cannot parse configuration; existing files were preserved: " + detail.str());
     } catch (const fs::filesystem_error &error) {
         fail(error.what());
+    }
+    if (migrateProfiles || migrateSettings) {
+        try {
+            KeyringOperation keyring{impl->credentialStop};
+            PasswordWrites profilePasswords(keyring), uploadPasswords(keyring);
+            if (migrateProfiles) {
+                auto migrateRows = [&](const char *name, auto &entries, const char *scope,
+                                       const char *label) {
+                    if (auto *rows = profileInput[name].as_array())
+                        for (std::size_t i = 0; i < rows->size(); ++i)
+                            migratePassword(*(*rows)[i].as_table(), entries[i].password,
+                                            entries[i].passwordRef, profilePasswords, scope, label);
+                };
+                migrateRows("identity", loaded.identities, identityScope, "Identity password");
+                migrateRows("server", loaded.servers, serverScope, "Server PASS");
+            }
+            if (migrateSettings) {
+                auto &config = loaded.settings.uploads;
+                migratePassword(*settingsInput["uploads"].as_table(), config.password,
+                                config.passwordRef, uploadPasswords, uploadPasswordScope(config),
+                                "Upload password");
+            }
+            if (migrateProfiles) {
+                atomicWrite(profiles, formatted(profileInput), impl->configDirectorySyncPending);
+                profilePasswords.commit();
+            }
+            if (migrateSettings) {
+                atomicWrite(preferences, formatted(settingsInput), impl->configDirectorySyncPending);
+                uploadPasswords.commit();
+            }
+        } catch (const std::exception &error) {
+            loaded.credentialMigrationError =
+                string("Could not migrate saved passwords to the system keyring. ") + error.what();
+        }
     }
     impl->configSafe = true;
     prune(loaded.settings);
@@ -2368,7 +3031,7 @@ void Storage::load(Model &model) {
             buffer.readMarker = query.text(7);
             buffer.unread = static_cast<int>(
                 std::clamp<int64_t>(query.integer(8), 0, std::numeric_limits<int>::max()));
-            buffer.muted = query.integer(9) != 0;
+            buffer.setConversationNotificationLevel(static_cast<NotificationLevel>(query.integer(9)));
             buffer.archived = query.integer(10) != 0;
             loaded.buffers.emplace(buffer.id, std::move(buffer));
         }
@@ -2460,6 +3123,7 @@ void Storage::load(Model &model) {
     model.identities = std::move(loaded.identities);
     model.servers = std::move(loaded.servers);
     model.settings = std::move(loaded.settings);
+    model.credentialMigrationError = std::move(loaded.credentialMigrationError);
     model.buffers = std::move(loaded.buffers);
     model.activeBuffer = std::move(loaded.activeBuffer);
     model.firstRun = loaded.firstRun;
@@ -2489,26 +3153,41 @@ void Storage::seedChatActivity(Buffer &buffer, bool initialize) {
         break;
     }
 }
-void Storage::saveSettings(const Settings &settings) {
+void Storage::saveSettings(Settings &settings) {
     impl->requireSafeConfig();
     validate(settings);
-    atomicWrite(impl->config / "settings.toml", formatted(settingsDocument(settings)),
+    KeyringOperation keyring{impl->credentialStop};
+    PasswordWrites passwords(keyring);
+    atomicWrite(impl->config / "settings.toml", formatted(settingsDocument(settings, passwords)),
                 impl->configDirectorySyncPending);
+    passwords.commit();
 }
-void Storage::saveProfiles(const Model &model) {
+void Storage::saveProfiles(Model &model) {
     impl->requireSafeConfig();
     validateProfiles(model);
-    atomicWrite(impl->config / "config.toml", formatted(profileDocument(model)),
+    KeyringOperation keyring{impl->credentialStop};
+    PasswordWrites passwords(keyring);
+    atomicWrite(impl->config / "config.toml", formatted(profileDocument(model, passwords)),
                 impl->configDirectorySyncPending);
+    passwords.commit();
 }
-void Storage::save(const Model &model) {
+void Storage::save(Model &model) {
     impl->requireSafeConfig();
     validate(model.settings);
-    const string preferences = formatted(settingsDocument(model.settings));
-    // Cancelling the wizard must not turn default profiles into saved connections.
     if (!model.firstRun)
-        saveProfiles(model);
+        validateProfiles(model);
+    KeyringOperation keyring{impl->credentialStop};
+    PasswordWrites uploadPasswords(keyring), profilePasswords(keyring);
+    const string preferences = formatted(settingsDocument(model.settings, uploadPasswords));
+    // Cancelling the wizard must not turn default profiles into saved connections.
+    if (!model.firstRun) {
+        const string profiles = formatted(profileDocument(model, profilePasswords));
+        atomicWrite(impl->config / "config.toml", profiles, impl->configDirectorySyncPending);
+        profilePasswords.commit();
+    }
     atomicWrite(impl->config / "settings.toml", preferences, impl->configDirectorySyncPending);
+    uploadPasswords.commit();
+    model.credentialMigrationError.clear();
     Transaction transaction(impl->db);
     for (const auto &[id, buffer] : model.buffers) {
         if (buffer.kind == "mentions" || buffer.kind == "search")
@@ -2586,6 +3265,13 @@ bool Storage::update(const string &buffer, const Message &message, const string 
                      int64_t *storedSequence, int64_t *storedOrder) {
     return impl->persist(buffer, message, completedSend, completedParts, confirmed, source,
                          storedSequence, storedOrder);
+}
+bool Storage::ownReplyTarget(const string &buffer, const string &id) {
+    Statement query(impl->db, "SELECT 1 FROM messages WHERE buffer=? AND id=? AND own=1 "
+                              "AND pending=0 AND deleted=0 AND presence=0 AND local_echo=0");
+    query.bind(1, buffer);
+    query.bind(2, id);
+    return query.step();
 }
 std::optional<Message> Storage::message(const string &buffer, const string &id) {
     if (id.empty())
@@ -2873,6 +3559,28 @@ string Storage::renameBuffer(const string &oldId, const string &newId) {
         reactions.bind(2, oldId);
         reactions.step();
     }
+    for (const char *sql : {
+             "INSERT INTO bookmarks SELECT d.seq,k.saved_at FROM bookmarks k "
+             "JOIN messages s ON s.seq=k.message JOIN messages d ON d.id=s.id AND d.buffer=? "
+             "WHERE s.buffer=? AND d.deleted=0 ON CONFLICT(message) DO UPDATE SET "
+             "saved_at=MAX(saved_at,excluded.saved_at)",
+             "UPDATE OR IGNORE reaction_events AS r SET message=d.seq FROM messages s "
+             "JOIN messages d ON d.id=s.id AND d.buffer=? "
+             "WHERE s.seq=r.message AND s.buffer=? AND d.deleted=0",
+             "INSERT INTO reaction_activity SELECT d.seq,r.emoji,r.actor_key,r.actor,r.active,"
+             "r.event_at,r.event_time,r.event_seq,r.added_at,r.added_time,r.added_seq FROM reaction_activity r "
+             "JOIN messages s ON s.seq=r.message JOIN messages d ON d.id=s.id AND d.buffer=? "
+             "WHERE s.buffer=? AND d.deleted=0 ON CONFLICT(message,emoji,actor_key) DO UPDATE SET "
+             "actor=excluded.actor,active=excluded.active,event_at=excluded.event_at,"
+             "event_time=excluded.event_time,event_seq=excluded.event_seq,added_at=excluded.added_at,"
+             "added_time=excluded.added_time,added_seq=excluded.added_seq "
+             "WHERE (excluded.event_at,server_nanoseconds(excluded.event_time),excluded.event_seq) > "
+             "(event_at,server_nanoseconds(event_time),event_seq)"}) {
+        Statement merge(impl->db, sql);
+        merge.bind(1, newId);
+        merge.bind(2, oldId);
+        merge.step();
+    }
     {
         Statement duplicates(impl->db,
                              "DELETE FROM messages WHERE buffer=? AND id IS NOT NULL AND EXISTS "
@@ -2914,7 +3622,7 @@ string Storage::renameBuffer(const string &oldId, const string &newId) {
             "buffers.draft=excluded.draft THEN buffers.draft ELSE buffers.draft || char(10) || "
             "excluded.draft END,"
             "topic=COALESCE(NULLIF(buffers.topic,''),excluded.topic),unread=MIN(2147483647,buffers."
-            "unread+excluded.unread),muted=(buffers.muted OR excluded.muted),"
+            "unread+excluded.unread),muted=COALESCE(NULLIF(buffers.muted,0),excluded.muted),"
             "archived=(buffers.archived AND excluded.archived)");
         merge.bind(1, newId);
         merge.bind(2, server);
@@ -3097,6 +3805,23 @@ vector<Message> Storage::history(const string &buffer, int limit, const string &
     std::reverse(messages.begin(), messages.end());
     return messages;
 }
+vector<Message> Storage::historyAround(const string &buffer, const Message &anchor) {
+    if (!anchor.storageSequence)
+        return {};
+    auto rows = history(buffer, 100, anchor.id);
+    Statement query(
+        impl->db, "SELECT seq,COALESCE(id,'local:' || seq),nick,text,time,reply,label,timestamp,"
+                  "own,pending,deleted,mention,action,presence,local_echo,activity,activity_target,"
+                  "sort_time,tie_order,mention_nick FROM messages WHERE buffer=? AND presence=0 "
+                  "AND (sort_time,server_nanoseconds(time),tie_order,seq) > "
+                  "(SELECT sort_time,server_nanoseconds(time),tie_order,seq FROM messages "
+                  "WHERE seq=?) ORDER BY sort_time,server_nanoseconds(time),tie_order,seq LIMIT 100");
+    query.bind(1, buffer);
+    query.bind(2, anchor.storageSequence);
+    while (query.step())
+        rows.push_back(storedMessage(impl->db, query));
+    return rows;
+}
 void Storage::visitRecentSpeakers(const string &buffer, int limit,
                                   const std::function<void(std::string_view, int64_t)> &visit) {
     // Match the bounded history window before discarding rows that cannot seed SMART.
@@ -3234,7 +3959,7 @@ void Storage::clearLocalData(LocalData scope) {
             execute(db, "DELETE FROM messages; DELETE FROM history_state; DELETE FROM history_gaps;"
                         "DELETE FROM history_discovery; DELETE FROM queued_sends;"
                         "DELETE FROM buffers; DELETE FROM closed_buffers; DELETE FROM meta;"
-                        "DELETE FROM sqlite_sequence;");
+                        "DELETE FROM nick_notes; DELETE FROM sqlite_sequence;");
             break;
         case LocalData::Connections: // Handled before opening the database transaction.
         case LocalData::Preferences:

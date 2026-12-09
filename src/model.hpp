@@ -1,16 +1,21 @@
 #pragma once
 #include "irc/protocol.hpp"
+#include "sidebar_settings.hpp"
 #include "upload.hpp"
+#include "irc/proxy.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace blast {
@@ -26,6 +31,8 @@ enum class PreviewMode { Off, Click, Automatic };
 enum class PresenceMode { All, Smart, Hidden, Global };
 enum class MessageLayout { Bubbles, Irc, Stacked };
 enum class SidebarMode { Expanded, Compact, Hidden };
+enum class TypedFormatting { Off, Markdown, All };
+inline constexpr std::array<std::string_view, 3> typedFormattingNames{"off", "markdown", "all"};
 constexpr SidebarMode nextSidebarMode(SidebarMode mode) {
     switch (mode) {
     case SidebarMode::Expanded:
@@ -51,6 +58,8 @@ constexpr std::string_view sidebarModeToken(SidebarMode mode) {
 struct Identity {
     string name = "default", nick = "blastirc", username = "blastirc", realname = "BlastIRC";
     string password, certificate, key;
+    string passwordRef;
+    vector<string> backupNicks{};
 };
 struct TlsCertificate {
     string host;
@@ -70,6 +79,10 @@ struct ServerConfig {
     bool sojuAccount = false, sojuEnabled = true;
     string sojuParent, sojuNetworkId, sojuTrustedFileHost;
     std::optional<TlsCertificate> trustedCertificate{};
+    std::optional<irc::ProxyConfig> proxy{};
+    string passwordRef;
+    map<string, string> profile{};
+    string profileConsent{};
 };
 struct ConnectionSetup {
     ServerConfig server;
@@ -102,8 +115,64 @@ struct Cue {
 inline constexpr std::array<std::string_view, 7> cursorTrailStyleIds{
     "classic", "motion-blur", "blaze", "lightning", "railgun", "torpedo", "pixiedust"};
 inline constexpr int cursorSmoothBlinkMinMs = 200, cursorSmoothBlinkMaxMs = 5000;
+inline constexpr int messageSpacingMin = -3, messageSpacingMax = 24;
+struct ChatDateFormat {
+    std::string_view id, label;
+    const char *pattern;
+};
+inline constexpr ChatDateFormat chatDateFormats[] = {
+    {"long", "Weekday, Month Day, Year", "%A, %B %e, %Y"},
+    {"iso", "Year-Month-Day", "%Y-%m-%d"},
+    {"day-first", "Day/Month/Year", "%d/%m/%Y"},
+    {"month-first", "Month/Day/Year", "%m/%d/%Y"},
+};
+struct ChatAppearance {
+    int spacing = 0;
+    bool twelveHour = false, seconds = false;
+    string dateFormat = "long";
+    bool operator==(const ChatAppearance &) const = default;
+};
+
+enum class NotificationLevel {
+    Inherit = 0, Muted = 1, All = 2, Highlights = 3, Silent = 4, Direct = 5
+};
+inline constexpr std::array notificationLevels{
+    NotificationLevel::Direct, NotificationLevel::All, NotificationLevel::Highlights,
+    NotificationLevel::Silent, NotificationLevel::Muted};
+inline constexpr std::string_view notificationName(NotificationLevel level) {
+    switch (level) {
+    case NotificationLevel::All: return "All";
+    case NotificationLevel::Highlights: return "Highlights";
+    case NotificationLevel::Silent: return "Silent";
+    case NotificationLevel::Muted: return "Muted";
+    case NotificationLevel::Direct: return "DMs and highlights";
+    case NotificationLevel::Inherit: return "Use network default";
+    }
+    return {};
+}
+inline std::optional<NotificationLevel> notificationLevel(std::string_view name) {
+    for (auto level : notificationLevels)
+        if (notificationName(level) == name)
+            return level;
+    return {};
+}
+inline bool permitsNotification(NotificationLevel level, bool highlight, bool direct) {
+    return level == NotificationLevel::All ||
+           (level == NotificationLevel::Direct && (direct || highlight)) ||
+           (level == NotificationLevel::Highlights && highlight);
+}
+struct HighlightRule {
+    string phrase, exception, network, target;
+    bool operator==(const HighlightRule &) const = default;
+};
+struct NotificationSettings {
+    map<string, NotificationLevel> networks;
+    vector<HighlightRule> rules;
+    bool operator==(const NotificationSettings &) const = default;
+};
 struct Settings {
     UploadConfig uploads;
+    NotificationSettings notifications;
     FxLevel fx = FxLevel::Subtle;
     SendMotion sendMotion = SendMotion::Flight;
     SendReveal sendReveal = SendReveal::None;
@@ -118,10 +187,13 @@ struct Settings {
     int previewMaxHeight = 120, previewMediaMaxMiB = 64, previewMediaMaxSeconds = 600;
     bool previewAllowLocal = false;
     PresenceMode presence = PresenceMode::Smart;
+    int idleAwayMinutes = 0;
+    bool checkReleases = false;
     float opacity = 1.f, scale = 1.f, messageScale = 1.f, masterVolume = .5f, gravity = 80.f,
           drag = 1.f, shake = 1.f;
     bool reducedMotion = false, sound = true, typingSend = true, typingReceive = true;
     bool timestamps = true, avatars = true, transparency = false;
+    ChatAppearance chatAppearance;
     bool backgroundBlur = false;
     int retentionDays = 30, maxMessages = 100000;
     string uiFont, messageFont, nickPalette = "THEME", avatarStyle = "sprite";
@@ -131,6 +203,7 @@ struct Settings {
     string spellcheckLanguage = "auto";
     vector<string> spellcheckDictionaryPaths;
     bool wordPrediction = false;
+    TypedFormatting typedFormatting = TypedFormatting::Off;
     bool typingSounds = false;
     string cursorShape = "line", cursorBlink = "step";
     int cursorSmoothBlinkMs = 1500;
@@ -144,6 +217,7 @@ struct Settings {
     MessageLayout directMessageLayout = MessageLayout::Bubbles;
     map<string, MessageLayout> messageLayouts;
     vector<string> pinnedBuffers; // Full buffer IDs, newest pin first.
+    SidebarSettings sidebar;
     map<string, PresenceMode> channelPresence;
     map<string, bool> bufferFools;
 };
@@ -168,12 +242,20 @@ inline FoolDisplay effectiveFoolDisplay(const Settings &settings, const string &
 // Shared ingestion/backfill classifier; case mapping follows the source network.
 bool actualNickMention(std::string_view text, std::string_view nick, std::string_view caseMapping);
 inline constexpr const char *GlobalMentionsBufferId = "!global-mentions";
+inline constexpr const char *GlobalSearchBufferId = "!global-search";
+inline constexpr const char *BookmarksBufferId = "!bookmarks";
+struct CollectionFilter {
+    string text, server, target, sender;
+    bool operator==(const CollectionFilter &) const = default;
+};
+enum class Collection { Search, Bookmarks, Reactions };
 // Sent means the full IRC frame was written, not delivered or read by a recipient.
 enum class SendStatus { None, Queued, Sent, Confirmed, Unknown };
 enum class ActivityKind { None, Join, Part, Quit, Nick };
 struct Message {
     string id, nick, text, time, reply, label, activityTarget;
     string sourceBuffer, sourceId, sourceServer, sourceTarget;
+    string reactionActor, reactionEmoji;
     string mentionNick;
     int64_t storageSequence = 0;
     int64_t orderingTimestamp = 0;
@@ -188,6 +270,15 @@ struct Message {
     map<string, vector<string>> reactions;
     bool operator==(const Message &) const = default;
 };
+using MessageReadKey = std::tuple<int64_t, int64_t, int64_t, int64_t>;
+inline MessageReadKey messageReadKey(const Message &row) {
+    constexpr auto last = std::numeric_limits<int64_t>::max();
+    const auto time = irc::parseTimestampParts(row.time);
+    const auto timestamp = row.orderingTimestamp > 0 ? row.orderingTimestamp : row.timestamp;
+    return {timestamp > 0 ? timestamp : time ? time->seconds : 0,
+            time ? time->nanoseconds : 0, row.historyOrder < 0 ? last : row.historyOrder,
+            row.storageSequence > 0 ? row.storageSequence : last};
+}
 struct Nick {
     string name, account, prefix;
     bool away = false;
@@ -216,9 +307,14 @@ struct HistoryDiscovery {
     bool backfillComplete = false;
 };
 enum class HistorySyncState { Idle, Queued, Loading };
+enum class PeerPresence { Unknown, Online, Away, Offline };
+inline constexpr const char *profileKeys[] = {"avatar", "display-name", "color", "timezone"};
 struct Buffer {
     string id, server, target, title, kind = "channel", draft, topic, readMarker;
-    // Live channel metadata and its validated private cache file; never persisted.
+    std::optional<MessageReadKey> readKey;
+    PeerPresence peerPresence = PeerPresence::Unknown;
+    string profileName;
+    // Live avatar metadata and its validated private cache file; never persisted.
     string avatar, avatarPath;
     // Runtime origin for repeating a search from this network's result buffer.
     string searchSource;
@@ -244,7 +340,28 @@ struct Buffer {
     HistoryState historyState;
     bool loading = false, joined = false;
     bool muted = false, archived = false;
+    NotificationLevel notificationOverride = NotificationLevel::Inherit;
+    NotificationLevel conversationNotificationLevel() const {
+        return muted ? NotificationLevel::Muted : notificationOverride;
+    }
+    void setConversationNotificationLevel(NotificationLevel level) {
+        muted = level == NotificationLevel::Muted;
+        notificationOverride = muted ? NotificationLevel::Inherit : level;
+    }
 };
+inline NotificationLevel networkNotificationLevel(const Settings &settings, const string &server) {
+    const auto found = settings.notifications.networks.find(server);
+    return found == settings.notifications.networks.end() ? NotificationLevel::Direct : found->second;
+}
+inline NotificationLevel effectiveNotificationLevel(const Settings &settings, const Buffer &buffer) {
+    const auto level = buffer.conversationNotificationLevel();
+    return level == NotificationLevel::Inherit ? networkNotificationLevel(settings, buffer.server)
+                                                : level;
+}
+inline int visibleUnreadCount(const Settings &settings, const Buffer &buffer) {
+    return effectiveNotificationLevel(settings, buffer) == NotificationLevel::Muted ? 0
+                                                                                     : buffer.unread;
+}
 inline MessageLayout defaultMessageLayout(const Settings &settings, const Buffer &buffer) {
     return buffer.kind == "channel" ? settings.channelMessageLayout : settings.directMessageLayout;
 }
@@ -312,14 +429,17 @@ struct Network {
     map<string, SojuNetworkInfo> sojuNetworks;
     bool sojuDiscoveryComplete = false, sojuMutationPending = false;
     string fileHost, sojuMutationError, sojuMutationCommand, sojuMutationId;
-    uint64_t sessionGeneration = 0;
+    string dccLocalAddress;
+    uint64_t sessionGeneration = 0, transportGeneration = 0;
     bool saslAuthenticated = false;
+    bool proxiedTransport = false;
     string sojuSessionKey;
     bool sojuMutationSucceeded = false;
     string caseMapping = "rfc1459";
     string channelTypes = "#&+!";
     string prefixModes = "(ov)@+";
     string channelModeTypes = "b,k,l,imnpst";
+    char banExceptionMode = 'e', inviteExceptionMode = 'I';
 };
 inline std::string_view channelStatusModes(const Network &network) {
     const std::string_view spec = network.prefixModes;
@@ -372,6 +492,42 @@ inline int channelModeGroup(const Network &network, char mode) {
     }
     return group == 3 ? result : -1;
 }
+struct ChannelListKind {
+    char key;
+    std::string_view name, row, end;
+};
+inline constexpr std::array channelListKinds{
+    ChannelListKind{'b', "Bans", "367", "368"},
+    ChannelListKind{'e', "Ban exceptions", "348", "349"},
+    ChannelListKind{'I', "Invite exceptions", "346", "347"},
+    ChannelListKind{'q', "Quiets", "728", "729"},
+};
+inline constexpr size_t channelListLimit = 4096;
+inline constexpr size_t channelDirectoryLimit = 4096;
+inline char advertisedListMode(std::string_view value, char fallback) {
+    if (value.empty())
+        return fallback;
+    const char c = value.front();
+    return value.size() == 1 && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) ? c : '\0';
+}
+inline char channelListMode(const Network &network, char key) {
+    const char mode = key == 'e' ? network.banExceptionMode
+                      : key == 'I' ? network.inviteExceptionMode
+                                   : key;
+    if (!mode || channelModeGroup(network, mode) != 0 || channelStatusSupported(network, mode))
+        return '\0';
+    if ((key == 'e' || key == 'I') &&
+        (mode == 'b' || mode == 'q' || network.banExceptionMode == network.inviteExceptionMode))
+        return '\0';
+    return mode;
+}
+inline bool channelDirectoryName(const Network &network, std::string_view name) {
+    return name.size() > 1 && name.size() <= 512 &&
+           network.channelTypes.find(name.front()) != string::npos &&
+           std::ranges::none_of(name, [](unsigned char c) {
+               return c <= ' ' || c == ',' || c == ':' || c == 127;
+           });
+}
 struct Event {
     string type, server, target, nick, text, id, time, reply, label;
     int64_t timestamp = 0;
@@ -380,11 +536,13 @@ struct Event {
     vector<string> params;
     bool silent = false;
     string sourceBuffer{};
+    bool highlight = false;
 };
 struct Action {
     string type, buffer, text, extra;
     uint64_t requestId = 0;
     map<string, string> attributes{};
+    std::optional<UploadFileIdentity> dccFile{};
 };
 struct SettingsSaveResult {
     uint64_t requestId = 0;
@@ -398,21 +556,55 @@ struct WhoisRecord {
 };
 struct WhoisProfile {
     string requestId, server, target, error;
+    string privateNote, privateNoteError;
+    bool privateNoteAvailable = false;
     uint64_t sessionGeneration = 0, revision = 0;
     bool open = false, loading = false;
     vector<WhoisRecord> records;
+    map<string, string> metadata{};
+    string avatarPath{};
 };
-struct ChannelBan {
+struct ChannelMask {
     string mask, setter;
     int64_t timestamp = 0;
 };
+struct ChannelMaskList {
+    string request, error;
+    bool loading = false, known = false;
+    vector<ChannelMask> entries;
+};
 struct ChannelToolsState {
-    string buffer, server, modesRequest, bansRequest, modesError, bansError;
+    string buffer, server, modesRequest, modesError;
     uint64_t sessionGeneration = 0, revision = 0;
-    bool open = false, modesLoading = false, modesKnown = false, bansLoading = false,
-         bansKnown = false;
+    bool open = false, modesLoading = false, modesKnown = false;
     map<char, string> modes;
-    vector<ChannelBan> bans;
+    std::array<ChannelMaskList, channelListKinds.size()> lists;
+};
+struct ChannelDirectoryEntry {
+    string name, topic;
+    unsigned users = 0;
+};
+struct ChannelDirectoryState {
+    string server, request, arguments, error;
+    uint64_t sessionGeneration = 0;
+    bool open = false, loading = false, truncated = false;
+    std::shared_ptr<const vector<ChannelDirectoryEntry>> entries;
+};
+enum class DccState { Offered, Waiting, AwaitingEndpoint, Running, Canceling, Failed, Canceled, Complete };
+struct DccTransferView {
+    string server, peer, name, address, directory, detail, tls;
+    uint64_t size = 0, bytes = 0, offerRevision = 0;
+    uint16_t port = 0;
+    DccState state = DccState::Offered;
+    bool outgoing = false, secure = false, listener = false, resumable = false;
+    bool operator==(const DccTransferView &) const = default;
+};
+struct DccPanel {
+    map<uint64_t, DccTransferView> transfers;
+    string server, peer, status;
+    uint64_t openRequest = 0;
+    bool secure = false, passive = false;
+    bool operator==(const DccPanel &) const = default;
 };
 struct SourceJumpRequest {
     uint64_t revision = 0;
@@ -426,8 +618,11 @@ struct Model {
     map<string, Buffer> buffers;
     map<string, Network> networks;
     string activeBuffer, status;
+    string credentialMigrationError;
     bool firstRun = true, quit = false;
     bool backgroundBlurSupported = false;
+    std::deque<string> incomingIrcLinks;
+    string newerRelease;
     std::optional<ConnectionSetup> connectionSetup;
     string onboardingNetwork;
     uint64_t draftResetRevision = 0, preferencesResetRevision = 0, cacheResetRevision = 0;
@@ -441,6 +636,8 @@ struct Model {
     SettingsSaveResult settingsSaveResult;
     WhoisProfile whoisProfile;
     ChannelToolsState channelTools;
+    ChannelDirectoryState channelDirectory;
+    DccPanel dcc;
     map<string, Buffer> mentionSources;
     uint64_t mentionSourcesRevision = 0;
     SourceJumpRequest pendingSourceJump;
@@ -452,6 +649,86 @@ struct Model {
     // a case-only presentation change, never a document/pane replacement.
     std::function<void(const string &, const string &)> bufferRenamed;
 };
+
+inline const ServerConfig *ircLinkProfile(const Model &model, const irc::LinkDestination &link) {
+    const auto host = irc::linkHostKey(link.host);
+    const ServerConfig *best = nullptr;
+    for (const auto &profile : model.servers) {
+        if (profile.sojuAccount || !profile.sojuParent.empty() || profile.port != link.port ||
+            (link.tls && !profile.tls) || irc::linkHostKey(profile.host) != host)
+            continue;
+        if (profile.tls && profile.trustedCertificate &&
+            profile.trustedCertificate->matches(profile.host, profile.port))
+            return &profile;
+        if (!best || (profile.tls && !best->tls))
+            best = &profile;
+    }
+    return best;
+}
+inline string profilePublicationScope(const Model &model, const ServerConfig &network) {
+    if (network.sojuAccount || network.bouncer == "soju")
+        return {};
+    const ServerConfig *endpoint = &network;
+    std::string_view upstream, upstreamPort, upstreamTls;
+    if (!network.sojuParent.empty()) {
+        const auto parent = std::ranges::find(model.servers, network.sojuParent, &ServerConfig::name);
+        const auto live = model.networks.find(network.sojuParent);
+        if (parent == model.servers.end() || live == model.networks.end())
+            return {};
+        const auto attached = live->second.sojuNetworks.find(network.sojuNetworkId);
+        if (attached == live->second.sojuNetworks.end())
+            return {};
+        const auto host = attached->second.attributes.find("host");
+        if (host == attached->second.attributes.end() || host->second.empty())
+            return {};
+        upstream = host->second;
+        if (const auto port = attached->second.attributes.find("port");
+            port != attached->second.attributes.end())
+            upstreamPort = port->second;
+        if (const auto tls = attached->second.attributes.find("tls");
+            tls != attached->second.attributes.end())
+            upstreamTls = tls->second;
+        endpoint = &*parent;
+    }
+    const auto identity = std::ranges::find(model.identities, endpoint->identity, &Identity::name);
+    if (identity == model.identities.end())
+        return {};
+    string scope;
+    const string port = std::to_string(endpoint->port);
+    for (const auto field : std::array<std::string_view, 14>{
+             network.name, endpoint->host, port, endpoint->tls ? "tls" : "plain", network.bouncer,
+             network.sojuParent, network.sojuNetworkId, upstream, upstreamPort, upstreamTls,
+             endpoint->sasl, identity->name, identity->username, identity->nick})
+        scope.append(std::to_string(field.size())).append(":").append(field);
+    return scope;
+}
+inline const char *peerPresenceLabel(PeerPresence presence) {
+    switch (presence) {
+    case PeerPresence::Online: return "Online";
+    case PeerPresence::Away: return "Away";
+    case PeerPresence::Offline: return "Offline";
+    default: return "Presence unknown";
+    }
+}
+inline bool validProfileField(std::string_view key, std::string_view value) {
+    if (std::ranges::find(profileKeys, key) == std::end(profileKeys) || value.size() > 2048 ||
+        std::ranges::any_of(value, [](unsigned char ch) { return ch < 32 || ch == 127; }))
+        return false;
+    if (value.empty())
+        return true;
+    if (key == "display-name")
+        return value.size() <= 128;
+    if (key == "color")
+        return (value.size() == 4 || value.size() == 7) && value.front() == '#' &&
+               value.substr(1).find_first_not_of("0123456789abcdefABCDEF") == value.npos;
+    if (key == "timezone")
+        return value.size() <= 128 && !value.starts_with('/') && !value.ends_with('/') &&
+               value.find("//") == value.npos &&
+               value.find_first_not_of(
+                   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/_+-") ==
+                   value.npos;
+    return value.starts_with("https://");
+}
 // Views borrow model storage; do not retain them across model mutations.
 inline std::string_view serverDisplayName(const Model &model, std::string_view key) {
     const auto profile = std::find_if(model.servers.begin(), model.servers.end(),
@@ -538,6 +815,23 @@ inline const Buffer *resolveMessageSource(const Model &model, const Buffer &rowB
         return nullptr;
     return context;
 }
+inline bool usesNetworkProxy(const Model &model, const string &server) {
+    auto activeProxy = [&](const string &name) {
+        const auto live = model.networks.find(name);
+        return live != model.networks.end() && live->second.proxiedTransport;
+    };
+    if (activeProxy(server))
+        return true;
+    const auto profile = std::ranges::find(model.servers, server, &ServerConfig::name);
+    if (profile == model.servers.end())
+        return !server.empty();
+    if (profile->proxy)
+        return true;
+    if (profile->sojuParent.empty())
+        return false;
+    const auto parent = std::ranges::find(model.servers, profile->sojuParent, &ServerConfig::name);
+    return parent == model.servers.end() || parent->proxy || activeProxy(profile->sojuParent);
+}
 inline bool isFriend(const Model &model, std::string_view server, std::string_view nick) {
     if (nick.empty() || model.settings.friends.empty())
         return false;
@@ -559,5 +853,29 @@ inline bool isFool(const Model &model, std::string_view server, std::string_view
     const auto folded = irc::casefold(nick, mapping);
     return std::any_of(model.settings.fools.begin(), model.settings.fools.end(),
                        [&](const auto &entry) { return irc::casefold(entry, mapping) == folded; });
+}
+inline bool sourceBodyVisible(const Model &model, const Buffer &source, std::string_view nick,
+                              bool own = false) {
+    if (source.server.empty() || source.target.empty() || source.target == "*server*" ||
+        (source.kind != "channel" && source.kind != "query"))
+        return false;
+    const auto policy = effectiveFoolDisplay(model.settings, source.id, source.target);
+    return own || !isFool(model, source.server, nick) || policy == FoolDisplay::Shown ||
+           policy == FoolDisplay::Dimmed;
+}
+inline bool collectionMatches(const Model &model, const CollectionFilter &filter,
+                              const Buffer &source, std::string_view sender) {
+    if (!filter.server.empty() && filter.server != source.server)
+        return false;
+    if (filter.sender.empty() && filter.target.empty())
+        return true;
+    const auto network = model.networks.find(source.server);
+    const std::string_view mapping = network == model.networks.end()
+                                         ? std::string_view{"rfc1459"}
+                                         : std::string_view{network->second.caseMapping};
+    const auto matches = [&](const string &value, std::string_view candidate) {
+        return value.empty() || irc::casefold(value, mapping) == irc::casefold(candidate, mapping);
+    };
+    return matches(filter.target, source.target) && matches(filter.sender, sender);
 }
 } // namespace blast

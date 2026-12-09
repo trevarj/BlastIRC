@@ -13,9 +13,83 @@
 #ifdef BLASTIRC_HAVE_BACKGROUND_EFFECT
 #include <ext-background-effect-v1-client-protocol.h>
 #endif
+#ifdef BLASTIRC_HAVE_IDLE_NOTIFY
+#include <ext-idle-notify-v1-client-protocol.h>
+#endif
 
 namespace blast {
 namespace {
+
+#ifdef BLASTIRC_HAVE_IDLE_NOTIFY
+class DesktopIdle final : public WaylandExtension {
+  public:
+    explicit DesktopIdle(WaylandConnection &connection) : connection_(connection) {}
+
+    void onGlobal(wl_registry *registry, std::uint32_t name, std::string_view interface,
+                  std::uint32_t) override {
+        if (interface == ext_idle_notifier_v1_interface.name && !manager_) {
+            manager_ = static_cast<ext_idle_notifier_v1 *>(
+                wl_registry_bind(registry, name, &ext_idle_notifier_v1_interface, 1));
+            managerName_ = name;
+        } else if (interface == wl_seat_interface.name) {
+            reset();
+            seatName_ = name;
+        }
+    }
+
+    void onGlobalRemove(std::uint32_t name) override {
+        if (name == managerName_)
+            releaseGlobals();
+        if (name == seatName_) {
+            reset();
+            seatName_ = 0;
+        }
+    }
+
+    void releaseGlobals() override {
+        reset();
+        if (manager_)
+            ext_idle_notifier_v1_destroy(std::exchange(manager_, nullptr));
+        managerName_ = 0;
+    }
+
+    std::optional<bool> update(std::uint32_t timeout) {
+        if (timeout != timeout_)
+            reset();
+        if (!manager_ || !seatName_ || !connection_.seat())
+            return std::nullopt;
+        if (timeout && !notification_) {
+            timeout_ = timeout;
+            notification_ =
+                ext_idle_notifier_v1_get_idle_notification(manager_, timeout, connection_.seat());
+            static constexpr ext_idle_notification_v1_listener listener{
+                .idled = [](void *self, ext_idle_notification_v1 *) {
+                    static_cast<DesktopIdle *>(self)->idle_ = true;
+                },
+                .resumed = [](void *self, ext_idle_notification_v1 *) {
+                    static_cast<DesktopIdle *>(self)->idle_ = false;
+                },
+            };
+            ext_idle_notification_v1_add_listener(notification_, &listener, this);
+        }
+        return idle_;
+    }
+
+  private:
+    void reset() {
+        if (notification_)
+            ext_idle_notification_v1_destroy(std::exchange(notification_, nullptr));
+        timeout_ = 0;
+        idle_ = false;
+    }
+
+    WaylandConnection &connection_;
+    ext_idle_notifier_v1 *manager_ = nullptr;
+    ext_idle_notification_v1 *notification_ = nullptr;
+    std::uint32_t managerName_ = 0, seatName_ = 0, timeout_ = 0;
+    bool idle_ = false;
+};
+#endif
 constexpr std::string_view appId = "io.github.trevarj.blastirc";
 
 class WindowActivation final : public WaylandExtension {
@@ -220,6 +294,14 @@ void Window::hide() {
 void Window::activate(const std::string &token) {
     if (m_surface)
         m_connection.extension<WindowActivation>().activate(m_surface, token);
+}
+
+std::optional<bool> Window::desktopIdle([[maybe_unused]] std::uint32_t timeoutMs) {
+#ifdef BLASTIRC_HAVE_IDLE_NOTIFY
+    return m_connection.extension<DesktopIdle>().update(timeoutMs);
+#else
+    return std::nullopt;
+#endif
 }
 
 bool Window::initialize() {

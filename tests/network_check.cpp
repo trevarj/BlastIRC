@@ -249,7 +249,7 @@ struct WirePeer {
         }
         waitFd(connection.value, error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline);
     }
-    void accept(bool verified = true) {
+    void acceptPlain() {
         tls.reset();
         connection.reset();
         buffered.clear();
@@ -262,6 +262,9 @@ struct WirePeer {
                         errno == EWOULDBLOCK,
                     "Cannot accept production client");
         }
+    }
+    void startTls(bool verified = true) {
+        const auto deadline = Clock::now() + 3s;
         tls.reset(SSL_new(context));
         require(tls && SSL_set_fd(tls.get(), connection.value) == 1,
                 "Cannot attach loopback TLS connection");
@@ -277,6 +280,37 @@ struct WirePeer {
                 return;
             tlsWait(result, deadline, "accept");
         }
+    }
+    void accept(bool verified = true) {
+        acceptPlain();
+        startTls(verified);
+    }
+    void sendProxy(std::string_view bytes) {
+        const auto deadline = Clock::now() + 3s;
+        while (!bytes.empty()) {
+            waitFd(connection.value, POLLOUT, deadline);
+            const auto sent = ::send(connection.value, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+            if (sent > 0)
+                bytes.remove_prefix(sent);
+            else
+                require(sent < 0 && (errno == EAGAIN || errno == EINTR),
+                        "Could not write fake proxy frame");
+        }
+    }
+    string readProxy(size_t size, std::string_view delimiter = {}) {
+        const auto deadline = Clock::now() + 3s;
+        string frame;
+        while (frame.size() < size && (delimiter.empty() || !frame.ends_with(delimiter))) {
+            waitFd(connection.value, POLLIN, deadline);
+            char byte = 0;
+            const auto received = ::recv(connection.value, &byte, 1, 0);
+            if (received == 1)
+                frame += byte;
+            else
+                require(received < 0 && (errno == EAGAIN || errno == EINTR),
+                        "Could not read fake proxy frame");
+        }
+        return frame;
     }
     void send(const string &line) {
         const string frame = line + "\r\n";
@@ -541,8 +575,12 @@ void registerClient(WirePeer &peer, NetworkClient &client, vector<Event> &events
     });
     if (catalog)
         peer.expect("BOUNCER", {"LISTNETWORKS"});
-    if (expected.contains("draft/metadata-2") && subscribeAvatar)
-        peer.expect("METADATA", {"*", "SUB", "avatar"});
+    if (expected.contains("draft/metadata-2") && subscribeAvatar) {
+        vector<string> params{"*", "SUB", "avatar"};
+        if (caps.find("max-subs=1") == string::npos)
+            params.insert(params.end(), {"display-name", "color", "timezone"});
+        peer.expect("METADATA", params);
+    }
     // Any extra/deferred CAP request is a wire failure, not silently discarded.
     peer.fence();
     const auto capsEvent = std::find_if(events.rbegin(), events.rend(),
@@ -591,6 +629,138 @@ int64_t wallSeconds() {
                std::chrono::system_clock::now().time_since_epoch())
         .count();
 }
+void proxyChecks(const Identity &identity, SSL_CTX *trusted) {
+    const string origin = "irc-origin.invalid";
+    auto endpoint = tlsContext(localCertificate(origin.c_str(), "DNS:irc-origin.invalid"));
+    WirePeer http(endpoint.get()), socks(nullptr), direct(nullptr);
+    ServerConfig config = server(6697);
+    config.host = origin;
+    config.trustedCertificate = TlsCertificate{origin, config.port, sha256(endpoint.get())};
+    config.proxy = irc::ProxyConfig{irc::ProxyType::HttpConnect, "127.0.0.1", http.port,
+                                  "user", "pass"};
+    auto httpHeader = [](WirePeer &peer, const string &authority) {
+        require(peer.readProxy(4096, "\r\n\r\n") ==
+                    "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority +
+                        "\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n",
+                "HTTP CONNECT did not use the IRC authority or scoped proxy authentication");
+    };
+    auto failed = [&](NetworkClient &client, std::string_view reason) {
+        const auto deadline = Clock::now() + 3s;
+        bool rejected = false;
+        while (!rejected) {
+            for (const auto &event : client.poll()) {
+                if (event.type != "state")
+                    continue;
+                require(event.text != "Registering" && event.text != "Ready",
+                        "Proxy failure reached IRC registration");
+                if (event.text == "Failed") {
+                    require(tag(event, "error").find(reason) != string::npos,
+                            "Proxy failure did not identify the cause");
+                    rejected = true;
+                }
+            }
+            if (!rejected) {
+                require(Clock::now() < deadline, "Expected proxy failure did not arrive");
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        pollfd fallback{direct.listener.value, POLLIN, 0};
+        require(::poll(&fallback, 1, 0) == 0, "Proxy failure attempted a direct connection");
+    };
+    {
+        NetworkClient client(config, identity);
+        client.start();
+        http.acceptPlain();
+        httpHeader(http, origin + ":6697");
+        http.sendProxy("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 Established\r\nVia: fixture\r\n");
+        http.sendProxy("\r\n");
+        http.startTls();
+        const char *sni = SSL_get_servername(http.tls.get(), TLSEXT_NAMETYPE_host_name);
+        require(sni && sni == origin, "TLS SNI named the proxy instead of the IRC origin");
+        http.expect("CAP", {"LS", "302"});
+    }
+    {
+        config.trustedCertificate->sha256 = string(64, '0');
+        NetworkClient client(config, identity);
+        client.start();
+        http.acceptPlain();
+        httpHeader(http, origin + ":6697");
+        http.sendProxy("HTTP/1.1 200 Established\r\n\r\n");
+        http.startTls(false);
+        failed(client, "certificate changed");
+    }
+    config.tls = false;
+    config.trustedCertificate.reset();
+    config.host = "127.0.0.1";
+    config.port = direct.port;
+    {
+        NetworkClient client(config, identity);
+        client.start();
+        http.acceptPlain();
+        httpHeader(http, config.host + ":" + std::to_string(config.port));
+        http.sendProxy("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+        failed(client, "authentication failed");
+    }
+    {
+        NetworkClient client(config, identity);
+        client.start();
+        http.acceptPlain();
+        httpHeader(http, config.host + ":" + std::to_string(config.port));
+        http.sendProxy("HTTP/1.1 200 OK\r\nX-Oversized: " + string(16384, 'x'));
+        failed(client, "header limit");
+    }
+    config.proxy = irc::ProxyConfig{irc::ProxyType::Socks5, "127.0.0.1", socks.port,
+                                  "user", "pass"};
+    {
+        NetworkClient client(config, identity);
+        client.start();
+        socks.acceptPlain();
+        require(socks.readProxy(3) == "\x05\x01\x02", "SOCKS5 offered an auth downgrade");
+        socks.sendProxy(std::string_view("\x05\x00", 2));
+        failed(client, "authentication method");
+    }
+    {
+        config.host = origin;
+        config.port = 6667;
+        NetworkClient client(config, identity);
+        client.start();
+        socks.acceptPlain();
+        require(socks.readProxy(3) == "\x05\x01\x02", "SOCKS5 did not request authentication");
+        socks.sendProxy("\x05\x02");
+        require(socks.readProxy(11) == "\x01\x04user\x04pass", "Invalid SOCKS5 authentication");
+        socks.sendProxy(std::string_view("\x01\x00", 2));
+        string connect("\x05\x01\x00\x03", 4);
+        connect += static_cast<char>(origin.size());
+        connect += origin;
+        connect += "\x1a\x0b";
+        require(socks.readProxy(connect.size()) == connect,
+                "SOCKS5 did not pass the IRC hostname and port to the proxy");
+        constexpr char reply[] = "\x05\x00\x00\x03\x03" "bnd\x00\x00" "PING :behind-proxy\r\n";
+        socks.sendProxy(std::string_view(reply, sizeof(reply) - 1));
+        require(socks.readProxy(128, "\r\n") == "CAP LS 302\r\n",
+                "SOCKS5 tunnel did not reach IRC registration");
+        const auto pongFrame = socks.readProxy(128, "\r\n");
+        const auto pong = irc::parse(std::string_view(pongFrame).substr(0, pongFrame.size() - 2));
+        require(pong && pong->command == "PONG" && pong->params == vector<string>{"behind-proxy"},
+                "SOCKS5 response consumed IRC bytes beyond the proxy frame");
+    }
+    {
+        WirePeer sts(trusted);
+        config.host = "localhost";
+        config.port = 6667;
+        config.proxy->type = irc::ProxyType::HttpConnect;
+        config.proxy->port = sts.port;
+        irc::saveSts(config.host, 6697, 600);
+        NetworkClient client(config, identity);
+        client.start();
+        sts.acceptPlain();
+        httpHeader(sts, "localhost:6697");
+        sts.sendProxy("HTTP/1.1 200 Established\r\n\r\n");
+        sts.startTls();
+        sts.expect("CAP", {"LS", "302"});
+    }
+}
+
 void certificatePinChecks(const Identity &identity, const fs::path &anchorFile) {
     auto first = tlsContext(localCertificate());
     auto rotated = tlsContext(localCertificate());
@@ -1305,6 +1475,101 @@ void blockedSentChecks(SSL_CTX *context, const Identity &identity, bool multilin
     collect(client, events);
     require(sentCount() == expectedCount, "Multiline closing frame emitted duplicate completion");
 }
+void presenceChecks(SSL_CTX *context, const Identity &identity) {
+    WirePeer peer(context);
+    NetworkClient client(server(peer.port), identity);
+    vector<Event> events;
+    registerClient(peer, client, events, identity, "away-notify extended-monitor");
+    const auto presence = [&](const string &target, const string &status, size_t since) {
+        return waitEvent(client, events, since, [&](const Event &e) {
+            return tag(e, "kind") == "peer-presence" && e.target == target &&
+                   tag(e, "presence") == status;
+        });
+    };
+    client.watchPeers({"Alice", "alice", "Bob"});
+    peer.fence();
+    peer.send(":server 005 " + identity.nick + " MONITOR=1 WATCH=3 WATCHOPTS=A :Support");
+    peer.expect("MONITOR", {"+", "Alice"});
+    peer.send(":server 730 * :aLICE!ident@host");
+    const auto online = presence("Alice", "online", 0);
+    peer.send(":alice!ident@host AWAY :Out");
+    const auto away = presence("alice", "away", online + 1);
+    peer.send(":server 731 * :Alice,Bob");
+    presence("Alice", "offline", away + 1);
+    require(std::none_of(events.begin(), events.end(), [](const Event &e) {
+                return tag(e, "kind") == "peer-presence" && e.target == "Bob";
+            }),
+            "An unwatched peer acquired a presence state");
+
+    client.watchPeers({"Bob"});
+    peer.expect("MONITOR", {"-", "Alice"});
+    peer.expect("MONITOR", {"+", "Bob"});
+    peer.send(":server 734 " + identity.nick + " 1 Bob :List full");
+    presence("Bob", "unknown", away + 1);
+    peer.send(":server 005 " + identity.nick + " -MONITOR :Support");
+    peer.expect("WATCH", {"A", "+Bob"});
+    peer.send(":server 609 " + identity.nick + " Bob user host 123 :Away");
+    const auto watchAway = presence("Bob", "away", away + 1);
+    peer.send(":server 599 " + identity.nick + " Bob user host 123 :Back");
+    presence("Bob", "online", watchAway + 1);
+    client.watchPeers({});
+    peer.expect("WATCH", {"-Bob"});
+    peer.fence();
+    client.stop();
+}
+
+void nickRegainChecks(SSL_CTX *context, Identity identity, bool manual, bool bouncer) {
+    WirePeer peer(context);
+    auto config = server(peer.port);
+    config.bouncer = bouncer ? "znc" : "none";
+    identity.backupNicks = {"backup", "spare"};
+    NetworkClient client(config, identity);
+    vector<Event> events;
+    client.start();
+    peer.accept();
+    peer.expect("CAP", {"LS", "302"});
+    peer.send(":server CAP * LS :");
+    peer.expect("NICK", {identity.nick});
+    peer.expect("USER", {identity.username, "0", "*", identity.realname});
+    peer.expect("CAP", {"END"});
+    peer.send(":server 433 * " + identity.nick + " :In use");
+    if (bouncer) {
+        const auto deadline = Clock::now() + 3s;
+        bool rejected = false;
+        while (!rejected && Clock::now() < deadline) {
+            for (const auto &e : client.poll())
+                rejected |= e.type == "state" && e.text == "Failed" &&
+                            tag(e, "error").starts_with("Bouncer rejected");
+            if (!rejected)
+                std::this_thread::sleep_for(1ms);
+        }
+        require(rejected, "Bouncer-owned registration must not choose a client backup nick");
+        client.stop();
+        return;
+    }
+    peer.expect("NICK", {"backup"});
+    peer.send(":server 436 * backup :Collision");
+    peer.expect("NICK", {"spare"});
+    peer.send(":server 001 spare :Welcome\r\n:server 005 spare MONITOR=1 :Support");
+    peer.expect("MONITOR", {"+", identity.nick});
+    peer.send(":server 730 spare :" + identity.nick + "!other@host");
+    peer.fence();
+    if (manual) {
+        client.command("/nick chosen");
+        peer.expect("MONITOR", {"-", identity.nick});
+        peer.expect("NICK", {"chosen"});
+        peer.send(":server 731 spare :" + identity.nick);
+        peer.fence();
+    } else {
+        peer.send(":server 731 spare :" + identity.nick);
+        peer.expect("NICK", {identity.nick});
+        peer.send(":spare!user@host NICK :" + identity.nick);
+        peer.expect("MONITOR", {"-", identity.nick});
+        peer.fence();
+    }
+    client.stop();
+}
+
 void preReadyMetadataChecks(SSL_CTX *context, const Identity &identity) {
     WirePeer peer(context);
     NetworkClient client(server(peer.port), identity);
@@ -2879,6 +3144,83 @@ void commandCorrelationChecks(SSL_CTX *context, const Identity &identity, bool l
                 !tag(events[index], "error").empty() && events[index].text.empty(),
             "Disconnect did not silently retire pending command routes");
 }
+
+void channelReplyChecks(SSL_CTX *context, const Identity &identity) {
+    WirePeer peer(context);
+    NetworkClient client(server(peer.port, "", "none"), identity);
+    vector<Event> events;
+    registerClient(peer, client, events, identity, "message-tags", false, false, {}, true);
+    const string recipient = identity.nick;
+    const auto request = [&](const string &command, const vector<string> &params, const string &id) {
+        string line = command;
+        for (const auto &param : params)
+            line += " " + param;
+        client.command(line, "", id);
+        peer.expect(command, params);
+    };
+    const auto response = [&](const string &code, size_t from = 0) {
+        return waitEvent(client, events, from,
+                         [&](const Event &e) { return tag(e, "command") == code; });
+    };
+    const auto complete = [&](const string &id, size_t from) {
+        return waitEvent(client, events, from, [&](const Event &e) {
+            return tag(e, "command-id") == id && tag(e, "command-complete") == "1";
+        });
+    };
+    peer.send(":server 005 " + recipient + " CHANMODES=bXIq,k,l,imnt EXCEPTS=X INVEX :supported");
+    auto index = response("005");
+    request("MODE", {"#same", "+X"}, "except");
+    request("MODE", {"#same", "+I"}, "invite");
+    request("MODE", {"#same", "+q"}, "quiet");
+    peer.send(":server 729 " + recipient + " #same z :Other list");
+    index = response("729", index + 1);
+    require(tag(events[index], "command-id").empty(), "Foreign list mode terminated quiet query");
+    peer.send(":server 348 " + recipient + " #same exception-mask");
+    peer.send(":server 346 " + recipient + " #same invite-mask");
+    peer.send(":server 728 " + recipient + " #same q quiet-mask Setter 10");
+    index = response("348", index + 1);
+    require(tag(events[index], "command-id") == "except", "Custom EXCEPTS mode lost its query");
+    index = response("346", index + 1);
+    require(tag(events[index], "command-id") == "invite", "Interleaved INVEX row was misrouted");
+    index = response("728", index + 1);
+    require(tag(events[index], "command-id") == "quiet", "Interleaved quiet row was misrouted");
+    peer.send(":server 347 " + recipient + " #same :End of invite exceptions");
+    peer.send(":server 729 " + recipient + " #same q :End of quiet list");
+    peer.send(":server 349 " + recipient + " #same :End of ban exceptions");
+    index = complete("invite", index + 1);
+    index = complete("quiet", index + 1);
+    index = complete("except", index + 1);
+
+    peer.send(":server 005 " + recipient + " PREFIX=(qov)~@+ :supported");
+    index = response("005", index + 1);
+    request("MODE", {"#same", "+q"}, "owner-rank");
+    peer.send(":server 728 " + recipient + " #same q quiet-mask Setter 10");
+    index = response("728", index + 1);
+    require(tag(events[index], "command-id").empty(), "PREFIX rank q was treated as a quiet list");
+
+    const string directory = "channel-directory-test";
+    request("LIST", {}, directory);
+    const string row = ":server 322 " + recipient + " #listed 42 :Directory topic";
+    const auto begin = index + 1;
+    for (size_t i = 0; i < channelDirectoryLimit + 10; ++i)
+        peer.send(row);
+    peer.send(":server 323 " + recipient + " :End of LIST");
+    index = complete(directory, begin);
+    size_t kept = 0, truncated = 0;
+    for (size_t i = begin; i < index; ++i)
+        if (tag(events[i], "command-id") == directory && tag(events[i], "command") == "322") {
+            if (tag(events[i], "directory-truncated") == "1")
+                ++truncated;
+            else
+                ++kept;
+        }
+    require(kept == channelDirectoryLimit && truncated == 1,
+            "Large LIST bypassed the delivery limit or lost its truncation marker");
+    request("LIST", {}, "channel-directory-refused");
+    peer.send(":server FAIL LIST TRY_AGAIN :List refused");
+    index = complete("channel-directory-refused", index + 1);
+    require(tag(events[index], "command") == "FAIL", "Unlabeled LIST refusal was not correlated");
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2886,13 +3228,17 @@ int main(int argc, char **argv) {
     const bool avatar = argc == 4 && string(argv[1]) == "--avatar";
     const bool soju = argc == 2 && string(argv[1]) == "--soju";
     const bool tlsPin = argc == 2 && string(argv[1]) == "--tls-pin";
-    if (argc != 1 && !avatar && !soju && !tlsPin) {
-        std::cerr << "usage: network-check [--avatar PUBLIC_URL OUTPUT | --soju | --tls-pin]\n";
+    const bool presence = argc == 2 && string(argv[1]) == "--presence";
+    const bool proxy = argc == 2 && string(argv[1]) == "--proxy";
+    const bool channelReplies = argc == 2 && string(argv[1]) == "--channel-replies";
+    if (argc != 1 && !avatar && !soju && !tlsPin && !proxy && !channelReplies && !presence) {
+        std::cerr << "usage: network-check [--avatar PUBLIC_URL OUTPUT | --soju | --tls-pin | "
+                     "--proxy | --channel-replies | --presence]\n";
         return 1;
     }
     // The full suite includes two 35s history deadline checks plus metadata/expiry
     // waits and TLS/frame I/O. Keep per-operation deadlines; bound total shutdown too.
-    ::alarm(avatar ? 40 : (soju || tlsPin ? 20 : 180));
+    ::alarm(avatar ? 40 : (soju || tlsPin || proxy || channelReplies || presence ? 20 : 180));
     const char *phase = "TLS fixture setup";
     try {
         TemporaryDirectory directory;
@@ -2922,6 +3268,27 @@ int main(int argc, char **argv) {
             phase = "TLS certificate pinning";
             certificatePinChecks(identity, directory.path / "pin-check-ca.pem");
             std::cout << "production TLS certificate pinning checks passed\n";
+            return 0;
+        }
+        if (proxy) {
+            phase = "HTTP CONNECT / SOCKS5";
+            proxyChecks(identity, context.get());
+            std::cout << "production proxy tunnel checks passed\n";
+            return 0;
+        }
+        if (channelReplies) {
+            phase = "channel directory and mode-list replies";
+            channelReplyChecks(context.get(), identity);
+            return 0;
+        }
+        if (presence) {
+            phase = "DM presence";
+            presenceChecks(context.get(), identity);
+            phase = "nickname fallback and regain";
+            nickRegainChecks(context.get(), identity, false, false);
+            nickRegainChecks(context.get(), identity, true, false);
+            nickRegainChecks(context.get(), identity, false, true);
+            std::cout << "DM presence and nickname regain checks passed\n";
             return 0;
         }
         phase = "invalid nickname / Unicode registration";

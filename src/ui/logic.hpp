@@ -74,45 +74,63 @@ inline const Message *readTarget(const Buffer &buffer) {
 template <class Visit>
 inline void forEachUnreadMention(const Model &model, const Buffer &live, const Buffer &rows,
                                  Visit &&visit) {
-    if (live.unread <= 0)
+    if (rows.messages.empty())
         return;
-    const auto marker = irc::parseTimestampParts(live.readMarker);
-    const auto seconds = marker ? marker->seconds : 0;
-    const auto fraction = marker ? marker->nanoseconds : 0;
     const std::string_view stored = live.readMarker;
     const auto id = stored.starts_with("local:") ? stored.substr(6) : stored;
-    bool after = stored.empty();
-    if (!seconds && !after)
-        after = std::none_of(rows.messages.begin(), rows.messages.end(), [&](const auto &message) {
-            return message.id == stored || message.id == id;
-        });
+    const auto isBoundary = [&](const Message &row) { return row.id == stored || row.id == id; };
+    auto key = live.readKey;
+    const auto time = irc::parseTimestampParts(stored);
+    if (!key && time) {
+        constexpr auto last = std::numeric_limits<int64_t>::max();
+        key = MessageReadKey{time->seconds, time->nanoseconds, last, last};
+    }
+    if (!key && !stored.empty()) {
+        const auto boundary = std::ranges::find_if(live.messages, isBoundary);
+        if (boundary != live.messages.end())
+            key = messageReadKey(*boundary);
+    }
+    constexpr auto last = std::numeric_limits<int64_t>::max();
+    const bool mayNeedRowOrder = !key || (!time && std::get<3>(*key) == last);
+    bool after =
+        mayNeedRowOrder && (stored.empty() || !std::ranges::any_of(rows.messages, isBoundary));
     for (const auto &message : rows.messages) {
-        if (!seconds && (message.id == stored || message.id == id)) {
+        if (!stored.empty() && isBoundary(message)) {
             after = true;
             continue;
         }
-        if (!message.mention || message.own || message.presence ||
+        if (!message.mention || message.own || message.presence || message.deleted ||
             (!model.settings.foolUnread && isFool(model, live.server, message.nick)))
             continue;
         bool newer = after;
-        if (seconds) {
-            newer = message.timestamp > seconds;
-            if (message.timestamp == seconds) {
-                const auto time = irc::parseTimestampParts(message.time);
-                newer = (time ? time->nanoseconds : 0) > fraction;
-            }
+        if (key) {
+            const auto candidate = messageReadKey(message);
+            newer = candidate > *key ||
+                    (candidate == *key && mayNeedRowOrder && after);
         }
         if (newer && !visit(message))
             return;
     }
 }
+inline const Buffer &retainedMentionRows(const Model &model, const Buffer &buffer) {
+    const auto retained = model.mentionSources.find(buffer.id);
+    return retained == model.mentionSources.end() ? buffer : retained->second;
+}
 inline bool hasUnreadMention(const Model &model, const Buffer &buffer) {
     bool found = false;
-    forEachUnreadMention(model, buffer, buffer, [&](const Message &) {
+    forEachUnreadMention(model, buffer, retainedMentionRows(model, buffer), [&](const Message &) {
         found = true;
         return false;
     });
     return found;
+}
+inline int unreadMentionCount(const Model &model, const Buffer &buffer) {
+    int count = 0;
+    forEachUnreadMention(model, buffer, retainedMentionRows(model, buffer), [&](const Message &) {
+        ++count;
+        return true;
+    });
+    return count;
 }
 inline std::optional<unsigned> colorNumber(std::string_view text, size_t &offset) {
     unsigned value = 0, digits = 0;
@@ -193,15 +211,22 @@ inline int fuzzy(std::string_view needle, std::string_view haystack) {
     return score - static_cast<int>(haystack.size() / 8);
 }
 enum class SidebarFilter { All, Unread, Dms, Archived };
-inline bool sidebarMatches(const Buffer &buffer, std::string_view query, SidebarFilter filter,
-                           std::string_view serverCaption = {}) {
+inline bool sidebarMatches(const Settings &settings, const Buffer &buffer, std::string_view query,
+                           SidebarFilter filter, std::string_view serverCaption = {}) {
     return buffer.archived == (filter == SidebarFilter::Archived) &&
            (filter != SidebarFilter::Archived || buffer.kind == "channel" ||
             buffer.kind == "query") &&
-           (filter != SidebarFilter::Unread || buffer.unread > 0) &&
+           (filter != SidebarFilter::Unread || visibleUnreadCount(settings, buffer) > 0) &&
            (filter != SidebarFilter::Dms || buffer.kind == "query") &&
            (fuzzy(query, buffer.target) > -100000 || fuzzy(query, buffer.server) > -100000 ||
             fuzzy(query, serverCaption) > -100000);
+}
+inline bool sidebarDecluttered(const Model &model, const Buffer &buffer, bool current, bool pinned,
+                               bool highlighted) {
+    return !current && !pinned && !highlighted &&
+           effectiveNotificationLevel(model.settings, buffer) == NotificationLevel::Muted &&
+           (buffer.kind == "channel" || buffer.kind == "query") &&
+           model.settings.sidebar.hideMuted.contains(buffer.server);
 }
 inline char jumpHintKey(uint32_t sym) {
     if (sym >= 'A' && sym <= 'Z')

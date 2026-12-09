@@ -81,6 +81,7 @@ inline const auto &bindingCommands() {
             {"history-next", {"Next sent message", "M-n", Messaging}},
             {"complete", {"Complete nickname or command", "TAB", Messaging}},
             {"upload", {"Choose an upload source", "", Messaging}},
+            {"direct-transfers", {"Open direct file transfers (DCC)", "", Messaging}},
             {"connect", {"Connect or reconnect network", "", Other}},
             {"disconnect", {"Disconnect network", "", Other}},
             {"add-server", {"Add network", "", Other}},

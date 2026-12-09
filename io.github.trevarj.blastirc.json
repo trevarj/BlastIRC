@@ -1,0 +1,149 @@
+{
+  "id": "io.github.trevarj.blastirc",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "26.08",
+  "sdk": "org.freedesktop.Sdk",
+  "command": "blastirc",
+  "finish-args": [
+    "--socket=wayland",
+    "--device=dri",
+    "--share=network",
+    "--socket=pulseaudio",
+    "--filesystem=xdg-download:rw",
+    "--talk-name=org.freedesktop.Notifications",
+    "--talk-name=org.kde.StatusNotifierWatcher",
+    "--talk-name=org.freedesktop.secrets"
+  ],
+  "cleanup": ["/include", "/lib/cmake", "/lib/pkgconfig", "/share/cmake", "/share/pkgconfig", "/share/man", "*.a", "*.la"],
+  "modules": [
+    {
+      "name": "stb",
+      "buildsystem": "simple",
+      "build-commands": [
+        "case $(cc -dumpmachine) in x86_64-*) ;; *) echo 'BlastIRC Flatpak supports x86_64 only.' >&2; exit 1 ;; esac",
+        "install -Dm644 stb_image_resize2.h /app/include/stb/stb_image_resize2.h",
+        "install -Dm644 LICENSE /app/share/licenses/stb/LICENSE"
+      ],
+      "sources": [
+        {
+          "type": "file",
+          "url": "https://raw.githubusercontent.com/nothings/stb/f0569113c93ad095470c54bf34a17b36646bbbb5/stb_image_resize2.h",
+          "sha256": "41ad1aac5b61effcac3b0421257b8b0550f6b470c3928becadeff7395cf68d2a"
+        },
+        {
+          "type": "file",
+          "url": "https://raw.githubusercontent.com/nothings/stb/f0569113c93ad095470c54bf34a17b36646bbbb5/LICENSE",
+          "sha256": "bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63"
+        }
+      ]
+    },
+    {
+      "name": "nlohmann-json",
+      "buildsystem": "cmake-ninja",
+      "config-opts": ["-DJSON_BuildTests=OFF"],
+      "post-install": ["install -Dm644 LICENSE.MIT /app/share/licenses/nlohmann-json/LICENSE.MIT"],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz",
+          "sha256": "4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187"
+        }
+      ]
+    },
+    {
+      "name": "tomlplusplus",
+      "buildsystem": "meson",
+      "config-opts": ["-Dgenerate_cmake_config=false"],
+      "post-install": ["install -Dm644 ../LICENSE /app/share/licenses/tomlplusplus/LICENSE"],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://github.com/marzer/tomlplusplus/archive/refs/tags/v3.4.0.tar.gz",
+          "sha256": "8517f65938a4faae9ccf8ebb36631a38c1cadfb5efa85d9a72e15b9e97d25155"
+        }
+      ]
+    },
+    {
+      "name": "libass",
+      "config-opts": ["--disable-static"],
+      "post-install": ["install -Dm644 COPYING /app/share/licenses/libass/COPYING"],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz",
+          "sha256": "2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc"
+        }
+      ]
+    },
+    {
+      "name": "libplacebo",
+      "buildsystem": "meson",
+      "config-opts": ["-Ddemos=false", "-Dauto_features=disabled"],
+      "post-install": ["install -Dm644 ../LICENSE /app/share/licenses/libplacebo/LICENSE"],
+      "sources": [
+        {
+          "type": "git",
+          "url": "https://github.com/haasn/libplacebo.git",
+          "tag": "v7.387.0",
+          "commit": "275f7dea27924cdd34ab2e6c20e448b6bc4fab65"
+        }
+      ]
+    },
+    {
+      "name": "luajit",
+      "buildsystem": "simple",
+      "build-commands": [
+        "make -j\"$FLATPAK_BUILDER_N_JOBS\" PREFIX=/app BUILDMODE=dynamic",
+        "make install PREFIX=/app BUILDMODE=dynamic",
+        "install -Dm644 COPYRIGHT /app/share/licenses/luajit/COPYRIGHT"
+      ],
+      "cleanup": ["/bin/luajit*"],
+      "sources": [
+        {
+          "type": "git",
+          "url": "https://github.com/openresty/luajit2.git",
+          "tag": "v2.1-20261117",
+          "commit": "2769af8852a4b32687dfdfc55040c4cb4e6a8417"
+        }
+      ]
+    },
+    {
+      "name": "libmpv",
+      "buildsystem": "meson",
+      "config-opts": [
+        "-Dauto_features=disabled",
+        "-Dgpl=false",
+        "-Dcplayer=false",
+        "-Dlibmpv=true",
+        "-Dbuild-date=false",
+        "-Dgl=disabled",
+        "-Dlua=luajit",
+        "-Dpulse=enabled"
+      ],
+      "post-install": ["install -Dm644 -t /app/share/licenses/libmpv ../LICENSE.LGPL ../Copyright"],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://github.com/mpv-player/mpv/archive/refs/tags/v0.42.0.tar.gz",
+          "sha256": "bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd"
+        }
+      ]
+    },
+    {
+      "name": "blastirc",
+      "buildsystem": "meson",
+      "build-options": {"env": {"CPATH": "/app/include"}},
+      "config-opts": ["--buildtype=release", "--wrap-mode=nodownload", "-Dexternal_noctalia_ui=false"],
+      "sources": [
+        {"type": "file", "path": "meson.build"},
+        {"type": "file", "path": "meson.options"},
+        {"type": "file", "path": "LICENSE"},
+        {"type": "dir", "path": "src", "dest": "src"},
+        {"type": "dir", "path": "assets", "dest": "assets"},
+        {"type": "dir", "path": "packaging", "dest": "packaging"},
+        {"type": "dir", "path": "noctalia-template", "dest": "noctalia-template"},
+        {"type": "dir", "path": "vendor/noctalia", "dest": "vendor/noctalia"}
+      ]
+    }
+  ]
+}

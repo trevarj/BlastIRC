@@ -197,10 +197,11 @@ GVariant *menuLayout(gint32 id, gint32 depth, GVariant *names, bool hasMention) 
 
 template <typename Visit>
 void forEachTrayMention(const Model &model, const Buffer &buffer, Visit visit) {
-    if (buffer.muted || buffer.unread <= 0 || (buffer.kind != "channel" && buffer.kind != "query"))
+    if (buffer.kind != "channel" && buffer.kind != "query")
         return;
     const auto display = effectiveFoolDisplay(model.settings, buffer.id, buffer.target);
-    ui_logic::forEachUnreadMention(model, buffer, buffer, [&](const Message &message) {
+    ui_logic::forEachUnreadMention(model, buffer, ui_logic::retainedMentionRows(model, buffer),
+                                   [&](const Message &message) {
         if (!message.deleted && !message.nick.empty() && !message.id.empty() &&
             (display == FoolDisplay::Shown || display == FoolDisplay::Dimmed ||
              !isFool(model, buffer.server, message.nick)))
@@ -654,22 +655,21 @@ void Tray::update() {
     next.clear();
     mentions.clear();
     for (const auto &[id, buffer] : model.buffers) {
-        if (buffer.unread <= 0)
-            continue;
         const bool channel = buffer.kind == "channel";
-        if (!buffer.muted && (channel || buffer.kind == "query")) {
+        const int unread = visibleUnreadCount(model.settings, buffer);
+        if (channel || buffer.kind == "query") {
             int count = 0;
             forEachTrayMention(model, buffer, [&](const Message &) { ++count; });
             if (count) {
                 badge = MentionBadge;
                 appendCount(mentions, model, buffer, count);
                 mentions += count == 1 ? " mention" : " mentions";
-            } else if (badge == NoBadge) {
+            } else if (unread && badge == NoBadge) {
                 badge = UnreadBadge;
             }
         }
-        if (channel)
-            appendCount(next, model, buffer, buffer.unread);
+        if (channel && unread)
+            appendCount(next, model, buffer, unread);
     }
     state_->updateBadge(badge);
     if (!mentions.empty()) {

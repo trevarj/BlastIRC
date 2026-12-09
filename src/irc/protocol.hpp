@@ -17,6 +17,16 @@ struct WireMessage {
     std::vector<std::string> params;
 };
 
+inline constexpr std::size_t ircLinkLimit = 4096;
+struct LinkDestination {
+    std::string host;
+    int port;
+    bool tls;
+    std::vector<std::string> channels;
+};
+std::optional<LinkDestination> parseLink(std::string_view url);
+std::string linkHostKey(std::string_view host);
+
 // Bounded receive envelope, excluding tags and CRLF. Server CAP replies may
 // exceed the outbound default before LINELEN is advertised.
 inline constexpr std::size_t incomingCoreLimit = 65534;

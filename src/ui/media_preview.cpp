@@ -288,7 +288,7 @@ std::string clockText(double seconds) {
 
 struct MediaPreviewController::Impl {
     struct Entry {
-        std::string origin, url, host, title, imageUrl, error;
+        std::string origin, url, host, title, imageUrl, error, server;
         PreviewKind kind = PreviewKind::Link;
         std::string original, description;
         PreviewRaster raster;
@@ -300,6 +300,7 @@ struct MediaPreviewController::Impl {
         std::uint64_t decodedRevision = 0;
         bool confirmedLink = false;
         bool pending = false, fetched = false, automaticAllowed = true, needsConsent = false;
+        bool proxyBlocked = false;
         PreviewKind requestedKind = PreviewKind::Link;
         std::uint64_t lastUse = 0;
         unsigned attemptedKinds = 0, metadataImages = 0;
@@ -666,7 +667,8 @@ struct MediaPreviewController::Impl {
                                                                      : "Load link preview");
     }
     void request(std::uint64_t id, Entry &entry, bool explicitClick) {
-        if (entry.pending || mode(entry.kind) == PreviewMode::Off ||
+        if (entry.pending || usesNetworkProxy(model, entry.server) ||
+            mode(entry.kind) == PreviewMode::Off ||
             (!explicitClick &&
              (!entry.automaticAllowed || mode(entry.kind) != PreviewMode::Automatic)))
             return;
@@ -818,7 +820,7 @@ struct MediaPreviewController::Impl {
     }
     void activate(std::uint64_t id) {
         auto it = entries.find(id);
-        if (it == entries.end())
+        if (it == entries.end() || usesNetworkProxy(model, it->second.server))
             return;
         auto &entry = it->second;
         entry.lastUse = ++clock;
@@ -890,7 +892,7 @@ void MediaPreviewController::retainMessages(std::span<const std::uint64_t> ids) 
     }
 }
 void MediaPreviewController::bind(std::uint64_t id, std::string_view url, bool readable,
-                                  bool automaticAllowed) {
+                                  bool automaticAllowed, const std::string &server) {
     auto &s = *impl_;
     auto retire = [&] {
         s.releaseCardPins(id);
@@ -921,7 +923,7 @@ void MediaPreviewController::bind(std::uint64_t id, std::string_view url, bool r
     }
     auto it = s.entries.find(id);
     if (it != s.entries.end() && it->second.origin == *normalized &&
-        it->second.automaticAllowed == automaticAllowed)
+        it->second.automaticAllowed == automaticAllowed && it->second.server == server)
         return;
     retire();
     if (s.entries.size() >= 256) {
@@ -942,13 +944,16 @@ void MediaPreviewController::bind(std::uint64_t id, std::string_view url, bool r
     entry.host = hostOf(entry.origin);
     entry.kind = urlKind(entry.url);
     entry.automaticAllowed = automaticAllowed;
+    entry.server = server;
+    entry.proxyBlocked = usesNetworkProxy(s.model, server);
     s.request(id, entry, false);
 }
 float MediaPreviewController::measure(Renderer &renderer, std::uint64_t id, float width,
                                       float scale) const {
     auto &s = *impl_;
     auto it = s.entries.find(id);
-    if (it == s.entries.end() || s.mode(it->second.kind) == PreviewMode::Off || width <= 0)
+    if (it == s.entries.end() || it->second.proxyBlocked ||
+        s.mode(it->second.kind) == PreviewMode::Off || width <= 0)
         return 0;
     auto &entry = it->second;
     if (entry.kind == PreviewKind::Link)
@@ -980,12 +985,17 @@ float MediaPreviewController::measure(Renderer &renderer, std::uint64_t id, floa
             : 0;
     return std::clamp(desired, std::min(64 * scale, limit), limit) + caption + 8 * scale;
 }
-bool MediaPreviewController::openUrl(std::string_view url, std::uint64_t messageId) {
+bool MediaPreviewController::openUrl(std::string_view url, std::uint64_t messageId,
+                                     const std::string &server) {
     auto &s = *impl_;
+    if (usesNetworkProxy(s.model, server)) {
+        s.model.status = "Previews are disabled for proxied networks.";
+        return true;
+    }
     const auto kind = urlKind(url);
     if (kind == PreviewKind::Link || s.mode(kind) == PreviewMode::Off)
         return false;
-    bind(0, url, true, false);
+    bind(0, url, true, false, server);
     auto it = s.entries.find(0);
     if (it == s.entries.end())
         return false;
@@ -1020,7 +1030,8 @@ bool MediaPreviewController::canLoadPreview(std::uint64_t id, std::string_view u
     if (it == s.entries.end())
         return false;
     const auto &entry = it->second;
-    if (entry.original != url || entry.pending || entry.asset ||
+    if (usesNetworkProxy(s.model, entry.server) || entry.original != url || entry.pending ||
+        entry.asset ||
         (entry.kind != PreviewKind::Link && !entry.confirmedLink &&
          entry.requestedKind != PreviewKind::Link))
         return false;
@@ -1068,6 +1079,35 @@ void MediaPreviewController::update(float width, float height, float scale,
         invalidate();
         s.notify();
     }
+    bool proxyChanged = false;
+    for (auto &[id, entry] : s.entries) {
+        const bool block = usesNetworkProxy(s.model, entry.server);
+        if (block == entry.proxyBlocked)
+            continue;
+        proxyChanged = true;
+        entry.proxyBlocked = block;
+        if (!block) {
+            s.request(id, entry, false);
+            continue;
+        }
+        if (s.overlay->visible() && s.overlayId == id)
+            s.close(false);
+        s.releaseCardPins(id);
+        s.cancel(entry);
+        Impl::Entry clean;
+        clean.original = std::move(entry.original);
+        clean.origin = std::move(entry.origin);
+        clean.url = clean.origin;
+        clean.host = std::move(entry.host);
+        clean.server = std::move(entry.server);
+        clean.kind = urlKind(clean.url);
+        clean.automaticAllowed = entry.automaticAllowed;
+        clean.lastUse = entry.lastUse;
+        clean.proxyBlocked = true;
+        entry = std::move(clean);
+    }
+    if (proxyChanged)
+        s.notify();
     s.overlay->setSize(std::max(0.f, width), std::max(0.f, height));
     s.overlay->scale = std::max(.1f, scale);
     for (auto &result : s.service.poll()) {
@@ -1376,7 +1416,7 @@ void MediaPreviewCard::setBackdrop(Color backdrop) {
 MediaPreviewCard::~MediaPreviewCard() = default;
 void MediaPreviewCard::doRebindRenderer(Renderer &renderer) { impl_->gif.rebind(renderer); }
 void MediaPreviewCard::bind(std::uint64_t id, std::string_view url, bool readable,
-                            bool automaticAllowed) {
+                            bool automaticAllowed, const std::string &server) {
     if (impl_->id != id || !readable) {
         impl_->shownRevision = 0;
         impl_->gif.reset();
@@ -1385,7 +1425,7 @@ void MediaPreviewCard::bind(std::uint64_t id, std::string_view url, bool readabl
     impl_->visibleAsset->id = id;
     impl_->id = id;
     impl_->thumbnailAction->setTabFocusKey("blastirc.media.thumbnail." + std::to_string(id));
-    impl_->controller.bind(id, url, readable, automaticAllowed);
+    impl_->controller.bind(id, url, readable, automaticAllowed, server);
     markLayoutDirty();
 }
 float MediaPreviewCard::measure(Renderer &renderer, float width, float scale) const {

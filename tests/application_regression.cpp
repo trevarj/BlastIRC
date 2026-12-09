@@ -1,6 +1,8 @@
 #include "../src/application.hpp"
 #include "../src/commands.hpp"
 #include "../src/irc/protocol.hpp"
+#include "../src/irc/sts.hpp"
+#include "../src/ui/logic.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cassert>
@@ -755,8 +757,8 @@ struct ApplicationRegression {
                 "; open=" + std::to_string(app.model.channelTools.open) +
                 "; modesLoading=" + std::to_string(app.model.channelTools.modesLoading) +
                 "; modesRequest=" + app.model.channelTools.modesRequest +
-                "; bansLoading=" + std::to_string(app.model.channelTools.bansLoading) +
-                "; bansRequest=" + app.model.channelTools.bansRequest;
+                "; bansLoading=" + std::to_string(app.model.channelTools.lists[0].loading) +
+                "; bansRequest=" + app.model.channelTools.lists[0].request;
             const auto wire = peer.read();
             assert(wire.command == command && std::equal(wire.params.begin(), wire.params.end(),
                                                          params.begin(), params.end()));
@@ -897,6 +899,7 @@ struct ApplicationRegression {
 
         request = issue(origin, "/channeltools", "MODE", {"#origin"});
         auto &tools = app.model.channelTools;
+        const auto &bans = tools.lists[0];
         assert(tools.open && tools.buffer == origin && tools.server == server &&
                tools.sessionGeneration == network.sessionGeneration && tools.modesLoading &&
                tools.modesRequest == request.second && !tools.modesKnown);
@@ -935,36 +938,36 @@ struct ApplicationRegression {
             }));
 
         request = issue(origin, "/ban", "MODE", {"#origin", "+b"});
-        assert(tools.bansLoading && !tools.bansKnown && tools.bansRequest == request.second &&
-               app.commandOrigins_.at(request.second).channelQuery == "bans");
+        assert(bans.loading && !bans.known && bans.request == request.second &&
+               app.commandOrigins_.at(request.second).channelQuery == "b");
         peer.send("@label=" + request.first + " :server BATCH +operator-bans labeled-response");
         peer.send("@batch=operator-bans :server 367 Me #origin *!*@one.example Setter 123");
         drain();
-        assert(tools.bansLoading && tools.bans.empty() && !tools.bansKnown);
+        assert(bans.loading && bans.entries.empty() && !bans.known);
         peer.send("@batch=operator-bans :server 368 Me #origin :End of ban list");
         peer.send(":server BATCH -operator-bans");
         drain();
-        assert(!tools.bansLoading && tools.bansKnown && tools.bansError.empty() &&
-               tools.bans.size() == 1 && tools.bans[0].mask == "*!*@one.example" &&
-               tools.bans[0].setter == "Setter" && tools.bans[0].timestamp == 123);
+        assert(!bans.loading && bans.known && bans.error.empty() &&
+               bans.entries.size() == 1 && bans.entries[0].mask == "*!*@one.example" &&
+               bans.entries[0].setter == "Setter" && bans.entries[0].timestamp == 123);
         request = issue(origin, "/ban", "MODE", {"#origin", "+b"});
         peer.send("@label=" + request.first + " :server BATCH +operator-ban-race labeled-response");
         peer.send(":Operator!user@host MODE #origin -b *!*@one.example");
         peer.send(":Operator!user@host MODE #origin +b *!*@live-added.example");
         drain();
-        assert(tools.bansLoading &&
-               std::none_of(tools.bans.begin(), tools.bans.end(),
+        assert(bans.loading &&
+               std::none_of(bans.entries.begin(), bans.entries.end(),
                             [](const auto &ban) { return ban.mask == "*!*@one.example"; }));
         peer.send("@batch=operator-ban-race :server 367 Me #origin *!*@one.example Setter 123");
         peer.send("@batch=operator-ban-race :server 368 Me #origin :End of ban list");
         peer.send(":server BATCH -operator-ban-race");
         drain();
-        assert(tools.bansKnown && !tools.bansLoading && tools.bansError.empty() &&
-               tools.bans.size() == 1 && tools.bans[0].mask == "*!*@live-added.example");
+        assert(bans.known && !bans.loading && bans.error.empty() &&
+               bans.entries.size() == 1 && bans.entries[0].mask == "*!*@live-added.example");
         request = issue(origin, "/ban", "MODE", {"#origin", "+b"});
-        assert(tools.bansLoading && tools.bans.size() == 1);
+        assert(bans.loading && bans.entries.size() == 1);
         reply(request, ":server 368 Me #origin :End of empty list");
-        assert(tools.bansKnown && !tools.bansLoading && tools.bans.empty());
+        assert(bans.known && !bans.loading && bans.entries.empty());
 
         request = issue(origin, "/ban", "MODE", {"#origin", "+b"});
         const auto revision = tools.revision;
@@ -975,23 +978,72 @@ struct ApplicationRegression {
         auto unknown = response(request, "368", {"Me", "#origin"});
         unknown.tags["command-id"] = "unknown-channel-query";
         app.reduce(unknown);
-        assert(tools.revision == revision && tools.bans.empty() && tools.bansLoading &&
+        assert(tools.revision == revision && bans.entries.empty() && bans.loading &&
                app.commandOrigins_.contains(request.second));
         reply(request, ":server 482 Me #origin :Operator privileges required");
-        assert(!tools.bansLoading && !tools.bansError.empty() && tools.bans.empty());
+        assert(!bans.loading && !bans.error.empty() && bans.entries.empty());
         request = issue(origin, "/ban", "MODE", {"#origin", "+b"});
         auto timeout = response(request, "", {}, true);
         timeout.tags["kind"] = "command-complete";
         timeout.tags["error"] = "Command response timed out";
         app.reduce(timeout);
-        assert(!tools.bansLoading && !tools.bansError.empty() &&
+        assert(!bans.loading && !bans.error.empty() &&
                !app.commandOrigins_.contains(request.second));
         const auto timedOutRevision = tools.revision;
         app.reduce(response(request, "368", {"Me", "#origin"}, true));
-        assert(tools.revision == timedOutRevision && tools.bans.empty());
+        assert(tools.revision == timedOutRevision && bans.entries.empty());
         request = issue(origin, "/ban", "MODE", {"#origin", "+b"});
         reply(request, ":server ACK");
-        assert(!tools.bansLoading && !tools.bansError.empty());
+        assert(!bans.loading && !bans.error.empty());
+
+        peer.send(":server 005 Me CHANMODES=bXIq,k,l,imnt EXCEPTS=X INVEX :are supported");
+        peer.send(":Operator!user@host MODE #origin +o Me");
+        drain();
+        const auto refresh = [&](const string &modes) {
+            app.action({"channel-list-refresh", origin, {}, modes, network.sessionGeneration});
+            const auto sent = peer.read();
+            assert((sent.command == "MODE" &&
+                    sent.params == vector<string>{"#origin", "+" + modes.substr(1)}));
+            const size_t index = modes.front() == 'e' ? 1 : modes.front() == 'I' ? 2 : 3;
+            return std::pair{sent.tags.at("label"), tools.lists[index].request};
+        };
+        const auto except = refresh("eX");
+        const auto invite = refresh("II");
+        const auto quiet = refresh("qq");
+        app.reduce(response(except, "346", {"Me", "#origin", "*!*@wrong-kind"}));
+        app.reduce(response(quiet, "728", {"Me", "#origin", "f", "*!*@wrong-mode"}));
+        app.reduce(response(quiet, "728", {"Me", "#elsewhere", "q", "*!*@wrong-room"}));
+        app.reduce(response(except, "348", {"Me", "#origin", "*!*@ban-exception", "Setter", "42"}));
+        app.reduce(response(quiet, "728", {"Me", "#origin", "q", "*!*@quiet", "Setter", "84"}));
+        reply(invite, ":server 347 Me #origin :End of invite exceptions");
+        assert(tools.lists[2].known && tools.lists[2].entries.empty());
+        assert(tools.lists[1].loading && tools.lists[3].loading);
+        reply(quiet, ":server 729 Me #origin q :End of quiet list");
+        reply(except, ":server 349 Me #origin :End of ban exceptions");
+        assert(tools.lists[1].known && tools.lists[1].entries.size() == 1 &&
+               tools.lists[1].entries.front().mask == "*!*@ban-exception");
+        assert(tools.lists[3].known && tools.lists[3].entries.size() == 1 &&
+               tools.lists[3].entries.front().mask == "*!*@quiet" &&
+               tools.lists[3].entries.front().timestamp == 84);
+        const Action remove{"channel-list-remove", origin, "*!*@ban-exception", "eX",
+                            network.sessionGeneration};
+        peer.send(":Operator!user@host MODE #origin -o Me");
+        drain();
+        const auto beforeUnauthorized = app.commandOrigins_.size();
+        app.action(remove);
+        drain();
+        assert(app.commandOrigins_.size() == beforeUnauthorized);
+        peer.send(":Operator!user@host MODE #origin +o Me");
+        drain();
+        app.action(remove);
+        peer.expect("MODE", {"#origin", "-X", "*!*@ban-exception"});
+        peer.send(":Operator!user@host MODE #origin -X *!*@ban-exception");
+        drain();
+        assert(tools.lists[1].entries.empty() && tools.lists[3].entries.size() == 1);
+        peer.send(":server 005 Me PREFIX=(qohv)~!%+ :are supported");
+        drain();
+        assert(!tools.lists[3].known && tools.lists[3].entries.empty() &&
+               !channelListMode(network, 'q'));
 
         const auto staleBans = issue(origin, "/ban", "MODE", {"#origin", "+b"});
         const auto staleModes = issue(origin, "/channeltools", "MODE", {"#origin"});
@@ -1001,7 +1053,7 @@ struct ApplicationRegression {
         app.reduce(response(staleBans, "368", {"Me", "#origin"}, true));
         app.reduce(response(staleModes, "324", {"Me", "#origin", "+i"}, true));
         assert(tools.buffer == target && tools.modesRequest == request.second &&
-               tools.revision == switchedRevision && tools.modesLoading && tools.bans.empty());
+               tools.revision == switchedRevision && tools.modesLoading && bans.entries.empty());
         reply(request, ":server 403 Me #target :No such channel");
         assert(!tools.modesLoading && !tools.modesError.empty() && !tools.modesKnown);
         request = issue(target, "/channeltools", "MODE", {"#target"});
@@ -1023,6 +1075,10 @@ struct ApplicationRegression {
                !tools.modesKnown && !app.commandOrigins_.contains(request.second));
         other.joined = true;
         request = issue(target, "/channeltools", "MODE", {"#target"});
+        app.action({"command", target, "/list", {}});
+        peer.expect("LIST", {});
+        auto &directory = app.model.channelDirectory;
+        const auto retiredList = directory.request;
         const auto oldSession = network.sessionGeneration;
         Event disconnect;
         disconnect.type = "state";
@@ -1033,13 +1089,22 @@ struct ApplicationRegression {
         assert(channelStatusSupported(network, 'o') && channelStatusSupported(network, 'v') &&
                !channelStatusSupported(network, 'h'));
         assert(channelModeGroup(network, 'b') == 0 && channelModeGroup(network, 'q') == -1);
-        assert(!tools.modesLoading && !tools.bansLoading);
-        assert(!tools.modesKnown && !tools.bansKnown && tools.modes.empty() && tools.bans.empty());
+        assert(!tools.modesLoading && !bans.loading);
+        assert(!tools.modesKnown && !bans.known && tools.modes.empty() && bans.entries.empty());
         assert(!app.commandOrigins_.contains(request.second));
+        assert(!directory.loading && !directory.entries && !directory.error.empty());
         const auto resetRevision = tools.revision;
         app.reduce(response(request, "324", {"Me", "#target", "+i"}, true));
         assert(tools.revision == resetRevision && tools.modes.empty());
         network.state = "Ready";
+        app.action({"command", target, "/list", {}});
+        const auto listed = peer.read();
+        assert(listed.command == "LIST" && directory.request != retiredList);
+        app.reduce(response(std::pair{string{}, retiredList}, "323", {"Me", "Retired"}, true));
+        assert(directory.loading && !directory.entries);
+        reply(std::pair{listed.tags.at("label"), directory.request}, ":server 323 Me :Empty LIST");
+        assert(!directory.loading && directory.entries && directory.entries->empty());
+        directory.open = false;
         other.joined = true;
         const auto retiredRequest = request;
         request = issue(target, "/channeltools", "MODE", {"#target"});
@@ -1099,6 +1164,7 @@ struct ApplicationRegression {
         room.joined = true;
         room.nicks = {{"Me", "", ""}};
         auto &tools = app.model.channelTools;
+        const auto &bans = tools.lists[0];
         string phase = "initial snapshot";
         const auto drain = [&] {
             peer.context =
@@ -1117,7 +1183,7 @@ struct ApplicationRegression {
                            "; expecting MODE #tools; open=" + std::to_string(tools.open) +
                            ", modesLoading=" + std::to_string(tools.modesLoading) +
                            ", modesKnown=" + std::to_string(tools.modesKnown) +
-                           ", bansLoading=" + std::to_string(tools.bansLoading);
+                           ", bansLoading=" + std::to_string(bans.loading);
             const auto wire = peer.read();
             assert(wire.command == "MODE" && wire.params == vector<string>({"#tools"}) &&
                    !wire.tags.contains("label"));
@@ -1174,21 +1240,20 @@ struct ApplicationRegression {
         phase = "requesting ban snapshot";
         app.action({"command", room.id, "/ban", {}});
         peer.expect("MODE", {"#tools", "+b"});
-        const auto pendingBans = tools.bansRequest;
+        const auto pendingBans = bans.request;
         peer.send(":server 367 Me #tools *!*@before-close.example BeforeSetter 111");
         drain();
-        assert(tools.bansLoading && !tools.bansKnown && tools.bans.empty());
+        assert(bans.loading && !bans.known && bans.entries.empty());
         phase = "receiving ban row while closed";
         tools.open = false;
         peer.send(":server 367 Me #tools *!*@while-closed.example ClosedSetter 112");
         drain();
-        assert(!tools.open && !tools.bansKnown && tools.bans.empty() &&
-               tools.bansRequest == pendingBans);
+        assert(!tools.open && !bans.known && bans.entries.empty() && bans.request == pendingBans);
         phase = "reopening during pending ban snapshot";
         open();
         expectModes();
-        assert(tools.modesLoading && tools.bansLoading && !tools.bansKnown && tools.bans.empty() &&
-               tools.bansRequest == pendingBans);
+        assert(tools.modesLoading && bans.loading && !bans.known && bans.entries.empty() &&
+               bans.request == pendingBans);
         peer.send(":server 324 Me #tools +imnl 31");
         drain();
         assert(tools.modesKnown && !tools.modesLoading && tools.modesError.empty() &&
@@ -1198,29 +1263,251 @@ struct ApplicationRegression {
         peer.send(":server 368 Me #tools :End of complete retained list");
         peer.send(":server 329 Me #tools 123");
         drain();
-        assert(tools.bansKnown && !tools.bansLoading && tools.bansError.empty() &&
-               tools.bansRequest == pendingBans && tools.bans.size() == 2 &&
-               tools.bans[0].mask == "*!*@before-close.example" &&
-               tools.bans[0].setter == "BeforeSetter" && tools.bans[0].timestamp == 111 &&
-               tools.bans[1].mask == "*!*@while-closed.example" &&
-               tools.bans[1].setter == "ClosedSetter" && tools.bans[1].timestamp == 112);
+        assert(bans.known && !bans.loading && bans.error.empty() &&
+               bans.request == pendingBans && bans.entries.size() == 2 &&
+               bans.entries[0].mask == "*!*@before-close.example" &&
+               bans.entries[0].setter == "BeforeSetter" && bans.entries[0].timestamp == 111 &&
+               bans.entries[1].mask == "*!*@while-closed.example" &&
+               bans.entries[1].setter == "ClosedSetter" && bans.entries[1].timestamp == 112);
         phase = "refreshing complete ban snapshot";
         app.action({"command", room.id, "/ban", {}});
         peer.expect("MODE", {"#tools", "+b"});
         peer.send(":server 367 Me #tools *!*@complete-one.example SetterOne 222");
         peer.send(":server 367 Me #tools *!*@complete-two.example SetterTwo 333");
         drain();
-        assert(tools.bansLoading && tools.bansKnown && tools.bans.size() == 2 &&
-               tools.bans[0].mask == "*!*@before-close.example" &&
-               tools.bans[1].mask == "*!*@while-closed.example");
+        assert(bans.loading && bans.known && bans.entries.size() == 2 &&
+               bans.entries[0].mask == "*!*@before-close.example" &&
+               bans.entries[1].mask == "*!*@while-closed.example");
         peer.send(":server 368 Me #tools :End of complete list");
         drain();
-        assert(tools.bansKnown && !tools.bansLoading && tools.bansError.empty() &&
-               tools.bans.size() == 2 && tools.bans[0].mask == "*!*@complete-one.example" &&
-               tools.bans[0].setter == "SetterOne" && tools.bans[0].timestamp == 222 &&
-               tools.bans[1].mask == "*!*@complete-two.example" &&
-               tools.bans[1].setter == "SetterTwo" && tools.bans[1].timestamp == 333);
+        assert(bans.known && !bans.loading && bans.error.empty() &&
+               bans.entries.size() == 2 && bans.entries[0].mask == "*!*@complete-one.example" &&
+               bans.entries[0].setter == "SetterOne" && bans.entries[0].timestamp == 222 &&
+               bans.entries[1].mask == "*!*@complete-two.example" &&
+               bans.entries[1].setter == "SetterTwo" && bans.entries[1].timestamp == 333);
     }
+    static void directTransferLifecycle() {
+        RenameDrainPeer ircPeer;
+        RenameDrainPeer dataPeer;
+        Application app;
+        app.model = Model{};
+        app.savingAllowed_ = false;
+        app.model.now = 10;
+        const string server = "dcc-regression";
+        Identity identity;
+        identity.nick = "Me";
+        ServerConfig config;
+        config.name = server;
+        config.host = "127.0.0.1";
+        config.port = ircPeer.port;
+        config.tls = false;
+        app.model.servers = {config};
+        app.clients_[server] = std::make_unique<NetworkClient>(config, identity);
+        app.clients_.at(server)->start();
+        ircPeer.accept();
+        ircPeer.expect("CAP", {"LS", "302"});
+        ircPeer.send(":server CAP * LS :");
+        ircPeer.expect("NICK", {identity.nick});
+        ircPeer.expect("USER", {identity.username, "0", "*", identity.realname});
+        ircPeer.expect("CAP", {"END"});
+        ircPeer.send(":server 001 Me :Welcome");
+        ircPeer.send(":server 376 Me :End of MOTD");
+        ircPeer.fence();
+        auto &network = app.model.networks[server];
+        network.state = "Ready";
+        network.nick = identity.nick;
+        auto &transfers = app.model.dcc.transfers;
+        const auto directory = std::filesystem::path(std::getenv("XDG_DATA_HOME")) / server;
+        std::filesystem::create_directory(directory);
+        const auto source = directory / "source";
+        std::ofstream(source) << "sample";
+        const auto offer = [&](const string &nick, const string &ctcp, const string &account = {}) {
+            Event event;
+            event.server = server;
+            event.type = "dcc-file";
+            event.nick = nick;
+            event.text = '\1' + ("DCC " + ctcp) + '\1';
+            event.tags["dcc-peer"] = "!person@host";
+            if (!account.empty()) event.tags["account"] = account;
+            app.reduce(event);
+        };
+        const auto expectState = [&](uint64_t id, DccState state) {
+            assert(transfers.at(id).state == state);
+        };
+        const auto action = [&](const char *type, uint64_t id) {
+            Action result{type, {}, directory, {}, id};
+            result.attributes["offer"] = std::to_string(transfers.at(id).offerRevision);
+            return result;
+        };
+        Action send{"dcc-send", server, source, {}};
+        send.dccFile = inspectUploadFile(source);
+        send.attributes = {{"name", "source"}, {"peer", "Destination"}, {"generation", "0"}};
+        app.action(send);
+        assert(transfers.empty() && app.model.dcc.status.find("unauthenticated") != string::npos);
+
+        for (int i = 0; i < 32; ++i)
+            offer("Stranger", "RSEND unsolicited" + std::to_string(i) + " 6");
+        assert(transfers.size() == 16);
+        send.attributes["passive"] = "";
+        app.action(send);
+        const auto outgoing = transfers.rbegin()->first;
+        expectState(outgoing, DccState::Waiting);
+        const auto readOffer = [&](uint64_t id) {
+            ircPeer.expect("PRIVMSG", {"Destination", dcc::wire(app.dccTasks_.at(id).offer)});
+            ircPeer.fence();
+        };
+        readOffer(outgoing);
+        const auto token = app.dccTasks_.at(outgoing).offer.token;
+        const auto endpoint = std::to_string(dataPeer.port);
+        offer("Destination", "SEND source 2130706433 " + endpoint + " 6 " + token);
+        expectState(outgoing, DccState::AwaitingEndpoint);
+        auto approve = action("dcc-approve-endpoint", outgoing);
+        approve.attributes["peer-address"] = "127.0.0.1";
+        approve.attributes["peer-port"] = "1";
+        app.action(approve);
+        expectState(outgoing, DccState::AwaitingEndpoint);
+        offer("Destination", "SEND source 2130706433 1 6 " + token);
+        assert(transfers.at(outgoing).port == dataPeer.port);
+        approve.attributes["peer-port"] = endpoint;
+        app.action(approve);
+        expectState(outgoing, DccState::Running);
+        dataPeer.accept();
+        offer("Destination", "REJECT SEND source");
+        expectState(outgoing, DccState::Running);
+        ::close(std::exchange(dataPeer.connection.value, -1));
+        app.action(action("dcc-cancel", outgoing));
+        app.model.now += 121;
+        app.tickDcc();
+        assert(transfers.size() == 1 && transfers.contains(outgoing));
+        app.action(send);
+        const auto publicOutgoing = transfers.rbegin()->first;
+        readOffer(publicOutgoing);
+        offer("Destination", "REJECT SEND source"); // Tokenless reject for an earlier offer.
+        expectState(publicOutgoing, DccState::Waiting);
+        offer("Destination", "SEND source 134744072 20000 6 " + app.dccTasks_.at(publicOutgoing).offer.token);
+        expectState(publicOutgoing, DccState::AwaitingEndpoint);
+        app.action(action("dcc-cancel", publicOutgoing));
+
+        for (const string kind : {"nick", "quit", "account", "chghost"}) {
+            offer("Sender", "RSEND incoming 6");
+            const auto incoming = transfers.rbegin()->first;
+            auto accept = action("dcc-accept", incoming);
+            app.action(accept);
+            expectState(incoming, DccState::Offered);
+            assert(transfers.at(incoming).detail.find("unauthenticated") != string::npos);
+            Event identityChange;
+            identityChange.server = server;
+            identityChange.nick = "Sender";
+            identityChange.type = kind == "nick" || kind == "quit" ? kind : "network";
+            identityChange.text = "Replacement";
+            identityChange.tags["kind"] = kind;
+            app.reduce(identityChange);
+            assert(!transfers.contains(incoming));
+            accept.attributes["first-peer"] = "";
+            app.action(accept);
+        }
+
+        const auto activeOffer = "SEND received 2130706433 " + endpoint + " 6";
+        offer("Sender", activeOffer);
+        const auto incoming = transfers.rbegin()->first;
+        auto accept = action("dcc-accept", incoming);
+        app.action(accept);
+        expectState(incoming, DccState::Offered);
+        accept.attributes["peer-address"] = "127.0.0.1";
+        accept.attributes["peer-port"] = endpoint;
+        app.action(accept);
+        dataPeer.accept();
+        dataPeer.send("x"); // Three bytes including CRLF; stop before the full six arrive.
+        dataPeer.waitFd(dataPeer.connection.value, POLLIN, RenameDrainPeer::Clock::now() +
+                                                            std::chrono::seconds(1));
+        ::close(std::exchange(dataPeer.connection.value, -1));
+        app.dccTasks_.at(incoming).worker->join();
+        app.tickDcc();
+        expectState(incoming, DccState::Failed);
+        assert(transfers.at(incoming).resumable);
+
+        Event change;
+        change.server = server;
+        change.type = "network";
+        change.tags = {{"kind", "isupport"}, {"soju.im/FILEHOST", "https://example.test/upload"}};
+        app.reduce(change);
+        assert(network.sessionGeneration == 1);
+        offer("Sender", activeOffer);
+        expectState(incoming, DccState::Offered);
+        assert(transfers.at(incoming).resumable);
+        change.type = "state";
+        change.text = "Disconnected";
+        app.reduce(change);
+        change.text = "Ready";
+        app.reduce(change);
+        offer("Sender", activeOffer);
+        const auto fresh = transfers.rbegin()->first;
+        assert(fresh != incoming && !transfers.at(fresh).resumable && !transfers.at(fresh).bytes);
+
+        const auto waitBound = [&](const string &name) {
+            offer("Sender", "RSEND " + name + " 6", "original-account");
+            const auto id = transfers.rbegin()->first;
+            auto listen = action("dcc-accept", id);
+            listen.attributes.insert({{"address", "127.0.0.1"}, {"listen-peer", "127.0.0.1"}, {"first-peer", ""}});
+            app.action(listen);
+            expectState(id, DccState::Running);
+            auto &worker = *app.dccTasks_.at(id).worker;
+            const auto deadline = RenameDrainPeer::Clock::now() + std::chrono::seconds(2);
+            while (!worker.poll().port && !worker.poll().done) {
+                RenameDrainPeer::require(RenameDrainPeer::Clock::now() < deadline, "DCC listener deadline expired");
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            assert(worker.poll().port && !worker.poll().done);
+            app.tickDcc();
+            ircPeer.expect("WHOIS", {"Sender"});
+            return std::pair(id, worker.poll().port);
+        };
+        const auto connectTo = [](uint16_t port, bool succeeds) {
+            const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            assert(fd >= 0);
+            sockaddr_in loopback{.sin_family = AF_INET, .sin_port = htons(port),
+                                 .sin_addr = {htonl(INADDR_LOOPBACK)}};
+            const int status = ::connect(fd, reinterpret_cast<sockaddr *>(&loopback), sizeof(loopback));
+            if (succeeds) {
+                assert(status == 0);
+            } else {
+                assert(status == -1 && errno == ECONNREFUSED);
+                ::close(fd);
+                return -1;
+            }
+            return fd;
+        };
+        const auto [rotated, rotatedPort] = waitBound("rotated");
+        connectTo(rotatedPort, false);
+        ircPeer.send(":server 311 Me Sender newperson host * :A different person");
+        ircPeer.send(":server 318 Me Sender :End of WHOIS");
+        ircPeer.fence(); // No CTCP listener advertisement before the PONG.
+        const auto failureDeadline = RenameDrainPeer::Clock::now() + std::chrono::seconds(2);
+        while (!app.dccTasks_.at(rotated).worker->poll().done) {
+            RenameDrainPeer::require(RenameDrainPeer::Clock::now() < failureDeadline, "DCC verification did not fail");
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        app.tickDcc();
+        expectState(rotated, DccState::Failed);
+
+        const auto [waiting, listenerPort] = waitBound("waiting");
+        connectTo(listenerPort, false);
+        ircPeer.send(":server 311 Me Sender person host * :Original sender");
+        ircPeer.send(":server 330 Me Sender original-account :Logged in as");
+        ircPeer.send(":server 318 Me Sender :End of WHOIS");
+        ircPeer.expect("PRIVMSG", {"Sender", dcc::wire({dcc::Verb::Receive, false, "waiting",
+                                                       "127.0.0.1", {}, listenerPort, 0})});
+        ircPeer.fence();
+        RenameDrainPeer::Fd connected{connectTo(listenerPort, true)};
+        app.savingAllowed_ = true;
+        app.action({"clear-local-data", {}, "connections", {}});
+        assert(transfers.empty() && app.model.networks.empty());
+        connectTo(listenerPort, false);
+        RenameDrainPeer::waitFd(connected.value, POLLIN, RenameDrainPeer::Clock::now() + std::chrono::seconds(1));
+        char byte = 0;
+        assert(::recv(connected.value, &byte, 1, 0) <= 0);
+    }
+
     static void appOriginAfterSwitch() {
         RenameDrainPeer peer;
         Application app; // Destroy the worker before its loopback peer.
@@ -1295,6 +1582,30 @@ struct ApplicationRegression {
                !replyFrame.tags.contains("+reply"));
         drain();
         assert(app.model.buffers.at(origin).messages.back().text == "ParentNick: raw reply body");
+        app.action({"send", origin, "> first line\n> second line\nmy answer", {}});
+        for (const string line : {"> first line", "> second line", "my answer"}) {
+            const auto frame = peer.read();
+            assert(frame.command == "PRIVMSG" && frame.params == vector<string>({"#origin", line}) &&
+                   !frame.tags.contains("+reply"));
+        }
+        app.action({"send", origin, "**literal by default**", {}});
+        peer.expect("PRIVMSG", {"#origin", "**literal by default**"});
+        app.command(app.model.buffers.at(origin), "/format **first**\n$isecond$i");
+        peer.expect("PRIVMSG", {"#origin", "\x02" "first\x02"});
+        peer.expect("PRIVMSG", {"#origin", "\x1dsecond\x1d"});
+        app.model.settings.typedFormatting = TypedFormatting::All;
+        app.action({"send", origin, "**automatic**", {}});
+        peer.expect("PRIVMSG", {"#origin", "\x02" "automatic\x02"});
+        app.command(app.model.buffers.at(origin), "/plain  **untouched**");
+        peer.expect("PRIVMSG", {"#origin", " **untouched**"});
+        app.command(app.model.buffers.at(origin), "/msg NickServ IDENTIFY **secret** $b");
+        peer.expect("PRIVMSG", {"NickServ", "IDENTIFY **secret** $b"});
+        app.command(app.model.buffers.at(app.model.activeBuffer), "/format IDENTIFY **secret** $b");
+        peer.expect("PRIVMSG", {"NickServ", "IDENTIFY **secret** $b"});
+        app.command(app.model.buffers.at(origin), "/quote PRIVMSG #origin :**raw command**");
+        peer.expect("PRIVMSG", {"#origin", "**raw command**"});
+        app.model.settings.typedFormatting = TypedFormatting::Off;
+        drain();
         app.savingAllowed_ = true;
         auto &originChat = app.model.buffers.at(origin);
         originChat.joined = true;
@@ -1669,6 +1980,56 @@ struct ApplicationRegression {
                !contains(origin, "after-filehost-update") &&
                !contains(elsewhere, "after-filehost-update"));
         operatorCommandsAndQueries(app, peer, client, server.name, origin, elsewhere, target);
+
+        auto &directory = app.model.channelDirectory;
+        const auto startList = [&](const string &arguments) {
+            app.action({"command", origin, "/list " + arguments, {}});
+            const auto sent = peer.read();
+            assert((sent.command == "LIST" && sent.params == vector<string>{arguments}));
+            assert(directory.server == server.name && directory.loading && !directory.request.empty());
+            return std::pair{sent.tags.at("label"), directory.request};
+        };
+        const auto oldList = startList("#old");
+        const auto newList = startList("#new");
+        assert(oldList.second != newList.second);
+        reply(oldList.first, ":server 322 Me #stale 5 :Old directory result");
+        const auto row = [&](const string &network, const string &name, const string &count) {
+            Event event;
+            event.type = "network";
+            event.server = network;
+            event.tags = {{"command", "322"}, {"command-id", newList.second}};
+            event.params = {"Me", name, count, "Synthetic topic"};
+            app.reduce(event);
+        };
+        row("wrong-directory-network", "#foreign", "6");
+        row(server.name, "#malformed", "5garbage");
+        row(server.name, "#a,#b", "7");
+        peer.send("@label=" + newList.first + " :server BATCH +directory labeled-response");
+        peer.send("@batch=directory :server 321 Me Channel :Users Name");
+        peer.send("@batch=directory :server 322 Me #new 42 :Current directory topic");
+        drain();
+        assert(directory.loading && !directory.entries);
+        for (size_t i = 0; i < channelDirectoryLimit; ++i)
+            row(server.name, "#room" + std::to_string(i), "9");
+        peer.send("@batch=directory :server 323 Me :End of LIST");
+        peer.send(":server BATCH -directory");
+        drain();
+        assert(!directory.loading && directory.truncated && directory.error.empty() &&
+               directory.entries && directory.entries->size() == channelDirectoryLimit &&
+               directory.entries->front().name == "#new" && directory.entries->front().users == 42 &&
+               directory.entries->front().topic == "Current directory topic");
+        const auto beforeJoin = app.commandOrigins_.size();
+        app.action({"channel-directory-join", server.name, "#new", oldList.second});
+        app.action({"channel-directory-join", server.name, "#absent", newList.second});
+        assert(app.commandOrigins_.size() == beforeJoin);
+        app.action({"channel-directory-join", server.name, "#new", newList.second});
+        peer.expect("JOIN", {"#new"});
+        assert(!directory.open);
+        const auto refused = startList("#limited");
+        reply(refused.first, ":server 416 Me LIST :Too many matches");
+        assert(directory.open && !directory.loading && !directory.entries &&
+               directory.error == "Too many matches");
+        directory.open = false;
 
         // Remap both a move and a merge while commands are in flight.
         command = submit(origin, "/raw VERSION");
@@ -2453,7 +2814,7 @@ struct ApplicationRegression {
         peer.send(":server CAP Me ACK :batch draft/metadata-2");
         peer.expect("CAP", {"END"});
         peer.send(":server 001 Me :Welcome\r\n:server 376 Me :End of MOTD");
-        peer.expect("METADATA", {"*", "SUB", "avatar"});
+        peer.expect("METADATA", {"*", "SUB", "avatar", "display-name", "color", "timezone"});
         drain();
         assert(app.model.networks.at(server.name).state == "Ready");
 
@@ -2476,10 +2837,108 @@ struct ApplicationRegression {
         drain();
         assert(app.model.status == "Unrelated failure");
     }
+    static void userProfiles() {
+        RenameDrainPeer peer;
+        peer.context = "userProfiles";
+        Application app;
+        app.model = Model{};
+        app.savingAllowed_ = false;
+        Identity identity;
+        identity.nick = "Me";
+        ServerConfig server;
+        server.name = "user-profiles";
+        server.host = "127.0.0.1";
+        server.port = peer.port;
+        server.tls = false;
+        server.profile = {{"display-name", "My profile"}};
+        app.model.identities = {identity};
+        app.model.servers = {server};
+        app.rememberProfilePublication();
+        app.connect(server.name);
+        auto &client = *app.clients_.at(server.name);
+        const auto drain = [&] {
+            peer.fence();
+            for (const auto &event : client.poll())
+                app.reduce(event);
+            app.updatePeers();
+        };
+        peer.accept();
+        peer.expect("CAP", {"LS", "302"});
+        peer.send(":server CAP * LS :batch draft/metadata-2=max-subs=2");
+        peer.expect("NICK", {identity.nick});
+        peer.expect("USER", {identity.username, "0", "*", identity.realname});
+        peer.expect("CAP", {"REQ", "batch draft/metadata-2"});
+        peer.send(":server CAP Me ACK :batch draft/metadata-2");
+        peer.expect("CAP", {"END"});
+        peer.send(":server 001 Me :Welcome\r\n:server 005 Me CASEMAPPING=rfc1459 MONITOR=1 :Support");
+        peer.expect("METADATA", {"*", "SUB", "avatar", "display-name"});
+        drain();
+        peer.fence(); // Drafts without consent must not leave the client.
+
+        auto &settings = app.model.servers.front();
+        const string scope = profilePublicationScope(app.model, settings);
+        ++settings.port;
+        settings.profileConsent = profilePublicationScope(app.model, settings);
+        app.rememberProfilePublication();
+        drain();
+        peer.fence(); // Consent for a changed endpoint must not reach the live one.
+        --settings.port;
+        settings.profileConsent = scope;
+        app.rememberProfilePublication();
+        app.updatePeers();
+        peer.expect("METADATA", {"*", "SET", "display-name", "My profile"});
+        settings.profile["display-name"].clear();
+        app.rememberProfilePublication();
+        app.updatePeers();
+        peer.expect("METADATA", {"*", "SET", "display-name"});
+        settings.profile["display-name"] = "Restored";
+        app.rememberProfilePublication();
+        app.updatePeers();
+        peer.expect("METADATA", {"*", "SET", "display-name", "Restored"});
+        settings.profileConsent = "-" + scope;
+        app.rememberProfilePublication();
+        app.updatePeers();
+        peer.expect("METADATA", {"*", "SET", "display-name"});
+
+        auto &query = app.buffer(server.name, "Al[ce");
+        auto &unrelated = app.buffer("other-network", "Al[ce");
+        app.updatePeers();
+        peer.expect("MONITOR", {"+", "Al[ce"});
+        peer.expect("METADATA", {"Al[ce", "GET", "avatar", "display-name", "color", "timezone"});
+        peer.send(":server 730 * :al{ce!user@host");
+        peer.expect("METADATA", {"Al[ce", "GET", "avatar", "display-name", "color", "timezone"});
+        peer.send(":server METADATA al{ce display-name * :Alice A.");
+        drain();
+        assert(query.peerPresence == PeerPresence::Online && query.profileName == "Alice A.");
+        assert(unrelated.peerPresence == PeerPresence::Unknown && unrelated.profileName.empty());
+        app.command(query, "/whois Al[ce");
+        peer.expect("WHOIS", {"Al[ce"});
+        peer.send(":server 311 Me al{ce user host * :Alice\r\n"
+                  ":server 318 Me al{ce :End of WHOIS");
+        drain();
+        peer.expect("METADATA", {"Al[ce", "GET", "avatar", "display-name", "color", "timezone"});
+        peer.send(":server 761 Me al{ce color * #aa33ff\r\n"
+                  ":server METADATA al{ce timezone * Europe/Berlin");
+        drain();
+        const auto &profile = app.model.whoisProfile;
+        assert(profile.records.size() == 1 && profile.metadata.at("color") == "#aa33ff" &&
+               profile.metadata.at("timezone") == "Europe/Berlin");
+        peer.send(":server METADATA al{ce timezone *");
+        drain();
+        assert(!profile.metadata.contains("timezone"));
+        peer.send(":server 766 Me al{ce display-name :Not set");
+        drain();
+        assert(query.profileName.empty());
+        app.disconnect(server.name);
+        assert(query.peerPresence == PeerPresence::Unknown && query.avatarPath.empty() &&
+               profile.metadata.empty());
+    }
+
     static void avatars() {
         Application app;
         app.model = Model{};
         app.savingAllowed_ = false;
+        app.model.servers.emplace_back().name = "avatars";
         auto &network = app.model.networks["avatars"];
         network.nick = "Me";
         network.state = "Ready";
@@ -3105,6 +3564,60 @@ struct ApplicationRegression {
         app.model.settings.channelPresence.erase("#chan");
         join(b, 3); // Without either override the global All setting applies.
     }
+    static void sidebarPreferences() {
+        Application app;
+        app.model = Model{};
+        app.model.servers = {ServerConfig{.name = "one"}, ServerConfig{.name = "two"}};
+        auto &room = app.buffer("one", "#same");
+        auto &peer = app.buffer("two", "#same");
+        auto &target = app.buffer("one", "#destination");
+        const auto roomId = room.id, peerId = peer.id, targetId = target.id;
+        room.lastChatTimestamp = 20;
+        peer.lastChatTimestamp = 10;
+        peer.draft = "An unsent cross-network draft";
+        const auto &settings = app.model.settings.sidebar;
+
+        app.action({"sidebar-hide-muted", "two", "on", {}});
+        app.action({"sidebar-manual-order", {}, "on", {}});
+        app.action({"sidebar-move-network", "two", "one", {}});
+        app.action({"sidebar-move-chat", targetId, roomId, {}});
+        assert((settings.networks == vector<string>{"two", "one"}));
+        assert((settings.conversations == vector<string>{targetId, roomId, peerId}));
+
+        app.action({"sidebar-category-create", roomId, "Shared", {}});
+        const auto shared = settings.membership.at(roomId);
+        app.action({"sidebar-category-select", peerId, shared, {}});
+        app.action({"sidebar-category-create", targetId, " Destination ", {}});
+        const auto destination = settings.membership.at(targetId);
+        app.action({"sidebar-category-create", {}, "shared", {}});
+        assert(settings.categories.size() == 2);
+        app.action({"sidebar-category-rename", shared, "Destination", {}});
+        assert(settings.category(shared)->name == "Shared");
+        app.action({"sidebar-category-rename", shared, "Renamed", {}});
+        app.action({"sidebar-category-move", destination, shared, {}});
+        app.action({"sidebar-category-fold", shared, {}, {}});
+        assert(settings.categories.front().id == destination &&
+               settings.category(shared)->name == "Renamed" && settings.category(shared)->collapsed);
+
+        app.renameBuffer(roomId, "#renamed");
+        const string renamed = "one/#renamed";
+        assert(!settings.membership.contains(roomId) && settings.membership.at(renamed) == shared);
+        assert((settings.conversations == vector<string>{targetId, renamed, peerId}));
+        app.renameBuffer(renamed, "#destination");
+        assert((settings.conversations == vector<string>{targetId, peerId}));
+        assert(settings.membership.at(targetId) == destination &&
+               settings.membership.at(peerId) == shared && !settings.membership.contains(renamed));
+
+        Model restored;
+        app.storage_.load(restored);
+        assert(restored.settings.sidebar == settings && settings.hideMuted == set<string>{"two"});
+        app.action({"sidebar-category-delete", shared, {}, {}});
+        assert(!settings.membership.contains(peerId) && settings.membership.contains(targetId));
+        assert(app.model.buffers.at(peerId).draft == "An unsent cross-network draft");
+        app.storage_.load(restored);
+        assert(restored.settings.sidebar == settings && settings.categories.size() == 1);
+    }
+
     static void chatActivityPins() {
         Application app;
         app.model = Model{};
@@ -3368,6 +3881,123 @@ struct ApplicationRegression {
         assert(historyDestination.lastChatSequence == historicalSequence &&
                !historyDestination.chatReplaySequences.contains(historicalSequence));
     }
+    static void notificationPolicies() {
+        Application app;
+        app.model = Model{};
+        app.messageCount_ = 0;
+        app.model.settings.retentionDays = 30;
+        const string first = "notification-one", second = "notification-two";
+        app.model.networks[first].nick = app.model.networks[second].nick = "MyNick";
+        auto &query = app.buffer(first, "Speaker");
+        app.model.activeBuffer = query.id;
+        Event message;
+        message.type = "message";
+        message.server = first;
+        message.target = "MyNick";
+        message.nick = "Speaker";
+        message.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::system_clock::now().time_since_epoch()).count();
+        int nextId = 0;
+        const auto receive = [&] {
+            app.model.effects.clear();
+            message.id = "attention-" + std::to_string(++nextId);
+            ++message.timestamp;
+            app.receive(message);
+            return std::ranges::count(app.model.effects, "notify", &Event::type);
+        };
+        auto &policy = app.model.settings.notifications;
+        const auto check = [&](NotificationLevel level, bool plain, bool highlight, bool unread) {
+            policy.networks[first] = level;
+            message.text = "A plain direct message";
+            assert(receive() == plain);
+            assert(app.model.effects.front().silent == !plain);
+            message.text = "MyNick: a highlighted message";
+            assert(receive() == highlight);
+            assert(app.model.effects.front().silent == !highlight);
+            assert((visibleUnreadCount(app.model.settings, query) > 0) == unread);
+        };
+        check(NotificationLevel::All, true, true, true);
+        check(NotificationLevel::Highlights, false, true, true);
+        check(NotificationLevel::Silent, false, false, true);
+        check(NotificationLevel::Muted, false, false, false);
+        assert(query.unread == 8 && ui_logic::unreadMentionCount(app.model, query) == 4);
+
+        query.setConversationNotificationLevel(NotificationLevel::All);
+        message.text = "Away from the nickname";
+        assert(receive() == 1 && app.model.effects.back().sourceBuffer == query.id);
+        message.history = true;
+        assert(receive() == 0 && app.model.effects.empty());
+        message.history = false;
+        message.own = true;
+        message.target = query.target;
+        assert(receive() == 0);
+        message.own = false;
+        app.action({"read-all", {}, {}, {}});
+        assert(query.unread == 0 && !ui_logic::hasUnreadMention(app.model, query));
+
+        message.target = "#notification-policy";
+        message.text = "A plain channel message";
+        policy.networks.erase(first);
+        assert(receive() == 0);
+        policy.networks[first] = NotificationLevel::All;
+        assert(receive() == 1);
+        policy.networks[first] = NotificationLevel::Muted;
+
+        policy.rules = {{"launch window", "test only, rehearsal", first, "#[Ops]"}};
+        auto &room = app.buffer(first, "#[Ops]");
+        auto &other = app.buffer(second, "#[Ops]");
+        message.target = "#{OPS}";
+        message.text = "The LAUNCH WINDOW opens";
+        assert(receive() == 0 && room.messages.back().mention);
+        message.text = "LAUNCH WINDOW — test only";
+        assert(receive() == 0 && !room.messages.back().mention);
+        message.text = "LAUNCH WINDOW rehearsal";
+        assert(receive() == 0 && !room.messages.back().mention);
+        message.server = second;
+        message.text = "The LAUNCH WINDOW opens";
+        assert(receive() == 0 && !other.messages.back().mention);
+        assert(visibleUnreadCount(app.model.settings, other) == 1);
+
+        Message original;
+        original.id = "retained-own";
+        original.nick = "OldNick";
+        original.own = true;
+        original.text = "Original body";
+        original.timestamp = message.timestamp - 60;
+        app.storage_.append(room.id, original);
+        original.own = false;
+        app.storage_.append(other.id, original);
+        message.reply = original.id;
+        message.text = "Understood";
+        assert(receive() == 0 && !other.messages.back().mention);
+        message.server = first;
+        assert(receive() == 0 && room.messages.back().mention);
+        const string replyId = message.id;
+        assert(app.storage_.message(room.id, replyId)->mention);
+        message.history = true;
+        assert(receive() == 0 && room.messages.back().mention);
+        message.reply = "missing";
+        assert(receive() == 0 && !room.messages.back().mention);
+        message.reply = original.id;
+        message.own = true;
+        assert(receive() == 0 && !room.messages.back().mention);
+
+        app.refreshMentions();
+        assert(visibleUnreadCount(app.model.settings, room) == 0 &&
+               ui_logic::unreadMentionCount(app.model, room) == 3);
+        app.messageCount_ -= room.messages.size();
+        room.messages.clear();
+        app.recount(room);
+        assert(room.unread == 0 && ui_logic::hasUnreadMention(app.model, room));
+        app.action({"read-all", {}, {}, {}});
+        assert(!ui_logic::hasUnreadMention(app.model, room));
+        assert(app.save());
+        Model restored;
+        app.storage_.load(restored);
+        assert(restored.settings.notifications == policy);
+        assert(restored.buffers.at(query.id).conversationNotificationLevel() == NotificationLevel::All);
+    }
+
     static void chatControls() {
         Application app;
         app.model = Model{};
@@ -3490,6 +4120,11 @@ struct ApplicationRegression {
         auto &sameTarget = app.buffer("chat-controls-other", room.target);
         app.action({"mute_buffer", sameTarget.id, "on", {}});
         assert(sameTarget.muted && app.model.status == "New message in #room");
+
+        app.action({"notification_buffer", sameTarget.id, "Silent", {}});
+        app.storage_.load(restored);
+        assert(restored.buffers.at(sameTarget.id).conversationNotificationLevel() ==
+               NotificationLevel::Silent);
 
         // Queued origin IDs survive a rename; losing an origin must never target selection.
         app.model.actions = {{"mute_buffer", room.id, "on", {}},
@@ -3786,6 +4421,174 @@ struct ApplicationRegression {
         app.reduce(redact);
         assert(room.participationRevision == participationRevision + 1);
     }
+    static void collections() {
+        Application app;
+        app.model = Model{};
+        app.messageCount_ = 0;
+        app.model.now = 100;
+        app.model.settings.retentionDays = 0;
+        app.storage_.prune(app.model.settings);
+        Event support;
+        support.type = "network";
+        support.server = "collections-two";
+        support.tags = {{"kind", "isupport"}, {"CASEMAPPING", "ascii"}};
+        app.reduce(support);
+        auto &first = app.buffer("collections-one", "Peer[");
+        auto &second = app.buffer("collections-two", "Peer[");
+        const auto firstId = first.id, secondId = second.id;
+        const auto one = first.server, two = second.server;
+        Event post;
+        post.type = "message";
+        post.nick = "Peer[";
+        post.id = "same-message-id";
+        post.text = "Shared literal % text";
+        post.timestamp = 100;
+        post.server = one;
+        post.target = first.target;
+        app.reduce(post);
+        post.server = two;
+        app.reduce(post);
+        app.action({"global-search", {}, "%", {}, 0, {{"target", "Peer["}}});
+        auto &search = app.model.buffers.at(GlobalSearchBufferId);
+        assert(search.messages.size() == 2 && search.messages[0].id != search.messages[1].id);
+        for (const auto &row : search.messages) {
+            app.action({"search-jump", search.id, row.id, {}});
+            assert(app.model.activeBuffer == row.sourceBuffer &&
+                   app.model.pendingSourceJump.buffer == row.sourceBuffer &&
+                   app.model.pendingSourceJump.message == post.id);
+        }
+        app.action({"global-search", {}, {}, {}, 0, {{"sender", "PEER{"}}});
+        assert(search.messages.size() == 1 && search.messages.front().sourceBuffer == firstId);
+        app.model.settings.fools = {"Peer["};
+        app.model.settings.foolDisplay = FoolDisplay::Blurred;
+        app.refreshMentions();
+        assert(search.messages.empty());
+        app.model.settings.fools.clear();
+
+        app.action({"bookmark", firstId, post.id, {}});
+        app.action({"bookmark", secondId, post.id, {}});
+        app.renameBuffer(firstId, "Renamed");
+        const auto renamedId = one + "/renamed";
+        {
+            auto batch = app.storage_.historyWrite();
+            Message padding;
+            padding.nick = "Other";
+            padding.text = "More recent history";
+            padding.timestamp = 101;
+            for (int i = 0; i < 250; ++i) {
+                padding.id = "padding-" + std::to_string(i);
+                app.storage_.append(renamedId, padding);
+            }
+            batch.commit();
+        }
+        app.action({"close_buffer", renamedId, {}, {}});
+        {
+            Storage reopened;
+            const auto rows = reopened.collection(app.model, Collection::Bookmarks, {}, {});
+            assert(rows.size() == 2 && std::any_of(rows.begin(), rows.end(), [&](const auto &row) {
+                return row.sourceBuffer == renamedId && row.sourceTarget == "Renamed";
+            }));
+        }
+        app.action({"bookmarks", {}, {}, {}});
+        const auto &bookmarks = app.model.buffers.at(BookmarksBufferId);
+        const auto bookmarked = std::find_if(bookmarks.messages.begin(), bookmarks.messages.end(),
+                                             [&](const auto &row) { return row.sourceBuffer == renamedId; });
+        assert(bookmarked != bookmarks.messages.end());
+        app.action({"search-jump", bookmarks.id, bookmarked->id, {}});
+        assert(app.model.activeBuffer == renamedId && app.model.buffers.contains(renamedId));
+        const auto &landed = app.model.buffers.at(renamedId).messages;
+        assert(landed.size() <= 201 && landed.front().id == post.id);
+
+        app.action({"whois", renamedId, "Peer[", {}});
+        const auto request = app.model.whoisProfile.requestId;
+        app.action({"private-note", {}, "private\nline", request});
+        app.action({"whois", secondId, "Peer[", {}});
+        assert(app.model.whoisProfile.privateNote.empty());
+        app.action({"private-note", {}, "wrong profile", request});
+        assert(app.model.whoisProfile.privateNote.empty());
+        app.action({"private-note", {}, "other network", app.model.whoisProfile.requestId});
+        app.action({"whois", renamedId, "PEER{", {}});
+        assert(app.model.whoisProfile.privateNote == "private\nline");
+        app.action({"whois", secondId, "PEER[", {}});
+        assert(app.model.whoisProfile.privateNote == "other network");
+        app.action({"whois", secondId, "PEER{", {}});
+        assert(app.model.whoisProfile.privateNote.empty());
+        {
+            Storage reopened;
+            assert(reopened.nickNote(one, "peer{") == "private\nline" &&
+                   reopened.nickNote(two, "peer[") == "other network" &&
+                   reopened.nickNote(two, "peer{").empty());
+        }
+
+        auto &chat = app.model.buffers.at(renamedId);
+        app.model.networks[one].nick = "Me";
+        post.server = one;
+        post.target = chat.target;
+        post.id = "old-own-post";
+        post.nick = "Me";
+        post.own = true;
+        post.text = "An old post";
+        app.reduce(post);
+        Event mention = post;
+        mention.id = "newer-mention";
+        mention.nick = "Visitor";
+        mention.text = "Me: hello";
+        mention.timestamp = 200;
+        mention.own = false;
+        app.reduce(mention);
+        Event reaction = mention;
+        reaction.type = "reaction";
+        reaction.id = post.id;
+        reaction.text = "+1";
+        reaction.time = "2026-11-07T04:05:06.123456789Z";
+        reaction.tags["msgid"] = "reaction-add";
+        app.reduce(reaction);
+        app.refreshMentions();
+        auto &activity = app.model.buffers.at(GlobalMentionsBufferId);
+        assert(activity.messages.front().reactionActor == "Visitor" &&
+               activity.messages.front().sourceId == post.id &&
+               activity.messages.front().time == reaction.time);
+        const auto savedReaction = activity.messages.front();
+        reaction.history = true;
+        app.reduce(reaction);
+        app.refreshMentions();
+        assert(activity.messages.front() == savedReaction &&
+               std::count_if(activity.messages.begin(), activity.messages.end(),
+                             [&](const auto &row) { return row.id == savedReaction.id; }) == 1);
+        app.action({"activity-filter", {}, {}, "Reactions", 0,
+                    {{"server", one}, {"target", "renamed"}, {"sender", "VISITOR"}}});
+        assert(activity.messages.size() == 1);
+        app.action({"search-jump", activity.id, activity.messages.front().id, {}});
+        assert(app.model.pendingSourceJump.buffer == renamedId &&
+               app.model.pendingSourceJump.message == post.id);
+        Event removal = reaction;
+        removal.time = "2026-11-07T04:05:06.123456790Z";
+        removal.tags = {{"msgid", "reaction-remove"}, {"remove", "1"}};
+        app.reduce(removal);
+        app.reduce(reaction);
+        app.refreshMentions();
+        assert(activity.messages.empty() && app.storage_.message(renamedId, post.id)->reactions.empty());
+        reaction.time = "2026-11-07T04:05:06.123456791Z";
+        reaction.tags["msgid"] = "reaction-readd";
+        app.reduce(reaction);
+        app.refreshMentions();
+        assert(activity.messages.size() == 1 && activity.messages.front().id != savedReaction.id);
+
+        Event redaction = post;
+        redaction.type = "redact";
+        app.reduce(redaction);
+        app.refreshMentions();
+        assert(activity.messages.empty());
+        redaction.id = "same-message-id";
+        app.reduce(redaction);
+        app.refreshMentions();
+        assert(bookmarks.messages.size() == 1 && bookmarks.messages.front().sourceBuffer == secondId);
+        app.model.settings.retentionDays = 1;
+        app.storage_.prune(app.model.settings);
+        app.refreshMentions();
+        assert(bookmarks.messages.empty() && !app.storage_.message(secondId, redaction.id));
+    }
+
     static void retainedMentions() {
         Application app;
         app.model = Model{};
@@ -3954,7 +4757,6 @@ struct ApplicationRegression {
                app.model.pendingSourceJump.revision == initialRevision + 1 &&
                app.model.pendingSourceJump.buffer == first.id &&
                app.model.pendingSourceJump.message == "older-mention-0" &&
-               first.messages.size() == app.storage_.history(first.id, -1).size() &&
                std::count_if(first.messages.begin(), first.messages.end(),
                              [](const auto &row) {
                                  return row.id == "older-mention-0" && row.mention;
@@ -4487,6 +5289,9 @@ struct ApplicationRegression {
 
         Application app;
         app.savingAllowed_ = false;
+        app.model.activeBuffer = room.id;
+        app.model.settings.workspace["visible_buffers"] = room.id;
+        app.model.effects.clear();
         const auto &transcript = app.model.buffers.at(room.id).messages;
         assert(std::none_of(transcript.begin(), transcript.end(),
                             [](const auto &row) { return row.id.starts_with("steady-"); }));
@@ -7935,6 +8740,86 @@ struct ApplicationRegression {
         assert(!fs::exists(profile));
     }
 
+    static void desktopLinkAndAway() {
+        RenameDrainPeer peer;
+        peer.context = "desktopLinkAndAway";
+        Application app;
+        app.model = Model{};
+        app.savingAllowed_ = false;
+        Identity identity;
+        identity.nick = "Me";
+        ServerConfig server;
+        server.name = "desktop-link";
+        server.host = "127.0.0.1";
+        server.port = peer.port;
+        server.tls = false;
+        app.model.identities = {identity};
+        app.model.servers = {server};
+        app.model.settings.idleAwayMinutes = 1;
+        app.model.settings.checkReleases = true;
+        app.storage_.saveSettings(app.model.settings);
+        Model loaded;
+        app.storage_.load(loaded);
+        assert(loaded.settings.idleAwayMinutes == 1 && loaded.settings.checkReleases);
+
+        app.action({"open-irc-link", server.name,
+                    "irc://127.0.0.1:" + std::to_string(peer.port) + "/%23dock,#other", {}});
+        peer.accept();
+        peer.expect("CAP", {"LS", "302"});
+        peer.send(":server CAP * LS :");
+        peer.expect("NICK", {identity.nick});
+        peer.expect("USER", {identity.username, "0", "*", identity.realname});
+        peer.expect("CAP", {"END"});
+        peer.send(":server 001 Me :Welcome");
+        peer.send(":server 376 Me :End of MOTD");
+        peer.fence();
+        app.drainClients(Application::EventClock::time_point::max());
+        peer.expect("JOIN", {"#dock"});
+        peer.expect("JOIN", {"#other"});
+        assert(app.model.activeBuffer == server.name + "/#dock");
+
+        const auto idle = [&](bool value) {
+            app.action({"desktop-idle", {}, value ? "idle" : "active", {}});
+        };
+        auto &serverBuffer = app.model.buffers.at(server.name + "/*server*");
+        idle(true);
+        peer.expect("AWAY", {"Idle on desktop"});
+        idle(false);
+        peer.expect("AWAY", {});
+
+        idle(true);
+        peer.expect("AWAY", {"Idle on desktop"});
+        app.command(serverBuffer, "/raw AWAY :Out for lunch");
+        peer.expect("AWAY", {"Out for lunch"});
+        idle(false);
+        idle(true);
+        peer.fence();
+        app.command(serverBuffer, "/away");
+        peer.expect("AWAY", {});
+        idle(false);
+        peer.fence();
+        idle(true);
+        peer.expect("AWAY", {"Idle on desktop"});
+        app.model.settings.idleAwayMinutes = 0;
+        idle(false);
+        peer.expect("AWAY", {});
+
+        app.disconnect(server.name);
+        RenameDrainPeer pinnedPeer;
+        auto pinned = server;
+        pinned.name = "pinned";
+        pinned.port = pinnedPeer.port;
+        pinned.tls = true;
+        pinned.trustedCertificate = TlsCertificate{pinned.host, pinned.port, string(64, 'a')};
+        app.model.servers.push_back(pinned);
+        irc::saveSts(server.host, pinned.port, 60);
+        app.model.actions.push_back({"open-irc-link", server.name,
+                                     "irc://127.0.0.1:" + std::to_string(peer.port) + "/#dock", {}});
+        app.dispatchActions();
+        assert(!app.client(server.name) && app.model.status.find("saved certificate") != string::npos);
+        assert(app.model.servers.back().trustedCertificate->sha256 == string(64, 'a'));
+    }
+
     static void run() {
         smartPresenceAfterRestart();
         onboardingAndLocalData();
@@ -7988,6 +8873,7 @@ struct ApplicationRegression {
         sendStatuses();
         metadataStartup();
         avatars();
+        userProfiles();
         messageRevisions();
         truthfulActivity();
         caseMappingFacts();
@@ -8635,10 +9521,32 @@ int main() {
     const bool hadConfig = config, hadData = data;
     setenv("XDG_CONFIG_HOME", path.c_str(), 1);
     setenv("XDG_DATA_HOME", path.c_str(), 1);
-    if (std::getenv("BLAST_TEST_SEARCH"))
+    if (std::getenv("BLAST_TEST_DCC"))
+        blast::ApplicationRegression::directTransferLifecycle();
+    else if (std::getenv("BLAST_TEST_SIDEBAR"))
+        blast::ApplicationRegression::sidebarPreferences();
+    else if (std::getenv("BLAST_TEST_ATTENTION"))
+        blast::ApplicationRegression::notificationPolicies();
+    else if (std::getenv("BLAST_TEST_DESKTOP"))
+        blast::ApplicationRegression::desktopLinkAndAway();
+    else if (std::getenv("BLAST_TEST_PRESENCE"))
+        blast::ApplicationRegression::userProfiles();
+    else if (std::getenv("BLAST_TEST_SEARCH"))
         blast::ApplicationRegression::privateSojuSearch();
-    else
+    else if (std::getenv("BLAST_TEST_COMPOSER_WIRE"))
+        blast::ApplicationRegression::appOriginAfterSwitch();
+    else if (std::getenv("BLAST_TEST_CHANNELS")) {
+        blast::ApplicationRegression::appOriginAfterSwitch();
+        blast::ApplicationRegression::unlabeledChannelToolsLifecycle("reopen-before-324");
+        blast::ApplicationRegression::unlabeledChannelToolsLifecycle("closed-324-before-329");
+        blast::ApplicationRegression::unlabeledChannelToolsLifecycle("closed-mid-ban-with-mode-reopen");
+    } else if (std::getenv("BLAST_TEST_COLLECTIONS"))
+        blast::ApplicationRegression::collections();
+    else {
+        blast::ApplicationRegression::collections();
         blast::ApplicationRegression::run();
+        blast::ApplicationRegression::directTransferLifecycle();
+    }
     if (hadConfig)
         setenv("XDG_CONFIG_HOME", savedConfig.c_str(), 1);
     else

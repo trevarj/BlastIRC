@@ -1,8 +1,12 @@
 #include "protocol.hpp"
 
+#include <algorithm>
+#include <arpa/inet.h>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
+#include <utility>
 
 namespace blast::irc {
 namespace {
@@ -141,7 +145,135 @@ bool trailing(std::string_view value) {
     return value.empty() || value.front() == ':' || value.find(' ') != std::string_view::npos;
 }
 
+bool linkChannelText(std::string_view text) {
+    while (!text.empty()) {
+        const auto first = static_cast<unsigned char>(text.front());
+        const int length = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+        if ((first >= 0x80 && first < 0xc2) || first > 0xf4 ||
+            text.size() < static_cast<std::size_t>(length))
+            return false;
+        unsigned value = first & (length == 1 ? 0x7f : (0x7f >> length));
+        for (int i = 1; i < length; ++i) {
+            const auto next = static_cast<unsigned char>(text[i]);
+            if ((next & 0xc0) != 0x80)
+                return false;
+            value = (value << 6) | (next & 0x3f);
+        }
+        if ((length == 3 && value < 0x800) || (length == 4 && value < 0x10000) ||
+            (value >= 0x80 && value <= 0x9f) || (value >= 0xd800 && value <= 0xdfff) ||
+            (value >= 0x2028 && value <= 0x202e) || (value >= 0x2066 && value <= 0x2069) ||
+            value > 0x10ffff)
+            return false;
+        text.remove_prefix(length);
+    }
+    return true;
+}
 } // namespace
+
+std::string linkHostKey(std::string_view host) {
+    if (host.ends_with('.'))
+        host.remove_suffix(1);
+    auto key = casefold(host, "ascii");
+    if (key.find(':') != key.npos) {
+        in6_addr address;
+        char canonical[INET6_ADDRSTRLEN];
+        if (inet_pton(AF_INET6, key.c_str(), &address) == 1 &&
+            inet_ntop(AF_INET6, &address, canonical, sizeof(canonical)))
+            key = canonical;
+    }
+    return key;
+}
+
+std::optional<LinkDestination> parseLink(std::string_view url) {
+    const auto scheme = url.find("://");
+    if (url.size() > ircLinkLimit || !token(url) || scheme == url.npos ||
+        url.find_first_of("?\\") != url.npos)
+        return std::nullopt;
+    const auto name = casefold(url.substr(0, scheme), "ascii");
+    if (name != "irc" && name != "ircs")
+        return std::nullopt;
+    url.remove_prefix(scheme + 3);
+    const auto slash = url.find('/');
+    auto authority = url.substr(0, slash);
+    const bool tls = name == "ircs";
+    LinkDestination result{{}, tls ? 6697 : 6667, tls, {}};
+    std::string_view port;
+    if (authority.starts_with('[')) {
+        const auto close = authority.find(']');
+        if (close == authority.npos)
+            return std::nullopt;
+        result.host = std::string(authority.substr(1, close - 1));
+        in6_addr address;
+        if (inet_pton(AF_INET6, result.host.c_str(), &address) != 1)
+            return std::nullopt;
+        char canonical[INET6_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET6, &address, canonical, sizeof(canonical)))
+            return std::nullopt;
+        result.host = canonical;
+        port = authority.substr(close + 1);
+    } else {
+        const auto colon = authority.find(':');
+        auto host = authority.substr(0, colon);
+        if (host.ends_with('.'))
+            host.remove_suffix(1);
+        if (host.empty() || host.size() > 253 ||
+            !std::ranges::all_of(host, [](char c) {
+                return letter(c) || digit(c) || c == '.' || c == '-';
+            }))
+            return std::nullopt;
+        result.host = casefold(host, "ascii");
+        if (colon != authority.npos)
+            port = authority.substr(colon);
+    }
+    if (!port.empty()) {
+        if (!port.starts_with(':'))
+            return std::nullopt;
+        port.remove_prefix(1);
+        const auto [end, error] = std::from_chars(port.data(), port.data() + port.size(),
+                                                 result.port);
+        if (error != std::errc{} || end != port.data() + port.size() || result.port < 1 ||
+            result.port > 65535)
+            return std::nullopt;
+    }
+    if (slash == url.npos || slash + 1 == url.size())
+        return result;
+    url.remove_prefix(slash + 1);
+    for (;;) {
+        const auto comma = url.find(',');
+        const auto encoded = url.substr(0, comma);
+        std::string channel;
+        for (std::size_t i = 0; i < encoded.size(); ++i) {
+            unsigned char c = encoded[i];
+            if (c == '%') {
+                if (encoded.size() - i < 3)
+                    return std::nullopt;
+                unsigned byte = 0;
+                const auto [end, error] = std::from_chars(encoded.data() + i + 1,
+                                                         encoded.data() + i + 3, byte, 16);
+                if (error != std::errc{} || end != encoded.data() + i + 3)
+                    return std::nullopt;
+                c = static_cast<unsigned char>(byte);
+                i += 2;
+            }
+            if (c <= 32 || c == 127 || std::string_view(",:/\\?").find(c) != url.npos)
+                return std::nullopt;
+            channel += static_cast<char>(c);
+        }
+        if (channel.empty() || !linkChannelText(channel) || result.channels.size() >= 16)
+            return std::nullopt;
+        if (std::string_view("#&+!").find(channel.front()) == url.npos) {
+            if (!result.channels.empty())
+                return std::nullopt;
+            channel.insert(channel.begin(), '#');
+        }
+        if (channel.size() < 2 || channel.size() > 200)
+            return std::nullopt;
+        result.channels.push_back(std::move(channel));
+        if (comma == url.npos)
+            return result;
+        url.remove_prefix(comma + 1);
+    }
+}
 
 std::optional<WireMessage> parse(std::string_view line, std::size_t coreLimit) {
     if (coreLimit < minimumCoreLimit || coreLimit > maximumCoreLimit || line.empty() ||

@@ -21,6 +21,7 @@ import threading
 import time
 import tomllib
 from dpi_smoke import HeadlessSway, capture_png, main_surface_ids, protocol_evidence, stop_group, tree_windows
+from secret_service_fixture import fake_keyring
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("blastirc_integration", ROOT / "tests/integration/run.py")
@@ -6702,6 +6703,7 @@ def run(*, allow_focused_geometry=False):
             tmp / "runtime", tmp / "compositor", env,
             outputs=(("HEADLESS-1", *args.size, 0, 0, 1),)))
         env = SESSION.env
+        env["DBUS_SESSION_BUS_ADDRESS"] = cleanup.enter_context(fake_keyring())
         POINTER = cleanup.enter_context(VirtualSeat(
             Path(env["XDG_RUNTIME_DIR"]) / env["WAYLAND_DISPLAY"]))
         SESSION.until("owned native pointer and keyboard devices", lambda:

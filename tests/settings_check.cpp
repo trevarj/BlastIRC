@@ -852,13 +852,15 @@ void settingsTreeControls() {
          "appearance.messages", "appearance.previews", "appearance.navigation"},
         {"keyboard.messaging", "keyboard.cursor", "keyboard.editing", "keyboard.navigation",
          "keyboard.other", "keyboard.formatting", "keyboard.irc"},
-        {"chat.uploads", "chat.typing", "chat.people", "chat.colors", "chat.history"},
+        {"chat.uploads", "chat.typing", "chat.people", "chat.colors", "chat.history",
+         "chat.notifications"},
         {"effects.general", "effects.sending", "effects.receiving", "effects.physics"},
         {"sounds.playback", "sounds.cues"},
-        {"networks.saved", "networks.endpoint", "networks.authentication", "networks.identity",
-         "networks.channels", "networks.actions"},
+        {"networks.saved", "networks.notifications", "networks.endpoint", "networks.proxy",
+         "networks.authentication", "networks.identity", "networks.channels", "networks.actions",
+         "networks.profile"},
         {"identities.saved", "identities.profile"},
-        {"data.local", "data.reset"},
+        {"data.releases", "data.local", "data.reset"},
     }};
     const auto click = [&](Button &choice) {
         float x, y;
@@ -2611,7 +2613,7 @@ void runSettingsCheck() {
     assert(model.identities[0].nick == "RenamedNick" &&
            model.identities[0].password == "new-identity-secret");
     assert(model.servers[0].identity == "Work" && model.servers[1].identity == "Work");
-    assert(model.identities[1].password == "other-secret");
+    assert(Storage::identityPassword(model.identities[1]) == "other-secret");
 
     category("Networks");
     named<Select>(dialogs, "Shared identity profile")->setSelectedIndex(1);
@@ -2746,7 +2748,8 @@ void runSettingsCheck() {
            loaded.servers[0].avatar == "/tmp/alpha avatar.png");
     assert(loaded.settings.uploads.provider == UploadProvider::Custom &&
            loaded.settings.uploads.maxBytes == cappedUploadLimit &&
-           loaded.settings.uploads.password == "saved-upload-secret" &&
+           loaded.settings.uploads.password.empty() &&
+           Storage::uploadPassword(loaded.settings.uploads) == "saved-upload-secret" &&
            loaded.settings.uploads.customEndpoint == "https://different.example/b");
     // Native forms carry actual remote IDs and typed attributes, never caption-derived identity.
     ServerConfig account;
@@ -2805,7 +2808,7 @@ void runSettingsCheck() {
            model.identities.front().password == "native-account-secret" &&
            model.identities.size() == identityCount &&
            model.servers[accountIndex].password.empty() &&
-           model.servers.front().password == "alpha-new");
+           Storage::serverPassword(model.servers.front()) == "alpha-new");
     auto *accountPassword = named<Input>(dialogs, "Account password");
     dispatcher.setFocus(accountPassword->inputArea());
     catalog.state = "Failed";
@@ -2845,14 +2848,15 @@ void runSettingsCheck() {
     app.storage().load(savedAccount);
     assert(savedAccount.identities.size() == identityCount &&
            savedAccount.identities[0].username == "native-account-user" &&
-           savedAccount.identities[0].password == "native-account-secret" &&
+           savedAccount.identities[0].password.empty() &&
+           Storage::identityPassword(savedAccount.identities[0]) == "native-account-secret" &&
            savedAccount.servers[accountIndex].sasl == "PLAIN" &&
            savedAccount.servers[accountIndex].identity == model.identities[0].name &&
            savedAccount.servers[accountIndex].password.empty() &&
            savedAccount.servers[accountIndex].sojuEnabled &&
            savedAccount.servers[accountIndex].name == account.name &&
            savedAccount.servers.back().sojuParent == account.name &&
-           savedAccount.servers[0].password == "alpha-new");
+           Storage::serverPassword(savedAccount.servers[0]) == "alpha-new");
     catalog.state = "Ready";
     catalog.error.clear();
     model.networks.erase(child.name);
@@ -3045,8 +3049,8 @@ void runSettingsCheck() {
     press(dispatcher, *button(dialogs, "Review address change…"));
     press(dispatcher, *button(dialogs, "Reuse credentials"));
     assert(!address->invalid() && model.servers[1].host == newAddress &&
-           model.servers[1].password == "beta-server-secret" &&
-           model.identities.front().password == "native-account-secret" &&
+           Storage::serverPassword(model.servers[1]) == "beta-server-secret" &&
+           Storage::identityPassword(model.identities.front()) == "native-account-secret" &&
            model.servers.front().host == otherHost && model.actions.empty());
     // Legacy display selectors require selecting a separate base-account identity.
     Identity selectorIdentity = model.identities.front();
@@ -3177,7 +3181,7 @@ void runSettingsCheck() {
     const auto beforeSetupIdentities = model.identities.size();
     const auto reusedName = model.identities.front().name;
     const auto reusedUsername = model.identities.front().username;
-    const auto reusedPassword = model.identities.front().password;
+    const auto reusedPasswordRef = model.identities.front().passwordRef;
     press(dispatcher, *button(dialogs, "Add soju account"));
     sync();
     assert(!dialogs.settingsOpen() && model.servers.size() == profileCount);
@@ -3218,7 +3222,7 @@ void runSettingsCheck() {
     assert(model.servers.size() == profileCount &&
            model.identities.size() == beforeSetupIdentities &&
            model.identities.front().username == reusedUsername &&
-           model.identities.front().password == reusedPassword &&
+           model.identities.front().passwordRef == reusedPasswordRef &&
            model.buffers.contains(retiredKey + "/#history"));
     model.settingsSaveResult = {model.actions.back().requestId, false, "Cannot save soju account"};
     model.actions.clear();

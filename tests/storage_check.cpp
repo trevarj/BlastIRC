@@ -15,6 +15,7 @@
 #include <regex>
 #include <sqlite3.h>
 #include <sys/stat.h>
+#include <thread>
 #include <toml++/toml.hpp>
 #include <unistd.h>
 
@@ -36,6 +37,7 @@ static void presentation(const Settings &actual, const Settings &expected) {
            actual.messageLayouts == expected.messageLayouts && actual.uiFont == expected.uiFont &&
            actual.messageFont == expected.messageFont);
     assert(actual.scale == expected.scale && actual.messageScale == expected.messageScale);
+    assert(actual.chatAppearance == expected.chatAppearance);
     assert(actual.uiFontWeight == expected.uiFontWeight &&
            actual.messageFontWeight == expected.messageFontWeight);
     assert(actual.incomingMotion == expected.incomingMotion &&
@@ -1054,7 +1056,7 @@ static void spellingPreferences(const fs::path &config) {
         }
     }
     const auto valid = contents(preferences);
-    const auto rejectsSave = [&](Storage &storage, const Model &model) {
+    const auto rejectsSave = [&](Storage &storage, Model &model) {
         bool failed = false;
         try {
             storage.save(model);
@@ -1147,6 +1149,31 @@ static void predictionPreferences(const fs::path &config) {
     }
     std::ofstream(preferences) << original;
 }
+
+static void typedFormattingPreferences(const fs::path &config) {
+    const auto preferences = config / "settings.toml";
+    const auto original = contents(preferences);
+    std::ofstream(preferences) << "schema_version = 1\n[composer]\n";
+    Storage storage;
+    Model model;
+    storage.load(model);
+    assert(model.settings.typedFormatting == TypedFormatting::Off);
+    model.settings.typedFormatting = TypedFormatting::Markdown;
+    storage.save(model);
+    Model reopened;
+    storage.load(reopened);
+    assert(reopened.settings.typedFormatting == TypedFormatting::Markdown);
+    std::ofstream(preferences) << "schema_version = 1\n[composer]\ntyped_formatting = 'html'\n";
+    bool failed = false;
+    try {
+        storage.load(reopened);
+    } catch (const std::runtime_error &) {
+        failed = true;
+    }
+    assert(failed && reopened.settings.typedFormatting == TypedFormatting::Markdown);
+    std::ofstream(preferences) << original;
+}
+
 static void peopleModePreferences(const fs::path &config) {
     struct Case {
         string source;
@@ -1749,7 +1776,7 @@ static void activitySchema6Migration(const fs::path &database, const fs::path &c
         scalar(database, "SELECT seq FROM messages WHERE id='migration-server-id'");
     {
         Storage storage;
-        assert(scalar(database, "PRAGMA user_version") == 12);
+        assert(scalar(database, "PRAGMA user_version") == 13);
         assert(scalar(database, "SELECT COUNT(*) FROM messages WHERE activity<>0") == 0);
         assert(scalar(database, "SELECT seq FROM messages WHERE id='migration-server-id'") ==
                sequence);
@@ -1788,7 +1815,7 @@ static void activitySchema6Migration(const fs::path &database, const fs::path &c
                   "ALTER TABLE buffers DROP COLUMN archived; PRAGMA user_version=7;");
     {
         Storage storage;
-        assert(scalar(database, "PRAGMA user_version") == 12);
+        assert(scalar(database, "PRAGMA user_version") == 13);
         const auto nick = storage.message(id, "schema7-nick");
         assert(nick && nick->activity == ActivityKind::Nick && nick->activityTarget.empty() &&
                nick->text == "opaque nick-change display text");
@@ -1825,7 +1852,7 @@ static void chatFlags(const fs::path &database, const fs::path &config, int64_t 
         Model model;
         storage.load(model);
         const auto &buffer = model.buffers.at(id);
-        assert(scalar(database, "PRAGMA user_version") == 12);
+        assert(scalar(database, "PRAGMA user_version") == 13);
         assert(!buffer.muted && !buffer.archived);
         assert(model.activeBuffer == id && buffer.draft == "retained flag migration draft" &&
                buffer.readMarker == "flag-read" && buffer.unread == 1 &&
@@ -1924,15 +1951,15 @@ static void chatFlags(const fs::path &database, const fs::path &config, int64_t 
                                renamed.archived == (sourceArchived && destinationArchived));
                     }
                 }
-    sql(database, "PRAGMA user_version=13;");
+    sql(database, "PRAGMA user_version=14;");
     bool rejected = false;
     try {
         Storage future;
     } catch (const std::runtime_error &) {
         rejected = true;
     }
-    assert(rejected && scalar(database, "PRAGMA user_version") == 13);
-    sql(database, "PRAGMA user_version=12;");
+    assert(rejected && scalar(database, "PRAGMA user_version") == 14);
+    sql(database, "PRAGMA user_version=13;");
 }
 static void retainedMentions(const fs::path &database, int64_t now) {
     Storage storage;
@@ -2142,7 +2169,7 @@ static void protocolHistoryStorage(const fs::path &database, int64_t now) {
     sql(database, "PRAGMA user_version=9;");
     {
         Storage migrated;
-        assert(scalar(database, "PRAGMA user_version") == 12);
+        assert(scalar(database, "PRAGMA user_version") == 13);
         assert(migrated.message(legacy.id, "legacy-row"));
         assert(migrated.sourceBuffer(legacy.id)->target == legacy.target);
         assert(migrated.historyDiscarded(legacy.id) == std::optional<string>(""));
@@ -2539,7 +2566,7 @@ static void historyPlaybackOrdering(const fs::path &database, int64_t now) {
     const vector<string> expected{"pre1", "pre2", "A", "D", "X", "C", "B", "tailY", "tailZ"};
     {
         Storage storage;
-        assert(scalar(database, "PRAGMA user_version") == 12);
+        assert(scalar(database, "PRAGMA user_version") == 13);
         storage.loadHistoryState(source);
         assert(source.historyState.newest == (HistoryCursor{"B", time}));
         assert(storage.message(source.id, "B")->historyOrder == originalSequence);
@@ -2979,7 +3006,117 @@ static void localDataScopes(const fs::path &root, int64_t now) {
     assert(loaded.firstRun && loaded.buffers.empty() && loaded.activeBuffer.empty());
 }
 
-int main() {
+static void keyringMigration(const fs::path &root) {
+    ::setenv("XDG_CONFIG_HOME", (root / "config").c_str(), 1);
+    ::setenv("XDG_DATA_HOME", (root / "data").c_str(), 1);
+    Storage storage;
+    const auto config = fs::path(storage.configDir());
+    const auto profiles = config / "config.toml", preferences = config / "settings.toml";
+    const string legacyProfiles = "extension = 'keep this'\n[[identity]]\n"
+                                  "password = 'legacy auth'\nkey = '/private/key.pem'\n"
+                                  "[[server]]\npassword = 'legacy PASS'\nsasl = 'PLAIN'\n";
+    const string upload = "[uploads]\nprovider = 'custom'\n"
+                          "custom_endpoint = 'https://upload.example/files'\npassword = ";
+    std::ofstream(profiles) << legacyProfiles;
+    std::ofstream(preferences) << upload << "'deny-keyring-write-for-test'\n";
+    Model model;
+    storage.load(model);
+    assert(!model.credentialMigrationError.empty() &&
+           contents(profiles) == legacyProfiles &&
+           contents(preferences) == upload + "'deny-keyring-write-for-test'\n");
+
+    std::ofstream(preferences) << upload << "'legacy upload password'\n";
+    storage.load(model);
+    assert(model.credentialMigrationError.empty() &&
+           contents(profiles).find("keep this") != string::npos &&
+           contents(profiles).find("legacy") == string::npos &&
+           contents(preferences).find("legacy upload password") == string::npos);
+    assert(model.identities.front().key == "/private/key.pem" &&
+           Storage::identityPassword(model.identities.front()) == "legacy auth" &&
+           Storage::serverPassword(model.servers.front()) == "legacy PASS" &&
+           Storage::uploadPassword(model.settings.uploads) == "legacy upload password");
+    const auto rejects = [](auto resolve, std::string_view expected) {
+        try {
+            (void)resolve();
+        } catch (const std::runtime_error &error) {
+            assert(string(error.what()).find(expected) != string::npos);
+            return;
+        }
+        assert(false && "used a credential that is not available in scope");
+    };
+    auto otherUpload = model.settings.uploads;
+    otherUpload.customEndpoint = "https://upload.example/other";
+    assert(Storage::uploadPassword(otherUpload) == "legacy upload password");
+    otherUpload.customEndpoint = "https://upload.example:8443/files";
+    rejects([&] { return Storage::uploadPassword(otherUpload); }, "not stored for");
+
+    const auto reference = model.identities.front().passwordRef;
+    model.identities.front().name = "renamed";
+    model.servers.front().identity = "renamed";
+    storage.save(model);
+    Storage reopened;
+    reopened.load(model);
+    assert(model.identities.front().passwordRef == reference &&
+           Storage::identityPassword(model.identities.front()) == "legacy auth");
+
+    const auto savedSettings = contents(preferences);
+    auto edit = model;
+    edit.settings.uploads.password = "deny-keyring-write-for-test";
+    edit.settings.uploads.passwordRef.clear();
+    rejects([&] { storage.save(edit); return string{}; }, "system keyring");
+    assert(contents(preferences) == savedSettings &&
+           Storage::uploadPassword(model.settings.uploads) == "legacy upload password");
+
+    edit.settings.uploads.password = "stall-keyring-write-for-test";
+    rejects([&] { storage.save(edit); return string{}; }, "timed out");
+    assert(contents(preferences) == savedSettings && edit.settings.uploads.passwordRef.empty() &&
+           Storage::uploadPassword(model.settings.uploads) == "legacy upload password");
+
+    const string locked = "identity-password:00000000-0000-4000-8000-000000000001";
+    rejects([&] { return Storage::identityPassword("must never be used", locked); },
+            "missing or locked");
+
+    const char *stalled = std::getenv("BLASTIRC_TEST_KEYRING_STALLED");
+    assert(stalled);
+    const string unresponsive = "identity-password:00000000-0000-4000-8000-000000000002";
+    const auto started = std::chrono::steady_clock::now();
+    const auto promptly = started + std::chrono::seconds(2);
+    std::stop_source stop;
+    std::jthread cancel([&] {
+        while (!fs::exists(stalled) && std::chrono::steady_clock::now() < promptly)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        assert(fs::exists(stalled));
+        stop.request_stop();
+    });
+    rejects([&] { return Storage::identityPassword("must never be used", unresponsive,
+                                                   stop.get_token()); },
+            "cancelled");
+    assert(std::chrono::steady_clock::now() < promptly);
+    Storage stoppedStorage(false, stop.get_token());
+    rejects([&] { stoppedStorage.save(edit); return string{}; }, "cancelled");
+    assert(contents(preferences) == savedSettings && edit.settings.uploads.passwordRef.empty());
+
+    std::ofstream(profiles) << "[[identity]]\npassword = 'must never be used'\n"
+                               "password_ref = 'identity-password:"
+                               "3a2aa211-d551-4699-8843-aacc84ad0959'\n[[server]]\n";
+    storage.load(model);
+    assert(model.identities.front().password.empty() &&
+           contents(profiles).find("must never be used") == string::npos);
+    rejects([&] { return Storage::identityPassword(model.identities.front()); },
+            "missing or locked");
+
+    ::setenv("XDG_CONFIG_HOME", (root / "second-profile-config").c_str(), 1);
+    ::setenv("XDG_DATA_HOME", (root / "second-profile-data").c_str(), 1);
+    Storage other;
+    Model independent;
+    other.load(independent);
+    independent.identities.front().password = "different profile";
+    other.saveProfiles(independent);
+    assert(independent.identities.front().passwordRef != reference &&
+           Storage::identityPassword(independent.identities.front()) == "different profile");
+}
+
+int main(int argc, char **argv) {
     char temporary[] = "/tmp/blastirc-storage-XXXXXX";
     const char *directory = ::mkdtemp(temporary);
     assert(directory);
@@ -2991,6 +3128,11 @@ int main() {
                             std::chrono::system_clock::now().time_since_epoch())
                             .count();
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--keyring") {
+            keyringMigration(root / "credentials");
+            fs::remove_all(root);
+            return 0;
+        }
         Model expected;
         {
             Storage storage;
@@ -3067,6 +3209,8 @@ int main() {
             s.typingSend = false;
             s.typingReceive = false;
             s.timestamps = false;
+            s.chatAppearance = {.spacing = 18, .twelveHour = true, .seconds = true,
+                                .dateFormat = "day-first"};
             s.avatars = false;
             s.peopleMode = SidebarMode::Expanded;
             s.retentionDays = 0;
@@ -3178,10 +3322,14 @@ int main() {
             Model actual;
             storage.load(actual);
             assert(!actual.firstRun && actual.activeBuffer == expected.activeBuffer);
-            assert(actual.identities[0].password == expected.identities[0].password);
+            assert(actual.identities[0].password.empty() &&
+                   actual.identities[0].passwordRef == expected.identities[0].passwordRef &&
+                   Storage::identityPassword(actual.identities[0]) == "secret ' \\\"\npassword");
             assert(actual.identities[0].certificate == expected.identities[0].certificate &&
                    actual.identities[0].key == expected.identities[0].key);
-            assert(actual.servers[0].password == expected.servers[0].password &&
+            assert(actual.servers[0].password.empty() &&
+                   actual.servers[0].passwordRef == expected.servers[0].passwordRef &&
+                   Storage::serverPassword(actual.servers[0]) == "network secret" &&
                    actual.servers[0].channels == expected.servers[0].channels);
             assert(actual.servers[0].alias == expected.servers[0].alias &&
                    actual.servers[0].avatar == expected.servers[0].avatar);
@@ -3400,6 +3548,7 @@ int main() {
         peopleModePreferences(config);
         spellingPreferences(config);
         predictionPreferences(config);
+        typedFormattingPreferences(config);
         // Missing spelling defaults never claim a custom shortcut or its chord prefix.
         for (const string chord : {"", "C-;", "C-; a", "c-;"}) {
             for (const string saved : {"missing", "", "M-F6"}) {
@@ -3503,7 +3652,7 @@ int main() {
                    legacy.settings.cursorSmoothBlinkMs == 1500);
             assert(legacy.settings.peopleMode == SidebarMode::Hidden &&
                    legacy.settings.workspace == expected.settings.workspace);
-            assert(legacy.identities[0].password == expected.identities[0].password);
+            assert(Storage::identityPassword(legacy.identities[0]) == "secret ' \\\"\npassword");
         }
         // Obsolete style/material input is ignored, even with invalid values or types.
         for (const string obsolete :
@@ -3780,6 +3929,7 @@ int main() {
                 s.incomingReveal = SendReveal(style % 2);
                 s.incomingDurationMs = style == 0 ? 100.f : style == 3 ? 2000.f : 550.f;
                 s.messageScale = style == 0 ? .7f : style == 3 ? 2.f : 1.3f;
+                s.chatAppearance.spacing = style == 0 ? messageSpacingMin : messageSpacingMax;
                 Storage storage;
                 storage.save(configured);
                 Model reopened;
@@ -3814,6 +3964,13 @@ int main() {
                                     "message_wrap_columns = 1001",
                                     "message_wrap_columns = 80.0",
                                     "message_wrap_columns = true",
+                                    "message_spacing = -4",
+                                    "message_spacing = 25",
+                                    "message_spacing = 1.5",
+                                    "clock_12_hour = 1",
+                                    "clock_seconds = 'true'",
+                                    "date_divider_format = '%n'",
+                                    "date_divider_format = false",
                                     "incoming_motion = 'flight'",
                                     "incoming_motion = 'unknown'",
                                     "incoming_reveal = 'unknown'",
@@ -4236,7 +4393,7 @@ int main() {
             assert(!validateServerProfile(invalid, 1).empty());
             rejectProfile(invalid, false);
         }
-        auto roundTripProfile = [&](const Model &configured, bool expectPin = false) {
+        auto roundTripProfile = [&](Model &configured, bool expectPin = false) {
             assert(validateIdentityProfile(configured, 0).empty() &&
                    validateServerProfile(configured, 0).empty());
             {
@@ -4250,12 +4407,14 @@ int main() {
             const auto &a = actual.identities[0];
             const auto &e = configured.identities[0];
             assert(a.name == e.name && a.nick == e.nick && a.username == e.username &&
-                   a.realname == e.realname && a.password == e.password &&
+                   a.realname == e.realname && a.passwordRef == e.passwordRef &&
+                   Storage::identityPassword(a) == Storage::identityPassword(e) &&
                    a.certificate == e.certificate && a.key == e.key);
             const auto &s = actual.servers[0];
             const auto &t = configured.servers[0];
             assert(s.name == t.name && s.host == t.host && s.port == t.port && s.tls == t.tls &&
-                   s.identity == t.identity && s.sasl == t.sasl && s.password == t.password &&
+                   s.identity == t.identity && s.sasl == t.sasl && s.passwordRef == t.passwordRef &&
+                   Storage::serverPassword(s) == Storage::serverPassword(t) &&
                    s.bouncer == t.bouncer && s.channels == t.channels);
             assert(s.trustedCertificate.has_value() == expectPin);
             if (expectPin) {
@@ -4532,8 +4691,11 @@ int main() {
             parent.tls = false;
             parent.sasl = "PLAIN";
             parent.password.clear();
+            parent.passwordRef.clear();
             configured.identities.front().password = "soju SASL password";
             parent.sojuTrustedFileHost = "files.example";
+            parent.proxy = irc::ProxyConfig{irc::ProxyType::Socks5, "proxy.example", 1080,
+                                          "proxy-user", "private proxy password"};
             ServerConfig child = parent;
             child.name = "Legacy display selector";
             child.sojuAccount = false;
@@ -4545,6 +4707,7 @@ int main() {
             child.host.clear();
             child.identity.clear();
             child.sojuTrustedFileHost.clear();
+            child.proxy.reset();
             configured.servers.push_back(parent);
             configured.servers.push_back(child);
             const string retained = child.name + "/#retained";
@@ -4560,22 +4723,28 @@ int main() {
                    actual.customEndpoint == upload.customEndpoint && actual.expiryHours.empty() &&
                    actual.litterboxExpiry == "72h" && !actual.secret &&
                    actual.maxBytes == upload.maxBytes && actual.username == upload.username &&
-                   actual.password == upload.password);
+                   actual.password.empty() && actual.passwordRef == upload.passwordRef &&
+                   Storage::uploadPassword(actual) == "never-include-this-secret-in-errors");
             const auto &restoredParent = reopened.servers[reopened.servers.size() - 2];
             assert(restoredParent.sojuAccount && !restoredParent.tls &&
                    restoredParent.sasl == "PLAIN" && restoredParent.password.empty() &&
-                   reopened.identities.front().password == "soju SASL password");
+                   Storage::identityPassword(reopened.identities.front()) == "soju SASL password");
             const auto &restored = reopened.servers.back();
             assert(restored.name == child.name && restored.sojuParent == parent.name &&
                    restored.sojuNetworkId == "42" && !restored.sojuEnabled &&
                    restored.password.empty());
+            assert(restoredParent.proxy == parent.proxy && !restored.proxy);
+            assert(usesNetworkProxy(reopened, restored.name));
+            assert(!usesNetworkProxy(reopened, reopened.servers.front().name));
             assert(reopened.buffers.at(retained).draft == "retained draft" &&
                    reopened.buffers.at(retained).readMarker == "retained-read" &&
                    reopened.settings.workspace.at("soju-group:" + parent.name) == "collapsed");
             reopened.settings.timestamps = !reopened.settings.timestamps;
             storage.save(reopened);
             storage.load(reopened);
-            assert(reopened.settings.uploads.password == upload.password);
+            assert(reopened.settings.uploads.passwordRef == upload.passwordRef &&
+                   Storage::uploadPassword(reopened.settings.uploads) ==
+                       "never-include-this-secret-in-errors");
             mode(config / "config.toml", 0600);
             mode(config / "settings.toml", 0600);
         }
@@ -4658,6 +4827,13 @@ int main() {
               "[[server]]\nname = 'Partial association'\nsoju_parent = 'Account stable key'\n",
               "[[server]]\nname = 'Bad trusted host'\nsoju_trusted_file_host = "
               "'https://evil.example'\n",
+              "[[server]]\nname = 'Invalid proxy type'\n"
+              "proxy = { type = 'unsupported', host = 'proxy.example', port = 1080 }\n",
+              "[[server]]\nname = 'Invalid proxy port'\n"
+              "proxy = { type = 'socks5', host = 'proxy.example', port = 0 }\n",
+              "[[server]]\nname = 'Child overriding proxy'\nbouncer = 'soju:43'\n"
+              "soju_parent = 'Account stable key'\nsoju_network_id = '43'\n"
+              "proxy = { type = 'http-connect', host = 'proxy.example', port = 8080 }\n",
               "[[server]]\nname = 'Bad certificate shape'\ntrusted_certificate = 'not a table'\n",
               "[[server]]\nname = 'Incomplete certificate'\n"
               "trusted_certificate = { host = 'irc.libera.chat', port = 6697 }\n",

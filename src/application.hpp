@@ -1,13 +1,17 @@
 #pragma once
 #include "avatar.hpp"
+#include "irc/dcc.hpp"
 #include "irc/network.hpp"
 #include "model.hpp"
 #include "storage.hpp"
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string_view>
+#include <tuple>
 
 namespace blast {
 // Sensitive, source-bound upload authorization; never persist or log this value.
@@ -16,6 +20,7 @@ struct SojuFileHostContext {
     string source, parent, networkId, physicalHost, account, endpoint, trustedHost, password;
     uint64_t sourceGeneration = 0, parentGeneration = 0;
     bool operator==(const SojuFileHostContext &) const = default;
+    string passwordRef;
 };
 std::optional<SojuFileHostContext> sojuFileHostContext(const Model &, const string &source);
 bool sojuFileHostContextCurrent(const Model &, const SojuFileHostContext &);
@@ -24,8 +29,8 @@ string sojuSessionKey(const ServerConfig &, const Identity &);
 class Application {
   public:
     Model model;
-    explicit Application(bool exclusiveWriter = false);
-    static std::unique_ptr<Application> restoreDesktopSession();
+    explicit Application(bool exclusiveWriter = false, std::stop_token credentialStop = {});
+    static std::unique_ptr<Application> restoreDesktopSession(std::stop_token credentialStop = {});
     ~Application() noexcept;
     // Frame order: tick, Theme::update, Ui::update, Effects::draw.
     void tick(double now);
@@ -47,8 +52,11 @@ class Application {
         string whoisTarget{};
         uint64_t sessionGeneration = 0;
         string channelTarget{}, channelQuery{};
-        vector<ChannelBan> bans{};
-        set<string> removedBans{};
+        map<string, ChannelMask> masks{};
+        set<string> removedMasks{};
+        vector<ChannelDirectoryEntry> directoryEntries{};
+        bool directoryTruncated = false;
+        char listMode = '\0';
     };
     struct QueuedSend {
         string buffer, text;
@@ -56,7 +64,7 @@ class Application {
         size_t parts = 0;
         bool recovered = false, stored = true, complete = false;
         set<string> confirmed{};  // Actual own echoes, never the visual pending timeout.
-        bool preserveRaw = false; // Reply prefixes belong on the wire, never in recovered drafts.
+        bool preserveRaw = false; // Reply prefixes and typed formatting are wire-only.
         set<string> written{}; // Completed no-echo writes, distinct from server acknowledgements.
     };
     struct HistoryPage {
@@ -108,11 +116,25 @@ class Application {
         string url;
         uint64_t request = 0;
     };
+    std::stop_token credentialStop_;
     Storage storage_;
     bool localResetInProgress_ = false;
     map<string, std::unique_ptr<NetworkClient>> clients_;
+    map<string, vector<string>> pendingLinkChannels_;
+    enum class AwayState { Automatic, Manual, ManualBack };
+    map<string, AwayState> away_;
+    bool desktopIdle_ = false;
+    void updateIdleAway(const string &server);
+    void openIrcLink(const Action &);
+    void joinLinkedChannels(const string &server, bool autoJoining);
     AvatarLoader avatarLoader_;
     map<string, ChannelAvatar> channelAvatars_;
+    Buffer whoisAvatar_;
+    map<string, vector<string>> watchedPeers_;
+    map<string, string> profileScopes_;
+    map<string, map<string, string>> savedProfiles_, sentProfiles_;
+    string profileLookup_;
+    bool peersDirty_ = true;
     uint64_t avatarSequence_ = 0;
     map<string, string> caseMapping_, channelTypes_, historyReferences_;
     set<string> historyClassificationSettled_;
@@ -166,11 +188,46 @@ class Application {
              mentionsBuiltRevision_ = UINT64_MAX;
     string mentionsNetworkKey_;
     map<string, Buffer> unsavedSources_;
+    CollectionFilter globalSearchFilter_, activityFilter_;
+    string activityKind_;
+    bool collectionUnredacted(const string &buffer, std::string_view id) const;
+    void refreshCollection(Buffer &, Collection, const CollectionFilter &);
+    void openWhoisProfile(const Buffer &, const string &nick, const string &request, bool loading);
+    void savePrivateNote(const Action &);
     void refreshMentions();
     void jumpSource(const string &, const string &);
     void jumpSearch(const string &, const string &);
     void cancelSearchJump();
     double sourceJumpProtectedUntil_ = -1;
+    struct DccTask {
+        dcc::Packet offer;
+        string peerHost, peerAccount, path, listenAddress, expectedPeer;
+        uint16_t listenPort = 0;
+        UploadFileIdentity identity;
+        std::shared_ptr<dcc::Partial> partial;
+        std::unique_ptr<dcc::Worker> worker;
+        std::shared_ptr<std::atomic<dcc::Signal>> announcement;
+        uint64_t generation = 0, acceptedOffset = 0;
+        double deadline = 0, offerDeadline = 0;
+        bool sent = false, awaitingAccept = false, canceling = false, saving = false;
+        bool firstPeer = false, approvedEndpoint = false, touched = false, peerChanged = false;
+        bool rejectEligible = false;
+    };
+    map<uint64_t, DccTask> dccTasks_;
+    set<std::tuple<string, uint64_t, string, string, bool>> dccIssuedOffers_;
+    uint64_t dccId_ = 0;
+    bool dccAllowed(const string &server);
+    void dccCommand(const Buffer &, const string &);
+    void dccAction(const Action &);
+    void dccEvent(const Event &);
+    void tickDcc();
+    void expireDccOffers();
+    void invalidateDcc(const string &server, const string &peer = {});
+    void cancelDcc(DccTransferView &, DccTask &, std::string_view reason);
+    void startDcc(uint64_t, bool saveOnly = false);
+    void retryDccSend(uint64_t);
+    void dccSignal(const DccTransferView &, const dcc::Packet &, dcc::SignalReceipt = {},
+                   const DccTask *verify = nullptr);
     double lastSave_ = 0, lastPrune_ = -30;
     string fold(const string &server, std::string_view value) const;
     bool channel(const string &server, const string &target) const;
@@ -182,6 +239,9 @@ class Application {
     string localId();
     void reviseMessages(Buffer &);
     void clearAvatar(Buffer &, bool metadata = true);
+    void clearWhoisMetadata();
+    void rememberProfilePublication();
+    void updatePeers();
     void updateAvatars();
     void finishAvatar(AvatarLoader::Result);
     // Draining client events may erase the Buffer that supplied the server name.
@@ -196,15 +256,19 @@ class Application {
     void dispatchActions();
     void command(Buffer &, const string &);
     void enqueueCommand(const Buffer &, const string &, const string &channelQuery = "",
-                        const string &channelTarget = "");
+                        const string &channelTarget = "", char listMode = '\0');
     void finishChannelQuery(const string &, const string &);
     void updateChannelQuery(const Event &, CommandOrigin &);
     void invalidateChannelTools(const string &);
+    void invalidateChannelDirectory(const string &server);
+    void openChannelDirectory(const Buffer &, const string &arguments);
+    void updateChannelDirectory(const Event &, CommandOrigin &);
     bool commandResponse(const Event &);
     void updateWhois(const Event &, const CommandOrigin &);
     void finishWhois(const string &error);
     void send(Buffer &, const string &, const string &reply = "", bool action = false,
-              const string &origin = "", const string &fallbackNick = "");
+              const string &origin = "", const string &fallbackNick = "",
+              std::optional<TypedFormatting> formatting = {}, const string &commandText = "");
     bool recoverQueuedSends(const Event &, const string &reason);
     string confirmQueuedSend(const Buffer &, const string &label);
     bool failedSubmission(const string &label) const;

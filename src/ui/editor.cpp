@@ -335,6 +335,8 @@ struct EditorStore::Impl {
         bool emojiWasEligible = false;
         std::string commandToken, commandSuppressed;
         size_t commandEnd = 0, commandSelected = 0;
+        size_t commandSuppressedStart = std::string::npos;
+        char commandSeparator = ' ';
         std::uint64_t commandRevision = 0;
         size_t commandStart = 0;
         bool literalCompletion = false;
@@ -2360,7 +2362,7 @@ void EditorStore::Impl::Composer::openLiteralCompletion() {
     owner.capture(*this);
     updateCompletion();
     if (owner.commandOwner == this) {
-        if (literalCompletion)
+        if (literalCompletion || commandStart)
             acceptCommandCompletion(commandSelected);
         return;
     }
@@ -2454,39 +2456,109 @@ bool EditorStore::Impl::Composer::updateCommandCompletion(bool eligible) {
     if (!eligible)
         return false;
     const std::string_view raw = input->value();
-    if (!raw.starts_with('/') || raw.starts_with("//"))
+    if (!raw.starts_with('/') || raw.starts_with("//") ||
+        raw.find_first_of("\r\n") != raw.npos)
         return false;
-    const auto end = raw.find_first_of(" \t\r\n");
+    using command_completion::Source;
+    const auto end = raw.find_first_of(" \t");
     const size_t tokenEnd = end == raw.npos ? raw.size() : end;
-    if (input->cursorPosition() == raw.size()) {
-        const auto missing = missingCommandArguments(raw, completionKind, completionChannelTypes);
-        if (!missing.empty()) {
+    const auto caret = input->cursorPosition();
+    const auto argument = commandArgument(raw, caret);
+    if (caret == raw.size()) {
+        auto hint = missingCommandArguments(raw, completionKind, completionChannelTypes);
+        if (hint.empty() && (argument.argument == CommandArgument::None || argument.begin == caret))
+            hint = argument.hint;
+        if (!hint.empty()) {
             std::string ghost;
-            if (!raw.empty() && !std::isspace(static_cast<unsigned char>(raw.back())))
+            if (!std::isspace(static_cast<unsigned char>(raw.back())))
                 ghost += ' ';
-            ghost += missing;
+            ghost += hint;
             input->setInlineGhost(std::move(ghost));
         }
     }
-    if (!owner.commandPopup || input->cursorPosition() > tokenEnd || input->cursorPosition() == 0)
-        return false;
-    const auto token = raw.substr(0, tokenEnd);
-    if (token == commandSuppressed)
+    const bool command = caret > 0 && caret <= tokenEnd;
+    if (!owner.commandPopup || (!command && argument.argument == CommandArgument::None))
         return true;
-    if (commandToken != token)
+    const size_t start = command ? 0 : argument.begin;
+    const size_t finish = command ? tokenEnd : argument.end;
+    const auto token = raw.substr(start, finish - start);
+    if (start == commandSuppressedStart && token == commandSuppressed)
+        return true;
+    if (commandStart != start || commandToken != token)
         commandSelected = 0;
     commandToken = token;
-    commandSuppressed.clear();
-    commandStart = 0;
-    commandEnd = tokenEnd;
+    commandSuppressedStart = std::string::npos;
+    commandStart = start;
+    commandEnd = finish;
+    commandSeparator = command ? ' ' : argument.separator;
     commandRevision = revision;
-    const auto prefix = token.substr(1);
-    for (const auto &command : commandCatalog) {
-        if (prefix.size() <= command.name.size() &&
-            commandEqual(prefix, command.name.substr(0, prefix.size()))) {
-            owner.commandMatches[owner.commandCount++] = {command.name, command.description};
-            if (owner.commandCount == owner.commandMatches.size())
-                break;
+    if (owner.commandOwner)
+        owner.commandOwner->hideCompletion();
+    const auto prefix = raw.substr(command ? 1 : start, caret - (command ? 1 : start));
+    if (command) {
+        for (const auto &info : commandCatalog) {
+            if (prefix.size() <= info.name.size() &&
+                commandEqual(prefix, info.name.substr(0, prefix.size()))) {
+                owner.commandMatches[owner.commandCount++] = {info.name, info.description};
+                if (owner.commandCount == owner.commandMatches.size())
+                    break;
+            }
+        }
+    } else {
+        const auto &context = owner.model.buffers.at(buffer);
+        const auto folded = irc::casefold(prefix, predictionMapping);
+        auto add = [&](std::string_view name, Source source, std::string_view description = {}) {
+            if (owner.commandCount == owner.commandMatches.size() || name.empty() ||
+                prefix.size() > name.size())
+                return;
+            const bool exactCase = source == Source::Argument && name != "bind";
+            if (exactCase ? !name.starts_with(prefix)
+                          : irc::casefold(name.substr(0, prefix.size()), predictionMapping) != folded)
+                return;
+            for (size_t i = 0; i < owner.commandCount; ++i)
+                if (exactCase ? owner.commandMatches[i].name == name
+                              : irc::casefold(owner.commandMatches[i].name, predictionMapping) ==
+                                    irc::casefold(name, predictionMapping))
+                    return;
+            const auto row = owner.commandCount++;
+            owner.literalNames[row] = name;
+            owner.commandMatches[row] = {owner.literalNames[row], description, source};
+        };
+        if (argument.argument == CommandArgument::Bouncer ||
+            argument.argument == CommandArgument::Network) {
+            if (argument.argument == CommandArgument::Bouncer)
+                add("bind", Source::Argument, "Select a discovered Soju network");
+            const auto *parent = &context.server;
+            for (const auto &profile : owner.model.servers)
+                if (profile.name == context.server && !profile.sojuParent.empty())
+                    parent = &profile.sojuParent;
+            const auto network = owner.model.networks.find(*parent);
+            if (network != owner.model.networks.end())
+                for (auto it = network->second.sojuNetworks.begin();
+                     it != network->second.sojuNetworks.end() &&
+                     owner.commandCount < owner.commandMatches.size(); ++it)
+                    add(it->first, Source::Argument, "Discovered Soju network");
+        } else {
+            const bool channels = argument.argument == CommandArgument::Channel;
+            if (!channels)
+                for (const auto &nick : context.nicks) {
+                    if (owner.commandCount == owner.commandMatches.size())
+                        break;
+                    add(nick.name, Source::Nick);
+                }
+            if (owner.commandCount < owner.commandMatches.size())
+                for (const auto &[id, target] : owner.model.buffers) {
+                    if (owner.commandCount == owner.commandMatches.size())
+                        break;
+                    if (target.server == context.server &&
+                        target.kind == (channels ? "channel" : "query"))
+                        add(target.target, channels ? Source::Channel : Source::Nick);
+                }
+            if (channels)
+                for (const auto &profile : owner.model.servers)
+                    if (profile.name == context.server)
+                        for (const auto &channel : profile.channels)
+                            add(channel, Source::Channel);
         }
     }
     if (!owner.commandCount)
@@ -2521,6 +2593,15 @@ bool EditorStore::Impl::Composer::acceptCommandCompletion(size_t index) {
         updateCompletion(true);
         return false;
     }
+    if (!literalCompletion && commandStart) {
+        const std::string name(owner.commandMatches[index].name);
+        const auto source = owner.commandMatches[index].source;
+        // A popup can outlive a roster update. Never substitute a different row on release.
+        updateCompletion(true);
+        if (owner.commandOwner != this || index >= owner.commandCount ||
+            owner.commandMatches[index].name != name || owner.commandMatches[index].source != source)
+            return false;
+    }
     using command_completion::Source;
     const auto match = owner.commandMatches[index];
     auto editor = owner.editor(draft);
@@ -2532,9 +2613,9 @@ bool EditorStore::Impl::Composer::acceptCommandCompletion(size_t index) {
         if (match.source == Source::Command)
             replacement += '/';
         replacement += match.name;
-        if (!literalCompletion && commandEnd == input->value().size())
-            replacement += ' ';
-        if (match.source == Source::Nick) {
+        if (!literalCompletion && commandSeparator && commandEnd == input->value().size())
+            replacement += commandSeparator;
+        if (literalCompletion && match.source == Source::Nick) {
             const auto *projection = input->displayProjection();
             if (projection && projection->rawToDisplay[commandStart] == 0 &&
                 !replacement.starts_with("/"))
@@ -3502,7 +3583,7 @@ void EditorStore::Impl::Composer::sync() {
         input->resetCaretEffects();
         hideCompletion();
         emojiSuppressed.clear();
-        commandSuppressed.clear();
+        commandSuppressedStart = std::string::npos;
         commandToken.clear();
         commandSelected = 0;
         emojiSuppressedStart = std::string::npos;
@@ -4000,6 +4081,39 @@ EditorStore::UploadInsertResult EditorStore::insertUpload(const UploadOrigin &or
     }
     return UploadInsertResult::Missing;
 }
+bool EditorStore::prependQuote(PaneState &pane, std::string_view buffer, std::string_view text) {
+    if (pane.buffer != buffer || !composerWritable(impl_->model, pane.buffer) || text.empty())
+        return false;
+    for (auto *view : impl_->views)
+        if (view->buffer == buffer)
+            impl_->capture(*view);
+    auto &draft = impl_->draft(pane.buffer);
+    impl_->recover(pane.buffer, draft);
+    if (draft.state.preeditBase || draft.state.preeditLength || draft.state.preeditCaretHidden) {
+        impl_->model.status = "Finish or cancel the input-method composition before quoting.";
+        return false;
+    }
+    std::string quote;
+    for (;;) {
+        const auto newline = text.find('\n');
+        quote += "> ";
+        quote.append(text.substr(0, newline));
+        quote += '\n';
+        if (newline == text.npos)
+            break;
+        text.remove_prefix(newline + 1);
+    }
+    auto edit = impl_->editor(draft);
+    edit.text.insert(0, quote);
+    edit.cursor += quote.size();
+    edit.anchor += quote.size();
+    if (!impl_->valid(committed(draft.state).value, edit.text))
+        return false;
+    impl_->apply(pane.buffer, draft, std::move(edit), pane.id);
+    pane.focusComposer = true;
+    return true;
+}
+
 
 EditorStore::EditorStore(Model &model, TextClipboard &clipboard, UiCommand command, FocusPane focus,
                          std::function<void(Node &)> retirePointer)
@@ -4191,13 +4305,18 @@ bool EditorStore::handleCompletionKey(std::uint32_t sym, std::uint32_t modifiers
         if (store.commandOwner == view && store.commandCount) {
             if (KeySymbol::isEscape(sym)) {
                 view->commandSuppressed = view->commandToken;
+                view->commandSuppressedStart = view->commandStart;
                 view->hideCompletion();
                 return true;
             }
-            if (KeySymbol::isEnter(sym) || KeySymbol::isTab(sym)) {
-                view->acceptCommandCompletion(view->commandSelected);
-                return true;
-            }
+            const bool enter = KeySymbol::isEnter(sym);
+            if (enter && !view->literalCompletion &&
+                (view->commandStart ||
+                 commandEqual(std::string_view(view->commandToken).substr(1),
+                              store.commandMatches[view->commandSelected].name)))
+                return false;
+            if (enter || KeySymbol::isTab(sym))
+                return view->acceptCommandCompletion(view->commandSelected);
             if (previous || next) {
                 view->commandSelected =
                     (view->commandSelected + (previous ? store.commandCount - 1 : 1)) %

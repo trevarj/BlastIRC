@@ -12,7 +12,7 @@ struct TextFont;
 namespace blast::command_completion {
 inline constexpr std::size_t maxResults = 8;
 
-enum class Source { Command, Nick, Channel, Word };
+enum class Source { Command, Nick, Channel, Word, Argument };
 
 struct Match {
     std::string_view name, description;

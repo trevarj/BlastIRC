@@ -4822,6 +4822,56 @@ void runComposerNativeCheck(bool predictionOnly) {
             query.server = "test";
             query.target = "Zelda";
             query.kind = "query";
+            const auto shows = [&](Node &parent, std::string_view text) {
+                const auto *label = contextText(parent, text);
+                return label && nativeVisible(*label);
+            };
+            input->setValue("/join #room,#ot");
+            frame();
+            assert(popup->visible() && shows(*popup, "#other"));
+            assert(!editors.handleCompletionKey(XKB_KEY_Return, 0));
+            assert(editors.handleCompletionKey(XKB_KEY_Tab, 0));
+            frame();
+            assert(input->value() == "/join #room,#other ");
+            input->setValue("/msg aLi");
+            frame();
+            assert(popup->visible() && shows(*popup, "Alice"));
+            assert(editors.handleCompletionKey(XKB_KEY_Tab, 0));
+            frame();
+            assert(input->value() == "/msg Alice " && !popup->visible() &&
+                   shows(*input, "[message]"));
+            model.networks["test"].sojuNetworks["1234"].id = "1234";
+            input->setValue("/bouncer BI");
+            frame();
+            assert(popup->visible() && shows(*popup, "bind"));
+            assert(editors.handleCompletionKey(XKB_KEY_Tab, 0));
+            frame();
+            assert(input->value() == "/bouncer bind " && popup->visible() &&
+                   shows(*popup, "1234"));
+
+            input->setValue("existing answer");
+            auto answer = input->editingState();
+            answer.current.cursorPos = 3;
+            answer.current.selectionAnchor = 8;
+            input->restoreEditingState(answer);
+            frame();
+            assert(!editors.prependQuote(pane, other.id, "wrong channel"));
+            const std::string prefix = "> first\n> second\n";
+            assert(editors.prependQuote(pane, buffer.id, "first\nsecond"));
+            frame();
+            assert(input->value() == prefix + "existing answer" &&
+                   input->cursorPosition() == prefix.size() + 3 &&
+                   input->selectionAnchor() == prefix.size() + 8);
+            assert(editors.execute("undo", pane));
+            frame();
+            assert(input->editingState().current == answer.current);
+            assert(editors.execute("redo", pane));
+            assert(editors.execute("send", pane));
+            assert(model.actions.size() == 1 && model.actions.front().type == "send" &&
+                   model.actions.front().text == prefix + "existing answer" &&
+                   model.actions.front().extra.empty() &&
+                   !model.actions.front().attributes.contains("reply-nick"));
+            model.actions.clear();
             const auto openExplicit = [&](std::string_view text) {
                 input->setValue(text);
                 frame();

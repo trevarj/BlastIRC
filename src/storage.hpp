@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -19,7 +20,7 @@ Settings defaultSettings();
 // All failures throw std::runtime_error. Callers must surface them to the user.
 class Storage {
   public:
-    explicit Storage(bool exclusiveWriter = false);
+    explicit Storage(bool exclusiveWriter = false, std::stop_token credentialStop = {});
     ~Storage();
     Storage(const Storage &) = delete;
     Storage &operator=(const Storage &) = delete;
@@ -65,11 +66,17 @@ class Storage {
     // While firstRun is true, only preferences/workspace are saved, not profiles.
     // Global presence inheritance is valid only for channel overrides, not the global mode.
     // Saves canonical people_mode; legacy people_visible is accepted only on load.
-    void save(const Model &);
+    void save(Model &);
     // Writes only the validated connection profiles, including the first-run sentinel.
-    void saveProfiles(const Model &);
+    void saveProfiles(Model &);
     // Preferences only: pin lifecycle edits leave retained Source state untouched.
-    void saveSettings(const Settings &);
+    void saveSettings(Settings &);
+    static string serverPassword(const ServerConfig &, std::stop_token = {});
+    static string identityPassword(const Identity &, std::stop_token = {});
+    static string identityPassword(const string &password, const string &reference,
+                                   std::stop_token = {});
+    static bool hasUploadPassword(const UploadConfig &);
+    static string uploadPassword(const UploadConfig &, std::stop_token = {});
     // Seed on restore/reopen; initialize=false preserves this session's replay exclusions.
     void seedChatActivity(Buffer &, bool initialize = true);
     // Per-buffer ID upsert; matching own-echo labels replace earlier pending ghost IDs.
@@ -93,14 +100,16 @@ class Storage {
     // Oldest-to-newest by seconds, server-time nanoseconds, then durable history order.
     // before is a stored message ID or RFC3339 server time (exclusive).
     // Positive channel/query windows exclude presence and provisional own local echoes.
-    // limit=-1 returns every retained row, for validated source jumps.
+    // limit=-1 returns every retained row.
     vector<Message> history(const string &buffer, int limit = 200, const string &before = "");
+    vector<Message> historyAround(const string &buffer, const Message &anchor);
     // Visit eligible SMART speakers from the positive history window.
     // Each nick view is valid only during the callback.
     void visitRecentSpeakers(const string &buffer, int limit,
                              const std::function<void(std::string_view, int64_t)> &visit);
     // Indexed exact lookup, including rows outside the in-memory history tail.
     std::optional<Message> message(const string &buffer, const string &id);
+    bool ownReplyTarget(const string &buffer, const string &id);
     std::optional<Message> historyReplay(const string &buffer, const Message &);
     // Immutable identity and durable tie rank only; never loads message bodies/reactions.
     std::optional<std::pair<int64_t, int64_t>> messagePosition(const string &buffer,
@@ -119,6 +128,13 @@ class Storage {
     // Authoritative source metadata, including intentionally closed conversations.
     // Missing/incomplete metadata and synthetic/server buffers fail closed.
     std::optional<Buffer> sourceBuffer(const string &id);
+    vector<Message> collection(const Model &, Collection, const CollectionFilter &,
+                               const std::function<bool(const string &, std::string_view)> &);
+    bool toggleBookmark(const string &buffer, const string &id, bool removeOnly);
+    std::optional<bool> recordReaction(const string &buffer, const Message &, const Event &,
+                                       const string &actorKey);
+    string nickNote(const string &server, const string &nickKey);
+    void saveNickNote(const string &server, const string &nickKey, const string &note);
     // All retained incoming mentions, oldest-first per source; backfills positive
     // classifications using only a known current network nickname/casemapping.
     map<string, Buffer> mentionSources(const map<string, Network> &networks);

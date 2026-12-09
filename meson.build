@@ -36,6 +36,7 @@ openssl_dep = dependency('openssl')
 threads_dep = dependency('threads')
 curl_dep = dependency('libcurl', version: '>=7.85.0')
 webp_dep = dependency('libwebp')
+zlib_dep = dependency('zlib')
 xml_dep = dependency('libxml-2.0')
 mpv_dep = dependency('mpv')
 hunspell_dep = dependency('hunspell')
@@ -47,19 +48,21 @@ sdl_dep = dependency('sdl3')
 sdl_mixer_dep = dependency('sdl3-mixer')
 glib_dep = dependency('glib-2.0')
 gio_dep = dependency('gio-2.0')
+secret_dep = dependency('libsecret-1', version: '>=0.19.0')
 json_dep = dependency('nlohmann_json')
 
 irc_lib = static_library('blastirc-irc',
+  'src/irc/dcc.cpp',
   'src/irc/network.cpp',
   'src/irc/protocol.cpp',
   'src/irc/sts.cpp',
   include_directories: src_inc,
-  dependencies: [openssl_dep, threads_dep],
+  dependencies: [openssl_dep, threads_dep, glib_dep],
 )
 irc_dep = declare_dependency(
   link_with: irc_lib,
   include_directories: src_inc,
-  dependencies: [openssl_dep, threads_dep],
+  dependencies: [openssl_dep, threads_dep, glib_dep],
 )
 avatar_lib = static_library('blastirc-avatar', 'src/avatar.cpp',
   include_directories: src_inc,
@@ -79,14 +82,14 @@ preview_dep = declare_dependency(
   include_directories: src_inc,
   dependencies: [avatar_dep, curl_dep, webp_dep, xml_dep, json_dep, threads_dep, noctalia_ui_codecs_dep],
 )
-upload_lib = static_library('blastirc-upload', 'src/upload.cpp',
+upload_lib = static_library('blastirc-upload', 'src/upload.cpp', 'src/upload_image.cpp',
   include_directories: src_inc,
-  dependencies: [curl_dep, json_dep, threads_dep],
+  dependencies: [curl_dep, json_dep, threads_dep, webp_dep, zlib_dep, noctalia_ui_codecs_dep],
 )
 upload_dep = declare_dependency(
   link_with: upload_lib,
   include_directories: src_inc,
-  dependencies: [curl_dep, json_dep, threads_dep],
+  dependencies: [curl_dep, json_dep, threads_dep, webp_dep, zlib_dep, noctalia_ui_codecs_dep],
 )
 picker_lib = static_library('blastirc-file-picker', 'src/platform/file_picker.cpp',
   include_directories: src_inc,
@@ -97,9 +100,10 @@ picker_dep = declare_dependency(
   include_directories: src_inc,
   dependencies: [gio_dep, threads_dep, upload_dep],
 )
-storage_deps = [sqlite_dep, toml_dep, upload_dep, glib_dep]
+storage_deps = [sqlite_dep, toml_dep, upload_dep, glib_dep, gio_dep, secret_dep]
 asset_dir = get_option('datadir') / 'blastirc' / 'assets'
 app_cpp_args = [
+  '-DBLASTIRC_VERSION="' + meson.project_version() + '"',
   '-DBLASTIRC_ASSET_DIR="' + (get_option('prefix') / asset_dir) + '"',
   '-DBLASTIRC_FONT_DIR="' + get_option('font_dir') + '"',
   '-DBLASTIRC_EMOJI_DIR="' + get_option('emoji_dir') + '"',
@@ -129,7 +133,7 @@ word_completion_dep = declare_dependency(
 
 app_deps = [irc_dep, avatar_dep, preview_dep, picker_dep, spell_dep, word_completion_dep, noctalia_ui_codecs_dep,
   mpv_dep, sdl_dep, sdl_mixer_dep, fontconfig_dep] + storage_deps
-application_sources = files('src/application.cpp', 'src/application_history.cpp')
+application_sources = files('src/application.cpp', 'src/application_history.cpp', 'src/application_dcc.cpp')
 app_core_sources = application_sources + files(
   'src/desktop_core.cpp',
   'src/desktop_model.cpp',
@@ -177,6 +181,12 @@ if wayland_protocols_dep.found()
     app_protocols += [[background_effect, background_effect_xml]]
     app_protocol_cpp_args += ['-DBLASTIRC_HAVE_BACKGROUND_EFFECT']
   endif
+  idle_notify = 'ext-idle-notify-v1'
+  idle_notify_xml = wayland_protocols_dep.get_variable(pkgconfig: 'pkgdatadir') / 'staging' / 'ext-idle-notify' / (idle_notify + '.xml')
+  if fs.is_file(idle_notify_xml)
+    app_protocols += [[idle_notify, idle_notify_xml]]
+    app_protocol_cpp_args += ['-DBLASTIRC_HAVE_IDLE_NOTIFY']
+  endif
 endif
 app_protocol_sources = []
 foreach protocol : app_protocols
@@ -192,10 +202,11 @@ executable('blastirc',
   'src/main.cpp',
   'src/platform/window.cpp',
   'src/platform/tray.cpp',
+  'src/platform/desktop_services.cpp',
   'src/platform/capture.cpp',
   app_protocol_sources,
   include_directories: src_inc,
-  dependencies: app_deps + [gio_dep],
+  dependencies: app_deps + [gio_dep, curl_dep, json_dep],
   link_whole: app_core,
   cpp_args: app_cpp_args + app_protocol_cpp_args,
   install: true,
@@ -203,6 +214,11 @@ executable('blastirc',
 
 if get_option('tests')
   check_args = ['-UNDEBUG']
+  desktop_services_check = executable('blastirc-desktop-services-check',
+    'tests/desktop_services_check.cpp', 'src/platform/desktop_services.cpp',
+    dependencies: [irc_dep, glib_dep, curl_dep, json_dep],
+    cpp_args: check_args + app_cpp_args)
+  test('desktop_services', desktop_services_check, timeout: 8)
   check_driver_options = get_option('optimization') in ['2', '3'] ? ['optimization=1'] : []
   protocol_check = executable('blastirc-protocol-check', 'src/irc/core_check.cpp',
     dependencies: irc_dep, cpp_args: check_args)
@@ -213,6 +229,9 @@ if get_option('tests')
   test('network', network_check, timeout: 180)
   test('soju-wire', network_check, args: ['--soju'])
   test('tls-pin', network_check, args: ['--tls-pin'])
+  test('proxy-wire', network_check, args: ['--proxy'])
+  test('channel-replies', network_check, args: ['--channel-replies'])
+  test('presence-wire', network_check, args: ['--presence'])
 
   avatar_check = executable('blastirc-avatar-check', 'tests/avatar_check.cpp',
     dependencies: avatar_dep, cpp_args: check_args)
@@ -245,6 +264,10 @@ if get_option('tests')
   upload_check = executable('blastirc-upload-check', 'tests/upload_check.cpp',
     dependencies: [upload_dep, openssl_dep], cpp_args: check_args)
   test('upload', upload_check)
+
+  dcc_check = executable('blastirc-dcc-check', 'tests/dcc_check.cpp',
+    dependencies: [irc_dep, upload_dep], cpp_args: check_args)
+  test('dcc', dcc_check)
 
   ui_check = executable('blastirc-ui-check', 'src/ui/logic_check.cpp',
     include_directories: src_inc, dependencies: [irc_dep, glib_dep], cpp_args: check_args)
@@ -310,11 +333,16 @@ if get_option('tests')
     cpp_args: check_args + app_cpp_args + [
       '-DBLASTIRC_TEST_SHELL="' + find_program('sh').full_path() + '"',
     ])
+  python_test = import('python').find_installation('python3', modules: ['dbus_next'])
+  keyring_fixture = files('tests/secret_service_fixture.py')
   test('native_rename_check', native_ui_check, args: ['rename'])
   test('native_composer_check', native_ui_check, args: ['composer'])
-  test('native_settings_check', native_ui_check, args: ['settings'])
+  test('native_settings_check', python_test, args: keyring_fixture + [native_ui_check, 'settings'])
   test('native_transcript_check', native_ui_check, args: ['transcript'])
-  test('native_shell_check', native_ui_check, args: ['shell'], timeout: 120)
+  test('native_shell_check', python_test, args: keyring_fixture + [native_ui_check, 'shell'], timeout: 120)
+  test('native_sidebar_check', native_ui_check, args: ['sidebar'])
+  test('native_channel_tools', native_ui_check, args: ['channels'])
+  test('native_dcc_check', native_ui_check, args: ['dcc-ui'])
   test('native_media_preview_check', native_ui_check, args: ['media-preview'],
     env: ['ALSOFT_DRIVERS=null'])
 
@@ -323,7 +351,8 @@ if get_option('tests')
     objects: native_ui_core.extract_objects('src/storage.cpp'),
     override_options: check_driver_options,
     include_directories: src_inc, dependencies: [irc_dep] + storage_deps, cpp_args: check_args)
-  test('storage', storage_check)
+  test('storage', python_test, args: keyring_fixture + [storage_check])
+  test('credentials', python_test, args: keyring_fixture + [storage_check, '--keyring'])
 
   fx_check = executable('blastirc-fx-check', 'tests/fx_check.cpp', cpp_args: check_args)
   test('effects_envelopes', fx_check)
@@ -343,7 +372,15 @@ if get_option('tests')
     override_options: check_driver_options,
     include_directories: src_inc, dependencies: [irc_dep, avatar_dep] + storage_deps,
     cpp_args: check_args)
-  test('application', application_check)
+  test('application', python_test, args: keyring_fixture + [application_check])
+  test('application_sidebar_check', application_check, env: ['BLAST_TEST_SIDEBAR=1'])
+  test('attention', application_check, env: ['BLAST_TEST_ATTENTION=1'])
+  test('desktop_application', application_check, env: ['BLAST_TEST_DESKTOP=1'], timeout: 8)
+  test('presence-reducer', application_check, env: ['BLAST_TEST_PRESENCE=1'])
+  test('chat_collections', application_check, env: ['BLAST_TEST_COLLECTIONS=1'])
+  test('composer_wire', application_check, env: ['BLAST_TEST_COMPOSER_WIRE=1'])
+  test('channel_reducer', application_check, env: ['BLAST_TEST_CHANNELS=1'])
+  test('dcc_application', application_check, env: ['BLAST_TEST_DCC=1'])
 
   executable('blastirc-network-probe', 'tests/integration/network_probe.cpp',
     include_directories: src_inc, dependencies: irc_dep, cpp_args: check_args)
@@ -363,6 +400,8 @@ install_data('assets/icon.png',
 install_subdir('noctalia-template', install_dir: get_option('datadir') / 'blastirc')
 install_data('packaging/io.github.trevarj.blastirc.desktop',
   install_dir: get_option('datadir') / 'applications')
+install_data('packaging/io.github.trevarj.blastirc.metainfo.xml',
+  install_dir: get_option('datadir') / 'metainfo')
 
 license_dir = get_option('datadir') / 'licenses' / 'blastirc'
 install_data('LICENSE', install_dir: license_dir)

@@ -551,8 +551,37 @@ def _refresh_upload_region(ctx):
     return gui.read_layout(ctx['preferences'])['conversation']['rect']
 
 
+def _refresh_upload_submit_rect(ctx, frame=None):
+    if frame is None:
+        gui.move_pointer(ctx['window'], 8, 8)
+        frame = gui.native_rgb_capture(ctx['window'])
+    x, y, width, height = _refresh_upload_region(ctx)
+    colors_file = Path(ctx['preferences']).with_name('noctalia.toml')
+    primary = (tomllib.loads(colors_file.read_text())['colors']['primary']
+               if colors_file.is_file() else '#A8C7FA')
+    color = tuple(int(primary[start:start + 2], 16) for start in (1, 3, 5))
+    zoom = ctx['args'].zoom
+    bounds = (x, y + height * .65, width, height * .35)
+    controls = []
+    for candidate in gui.native_marker_components(frame, bounds, color):
+        left, top, right, bottom = candidate['bbox']
+        if (44 * zoom <= right - left <= 120 * zoom and
+                24 * zoom <= bottom - top <= 42 * zoom and
+                candidate['pixels'] >= (right - left) * (bottom - top) / 2):
+            controls.append((left, top, right - left, bottom - top))
+    return controls[0] if len(controls) == 1 else None
+
+
 def _refresh_upload_action(ctx, text):
-    upload.click_label(ctx['window'], ctx['destination'], text, region=_refresh_upload_region(ctx))
+    window, destination = ctx['window'], ctx['destination']
+    if text not in ('Upload', 'Review text'):
+        upload.click_label(window, destination, text, region=_refresh_upload_region(ctx), psm=11)
+        return
+    x, y, width, height = gui.SESSION.until(f'native {text} button in the upload footer',
+                                           lambda: _refresh_upload_submit_rect(ctx))
+    marker = gui.GUI_DEBUG[window][1].stat().st_size
+    gui.click(window, x + width / 2, y + height / 2)
+    gui.await_native_frame(window, marker, re.compile(r'wl_pointer[@#]\d+\.button\('))
 
 
 
@@ -570,8 +599,7 @@ def _refresh_upload_image(ctx, label):
         a, b = (item['bbox'] for item in blocks)
         if not (a[2] <= b[0] and max(a[1], b[1]) < min(a[3], b[3])):
             return False
-        upload_box = upload.label_rect(ctx['window'], ctx['destination'], 'Upload',
-                                       region=_refresh_upload_region(ctx))
+        upload_box = _refresh_upload_submit_rect(ctx, frame)
         return blocks if upload_box and max(a[3], b[3]) < upload_box[1] else False
     blocks = gui.SESSION.until('actual decoded local upload image before Upload', decoded)
     return {'decoded_color_blocks': blocks, 'capture': str(gui.capture_window(
@@ -579,6 +607,8 @@ def _refresh_upload_image(ctx, label):
 
 
 def run_upload(ctx):
+    from PIL import PngImagePlugin
+
     evidence = []
     fixture = ctx['cleanup'].enter_context(upload.UploadServer(ctx['lab']))
     upload.set_upload_settings(ctx['proc'], ctx['window'], ctx['preferences'],
@@ -593,9 +623,12 @@ def run_upload(ctx):
     output = Path(ctx['destination']).with_name('refresh-private-upload-portals')
     output.mkdir(mode=0o700, exist_ok=True)
     previous_env = dict(ctx['env'])
+    ctx['env']['XDG_DESKTOP_PORTAL_DIR'] = os.environ['BLASTIRC_PORTAL_BACKEND_DIR']
+    ctx['env']['FONTCONFIG_FILE'] = os.environ['BLASTIRC_SCREENSHOT_FONTCONFIG']
     services = ctx['cleanup'].enter_context(
-        upload.DesktopServices(ctx['env'], output, Path(portal), Path(backend)))
+        upload.DesktopServices(ctx['env'], output, Path(portal), Path(backend), reuse_bus=True))
     ctx['cleanup'].callback(lambda: (ctx['env'].clear(), ctx['env'].update(previous_env)))
+    services.spawn('permission-store', [str(Path(portal).with_name('xdg-permission-store'))])
     services.start_portals()
     _refresh_restart(ctx, 'uploads', {key: json.dumps(value) if not isinstance(value, bool)
         else str(value).lower() for key, value in settings.items()})
@@ -605,15 +638,22 @@ def run_upload(ctx):
     pixels.save(image_path)
     image_path.chmod(0o600)
     image = image_path.read_bytes()
+    metadata = PngImagePlugin.PngInfo()
+    metadata.add_text('Author', 'Private clipboard fixture name')
+    metadata.add_itxt('Description', 'Synthetic private location café')
+    pixels.save(image_path, pnginfo=metadata)
+    private_image = image_path.read_bytes()
+    assert private_image != image
     window = ctx['window']
     # Native paste from a NONEMPTY composer must bypass the empty-only accessory gate.
     draft = 'keep this draft '
     upload.focus_composer(window)
     gui.type_text(draft)
-    _refresh_clipboard(ctx, image, 'image/png')
+    _refresh_clipboard(ctx, private_image, 'image/png')
     gui.framed_keys(window, 'ctrl+v')
     gui.SESSION.until('image paste native review', lambda:
-        upload.label_rect(window, ctx['destination'], 'Upload', region=_refresh_upload_region(ctx)))
+        upload.label_rect(window, ctx['destination'], 'Review attachment',
+                          region=_refresh_upload_region(ctx), psm=11))
     assert fixture.requests.empty(), 'image paste auto-uploaded before review'
     pasted_preview = _refresh_upload_image(ctx, 'clipboard')
     # This is the only Choose control in the panel; do not OCR-pin its ellipsis.
@@ -639,10 +679,11 @@ def run_upload(ctx):
     gui._composer_native(window, draft, len(draft), len(draft))
     gui.clear_draft()
     # SourceClipboard must also consume the offered image through the source chooser.
-    _refresh_clipboard(ctx, image, 'image/png')
+    _refresh_clipboard(ctx, private_image, 'image/png')
     _refresh_source(ctx, 2)
     gui.SESSION.until('SourceClipboard image review', lambda:
-        upload.label_rect(window, ctx['destination'], 'Upload', region=_refresh_upload_region(ctx)))
+        upload.label_rect(window, ctx['destination'], 'Review attachment',
+                          region=_refresh_upload_region(ctx), psm=11))
     assert fixture.requests.empty(), 'SourceClipboard uploaded without explicit confirmation'
     source_preview = _refresh_upload_image(ctx, 'source-clipboard')
     _refresh_upload_action(ctx, 'Upload')
@@ -661,10 +702,8 @@ def run_upload(ctx):
     lines = ['Synthetic text upload café 猫 ' + ('wrapped content ' * 9),
              'second line e\u0301', *('retained line ' + str(i) for i in range(14))]
     text = '\n'.join(lines)
-    gui.SESSION.until('native text upload editor', lambda:
-        upload.label_rect(window, ctx['destination'], 'Review text', region=_refresh_upload_region(ctx)))
-    _, action_top, _, _ = upload.label_rect(window, ctx['destination'], 'Review text',
-        region=_refresh_upload_region(ctx))
+    _, action_top, _, _ = gui.SESSION.until('native text upload editor footer',
+                                           lambda: _refresh_upload_submit_rect(ctx))
     panel_x, panel_y, panel_width, panel_height = _refresh_upload_region(ctx)
     def upload_editor_state(expected):
         state = gui.native_input_state(window)
@@ -754,7 +793,10 @@ def run_upload(ctx):
                 'Generic file retained the previous image preview instead of honest metadata'
         _refresh_upload_action(ctx, 'Upload')
         request = _refresh_multipart(fixture, payload, mime)
-        assert request['filename'] == selected_file.name, 'Native picker upload lost the selected filename'
+        expected_name = 'image.png' if mime == 'image/png' else selected_file.name
+        assert request['filename'] == expected_name, request
+        if mime == 'image/png':
+            assert selected_file.read_bytes() == private_image, 'Review changed the original file'
         url = fixture.endpoint.replace('/upload', '/file/' + selected_file.name)
         fixture.responses.put((201, url))
         upload.focus_composer(window)
@@ -3968,13 +4010,6 @@ def _notification_activation(token, surface=r'\d+'):
 
 def run_notifications(ctx):
     """Observe actionable native notifications on the owned bus and compositor."""
-    output = Path(ctx['destination']).with_name('refresh-private-notifications')
-    output.mkdir(mode=0o700, exist_ok=True)
-    previous_env = dict(ctx['env'])
-    # Keep bus + consumer alive until the parent finishes its owned application.
-    # ExitStack ordering stops the service before stopping its bus.
-    ctx['cleanup'].enter_context(upload.DesktopServices(ctx['env'], output, None, None))
-    ctx['cleanup'].callback(lambda: (ctx['env'].clear(), ctx['env'].update(previous_env)))
     service = ctx['cleanup'].enter_context(
         _RefreshNotificationService(ctx['env']['DBUS_SESSION_BUS_ADDRESS']))
     typing = tomllib.loads(Path(ctx['preferences']).read_text()).get('typing', {})
@@ -3998,8 +4033,8 @@ def run_notifications(ctx):
             selected = any(item['name'] == workspace and item['focused']
                            for item in gui.SESSION.ipc('get_workspaces'))
             return bool(leave) and selected
-        gui.SESSION.until('owned native keyboard leave before actual IRC mention', unfocused)
-        body = (ctx['own_nick'] + ': Copper telescope <b>NOT MARKUP</b> & '
+        gui.SESSION.until('owned native keyboard leave before direct message', unfocused)
+        body = ('Copper telescope <b>NOT MARKUP</b> & '
                 '<img src="file:///synthetic-not-real"> "quoted" \'single\' café')
         ctx['observer'].send('PRIVMSG ' + ctx['own_nick'] + ' :' + body)
         row = (ctx['query_id'], ctx['query_target'], body, 0, 0)
@@ -4017,7 +4052,7 @@ def run_notifications(ctx):
         expected_body = (body.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
                         .replace('"', '&quot;').replace("'", '&apos;'))
         assert notification['body'] == expected_body, notification
-        assert notification['summary'] == ctx['query_target'] + ' in ' + ctx['query_target'], notification
+        assert notification['summary'] == 'Direct message from ' + ctx['query_target'], notification
         assert notification['notification_id'] > 0 and notification['sender'].startswith(':'), notification
         # Freedesktop image-path takes precedence over app_icon for a single image.
         icon_path = notification['image_path'] or notification['app_icon']
@@ -4053,7 +4088,7 @@ def run_notifications(ctx):
         ]
         assert sorted((item['summary'], item['body']) for item in burst_notifications) == sorted([
             (f'2 mentions in {channel}', latest),
-            (f'{nick} in {nick}', direct),
+            (f'Direct message from {nick}', direct),
             (f'{nick} in {channel}', other),
         ]), burst_notifications
         gui.wait_messages(ctx['proc'], ctx['database_path'], ctx['expected_messages'])
@@ -4104,6 +4139,17 @@ def run_notifications(ctx):
                 marker = trace.stat().st_size
                 gui.SESSION.ipc('command', 'workspace ' + json.dumps(workspace))
                 gui.SESSION.until('owned native keyboard leave before the next click', unfocused)
+
+        focused_body = 'Focused direct message without a mention'
+        ctx['observer'].send(f'PRIVMSG {ctx["own_nick"]} :{focused_body}')
+        ctx['expected_messages'].append((ctx['query_id'], nick, focused_body, 0, 0))
+        gui.wait_messages(ctx['proc'], ctx['database_path'], ctx['expected_messages'])
+        try:
+            focused_notification = service.records.get(timeout=1)
+        except queue.Empty:
+            pass
+        else:
+            raise AssertionError(f'Focused direct message raised a toast: {focused_notification}')
 
         evidence = {'transport': 'BlastIRC GIO -> owned private D-Bus Notify',
             'service_owned_before_restart': service.owned, 'service_methods': list(service.methods),
@@ -9555,18 +9601,17 @@ def run_muted_unread(ctx):
         saved()
         layout = gui.read_layout(prefs)
         region, item = gui.SESSION.until('inactive unread channel label', sidebar_row)
+        local_plates = plates(region)
+        local_words, local_badge = [], None
         if muted:
-            local_box = badge_box
+            assert not local_plates, ('Ordinary muted unread has a sidebar badge', local_plates)
         else:
-            local_plates = plates(region)
             assert len(local_plates) == 1, ('Expected one actual local unread plate', local_plates)
-            local_box = local_plates[0]
-        left, top, right, bottom = local_box
-        local_words, local_badge = _policy_chip_words(
-            ctx, gui.native_rgb_capture(w), (left-4*z, top-4*z, right+4*z, bottom+4*z),
-            16*z, 'muted-unread-' + label + '-local-badge', either_ink=True, allow_square=True)
-        assert any(text == '1' for text, box in local_words), (
-            'Native local badge does not retain unread numeral 1', muted, local_words, local_badge)
+            left, top, right, bottom = local_plates[0]
+            local_words, local_badge = _policy_chip_words(
+                ctx, gui.native_rgb_capture(w), (left-4*z, top-4*z, right+4*z, bottom+4*z),
+                16*z, 'muted-unread-' + label + '-local-badge', either_ink=True, allow_square=True)
+            assert any(text == '1' for text, box in local_words), (local_words, local_badge)
         rail = layout['rail']['rect']
         # The selected avatar's primary outline touches its same-color badge.
         # Locate dense native fill rows in the badge lane, not a reconstructed
@@ -9672,7 +9717,7 @@ def run_muted_unread(ctx):
     evidence['muted_read_action'] = read_action('muted', False)
     assert not plates(badge_region), 'Muted local badge retained undimmed primary fill'
     assert _policy_crop(before_image, badge_box) != _policy_crop(muted_image, badge_box), (
-        'Local unread badge did not dim on mute', badge_box)
+        'Local unread badge did not disappear on mute', badge_box)
     evidence['muted_hidden'] = hidden('muted', False, 0)
     evidence['unmute'] = toggle('Unmute', False)
     evidence['restored'], restored_image, _ = expanded('restored', 1, False)
@@ -9685,7 +9730,7 @@ def run_muted_unread(ctx):
     evidence['retained_buffers'] = pending['buffers']
     evidence['retained_history_rows'] = len(pending['messages'])
     evidence['target_never_selected_after_arrival'] = True
-    evidence['local_badge_dimmed_and_restored_ltrb'] = badge_box
+    evidence['local_badge_hidden_and_restored_ltrb'] = badge_box
     gui.set_navigation(p, w, prefs, db, 'expanded', 'muted-unread-click-read')
     _, point = read_slot()
     marker = gui.GUI_DEBUG[w][1].stat().st_size
@@ -11276,10 +11321,10 @@ def run_operator_tools(ctx):
                          'revocation_wire': revoked, 'grant_wire': granted,
                          'server_prefix': status(own), 'capture': capture('authorized-real-op')})
 
-        toggle('Invite only (+i)')
+        toggle('Invite only')
         enabled = wire_mode('+i', actor=own)
         capture('safe-mode-enabled')
-        toggle('Invite only (+i)')
+        toggle('Invite only')
         disabled = wire_mode('-i', actor=own)
         observer.send('MODE ' + channel)
         snapshot = observer.wait(lambda command, params, prefix:
@@ -11288,6 +11333,10 @@ def run_operator_tools(ctx):
         control('Refresh bans')
         caption('No server bans')
         assert query_bans() == []
+        earlier_mask = '*!*@operator-earlier.invalid'
+        observer.send('MODE ' + channel + ' +b ' + earlier_mask)
+        wire_mode('+b', earlier_mask, actor=ctx['query_target'])
+        caption('1 server bans')
         seek_input('')
         gui.type_text(mask)
         gui._composer_native(w, mask, len(mask), len(mask))
@@ -11297,14 +11346,24 @@ def run_operator_tools(ctx):
         capture('explicit-ban-confirmation')
         painted_action('Add ban?')
         added = wire_mode('+b', mask, actor=own)
-        assert query_bans() == [mask]
-        control('Refresh bans')
-        caption('1 server bans')
+        assert set(query_bans()) == {earlier_mask, mask}
+        caption('2 server bans')
         seek_input(mask)
         gui.framed_keys(w, 'shift+Tab')
         selection = gui.open_native_popup(w, lambda: gui.key('Return'))
         captures.append(str(gui.capture_native_popup(w, selection, destination,
                                                     'operator-tools-real-ban-list')))
+        # Removing the first row while the dropdown is open shifts the remaining mask to index 0.
+        trace = gui.GUI_DEBUG[w][1]
+        marker = trace.stat().st_size
+        observer.send('MODE ' + channel + ' -b ' + earlier_mask)
+        wire_mode('-b', earlier_mask, actor=ctx['query_target'])
+        destroyed = re.compile(rf"xdg_popup[@#]{selection['popup']}\.destroy\(".encode())
+        gui.SESSION.until('live ban update destroys the stale native popup',
+                          lambda: destroyed.search(trace.read_bytes()[marker:]))
+        caption('1 server bans')
+        # Return without refocusing: dismissal must leave focus on the mask selector.
+        selection = gui.open_native_popup(w, lambda: gui.key('Return'))
         gui.popup_keys(w, selection, 'Home', 'Return')
         control('Remove selected ban…')
         caption('Remove ban?')

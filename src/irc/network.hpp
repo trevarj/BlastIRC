@@ -1,5 +1,6 @@
 #pragma once
 #include "../model.hpp"
+#include "dcc.hpp"
 #include <memory>
 
 namespace blast {
@@ -46,8 +47,8 @@ struct HistoryRequest {
 // No retries on uncertain delivery. Only explicit multiline rejection retries
 // once as legacy chunks, retaining the first attempt label without a false error.
 // caps: params enabled cap NAMES, tags cap name -> advertised value.
-// network: tags[kind] is isupport/bouncer/metadata/monitor/rename/standard-reply/
-// invite/account/chghost/setname/relaymsg/search/netsplit/netjoin/latency/raw;
+// network: tags[kind] is isupport/bouncer/metadata/monitor/peer-presence/rename/
+// standard-reply/invite/account/chghost/setname/relaymsg/search/netsplit/netjoin/latency/raw;
 // command in tags[command]. ISUPPORT tags are a complete current snapshot,
 // including CASEMAPPING/CHANTYPES/PREFIX; absent tokens have been removed.
 // network kind=isupport-settled marks end of registration (376/422), including
@@ -57,13 +58,14 @@ struct HistoryRequest {
 // (params[0] for METADATA, params[1] after the numeric's recipient for 761/766).
 // Params remain untouched: missing METADATA value and 766 mean deletion; an
 // explicit empty METADATA/761 value is retained. text is the value, not 766 prose.
-// draft/metadata-2 requires batch. On Ready or later enable, SUB avatar precedes
+// draft/metadata-2 requires batch. SUB prioritizes avatar, bounded by max-subs, before
 // SYNC of live joined channels, preserving pre-Ready 774 deadlines; own JOIN also
 // synchronizes. If subscriptions are unavailable (max-subs=0), GET avatar replaces
 // SUB/SYNC and 774 is ignored. Subscribed 774 retries wait at least RetryAfter
 // seconds (5 if absent), coalesce per joined channel, and follow live RENAME/CASEMAPPING.
 // PART/KICK/disconnect or loss of either cap cancel retries; cap loss also purges
 // metadata held behind multiline batches. Updates require both caps currently active.
+// peer-presence: target is the watched nick; tags[presence] gives its current state.
 // rename: target old channel, params[1] new channel, text optional reason;
 // live renames retarget pending echo/reaction/history/typing/metadata bookkeeping.
 // latency.text is milliseconds. Search messages retain target and tags[search]=1.
@@ -150,9 +152,12 @@ class NetworkClient {
     NetworkClient &operator=(const NetworkClient &) = delete;
     void start();
     void stop();
+    bool matchesProxy(const std::optional<irc::ProxyConfig> &) const;
     void send(const string &target, const string &text, const string &reply = "",
               const string &submission = "", const string &fallbackNick = "");
     void command(const string &line, const string &submission = "", const string &commandId = "");
+    void dccFile(const string &target, string ctcp, dcc::SignalReceipt receipt = {},
+                 const string &peerHost = {}, const string &peerAccount = {});
     void sojuMutation(const string &command, const string &id,
                       const std::map<string, string> &attributes);
     void history(const HistoryRequest &request);
@@ -160,6 +165,9 @@ class NetworkClient {
     // First target is viewed; foreground work follows, then remaining ordered initial targets.
     // Only pending work is reprioritized or canceled; sent requests always complete.
     void prioritizeHistory(const vector<string> &targets);
+    void watchPeers(vector<string> targets);
+    void readProfile(const string &target);
+    void publishProfile(const map<string, string> &fields);
     void cancelInitialHistory(const string &target);
     void markRead(const string &target, const string &timestamp);
     void typing(const string &target, const string &state);

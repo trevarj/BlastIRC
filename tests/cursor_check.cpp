@@ -10,6 +10,7 @@
 #include <core/timer_manager.h>
 #include <cstdio>
 #include <pango/pangocairo.h>
+#include <render/animation/animation_manager.h>
 #include <render/animation/motion_service.h>
 #include <render/gl_shared_context.h>
 #include <render/render_context.h>
@@ -508,9 +509,104 @@ void nativeCheck(bool pixelsOnly) {
         RenderContext context;
         context.initialize(shared);
         pixelPartitionCheck(display, context);
+        ScaledRenderer renderer(context, 1.F);
+        {
+            auto &motion = MotionService::instance();
+            const bool wasEnabled = motion.enabled();
+            const float previousSpeed = motion.speed();
+            motion.setEnabled(true);
+            motion.setSpeed(1.F);
+
+            AnimationManager animations;
+            Input input;
+            input.setAnimationManager(&animations);
+            input.setMultiline(true);
+            input.setFontFamily("monospace");
+            input.setFontSize(24);
+            input.setCaretStyle(Input::CaretShape::Box, Input::CaretBlink::Off, true);
+            InputDispatcher dispatcher;
+            dispatcher.setSceneRoot(&input);
+            dispatcher.setFocus(input.inputArea());
+            const auto key = [&](std::uint32_t sym, std::uint32_t utf32 = 0) {
+                dispatcher.keyEvent(sym, utf32, 0, true);
+                dispatcher.keyEvent(sym, utf32, 0, false);
+                input.layout(renderer);
+            };
+
+            input.setValue("abé");
+            input.measure(renderer, LayoutConstraints::exact(240, 80));
+            input.setSize(240, 80);
+            input.layout(renderer);
+            const Node *viewport = nullptr;
+            const Node *caret = nullptr;
+            for (const auto &child : input.children())
+                if (child->clipChildren())
+                    for (const auto &layer : child->children())
+                        if (layer->type() == NodeType::Rect && layer->zIndex() == 1) {
+                            viewport = child.get();
+                            caret = layer.get();
+                        }
+            assert(viewport && caret && caret->visible());
+            const auto inserted = input.textInputState();
+            const float insertedX = caret->x(), rowY = caret->y(), cellWidth = caret->width();
+            input.setValue("ab");
+            input.layout(renderer);
+            const auto before = input.textInputState();
+            const float beforeX = caret->x();
+            const float midpoint = (beforeX + insertedX) / 2;
+            assert(before.cursorRectX < inserted.cursorRectX &&
+                   before.cursorRectY == inserted.cursorRectY);
+            input.setCaretGlide(true);
+            input.layout(renderer);
+
+            const auto expectInsertion = [&] {
+                const auto state = input.textInputState();
+                assert(input.value() == "abé" && state.cursor == 4 && state.anchor == 4 &&
+                       sameImeRect(state, inserted));
+            };
+            const auto expectInFlight = [&] {
+                assert(caret->visible() && beforeX < caret->x() && caret->x() < insertedX &&
+                       near(caret->y(), rowY) && near(caret->width(), cellWidth));
+            };
+            key(XKB_KEY_eacute, U'é');
+            expectInsertion();
+            expectInFlight();
+            assert(caret->x() < midpoint);
+            std::this_thread::sleep_for(150ms);
+            animations.tick(0);
+            input.layout(renderer);
+            expectInsertion();
+            assert(near(caret->x(), insertedX));
+
+            key(XKB_KEY_BackSpace);
+            assert(input.value() == "ab" && input.cursorPosition() == 2 &&
+                   sameImeRect(input.textInputState(), before));
+            expectInFlight();
+            assert(caret->x() > midpoint);
+            key(XKB_KEY_Left);
+            const auto navigated = input.textInputState();
+            float sceneX = 0, sceneY = 0;
+            Node::mapToScene(viewport, caret->x(), caret->y(), sceneX, sceneY);
+            assert(navigated.cursor == 1 && navigated.anchor == 1 &&
+                   std::lround(sceneX) == navigated.cursorRectX && !animations.hasActive());
+
+            key(XKB_KEY_End);
+            key(XKB_KEY_eacute, U'é');
+            expectInFlight();
+            motion.setEnabled(false);
+            input.layout(renderer);
+            expectInsertion();
+            assert(near(caret->x(), insertedX));
+            key(XKB_KEY_BackSpace);
+            assert(input.value() == "ab" && near(caret->x(), beforeX) &&
+                   sameImeRect(input.textInputState(), before));
+            dispatcher.setFocus(nullptr);
+            dispatcher.setSceneRoot(nullptr);
+            motion.setSpeed(previousSpeed);
+            motion.setEnabled(wasEnabled);
+        }
         if (pixelsOnly)
             return;
-        ScaledRenderer renderer(context, 1.F);
         // The block and inverse glyph use exactly the native cell/layout, never the IME edge.
         const bool initialMotion = MotionService::instance().enabled();
         MotionService::instance().setEnabled(false);

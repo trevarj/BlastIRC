@@ -3713,6 +3713,7 @@ void EditorStore::Impl::Composer::sync() {
     }
     input->setCaretStyle(shape, blink, trail, style,
                          std::chrono::milliseconds(settings.cursorSmoothBlinkMs));
+    input->setCaretGlide(motion);
     if (!visibleInScene(*this))
         input->resetCaretEffects();
     replyScratch.clear();

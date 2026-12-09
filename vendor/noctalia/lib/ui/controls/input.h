@@ -47,6 +47,7 @@ public:
       CaretTrailStyle style = CaretTrailStyle::Classic,
       std::chrono::milliseconds smoothBlinkInterval = std::chrono::milliseconds(1500)
   );
+  void setCaretGlide(bool enabled);
   // Paint state only. Call on buffer identity changes, pane hiding and external geometry changes.
   void resetCaretEffects();
   void setWindowActive(bool active);
@@ -215,12 +216,18 @@ private:
   bool removePreeditText();
   void applyVisualState();
   void updateDisplayText();
-  void requestCaretUpdate();
-  void updateInteractiveGeometry();
+  void requestCaretUpdate(bool snapGlide = true);
+  void updateInteractiveGeometry(bool laidOut = false);
   bool caretPaintEligible() const;
   LayoutRect caretViewport() const;
-  void updateCaretPaint(float cellX, float cellWidth);
+  void updateCaretPaint(float cellX, float cellWidth, int lineIndex, bool laidOut);
+  void paintCaretRect(const LayoutRect& rect);
+  bool caretGlideEligible() const;
+  void resetCaretGlide();
+  void paintCaretGlide(float offset);
+  void updateCaretGlide(const LayoutRect& rect, const LayoutRect& viewport, int lineIndex);
   bool caretTrailEligible() const;
+  void resetCaretTrail();
   void updateCaretTrail();
   void applyCaretStyle(Color color);
   void clearFromButton();
@@ -289,7 +296,7 @@ private:
   void syncSelectionLineRects(std::size_t count);
   void updateProjectedSelection();
 
-  void markTextContentChanged();
+  void markTextContentChanged(bool glide = false);
   void rebuildCursorStops(Renderer& renderer);
   void rebuildCursorStopsFull(Renderer& renderer);
   void recomputeContentLeadSlack(Renderer& renderer, float width, bool showClearButton);
@@ -364,6 +371,15 @@ private:
   std::optional<Color> m_foreground, m_selectionBackground, m_selectionForeground, m_caretColor;
   float m_cursorRenderScale = 1.0F;
   LayoutRect m_caretInsertionRect;
+  struct CaretGlideGeometry {
+    LayoutRect rect, viewport;
+    float insertionX, scale, scrollX, scrollY;
+    int lineIndex, lastLine;
+  };
+  std::optional<CaretGlideGeometry> m_caretGlideGeometry;
+  float m_caretGlideOffset = 0.0F;
+  bool m_caretGlideEnabled = false;
+  bool m_caretGlidePending = false;
   CaretShape m_caretShape = CaretShape::Line;
   CaretBlink m_caretBlink = CaretBlink::Step;
   bool m_caretTrailEnabled = false;

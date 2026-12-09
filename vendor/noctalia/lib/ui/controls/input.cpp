@@ -38,6 +38,7 @@
 #include <numbers>
 #include <optional>
 #include <string>
+#include <utility>
 #include <wayland-client-protocol.h>
 
 namespace {
@@ -58,6 +59,8 @@ namespace {
   constexpr auto kCursorSmoothBlinkDelay = std::chrono::milliseconds(500);
   constexpr auto kCursorBlinkIdle = std::chrono::seconds(15);
   constexpr auto kCursorBlinkSample = std::chrono::milliseconds(16);
+  constexpr float kCaretGlideMs = 120.0F;
+  constexpr float kCaretGlideCellFraction = 0.85F;
   constexpr auto kCursorTrailDwell = std::chrono::milliseconds(1);
   constexpr auto kCursorTrailSample = std::chrono::milliseconds(10);
   constexpr float kTextInnerInset = 3.0F;
@@ -401,7 +404,7 @@ Input::Input() {
       if (alive.expired() || m_inputArea == nullptr || !m_inputArea->focused()) {
         return;
       }
-      requestCaretUpdate();
+      if (!m_caretGlidePending) requestCaretUpdate(false);
     });
     if (m_onFocusGain) {
       m_onFocusGain();
@@ -429,6 +432,7 @@ Input::Input() {
   });
   area->setOnPress([this](const InputArea::PointerData& data) {
     if (data.button == BTN_RIGHT) {
+      if (data.pressed) resetCaretGlide();
       m_primaryPointerSelecting = false;
       if (data.pressed && m_onContextMenu) {
         auto callback = m_onContextMenu;
@@ -437,6 +441,7 @@ Input::Input() {
       return;
     }
     if (data.pressed) {
+      resetCaretGlide();
       m_primaryPointerSelecting = data.button == BTN_LEFT;
       const float textStartX = m_horizontalPadding + kTextInnerInset;
       std::size_t offset = m_multiline
@@ -506,6 +511,7 @@ Input::Input() {
   area->setOnMotion([this](const InputArea::PointerData& data) {
     if (m_inputArea->focused()) revealCursor();
     if (m_inputArea != nullptr && m_inputArea->pressed() && m_primaryPointerSelecting) {
+      resetCaretGlide();
       if (m_textMetricsDirty) return;
       resetUndoCoalescing();
       m_goalCaretX = -1.0F;
@@ -564,6 +570,7 @@ Input::Input() {
       if (delta == 0.0F) {
         return false;
       }
+      resetCaretGlide();
       const float previous = m_scrollOffsetY;
       m_scrollOffsetY += delta;
       clampScrollOffsetY();
@@ -673,6 +680,7 @@ void Input::restoreEditingState(const EditingState& state, bool preserveScroll) 
   // Same-document model commands are real caret moves, not buffer switches.
   const bool sameDocument = preserveScroll && state.history == m_editHistory;
   if (!sameDocument) resetCaretEffects();
+  else resetCaretGlide();
   const bool textChanged = m_value != state.current.value;
   const auto previousCursor = m_cursorPos;
   const auto previousAnchor = m_selectionAnchor;
@@ -755,8 +763,10 @@ void Input::setCaretStyle(
   const bool blinkChanged =
       m_caretBlink != blink || (blink == CaretBlink::Smooth && m_smoothBlinkInterval != smoothBlinkInterval);
   m_smoothBlinkInterval = smoothBlinkInterval;
-  if (blinkChanged)
+  if (blinkChanged) {
     stopCursorBlink();
+    resetCaretGlide();
+  }
   if (m_caretShape == shape && m_caretBlink == blink && m_caretTrailEnabled == trail && m_caretTrailStyle == style) {
     if (blinkChanged)
       revealCursor();
@@ -781,7 +791,19 @@ void Input::setCaretStyle(
     markLayoutDirty();
 }
 
+void Input::setCaretGlide(bool enabled) {
+  if (m_caretGlideEnabled == enabled) return;
+  m_caretGlideEnabled = enabled;
+  if (!enabled) resetCaretGlide();
+  else if (!m_textMetricsDirty) updateInteractiveGeometry();
+}
+
 void Input::resetCaretEffects() {
+  resetCaretGlide();
+  resetCaretTrail();
+}
+
+void Input::resetCaretTrail() {
   m_trailTimer.stop();
   m_trailTarget.reset();
   if (m_caretTrailNode != nullptr)
@@ -826,6 +848,7 @@ void Input::setTextColors(std::optional<Color> foreground, std::optional<Color> 
                           std::optional<Color> selectionForeground, std::optional<Color> caret) {
   if (m_foreground == foreground && m_selectionBackground == selectionBackground &&
       m_selectionForeground == selectionForeground && m_caretColor == caret) return;
+  resetCaretGlide();
   m_foreground = foreground;
   m_selectionBackground = selectionBackground;
   m_selectionForeground = selectionForeground;
@@ -1025,6 +1048,7 @@ void Input::setPlaceholder(std::string_view placeholder) {
   }
   m_placeholder = std::string(placeholder);
   if (m_value.empty()) {
+    resetCaretGlide();
     updateDisplayText();
     markLayoutDirty();
   }
@@ -1136,6 +1160,7 @@ void Input::setMultiline(bool enabled) {
 
 void Input::setCenterSingleLineVertically(bool enabled) {
   if (m_centerSingleLineVertically != enabled) {
+    resetCaretGlide();
     m_centerSingleLineVertically = enabled;
     markLayoutDirty();
   }
@@ -1189,6 +1214,7 @@ void Input::setTextAlign(TextAlign align) {
   if (m_textAlign == align) {
     return;
   }
+  resetCaretGlide();
   m_textAlign = align;
   markLayoutDirty();
 }
@@ -1246,6 +1272,7 @@ void Input::setEnabled(bool enabled) {
   if (m_enabled == enabled) {
     return;
   }
+  resetCaretGlide();
   m_enabled = enabled;
   if (m_inputArea != nullptr) {
     m_inputArea->setEnabled(enabled);
@@ -1270,6 +1297,7 @@ void Input::setPasswordMaskStyle(PasswordMaskStyle style) noexcept { g_passwordM
 void Input::setReadlineShortcutsEnabled(bool enabled) noexcept { g_readlineShortcuts = enabled; }
 
 void Input::selectAll() {
+  resetCaretGlide();
   resetUndoCoalescing();
   m_selectionAnchor = 0;
   m_cursorPos = m_value.size();
@@ -1311,6 +1339,7 @@ void Input::moveCaretRight(bool shift) {
 }
 
 void Input::clearSelection() {
+  resetCaretGlide();
   resetUndoCoalescing();
   m_selectionAnchor = m_cursorPos;
   updateInteractiveGeometry();
@@ -1352,6 +1381,7 @@ TextInputState Input::textInputState() const {
 }
 
 void Input::textInputApplyEdit(const TextInputEdit& edit) {
+  resetCaretGlide();
   const auto before = currentEditSnapshot();
   auto permanent = before;
   auto start = std::min(permanent.cursorPos, permanent.selectionAnchor);
@@ -1448,12 +1478,18 @@ void Input::textInputActivated(TextInputService& service) { m_textInputService =
 
 void Input::textInputDeactivated(TextInputService& service) {
   if (m_textInputService == &service) {
+    resetCaretGlide();
     m_textInputService = nullptr;
   }
 }
 
-void Input::markTextContentChanged() {
-  resetCaretEffects();
+void Input::markTextContentChanged(bool glide) {
+  if (glide) {
+    resetCaretTrail();
+    m_caretGlidePending = true;
+  } else {
+    resetCaretEffects();
+  }
   m_textMetricsDirty = true;
   m_revealCursorYPending = true;
   markLayoutDirty();
@@ -1562,6 +1598,7 @@ void Input::rebuildCursorStops(Renderer& renderer) {
   const auto generation = renderer.textMetricsGeneration();
   const float scale = renderer.renderScale();
   if (m_metricsGeneration != generation || m_metricsRenderScale != scale) {
+    resetCaretGlide();
     m_metricsGeneration = generation;
     m_metricsRenderScale = scale;
     m_textMetricsDirty = m_logicalStrutDirty = true;
@@ -1812,7 +1849,7 @@ void Input::doLayout(Renderer& renderer) {
     m_clearButtonGlyph->setPosition(buttonSize * 0.5F - glyphCenterX, h * 0.5F - glyphInkCenter);
   }
 
-  updateInteractiveGeometry();
+  updateInteractiveGeometry(true);
   applyVisualState();
   updateCursorVisibility();
   updateTextOverlays(renderer);
@@ -1830,6 +1867,7 @@ void Input::handleKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modi
   // dialog that owns it). Bail before touching members if that happens.
   const std::weak_ptr<int> alive = m_aliveToken;
   if (sym == XKB_KEY_Menu || (sym == XKB_KEY_F10 && modifiers == KeyMod::Shift)) {
+    resetCaretGlide();
     if (m_onContextMenu) {
       auto callback = m_onContextMenu;
       callback(nullptr);
@@ -1842,6 +1880,13 @@ void Input::handleKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modi
   const bool shift = (modifiers & KeyMod::Shift) != 0;
   const bool ctrl = (modifiers & KeyMod::Ctrl) != 0;
   const bool plainPrintableText = isPlainPrintableKey(utf32, modifiers, preedit);
+  const bool glideKey = caretGlideEligible() &&
+      ((plainPrintableText && g_unichar_isprint(utf32) && !g_unichar_ismark(utf32)) ||
+       (!preedit && modifiers == 0 && KeySymbol::isBackspace(sym)));
+  if (!glideKey && (preedit || usesTextGeometry(sym) || KeySymbol::isBackspace(sym) ||
+                    KeySymbol::isDelete(sym) || KeySymbol::isInsert(sym) || (ctrl && (sym == 'v' || sym == 'V')))) {
+    resetCaretGlide();
+  }
 
   // A printable key that doubles as a keybind chord (Space is bound to Validate)
   // is text while the field is focused, not an activation to hand to the panel.
@@ -1914,18 +1959,20 @@ void Input::handleKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modi
   auto previousPreedit = m_editValidator && m_preeditBase
       ? std::optional<EditingState>(editingState()) : std::nullopt;
   std::optional<KeyEdit> keyEdit;
+  bool glideEdit = false;
   const bool reportDeletion = !composing();
   bool rejected = false;
   auto replace = [&](std::size_t start, std::size_t end, std::string_view text, EditCoalesceKind kind,
                      std::optional<KeyEdit> sound, bool isPreedit = false) {
     const bool report = sound && m_onKeyEdit && !preedit;
+    const bool glide = glideKey && !hasSelection() && sound && *sound != KeyEdit::DeleteWord && text != "\n";
     bool textChanged = false;
-    const bool accepted = replaceTextRange(start, end, text, kind, isPreedit, report ? &textChanged : nullptr);
+    const bool accepted = replaceTextRange(start, end, text, kind, isPreedit, report || glide ? &textChanged : nullptr);
     rejected = !accepted;
     if (accepted) {
       displayTextCurrent = false;
-      if (textChanged)
-        keyEdit = sound;
+      glideEdit = glide && textChanged;
+      if (report && textChanged) keyEdit = sound;
     }
     return accepted;
   };
@@ -2192,7 +2239,7 @@ void Input::handleKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modi
   if (changed) {
     if (!displayTextCurrent) {
       updateDisplayText();
-      markTextContentChanged();
+      markTextContentChanged(glideEdit);
     }
     revealCursor();
     notifyTextInputStateChanged(TextInputChangeCause::Other);
@@ -2384,7 +2431,8 @@ void Input::updateDisplayText() {
   }
 }
 
-void Input::requestCaretUpdate() {
+void Input::requestCaretUpdate(bool snapGlide) {
+  if (snapGlide) resetCaretGlide();
   if (m_multiline) {
     ensureCursorVisibleY();
   }
@@ -2402,6 +2450,7 @@ void Input::clearFromButton() {
     return;
   }
   const auto size = m_preeditBase ? m_preeditBase->value.size() : m_value.size();
+  resetCaretGlide();
   if (!replaceTextRange(0, size, {}, EditCoalesceKind::Discrete)) return;
   m_preeditStart = 0;
   m_preeditLen = 0;
@@ -2455,7 +2504,7 @@ void Input::applyCaretStyle(Color color) {
     m_caretText.label->setColor(readableTextColorForBackground(color));
 }
 
-void Input::updateCaretPaint(float cellX, float cellWidth) {
+void Input::updateCaretPaint(float cellX, float cellWidth, int lineIndex, bool laidOut) {
   const auto viewport = caretViewport();
   auto rect = m_caretInsertionRect;
   if (m_caretShape != CaretShape::Line) {
@@ -2475,17 +2524,16 @@ void Input::updateCaretPaint(float cellX, float cellWidth) {
   rect = input_caret::clippedPixels(rect, viewport, m_cursorRenderScale);
   rect.x -= viewport.x;
   rect.y -= viewport.y;
-  m_cursor->setPosition(rect.x, rect.y);
-  m_cursor->setFrameSize(rect.width, rect.height);
-  if (m_caretText.clip != nullptr) {
-    m_caretText.clip->setPosition(rect.x, rect.y);
-    m_caretText.clip->setFrameSize(rect.width, rect.height);
-    m_caretText.label->setPosition(
-        m_label->x() + m_label->textOriginX() - m_caretText.label->textOriginX() - rect.x,
-        m_label->y() + m_label->baselineOffset() - m_caretText.label->baselineOffset() - rect.y);
+  if (caretGlideEligible() && !m_textMetricsDirty && (!m_caretGlidePending || laidOut)) {
+    updateCaretGlide(rect, viewport, lineIndex);
+  } else if (m_caretGlidePending) {
+    return;
+  } else {
+    paintCaretRect(rect);
   }
+  if (!m_caretTrailEnabled) return;
   if (!caretTrailEligible() || rect.width <= 0.0F || rect.height <= 0.0F) {
-    resetCaretEffects();
+    resetCaretTrail();
     return;
   }
   if (!input_caret::equal(rect, m_caretTrailNode->mask)) {
@@ -2504,7 +2552,7 @@ void Input::updateCaretPaint(float cellX, float cellWidth) {
   if (viewportChanged || scrollX != 0.0F || scrollY != 0.0F ||
       (!moved && !input_caret::equal(rect, m_trailPending))) {
     auto from = m_trailPending;
-    resetCaretEffects();
+    resetCaretTrail();
     m_caretTrailViewport = viewport;
     m_caretTrailScale = m_cursorRenderScale;
     m_caretTrailScrollX = m_scrollOffset;
@@ -2537,13 +2585,83 @@ void Input::updateCaretPaint(float cellX, float cellWidth) {
   }
 }
 
+void Input::paintCaretRect(const LayoutRect& rect) {
+  m_cursor->setPosition(rect.x, rect.y);
+  m_cursor->setFrameSize(rect.width, rect.height);
+  if (m_caretText.clip != nullptr) {
+    m_caretText.clip->setPosition(rect.x, rect.y);
+    m_caretText.clip->setFrameSize(rect.width, rect.height);
+    m_caretText.label->setPosition(
+        m_label->x() + m_label->textOriginX() - m_caretText.label->textOriginX() - rect.x,
+        m_label->y() + m_label->baselineOffset() - m_caretText.label->baselineOffset() - rect.y);
+  }
+}
+
+bool Input::caretGlideEligible() const {
+  return m_caretGlideEnabled && animationManager() != nullptr &&
+      MotionService::instance().enabled() && caretPaintEligible() && !composing();
+}
+
+void Input::resetCaretGlide() {
+  m_caretGlidePending = false;
+  if (!m_caretGlideGeometry) return;
+  animationManager()->cancelForOwner(&m_caretGlideOffset);
+  const auto geometry = std::exchange(m_caretGlideGeometry, std::nullopt);
+  if (std::exchange(m_caretGlideOffset, 0.0F) != 0.0F)
+    paintCaretRect(geometry->rect);
+}
+
+void Input::paintCaretGlide(float offset) {
+  m_caretGlideOffset = offset;
+  auto rect = m_caretGlideGeometry->rect;
+  const float scale = m_caretGlideGeometry->scale;
+  rect.x += std::round(offset * scale) / scale;
+  paintCaretRect(rect);
+}
+
+void Input::updateCaretGlide(const LayoutRect& rect, const LayoutRect& viewport, int lineIndex) {
+  const auto& previous = m_caretGlideGeometry;
+  const CaretGlideGeometry next{rect, viewport, m_caretInsertionRect.x, m_cursorRenderScale,
+                               m_scrollOffset, m_scrollOffsetY, lineIndex,
+                               m_multiline && !m_stopRect.empty() ? m_stopRect.back().lineIndex : 0};
+  const bool pending = std::exchange(m_caretGlidePending, false);
+  const bool sameLine = previous && input_caret::equal(previous->viewport, viewport) &&
+      previous->scale == next.scale && previous->scrollX == next.scrollX && previous->scrollY == next.scrollY &&
+      previous->lineIndex == next.lineIndex && previous->lastLine == next.lastLine;
+  if (!pending && sameLine && previous->insertionX == next.insertionX && input_caret::equal(previous->rect, rect)) {
+    paintCaretGlide(m_caretGlideOffset);
+    return;
+  }
+  auto* animations = animationManager();
+  if (previous) animations->cancelForOwner(&m_caretGlideOffset);
+  float from = 0.0F;
+  if (pending && sameLine && previous->rect.width > 0.0F && rect.width > 0.0F && rect.height > 0.0F) {
+    const float limit = kCaretGlideCellFraction * std::min(m_fontSize, std::abs(previous->insertionX - next.insertionX));
+    const float left = std::ceil(viewport.x * next.scale) / next.scale - viewport.x - rect.x;
+    const float right = std::floor((viewport.x + viewport.width) * next.scale) / next.scale -
+        viewport.x - rect.x - rect.width;
+    from = std::clamp(m_cursor->x() - rect.x, std::clamp(left, -limit, 0.0F), std::clamp(right, 0.0F, limit));
+    if (std::round(from * next.scale) == 0.0F) from = 0.0F;
+  }
+  m_caretGlideGeometry = next;
+  paintCaretGlide(from);
+  if (from == 0.0F) return;
+  animations->animate(from, 0.0F, kCaretGlideMs, Easing::EaseOutQuad,
+      [this](float offset) {
+        if (m_caretGlideOffset == 0.0F) return;
+        if (!caretGlideEligible() || !input_caret::equal(caretViewport(), m_caretGlideGeometry->viewport))
+          offset = 0.0F;
+        paintCaretGlide(offset);
+      }, {}, &m_caretGlideOffset);
+}
+
 bool Input::caretTrailEligible() const {
   return m_caretTrailEnabled && MotionService::instance().enabled() && caretPaintEligible() && !composing();
 }
 
 void Input::updateCaretTrail() {
   if (!m_trailTarget || !caretTrailEligible() || !input_caret::equal(caretViewport(), m_caretTrailViewport)) {
-    resetCaretEffects();
+    resetCaretTrail();
     return;
   }
   const auto now = std::chrono::steady_clock::now();
@@ -2587,7 +2705,7 @@ void Input::updateCaretTrail() {
     m_trailTimer.stop();
 }
 
-void Input::updateInteractiveGeometry() {
+void Input::updateInteractiveGeometry(bool laidOut) {
   if (m_cursor == nullptr || m_selectionRect == nullptr) {
     return;
   }
@@ -2597,7 +2715,7 @@ void Input::updateInteractiveGeometry() {
       kCursorWidth * m_fontSize / Style::fontSizeBody * pixelScale)) / pixelScale;
   float viewportX = 0.0F, viewportY = 0.0F;
   Node::absolutePosition(m_textViewport, viewportX, viewportY);
-  auto placeCursor = [&](float x, float y, float height) {
+  auto placeCursor = [&](float x, float y, float height, int lineIndex = 0) {
     const float minX = std::ceil(viewportX * pixelScale) / pixelScale;
     const float maxX = std::max(minX,
         std::floor((viewportX + textViewportWidth()) * pixelScale) / pixelScale - cursorWidth);
@@ -2615,7 +2733,7 @@ void Input::updateInteractiveGeometry() {
         cellWidth = cell.cellWidth;
       }
     }
-    updateCaretPaint(cellX, cellWidth);
+    updateCaretPaint(cellX, cellWidth, lineIndex, laidOut);
     updateInlineGhost();
   };
   updateCursorVisibility();
@@ -2629,7 +2747,7 @@ void Input::updateInteractiveGeometry() {
     if (multilineStopsValid()) {
       stop = m_stopRect[stopIndexForByte(m_cursorPos)];
     }
-    placeCursor(stop.x, stop.y + multilineTextOriginY() - m_scrollOffsetY, std::max(1.0F, stop.height));
+    placeCursor(stop.x, stop.y + multilineTextOriginY() - m_scrollOffsetY, std::max(1.0F, stop.height), stop.lineIndex);
 
     m_selectionRect->setVisible(false);
     if (displayProjected()) updateProjectedSelection();
@@ -3269,6 +3387,7 @@ bool Input::restoreFromHistory(std::vector<EditSnapshot>& source, std::vector<Ed
 }
 
 void Input::restoreEditSnapshot(const EditSnapshot& snapshot) {
+  resetCaretGlide();
   const std::string previousValue = m_value;
   m_value = snapshot.value;
   m_cursorPos = std::min(snapshot.cursorPos, m_value.size());

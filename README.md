@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Wayland](https://img.shields.io/badge/display-Wayland-orange)](https://wayland.freedesktop.org/)
-[![Flatpak: build from source](https://img.shields.io/badge/Flatpak-build%20from%20source-4A90D9)](#flatpak)
+[![Flatpak: download](https://img.shields.io/badge/Flatpak-download-4A90D9)](#flatpak)
 [![Nix](https://img.shields.io/badge/package-Nix-5277C3)](#nix)
 
 A native IRCv3 client for Wayland on x86-64 Linux. Connect directly or through soju or ZNC.
@@ -13,7 +13,20 @@ A native IRCv3 client for Wayland on x86-64 Linux. Connect directly or through s
 
 ### Flatpak
 
-Build from a checkout with `flatpak`, `flatpak-builder`, and `appstream`. On Nix, `nix develop .#flatpak` provides all three. Flathub supplies the Freedesktop 26.08 runtime and SDK, not the app.
+Download the [x86-64 Flatpak](https://github.com/trevarj/BlastIRC/releases/download/v0.1.0/BlastIRC-v0.1.0-x86_64.flatpak) ([SHA-256](https://github.com/trevarj/BlastIRC/releases/download/v0.1.0/BlastIRC-v0.1.0-x86_64.flatpak.sha256)). Flathub supplies the Freedesktop 26.08 runtime, not the app.
+
+```sh
+flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+flatpak install --user --bundle ./BlastIRC-v0.1.0-x86_64.flatpak
+flatpak run io.github.trevarj.blastirc
+```
+
+File picking and link opening require an XDG Desktop Portal backend. Direct transfers can save to Downloads. Unlike the Nix build, the Flatpak doesn't bundle an English dictionary or word-frequency data.
+
+<details>
+<summary>Build the Flatpak from source</summary>
+
+Build from a checkout with `flatpak`, `flatpak-builder`, and `appstream`. On Nix, `nix develop .#flatpak` provides all three.
 
 ```sh
 flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
@@ -23,10 +36,7 @@ flatpak-builder --user --arch=x86_64 --install-deps-from=flathub --install \
 flatpak run io.github.trevarj.blastirc
 ```
 
-File picking and link opening require an XDG Desktop Portal backend. Direct transfers can save to Downloads. Unlike the Nix build, the Flatpak doesn't bundle an English dictionary or word-frequency data.
-
-<details>
-<summary>Build a shareable Flatpak bundle</summary>
+To create a shareable bundle:
 
 ```sh
 flatpak build-bundle --arch=x86_64 \

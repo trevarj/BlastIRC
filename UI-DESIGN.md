@@ -408,6 +408,10 @@ The Nix release source contains the app, packaging, and installed assets. Docume
 
 After building the native client, enter `nix develop .#smoke` for the system smoke tests. `tests/gui_smoke.py` uses private IRC servers and a private headless Sway compositor for actual native interaction, real-wire routing, SQLite/draft persistence, sidebar modes/resizing, per-channel message styles, and restart. `tests/dpi_smoke.py` exercises one native window through compositor density changes. Read each script's current help for scopes; obsolete split/dock/drag probes are not acceptance for this layout.
 
+`tests/interface_refresh_smoke.py --scope uploads` selects real files in a private GTK chooser and verifies staged bytes at a local HTTPS server. `tests/upload_soju_smoke.py --scope portal-bus-loss` disconnects the private bus while the chooser is open and checks that BlastIRC stays open and reports the error.
+
+For an installed Flatpak, run `tests/flatpak_smoke.py` from the smoke shell with `--flatpak` pointing to the executable from `nix develop .#flatpak -c which flatpak`. The default `--scope full` verifies real document export and upload; it requires accessible `/dev/fuse` and `--document-runtime-dir "/run/user/$(id -u)"` on a dedicated test UID or private mount namespace without an existing `doc` path. Use `--scope desktop-only` for TLS, clipboard, chooser cancellation, and desktop-entry activation without FUSE. It does not verify document export.
+
 Regenerate the README screenshots with `nix develop .#smoke -c python3 tests/capture_readme.py`. The capture uses Iosevka, fictional conversations, and a private headless Wayland session.
 
 Run the Moonbase typography comparison with `nix develop .#smoke -c python3 tests/capture_readme.py --typography --baseline-binary /path/to/previous/blastirc`. It keeps the channel and DM fixtures constant across fonts, full/half width, and 200% scaling, and writes captures and a manifest to `output/typography`.

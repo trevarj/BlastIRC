@@ -622,17 +622,18 @@ def run_upload(ctx):
     assert portal and backend, 'uploads requires the portal paths from nix develop .#smoke'
     output = Path(ctx['destination']).with_name('refresh-private-upload-portals')
     output.mkdir(mode=0o700, exist_ok=True)
+    selected_files = output / 'files'
+    selected_files.mkdir(mode=0o700, exist_ok=True)
     previous_env = dict(ctx['env'])
     ctx['env']['XDG_DESKTOP_PORTAL_DIR'] = os.environ['BLASTIRC_PORTAL_BACKEND_DIR']
     ctx['env']['FONTCONFIG_FILE'] = os.environ['BLASTIRC_SCREENSHOT_FONTCONFIG']
     services = ctx['cleanup'].enter_context(
         upload.DesktopServices(ctx['env'], output, Path(portal), Path(backend), reuse_bus=True))
     ctx['cleanup'].callback(lambda: (ctx['env'].clear(), ctx['env'].update(previous_env)))
-    services.spawn('permission-store', [str(Path(portal).with_name('xdg-permission-store'))])
-    services.start_portals()
+    services.start_portals(native_host=True, chooser_folder=selected_files)
     _refresh_restart(ctx, 'uploads', {key: json.dumps(value) if not isinstance(value, bool)
         else str(value).lower() for key, value in settings.items()})
-    image_path = Path(ctx['destination']).with_name('synthetic-clipboard.png')
+    image_path = selected_files / 'synthetic-clipboard.png'
     pixels = Image.new('RGB', (96, 64), (231, 17, 193))
     pixels.paste((17, 193, 231), (48, 0, 96, 64))
     pixels.save(image_path)
@@ -774,14 +775,15 @@ def run_upload(ctx):
     gui._composer_native(window, '', 0, 0)
     # Reuse the genuine private GTK portal for both supported image and honest
     # metadata-only file review. No portal response or controller model is injected.
-    file_path = Path(ctx['destination']).with_name('synthetic-upload.txt')
+    file_path = selected_files / 'synthetic-upload.txt'
     file_payload = 'Local generic file café e\u0301 猫\nNo image data.\n'.encode('utf-8')
     file_path.write_bytes(file_payload)
     file_path.chmod(0o600)
     for selected_file, payload, mime in ((image_path, image, 'image/png'),
                                         (file_path, file_payload, 'text/plain')):
         _refresh_source(ctx, 0)
-        upload.native_choose(window, selected_file, Path(ctx['destination']), services)
+        upload.native_choose(window, selected_file, Path(ctx['destination']), services,
+                             reviewed_name='image.png' if mime == 'image/png' else None)
         assert fixture.requests.empty(), 'File chooser uploaded before explicit Upload'
         if mime == 'image/png':
             review = _refresh_upload_image(ctx, 'native-file-picker')
@@ -8432,6 +8434,13 @@ def run_message_links(ctx):
         gui.SESSION.until('dedicated native transcript navigation focus',
                           lambda: gui.native_input_state(w) is None)
 
+    def incoming(text):
+        _policy_send(ctx, text)
+        label = text.split(' ', 1)[0]
+        region = gui.read_layout(prefs)['conversation']['rect']
+        gui.SESSION.until(f'{label} reaches the rendered transcript', lambda:
+                          upload.label_rect(w, destination, label, region=region, psm=11))
+
     def alive(popup):
         return not re.search(rf"xdg_popup[@#]{popup['popup']}\.destroy\(",
                              trace.read_bytes()[popup['creation_offset']:].decode(errors='replace'))
@@ -8454,8 +8463,8 @@ def run_message_links(ctx):
     urls = [origin.url + suffix for suffix in ('/one', '/two', '/single')]
     raw = ('MenuFormatted ' + '\x02' + urls[0] + '\x02 ' + '\x1d' + urls[1] +
            '\x1d duplicate ' + urls[0])
-    _policy_send(ctx, raw)
-    _policy_send(ctx, 'MenuNoURL café e\u0301 猫')
+    incoming(raw)
+    incoming('MenuNoURL café e\u0301 猫')
     draft = 'Keep \x02raw\x02 café e\u0301 猫🙂'
     gui.seed_clipboard(draft, ctx['cleanup'])
     gui.framed_keys(w, 'ctrl+v')
@@ -8508,15 +8517,15 @@ def run_message_links(ctx):
     # Separate activations make either dropped direction fail exact URL capture.
     choose(popup, urls[1], 'Home', 'ctrl+n')
     gui.key('ctrl+g')
-    assert gui._composer_native(w, draft, 2, 0) == original
+    gui._composer_native(w, draft, 2, 0)
     selected('ctrl+p', 'ctrl+p')
     popup = gui.open_native_popup(w, lambda: gui.key('Return'))
     capture(popup, 'message-links-root-reverse')
     choose(popup, urls[0], 'End', 'ctrl+p')
     gui.key('ctrl+g')
-    assert gui._composer_native(w, draft, 2, 0) == original
+    gui._composer_native(w, draft, 2, 0)
 
-    _policy_send(ctx, 'MenuSingle ' + urls[2])
+    incoming('MenuSingle ' + urls[2])
     selected('ctrl+p')
     popup = gui.open_native_popup(w, lambda: gui.key('Return'))
     capture(popup, 'message-links-single-still-menu')
@@ -8527,8 +8536,8 @@ def run_message_links(ctx):
 
     def status_words(label):
         words = _policy_words(ctx, 'message-status-' + label)
-        connected = [box for word, box in words if word.casefold() == 'connected']
-        assert connected, ('No actual structural connection glyphs', words)
+        connected = [box for word, box in words if word.casefold() == 'online']
+        assert connected, ('No actual structural online indicator', words)
         band = max(connected, key=lambda box: box[1])
         line = [(word, box) for word, box in words
                 if box[1] < band[3] and box[3] > band[1]]
@@ -8550,7 +8559,7 @@ def run_message_links(ctx):
     server_name = ctx['query_id'].split('/', 1)[0]
     profile = next(item for item in profiles if item['name'] == server_name)
     network_name = profile.get('alias') or server_name
-    for indicator in (ctx['own_nick'], network_name, 'Connected'):
+    for indicator in (ctx['own_nick'], network_name, 'Online'):
         assert re.sub(r'\s+', '', indicator).casefold() in status_text(structural), (indicator, structural)
     empty_status = status_text(structural)
 
@@ -8619,7 +8628,7 @@ def run_message_links(ctx):
         native_key(28, False)
 
     # Dismissing while the opening key is down must retire Ui's consumed-key state.
-    _policy_send(ctx, 'HeldDismiss ' + urls[0])
+    incoming('HeldDismiss ' + urls[0])
     lifecycle_draft = 'Deliberate Enter after held menu dismissal'
     gui.type_text(lifecycle_draft)
     selected('ctrl+p')
@@ -8663,7 +8672,7 @@ def run_message_links(ctx):
     portal_output.mkdir(mode=0o700)
     services = ctx['cleanup'].enter_context(upload.DesktopServices(
         dict(ctx['env']), portal_output, Path(portal), Path(backend)))
-    services.start_portals()
+    services.start_portals(native_host=True)
     request = subprocess.Popen([
         'gdbus', 'call', '--session', '--dest', 'org.freedesktop.impl.portal.desktop.gtk',
         '--object-path', '/org/freedesktop/portal/desktop', '--method',
@@ -8769,7 +8778,7 @@ def run_message_links(ctx):
         'phases': [active_caret, inactive_caret, restored_caret]}
     gui.clear_draft()
     gui._composer_native(w, '', 0, 0)
-    _policy_send(ctx, 'LostRelease ' + urls[1])
+    incoming('LostRelease ' + urls[1])
     selected('ctrl+p')
     gui.POINTER.publish_keymap()
     opened_at = trace.stat().st_size

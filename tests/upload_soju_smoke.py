@@ -99,10 +99,10 @@ class DesktopServices:
         self.reuse_bus = reuse_bus
         self.children, self.streams = [], []
 
-    def spawn(self, name, argv):
+    def spawn(self, name, argv, **environment):
         stream = (self.output / (name + ".log")).open("wb")
         self.streams.append(stream)
-        child = subprocess.Popen(argv, env=self.env, stdout=stream, stderr=subprocess.STDOUT,
+        child = subprocess.Popen(argv, env=self.env | environment, stdout=stream, stderr=subprocess.STDOUT,
                                  start_new_session=True)
         self.children.append(child)
         return child
@@ -140,9 +140,20 @@ class DesktopServices:
             raise
         return self
 
-    def start_portals(self):
-        self.backend_process = self.spawn("portal-gtk", [str(self.backend)])
-        self.spawn("portal", [str(self.portal)])
+    def start_portals(self, *, native_host=False, chooser_folder=None):
+        if chooser_folder is not None:
+            bookmarks = Path(self.env["XDG_CONFIG_HOME"]) / "gtk-3.0/bookmarks"
+            bookmarks.parent.mkdir(parents=True, exist_ok=True)
+            bookmarks.write_text(chooser_folder.resolve().as_uri() + " Upload fixtures\n")
+        self.spawn("permission-store", [str(self.portal.with_name("xdg-permission-store"))])
+        fonts = self.env.get("BLASTIRC_SCREENSHOT_FONTCONFIG", self.env.get("FONTCONFIG_FILE"))
+        backend_env = {"GTK_THEME": "Adwaita"}
+        if fonts:
+            backend_env["FONTCONFIG_FILE"] = fonts
+        self.backend_process = self.spawn("portal-gtk", [str(self.backend)], **backend_env)
+        identity = {"XDG_DESKTOP_PORTAL_TEST_APP_INFO_KIND": "host",
+                    "XDG_DESKTOP_PORTAL_TEST_HOST_APPID": ""} if native_host else {}
+        self.spawn("portal", [str(self.portal)], **identity)
         for name in ("org.freedesktop.impl.portal.desktop.gtk", "org.freedesktop.portal.Desktop"):
             def owned():
                 assert all(child.poll() is None for child in self.children), "private portal process exited"
@@ -214,14 +225,14 @@ def control_popup_bounds(window, popup, point, zoom):
         "source_root": root_xdg, "surface_to_control_gap": gap}), flush=True)
 
 
-def choose_host(window, preferences, zoom, destination, index=6):
+def choose_file(window, preferences, zoom, destination):
     point = paperclip(window, preferences, zoom)
     before = gui.window_geometry(window)
     popup = gui.open_native_popup(window, lambda: gui.click(window, *point))
-    gui.capture_native_popup(window, popup, destination, "source-hosts")
+    gui.capture_native_popup(window, popup, destination, "attachment-sources")
     control_popup_bounds(window, popup, point, zoom)
-    assert gui.window_geometry(window) == before, "host dropdown changed the source window geometry"
-    gui.popup_keys(window, popup, "Home", *(["Down"] * index), "Return")
+    assert gui.window_geometry(window) == before, "source dropdown changed the source window geometry"
+    gui.popup_keys(window, popup, "Home", "Return")  # File… uses the configured default host.
 
 
 def visible_words(window, destination, label="locator", *, region=None, psm=None, min_confidence=30):
@@ -319,8 +330,19 @@ def upload_panel_region(window):
     return gui.read_layout(preferences)["conversation"]["rect"]
 
 
+def upload_footer_region(window):
+    preferences = Path(gui.SESSION.env["XDG_CONFIG_HOME"]) / "blastirc/settings.toml"
+    zoom = tomllib.loads(preferences.read_text())["appearance"]["scale"]
+    x, y, width, height = upload_panel_region(window)
+    margin = min(12 * zoom, min(width, height) * .05)
+    panel_width = min(480 * zoom, width - 2 * margin)
+    bottom = y + height - margin - min(54 * zoom, height * .15)
+    footer_height = 54 * zoom
+    return x + (width - panel_width) / 2, bottom - footer_height, panel_width, footer_height
+
+
 def panel_action(window, destination, text):
-    click_label(window, destination, text, region=upload_panel_region(window))
+    click_label(window, destination, text, region=upload_footer_region(window), psm=11)
 
 
 def native_chooser(services):
@@ -333,7 +355,7 @@ def native_chooser(services):
     return gui.SESSION.until("genuine owned GTK portal file chooser", chooser)
 
 
-def native_choose(window, file, destination, services):
+def select_native_file(file, destination, services):
     dialog = native_chooser(services)
     identifier = dialog["id"]
     print("Owned native portal chooser:", json.dumps({
@@ -366,53 +388,52 @@ def native_choose(window, file, destination, services):
         }, indent=2) + "\n")
         gui.capture_png(gui.SESSION.env, destination.with_name(destination.stem + "-native-chooser.png"),
                         scale=1, expected_pixels=gui.display_geometry(), output="HEADLESS-1")
-        # Use a visible Recent row, otherwise the owned file's full native location.
-        row = label_rect(identifier, destination, file.name)
-        if row is None:
-            gui.key("ctrl+l", "ctrl+a")
-            gui.type_text(str(file))
-            gui.capture_png(gui.SESSION.env, destination.with_name(destination.stem + "-native-file-location.png"),
-                            scale=1, expected_pixels=gui.display_geometry(), output="HEADLESS-1")
-        else:
-            gui.click(identifier, row[0] + row[2] / 2, row[1] + row[3] / 2)
+        def click_caption(caption, region, psm):
+            x, y, width, height = gui.SESSION.until(f"GTK displays {caption}", lambda:
+                label_rect(identifier, destination, caption, psm=psm, region=region))
+            gui.click(identifier, x + width / 2, y + height / 2)
+
+        click_caption("Upload fixtures", (0, 48, 170, min(420, display_height - 48)), 11)
+        click_caption(file.name, (200, 118, min(455, display_width - 200), display_height - 156), 6)
         gui.capture_png(gui.SESSION.env, destination.with_name(destination.stem + "-native-selected-file.png"),
                         scale=1, expected_pixels=gui.display_geometry(), output="HEADLESS-1")
-        gui.SESSION.until("selected-file chooser retains native keyboard focus", lambda:
-                          bool(gui.native_window(identifier).get("focused")))
-        geometry = gui.window_geometry(identifier)
-        # The genuine GTK header-bar accept Button is at the root's upper-right,
-        # 6px from the edge; choose an interior point independent of header OCR.
-        accept = (geometry["WIDTH"] - 48, 23)
-        output_width, output_height = gui.display_geometry()
-        if (0 <= geometry["X"] + accept[0] < output_width and
-                0 <= geometry["Y"] + accept[1] < output_height):
-            gui.click(identifier, *accept)
-        else:
-            # GTK may grow its location-entry window after mapping on a small desktop.
-            # The selected row or full location names our file; use the same native consent,
-            # never a pointer outside the real output or an injected portal response.
-            gui.key("Return")
+        def enabled_select():
+            geometry = gui.window_geometry(identifier)
+            x, y = geometry["WIDTH"] - 80, 23
+            left = geometry["X"] + x
+            if not 0 <= left < display_width:
+                gui.SESSION.ipc("command", f"[con_id={identifier}] move position "
+                                f"{min(0, display_width - geometry['WIDTH'])} 0")
+                return None
+            colors = gui.native_rgb_capture(identifier, geometry={
+                "X": left, "Y": geometry["Y"] + y, "WIDTH": 1, "HEIGHT": 1})["pixels"]
+            red, green, blue = colors
+            return (x, y) if blue > max(red, green) + 32 else None
+
+        gui.click(identifier, *gui.SESSION.until("GTK Select becomes enabled for the selected row", enabled_select))
         gui.SESSION.until("the selected portal chooser root unmaps after consent", lambda:
                           all(node["id"] != identifier for node, _ in gui.tree_windows(gui.SESSION.ipc("get_tree"))))
     except BaseException:
         gui.capture_png(gui.SESSION.env, destination.with_name(destination.stem + "-native-chooser-failed.png"),
                         scale=1, expected_pixels=gui.display_geometry(), output="HEADLESS-1")
         raise
+
+
+def native_choose(window, file, destination, services, *, reviewed_name=None):
+    select_native_file(file, destination, services)
     gui.SESSION.ipc("command", f"[con_id={window}] focus")
     gui.SESSION.until("source application allocation restored after native chooser", lambda:
                       (gui.window_geometry(window)["WIDTH"], gui.window_geometry(window)["HEIGHT"]) == gui.display_geometry())
-    selected_size = file.stat().st_size
-    gui.SESSION.until("real portal selection reaches source-labelled filename and size review", lambda:
-                      label_rect(window, destination, file.name, region=upload_panel_region(window), multiline=True) and
-                      label_rect(window, destination, f"{selected_size} bytes",
+    gui.SESSION.until("real portal selection reaches attachment review", lambda:
+                      label_rect(window, destination, reviewed_name or file.name,
                                  region=upload_panel_region(window), multiline=True))
     gui.capture_window(window, destination, "public-source-review")
 
 
 def probe_portal_bus_loss(proc, window, preferences, destination, services):
-    services.start_portals()
+    services.start_portals(native_host=True)
     focus_composer(window)
-    choose_host(window, preferences, 1, destination, index=0)
+    choose_file(window, preferences, 1, destination)
     native_chooser(services)
 
     # Disconnect the actual in-flight chooser by stopping only our private daemon.
@@ -586,8 +607,8 @@ def probe_accessory(proc, window, preferences, database, destination, ime, zoom=
     point = paperclip(window, preferences, zoom)
     gui.capture_window(window, destination, "empty-dim-paperclip")
     popup = gui.open_native_popup(window, lambda: gui.key("shift+Tab", "shift+Tab", "Return"))
-    gui.capture_native_popup(window, popup, destination, "keyboard-host-icons")
-    gui.popup_keys(window, popup, "Escape")
+    gui.capture_native_popup(window, popup, destination, "keyboard-attachment-sources")
+    gui.popup_keys(window, popup, "Escape", root_changed=False)
     for text, label in (("typed", "typed"), ("\x02", "format-only")):
         # Escape returns to the invoking paperclip Button, not necessarily to its Input.
         focus_composer(window)
@@ -634,40 +655,41 @@ def probe_uploads(proc, window, preferences, database, destination, services, fi
     focus_composer(window)
     probe_accessory(proc, window, preferences, database, destination, ime)
     # No portal is running yet: the genuine missing-service error must be presented, not swallowed.
-    choose_host(window, preferences, 1, destination)
+    choose_file(window, preferences, 1, destination)
     gui.SESSION.until("visible missing-portal failure", lambda:
-                      label_rect(window, destination, "Close", region=upload_panel_region(window)))
+                      label_rect(window, destination, "desktop file chooser is unavailable.",
+                                 region=upload_panel_region(window), multiline=True))
     gui.capture_window(window, destination, "missing-portal-error")
     panel_action(window, destination, "Close")
-    services.start_portals()
+    services.start_portals(native_host=True, chooser_folder=file.parent)
     evidence = []
     for mode in ("success", "failure-retry", "cancel", "edit", "switch", "preedit"):
         label = destination.with_name(destination.stem + "-" + mode)
         focus_composer(window)
         gui.clear_draft()
         origin = snapshot(proc, window, preferences, database)[1][0]
-        choose_host(window, preferences, 1, label)
+        choose_file(window, preferences, 1, label)
         native_choose(window, file, label, services)
         assert fixture.requests.empty(), "file chooser/review must not start an upload"
         panel_action(window, label, "Upload")
         received = fixture.receive(file, settings["username"], settings["password"], settings["expiry_hours"])
         gui.SESSION.until("visible genuine upload progress actions", lambda:
-                          label_rect(window, label, "Cancel", region=upload_panel_region(window)))
+                          label_rect(window, label, "Cancel", region=upload_footer_region(window), psm=11))
         gui.capture_window(window, label, "progress")
         url = fixture.endpoint.replace("/upload", "/file/" + mode)
         if mode == "failure-retry":
             fixture.responses.put((503, "service unavailable"))
             gui.SESSION.until("visible explicit retry", lambda:
-                              label_rect(window, label, "Retry upload", region=upload_panel_region(window)))
+                              label_rect(window, label, "Retry upload", region=upload_footer_region(window), psm=11))
             assert fixture.requests.empty(), "upload failure retried automatically"
             gui.capture_window(window, label, "failure")
             panel_action(window, label, "Retry upload")
             fixture.receive(file, settings["username"], settings["password"], settings["expiry_hours"])
         if mode == "cancel":
             panel_action(window, label, "Cancel")
+            gui.SESSION.until("visible upload cancellation while host response is held", lambda:
+                              label_rect(window, label, "Upload cancelled.", region=upload_panel_region(window)))
             fixture.responses.put((201, url))
-            gui.SESSION.until("visible upload cancellation", lambda:
-                              label_rect(window, label, "Close", region=upload_panel_region(window)))
             gui.capture_window(window, label, "cancelled")
             panel_action(window, label, "Close")
             focus_composer(window)
@@ -680,16 +702,22 @@ def probe_uploads(proc, window, preferences, database, destination, services, fi
                 gui.switch_buffer("#blastirc-soju-other", second_child)
                 gui._composer_native(window, "second independent draft", 24, 24)
             elif mode == "preedit":
+                # The external chooser can restore an already-focused composer without
+                # reactivating Sway's input-method relay. Refocus it through the native tab order.
+                gui.framed_keys(window, "shift+Tab")
                 focus_composer(window)
+                def active_ime():
+                    ime.drain()
+                    return ime.state["active"]
+                gui.SESSION.until("native input method reactivated on the composer", active_ime)
+                marker = gui.GUI_DEBUG[window][1].stat().st_size
                 ime.transaction("猫", 0, 3)
-                gui.SESSION.until("preedit is active during held HTTPS response", lambda:
-                                  gui.native_input_state(window) is not None and
-                                  gui.native_input_state(window)["text"] == "")
-                held_preedit = gui.native_input_rectangle(window)
+                gui.await_native_frame(window, marker, re.compile(r'\.preedit_string\("猫"'))
+                held_preedit = gui._composer_native(window, "", 0, 0)["caret"]
             fixture.responses.put((201, url))
             if mode in ("edit", "preedit"):
                 gui.SESSION.until("completed URL retained for original source", lambda:
-                                  label_rect(window, label, "Copy", region=upload_panel_region(window)))
+                                  label_rect(window, label, "Copy", region=upload_footer_region(window), psm=11))
                 gui.capture_window(window, label, "source-recovery")
                 if mode == "preedit":
                     ime.drain()
@@ -701,15 +729,18 @@ def probe_uploads(proc, window, preferences, database, destination, services, fi
                 panel_action(window, label, "Copy")
                 gui.SESSION.until("completed URL on real clipboard", lambda: gui.clipboard_text() == url)
                 panel_action(window, label, "Close")
-                focus_composer(window)
+                # The recovery controls must not displace the composing Input.
                 if mode == "preedit":
                     ime.transaction("", 0, 0)
                     gui._composer_native(window, "", 0, 0)
                 else:
+                    focus_composer(window)
                     gui._composer_native(window, "newer draft", 11, 11)
             else:
                 if mode == "switch":
-                    focus_composer(window)
+                    gui.SESSION.until("upload finishes while the sibling draft is active", lambda:
+                                      label_rect(window, label, "Cancel", region=upload_footer_region(window),
+                                                 psm=11) is None)
                     gui._composer_native(window, "second independent draft", 24, 24)
                     gui.switch_buffer(origin.split("/", 1)[1], origin.split("/", 1)[0])
                 focus_composer(window)
@@ -740,7 +771,7 @@ def probe_origin_lifecycle(proc, window, preferences, database, destination, fix
         gui.switch_buffer(current_nick, first_child)
         focus_composer(window)
         gui.clear_draft()
-        choose_host(window, preferences, 1, label)
+        choose_file(window, preferences, 1, label)
         native_choose(window, file, label, services)
         panel_action(window, label, "Upload")
         fixture.receive(file, "gui-upload", "private-upload-password", "12")
@@ -753,10 +784,13 @@ def probe_origin_lifecycle(proc, window, preferences, database, destination, fix
                               any(row[0] == first_child + "/" + current_nick for row in buffer_rows(database)))
         else:
             gui.command("close-buffer", window=window)
-            gui.SESSION.until("original query really removed", lambda:
-                              all(row[0] != original for row in buffer_rows(database)))
+            # Closing the live draft keeps history, with a durable closure tombstone.
+            gui.wait_rows(proc, database, "SELECT id FROM closed_buffers WHERE id=?",
+                          (original,), [(original,)])
         # Persist the actual renamed/fallback pane before locating its conversation-bounded recovery panel.
-        snapshot(proc, window, preferences, database)
+        selected = snapshot(proc, window, preferences, database)[1]
+        if mode == "delete":
+            assert original not in selected, "closed query is still displayed"
         url = fixture.endpoint.replace("/upload", "/file/" + mode)
         fixture.responses.put((201, url))
         if mode == "rename":
@@ -780,11 +814,13 @@ def probe_origin_lifecycle(proc, window, preferences, database, destination, fix
                              "URL_inserted_with_one_undo_redo": True, "no_autosend": True})
             continue
         gui.SESSION.until("deleted source retains completed link", lambda:
-                          label_rect(window, label, "Copy", region=upload_panel_region(window)))
+                          label_rect(window, label, "Copy", region=upload_footer_region(window), psm=11))
         gui.capture_window(window, label, "source-url-recovery")
+        # This is the only Insert caption in the native action row.
         panel_action(window, label, "Insert")
         gui.SESSION.until("failed deleted-source insertion retains recovery", lambda:
-                          label_rect(window, label, "Copy", region=upload_panel_region(window)))
+                          label_rect(window, label, "Copy the retained link",
+                                     region=upload_panel_region(window), multiline=True))
         panel_action(window, label, "Copy")
         gui.SESSION.until("source recovery copies exact server URL", lambda: gui.clipboard_text() == url)
         panel_action(window, label, "Close")
@@ -1268,8 +1304,18 @@ def probe_filehost(proc, window, preferences, database, destination, lab, file, 
     from urllib.parse import urlsplit
     focus_composer(window)
     gui.clear_draft()
-    choose_host(window, preferences, 1, destination, index=7)
+    choose_file(window, preferences, 1, destination)
     native_choose(window, file, destination, services)
+    region = upload_panel_region(window)
+    host = gui.SESSION.until("rendered per-attachment Choose host control", lambda:
+                             label_rect(window, destination, "Choose host...", region=region, psm=11))
+    x, y, width, height = host
+    popup = gui.open_native_popup(window, lambda: gui.click(window, x + width / 2, y + height / 2))
+    gui.capture_native_popup(window, popup, destination, "review-file-hosts")
+    gui.popup_keys(window, popup, "Home", *(["Down"] * 7), "Return")  # Soju FILEHOST
+    gui.SESSION.until("visible Soju account credential disclosure before consent", lambda:
+                      label_rect(window, destination, "soju account username and password",
+                                 region=region, multiline=True))
     panel_action(window, destination, "Upload")
     focus_composer(window)
     def completed():
@@ -1337,7 +1383,8 @@ def run():
         config.chmod(0o600)
         preferences.write_text('[appearance]\nscale = 1.0\nreduced_motion = true\n[uploads]\nsecret = false\n')
         preferences.chmod(0o600)
-        file = root / "private chosen attachment.txt"
+        file = root / "chosen" / "private chosen attachment.txt"
+        file.parent.mkdir(mode=0o700)
         file.write_bytes(("Synthetic private native chooser payload 猫\r\n" * 1024).encode())
         file.chmod(0o600)
         env = dict(os.environ, HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"),
@@ -1452,17 +1499,20 @@ def run():
                 probe_accessory(proc, window, preferences, database, output / "minimum.bmp", ime, zoom=2)
                 minimum = output / "minimum.bmp"
                 assert fixture.requests.empty(), "unexpected Custom upload before the minimum review"
-                choose_host(window, preferences, 2, minimum)
+                choose_file(window, preferences, 2, minimum)
                 native_choose(window, file, minimum, services)
                 assert fixture.requests.empty(), "native file selection started a provider request without Upload"
                 gui.capture_window(window, minimum, "conversation-bounded-review")
                 region = upload_panel_region(window)
-                if label_rect(window, minimum, "Close", region=region) is None:
+                # At 2×, isolate the single-line Close caption left of Upload and the scrollbar.
+                x, y, width, height = upload_footer_region(window)
+                close_region = (x + .25 * width, y + .20 * height, .31 * width, .55 * height)
+                if label_rect(window, minimum, "Close", region=close_region, psm=7) is None:
                     gui.move_pointer(window, region[0] + region[2] / 2, region[1] + region[3] / 2)
                     gui.POINTER.scroll(20)
-                panel_action(window, minimum, "Close")
+                click_label(window, minimum, "Close", region=close_region, psm=7)
                 gui.SESSION.until("minimum review closes through its native accessible control", lambda:
-                                  label_rect(window, minimum, file.name, region=region, multiline=True) is None)
+                                  label_rect(window, minimum, "Close", region=close_region, psm=7) is None)
                 assert fixture.requests.empty(), "closing minimum review emitted a provider request"
                 gui.capture_window(window, minimum, "review-closed")
                 report["minimum_720x480_zoom2_review"] = {

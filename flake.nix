@@ -209,7 +209,9 @@
         postFixup = ''
           wrapProgram $out/bin/blastirc \
             --run 'if [[ ! -v FONTCONFIG_FILE && ! -v FONTCONFIG_PATH && ! -v FONTCONFIG_SYSROOT && ! -r /etc/fonts/fonts.conf ]]; then export FONTCONFIG_FILE=${fallbackFonts}; fi' \
-            --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath [ pkgs.libheif ]}
+            --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath [ pkgs.libheif ]} \
+            --set-default XDG_DATA_DIRS /usr/local/share:/usr/share \
+            --suffix XDG_DATA_DIRS : ${pkgs.shared-mime-info}/share
           substituteInPlace $out/share/blastirc/noctalia-template/apply.sh \
             --replace-fail 'pkill -USR1' '${pkgs.procps}/bin/pkill -USR1' \
             --replace-fail '$(id -u)' '$(${pkgs.coreutils}/bin/id -u)'
@@ -361,6 +363,8 @@
           BLASTIRC_PORTAL = "${pkgs.xdg-desktop-portal}/libexec/xdg-desktop-portal";
           BLASTIRC_PORTAL_BACKEND = "${pkgs.xdg-desktop-portal-gtk}/libexec/xdg-desktop-portal-gtk";
           BLASTIRC_PORTAL_BACKEND_DIR = "${pkgs.xdg-desktop-portal-gtk}/share/xdg-desktop-portal/portals";
+          XDG_DATA_DIRS = "${pkgs.shared-mime-info}/share";
+          OMP_THREAD_LIMIT = "1";
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.libheif ];
         };
       };

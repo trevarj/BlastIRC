@@ -189,7 +189,11 @@ def fake_keyring(address=None, stalled_lookup=None):
 
         async def stop():
             bus.disconnect()
-            await bus.wait_for_disconnect()
+            try:
+                await bus.wait_for_disconnect()
+            except EOFError:
+                if daemon is not None:
+                    raise
 
         try:
             if not address.startswith('unix:'):
@@ -197,15 +201,17 @@ def fake_keyring(address=None, stalled_lookup=None):
             bus = asyncio.run_coroutine_threadsafe(start(), loop).result(timeout=5)
             yield address
         finally:
-            if bus:
-                asyncio.run_coroutine_threadsafe(stop(), loop).result(timeout=5)
-            loop.call_soon_threadsafe(loop.stop)
-            worker.join(timeout=5)
-            loop.close()
-            if daemon is not None:
-                daemon.terminate()
-                daemon.wait(timeout=5)
-                daemon.stdout.close()
+            try:
+                if bus:
+                    asyncio.run_coroutine_threadsafe(stop(), loop).result(timeout=5)
+            finally:
+                loop.call_soon_threadsafe(loop.stop)
+                worker.join(timeout=5)
+                loop.close()
+                if daemon is not None:
+                    daemon.terminate()
+                    daemon.wait(timeout=5)
+                    daemon.stdout.close()
 
 
 if __name__ == '__main__':

@@ -150,9 +150,13 @@ static void chatActivityMetadata(int64_t now) {
     assert(first > 0 && second > first);
     auto presence = message("", now + 1);
     presence.presence = true;
-    for (int i = 0; i < 205; ++i) {
-        presence.id = "chat-presence-" + std::to_string(i);
-        storage.append(id, presence);
+    {
+        auto write = storage.historyWrite();
+        for (int i = 0; i < 205; ++i) {
+            presence.id = "chat-presence-" + std::to_string(i);
+            storage.append(id, presence);
+        }
+        write.commit();
     }
     Model loaded;
     storage.load(loaded);
@@ -208,28 +212,32 @@ static void contentHistoryWindows(int64_t now) {
     storage.update(id, pending);
     auto presence = message("", now);
     presence.presence = true;
-    for (int index = 0; index < 405; ++index) {
-        auto row = message("content-" + std::to_string(index), now + index);
-        row.action = index == 10;
-        row.own = index == 13;
-        if (index == 11)
-            row.nick = "notice";
-        row.deleted = index == 12;
-        storage.append(id, row);
-        for (int event = 0; event < 3; ++event) {
-            presence.id = "interleaved-" + std::to_string(index) + "-" + std::to_string(event);
-            presence.timestamp = now + index;
-            storage.append(id, presence);
+    {
+        auto write = storage.historyWrite();
+        for (int index = 0; index < 405; ++index) {
+            auto row = message("content-" + std::to_string(index), now + index);
+            row.action = index == 10;
+            row.own = index == 13;
+            if (index == 11)
+                row.nick = "notice";
+            row.deleted = index == 12;
+            storage.append(id, row);
+            for (int event = 0; event < 3; ++event) {
+                presence.id = "interleaved-" + std::to_string(index) + "-" + std::to_string(event);
+                presence.timestamp = now + index;
+                storage.append(id, presence);
+            }
         }
+        for (int index = 0; index < 250; ++index) {
+            presence.id = "tail-" + std::to_string(index);
+            presence.timestamp = now + 405 + index;
+            storage.append(id, presence);
+            storage.append(peer, presence);
+            storage.append(server, presence);
+        }
+        storage.append(empty, presence);
+        write.commit();
     }
-    for (int index = 0; index < 250; ++index) {
-        presence.id = "tail-" + std::to_string(index);
-        presence.timestamp = now + 405 + index;
-        storage.append(id, presence);
-        storage.append(peer, presence);
-        storage.append(server, presence);
-    }
-    storage.append(empty, presence);
     auto queryRow = message("query-content", now);
     queryRow.action = true;
     storage.append(peer, queryRow);
@@ -296,8 +304,13 @@ static void fractionalHistory(const fs::path &database) {
         auto pending = message("local:fractional-pending", second - 1);
         pending.own = pending.pending = true;
         storage.append(id, pending);
-        for (int index = 0; index < 200; ++index)
-            storage.append(id, timed("early-" + std::to_string(index), "2023-11-14T22:13:20.100Z"));
+        {
+            auto write = storage.historyWrite();
+            for (int index = 0; index < 200; ++index)
+                storage.append(id,
+                               timed("early-" + std::to_string(index), "2023-11-14T22:13:20.100Z"));
+            write.commit();
+        }
         const auto page = storage.history(id);
         assert(page.size() == 200 && page.front().id == "early-0" && page.back().id == "early-199");
         const auto older = storage.history(id, 200, page.front().id);
@@ -1982,10 +1995,14 @@ static void retainedMentions(const fs::path &database, int64_t now) {
     networks["MentionsA"].nick = "current[";
     networks["MentionsB"].nick = "other";
     const auto revision = storage.revision();
-    for (int i = 0; i < 225; ++i) {
-        auto row = message("row-" + std::to_string(i), now, "hello CURRENT{!");
-        row.nick = "mallory"; // Fool classification is independent of notification policy.
-        storage.append(a, row);
+    {
+        auto write = storage.historyWrite();
+        for (int i = 0; i < 225; ++i) {
+            auto row = message("row-" + std::to_string(i), now, "hello CURRENT{!");
+            row.nick = "mallory"; // Fool classification is independent of notification policy.
+            storage.append(a, row);
+        }
+        write.commit();
     }
     assert(storage.revision() > revision && storage.history(a).size() == 200);
     assert(storage.history(a, -1).size() == 225);
@@ -3490,9 +3507,13 @@ int main(int argc, char **argv) {
             pagination.retentionDays = 0;
             pagination.maxMessages = 250;
             reopened.prune(pagination);
-            for (int index = 0; index < 201; ++index)
-                reopened.append("Libera/#lookup",
-                                message("older-" + std::to_string(index), now + index));
+            {
+                auto write = reopened.historyWrite();
+                for (int index = 0; index < 201; ++index)
+                    reopened.append("Libera/#lookup",
+                                    message("older-" + std::to_string(index), now + index));
+                write.commit();
+            }
             assert(reopened.history("Libera/#lookup").size() == 200);
             auto outsideTail = reopened.message("Libera/#lookup", "older-0");
             assert(outsideTail && outsideTail->id == "older-0");

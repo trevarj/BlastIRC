@@ -2978,7 +2978,7 @@ std::string EditorStore::Impl::Composer::help() const {
     result += "\n" + commandLabel(owner.model, "New line", "newline");
     result += "\n" + commandLabel(owner.model, "Complete nickname or command", "complete");
     result += "\n" + commandLabel(owner.model, "Switch conversation", "switch-buffer");
-    result += "\n" + commandLabel(owner.model, "Open command palette", "execute-command");
+    result += "\n" + commandLabel(owner.model, "Find Anything", "execute-command");
     result +=
         "\n" + commandLabel(owner.model, "Cancel composition, paste, selection or reply", "cancel");
     result += "\nLeave the editor: Shift+Tab to native controls (unless remapped). "

@@ -227,6 +227,46 @@ ContextMenuEntry menuRadio(std::vector<std::string> &commands, std::string label
     entry.toggleState = selected ? 1 : 0;
     return entry;
 }
+enum class PaletteKind { Buffer, Setting, Command, History };
+enum class PaletteScope { All, Buffers, Channels, Dms, Settings, Commands, History };
+
+std::string_view trimPaletteQuery(std::string_view text) {
+    constexpr std::string_view whitespace = " \t\r\n\f\v";
+    const auto start = text.find_first_not_of(whitespace);
+    return start == text.npos ? std::string_view{}
+                              : text.substr(start, text.find_last_not_of(whitespace) - start + 1);
+}
+
+PaletteScope paletteScope(std::string_view &text, bool universal) {
+    if (!universal)
+        return PaletteScope::Buffers;
+    for (const auto &[prefix, scope] :
+         {std::pair{">", PaletteScope::Commands}, std::pair{"#", PaletteScope::Channels},
+          std::pair{"@", PaletteScope::Dms}, std::pair{"settings:", PaletteScope::Settings},
+          std::pair{"messages:", PaletteScope::History}}) {
+        const auto length = std::string_view(prefix).size();
+        if (text.size() >= length && g_ascii_strncasecmp(text.data(), prefix, length) == 0) {
+            text = trimPaletteQuery(text.substr(length));
+            return scope;
+        }
+    }
+    return PaletteScope::All;
+}
+
+std::string_view paletteBufferIcon(const Buffer &buffer) {
+    if (buffer.kind == "channel")
+        return "hash";
+    if (buffer.kind == "query")
+        return "user";
+    if (buffer.kind == "server")
+        return "server";
+    if (buffer.id == BookmarksBufferId)
+        return "bookmark";
+    if (buffer.kind == "mentions")
+        return "at";
+    return "search";
+}
+
 std::string_view paletteCommandIcon(std::string_view command) {
     if (command.starts_with("message-style:"))
         return "palette";
@@ -240,8 +280,12 @@ std::string_view paletteCommandIcon(std::string_view command) {
         return "server";
     if (command == "toggle-people" || command.starts_with("presence:"))
         return "users";
-    if (command == "search")
+    if (command == "search" || command == "global-search")
         return "search";
+    if (command == "bookmarks")
+        return "bookmark";
+    if (command == "activity-filter")
+        return "filter";
     if (command == "settings")
         return "settings";
     if (command == "mute-buffer")
@@ -926,9 +970,15 @@ struct Ui::Impl {
     std::string paletteFont, paletteFeatures;
     FontWeight paletteWeight = FontWeight::Normal;
     float paletteScale = 0;
-    std::vector<std::pair<std::string, std::string>> matches;
+    struct PaletteMatch {
+        PaletteKind kind;
+        std::string id, label;
+        std::string_view icon;
+    };
+    std::vector<PaletteMatch> matches;
     struct PaletteSource {
-        std::string id, target, caption;
+        std::string id, target, title, caption, kind;
+        bool archived;
     };
     std::vector<PaletteSource> paletteSources;
     std::vector<Button *> paletteRows;
@@ -939,7 +989,8 @@ struct Ui::Impl {
     InputDispatcher::TabFocusSnapshot paletteFocus, jumpFocus;
     float width = 1000, height = 700, scale = 1;
     std::uint64_t conversationFocus = 0;
-    bool windowActive = false, paletteOpen = false, commandMode = false;
+    bool windowActive = false, paletteOpen = false, universalPalette = false;
+    bool paletteTracksBuffers = false;
     SidebarMode navigationRegularMode = SidebarMode::Expanded;
     SidebarMode peopleRegularMode = SidebarMode::Hidden;
     SidebarMode navigationMode = SidebarMode::Expanded, peopleMode = SidebarMode::Hidden;
@@ -1133,7 +1184,7 @@ struct Ui::Impl {
             })));
         const std::array<std::pair<const char *, const char *>, 4> tools = {
             {{"panel-left", "Toggle Channels"},
-             {"terminal", "Execute command"},
+             {"search", "Find Anything"},
              {"settings", "Settings"},
              {"x", "Close window"}}};
         constexpr std::array controlKeys = {"topbar-navigation", "topbar-command",
@@ -1333,8 +1384,8 @@ struct Ui::Impl {
         scene.reset();
     }
     void createPalette();
-    void showPalette(bool commands);
-    void rebuildMatches(std::string_view preferred = {});
+    void showPalette(bool universal);
+    void rebuildMatches(bool keepSelection = false);
     void rebuildPaletteRows();
     void choose();
     void dismissPalette();
@@ -2327,11 +2378,11 @@ void Ui::Impl::remapBuffer(std::string_view oldId, std::string_view newId) {
             buffer = newId;
             shellDirty = true;
         }
-    if (paletteOpen) {
-        std::string preferred = selected < matches.size() ? matches[selected].first : std::string{};
-        if (!commandMode && preferred == oldId)
-            preferred = newId;
-        rebuildMatches(preferred);
+    if (paletteOpen && paletteTracksBuffers) {
+        if (selected < matches.size() && matches[selected].kind == PaletteKind::Buffer &&
+            matches[selected].id == oldId)
+            matches[selected].id = newId;
+        rebuildMatches(true);
     }
     for (const auto &[id, view] : views)
         if (view->pane.buffer == newId)
@@ -3207,42 +3258,47 @@ void Ui::Impl::createPalette() {
     });
     palettePanel = static_cast<Box *>(overlay->addChild(std::make_unique<Box>()));
     palettePanel->setDialogStyle();
-    auto content = ui::column({.align = FlexAlign::Stretch, .gap = 10, .padding = 16},
-                              ui::label({.out = &paletteTitle, .text = "Commands", .fontSize = 18}),
-                              ui::input({.out = &paletteQuery,
-                                         .placeholder = "Type to filter…",
-                                         .onChange =
-                                             [this](const std::string &value) {
-                                                 query = value;
-                                                 selected = 0;
-                                                 rebuildMatches();
-                                             },
-                                         .onSubmit = [this](const std::string &) { choose(); }}),
-                              ui::scrollView({.out = &paletteList, .flexGrow = 1}),
-                              ui::label({.out = &paletteHelp, .text = "↑ ↓ select · Enter open"}));
+    auto content =
+        ui::column({.align = FlexAlign::Stretch, .gap = 10, .padding = 16},
+                   ui::label({.out = &paletteTitle, .text = "Find Anything", .fontSize = 18}),
+                   ui::input({.out = &paletteQuery,
+                              .placeholder = "Type to filter…",
+                              .onChange =
+                                  [this](const std::string &value) {
+                                      query = value;
+                                      selected = 0;
+                                      paletteList->setScrollOffset(0);
+                                      rebuildMatches();
+                                  },
+                              .onSubmit = [this](const std::string &) { choose(); }}),
+                   ui::scrollView({.out = &paletteList, .flexGrow = 1}),
+                   ui::label({.out = &paletteHelp, .text = "↑ ↓ select · Enter open"}));
     paletteList->content()->setAlign(FlexAlign::Stretch);
     palettePanel->addChild(std::move(content));
     palette = scene->addChild(std::move(overlay));
 }
-void Ui::Impl::showPalette(bool commands) {
+void Ui::Impl::showPalette(bool universal) {
     if (reactionTarget) {
-        model.status = "Close the reaction picker before opening the command palette";
+        model.status = "Close the reaction picker before opening the palette";
         return;
     }
-    commandMode = commands;
-    paletteTitle->setText(commands ? "Commands" : "Chats");
+    universalPalette = universal;
+    paletteTracksBuffers = false;
+    paletteTitle->setText(universal ? "Find Anything" : "Chats");
     if (!paletteOpen)
         openPanel(*palettePanel);
     paletteOpen = true;
     selected = 0;
     query.clear();
     paletteQuery->setValue("");
+    paletteList->setScrollOffset(0);
     for (auto &[id, pane] : workspace.panes)
         pane.focusComposer = false;
-    paletteQuery->setPlaceholder(commands ? "Find a command…" : "Find a conversation…");
+    paletteQuery->setPlaceholder(universal ? "Find a buffer, setting, or command…"
+                                           : "Find a conversation…");
     paletteQuery->inputArea()->setTooltip(
-        commandLabel(model, commands ? "Execute command" : "Switch conversation",
-                     commands ? "execute-command" : "switch-buffer"));
+        commandLabel(model, universal ? "Find Anything" : "Switch conversation",
+                     universal ? "execute-command" : "switch-buffer"));
     paletteHadFocus = dispatcher && dispatcher->focusedArea();
     paletteWasComposerInput = dispatcher && editors.ownsFocus(dispatcher->focusedArea());
     paletteFocus = dispatcher ? dispatcher->captureTabFocus() : InputDispatcher::TabFocusSnapshot{};
@@ -3522,69 +3578,135 @@ bool Ui::Impl::synchronizePointerInput(float x, float y, bool targetInput, bool 
         throw std::runtime_error("Native layout did not prepare pointer input geometry");
     return true;
 }
-void Ui::Impl::rebuildMatches(std::string_view preferred) {
-    struct Match {
+void Ui::Impl::rebuildMatches(bool keepSelection) {
+    auto text = universalPalette ? trimPaletteQuery(query) : std::string_view(query);
+    const auto scope = paletteScope(text, universalPalette);
+    std::vector<std::string_view> terms;
+    if (universalPalette && scope != PaletteScope::History) {
+        auto rest = text;
+        while (!rest.empty()) {
+            const auto end = rest.find_first_of(" \t\r\n\f\v");
+            terms.push_back(rest.substr(0, end));
+            rest = end == rest.npos ? std::string_view{} : trimPaletteQuery(rest.substr(end));
+        }
+    }
+
+    struct Ranked {
+        PaletteMatch match;
         int score;
-        std::string id, label;
         const Buffer *chat = nullptr;
         std::uint64_t viewRank = 0;
     };
-    std::vector<Match> found;
-    if (commandMode) {
+    std::vector<Ranked> found;
+    const bool mixed = scope == PaletteScope::All && !text.empty();
+    if (scope == PaletteScope::Commands || mixed) {
         const auto active = model.buffers.find(model.activeBuffer);
         const bool networkLog = active != model.buffers.end() && active->second.kind == "server";
         for (const auto &[name, command] : bindingCommands()) {
             if (networkLog && name == "close-buffer")
                 continue;
             const int score =
-                std::max(ui_logic::fuzzy(query, name), ui_logic::fuzzy(query, command.label));
-            if (score > -100000)
-                found.push_back(
-                    {score, name, commandLabel(model, command.label, name) + "    [" + name + "]"});
+                terms.empty() ? 1 : ui_logic::paletteScore(terms, command.label, name);
+            if (score)
+                found.push_back({{PaletteKind::Command, name,
+                                  commandLabel(model, command.label, name) + "    [" + name + "]",
+                                  paletteCommandIcon(name)},
+                                 score});
         }
-        std::stable_sort(found.begin(), found.end(),
-                         [](const Match &a, const Match &b) { return a.score > b.score; });
-    } else {
+    }
+    if (scope == PaletteScope::Settings || mixed)
+        for (auto &setting : dialogs->matchSettings(terms))
+            found.push_back({{PaletteKind::Setting, std::move(setting.id), std::move(setting.label),
+                              "settings"},
+                             setting.score});
+
+    const bool buffers = scope == PaletteScope::All || scope == PaletteScope::Buffers ||
+                         scope == PaletteScope::Channels || scope == PaletteScope::Dms;
+    const bool snapshot = buffers && (!paletteTracksBuffers || keepSelection);
+    paletteTracksBuffers = buffers;
+    if (snapshot) {
         paletteSources.clear();
+        paletteSources.reserve(model.buffers.size());
+    }
+    if (buffers) {
+        const bool recent = scope == PaletteScope::All && text.empty();
         for (const auto &[id, buffer] : model.buffers) {
             const auto caption = serverDisplayName(model, buffer.server);
-            paletteSources.push_back({id, buffer.target, std::string(caption)});
-            auto label = buffer.kind == "server" ? std::string(caption)
-                                                 : buffer.target + "  ·  " + std::string(caption);
-            int score = ui_logic::fuzzy(query, label);
-            // Keep the existing target + routing-key search without exposing
-            // technical keys in the displayed result.
-            if (score <= -100000)
-                score = ui_logic::fuzzy(query, buffer.target + "  ·  " + buffer.server);
-            if (score > -100000) {
-                const bool chat = buffer.kind == "channel" || buffer.kind == "query";
-                found.push_back({score, id, std::move(label), chat ? &buffer : nullptr,
-                                 chat ? workspace.lastViewed(id) : 0});
+            if (snapshot)
+                paletteSources.push_back({id, buffer.target, buffer.title, std::string(caption),
+                                          buffer.kind, buffer.archived});
+            const bool channel = buffer.kind == "channel", dm = buffer.kind == "query";
+            const bool chat = channel || dm;
+            if ((scope == PaletteScope::Channels && !channel) ||
+                (scope == PaletteScope::Dms && !dm) || (recent && (!chat || buffer.archived)))
+                continue;
+            const auto name = buffer.kind == "server" ? caption
+                              : universalPalette && !chat && !buffer.title.empty()
+                                  ? std::string_view(buffer.title)
+                                  : std::string_view(buffer.target);
+            auto primary = name;
+            if (channel && primary.starts_with('#'))
+                primary.remove_prefix(1);
+            int score = 1;
+            if (!terms.empty()) {
+                score = ui_logic::paletteScore(terms, primary,
+                                               buffer.server.empty() ? std::string_view{} : caption,
+                                               buffer.server);
+                if (!score)
+                    continue;
             }
+            auto label = std::string(name);
+            if (buffer.kind != "server" && (!universalPalette || !buffer.server.empty()))
+                label += "  ·  " + std::string(caption);
+            if (scope == PaletteScope::Buffers && !text.empty() &&
+                ui_logic::fuzzy(text, label) <= -100000 &&
+                ui_logic::fuzzy(text, buffer.target + "  ·  " + buffer.server) <= -100000)
+                continue;
+            if (universalPalette && buffer.archived)
+                label += "  ·  Archived";
+            found.push_back({{PaletteKind::Buffer, id, std::move(label), paletteBufferIcon(buffer)},
+                             score,
+                             chat ? &buffer : nullptr,
+                             chat ? workspace.lastViewed(id) : 0});
         }
-        std::ranges::sort(found, [](const Match &a, const Match &b) {
-            if (bool(a.chat) != bool(b.chat))
-                return a.chat != nullptr;
-            if (a.viewRank != b.viewRank)
-                return a.viewRank > b.viewRank;
-            return a.chat ? chatActivityBefore(*a.chat, *b.chat) : a.id < b.id;
+    }
+
+    std::stable_sort(found.begin(), found.end(), [](const Ranked &a, const Ranked &b) {
+        if (a.score != b.score)
+            return a.score > b.score;
+        if (bool(a.chat) != bool(b.chat))
+            return a.chat != nullptr;
+        if (a.viewRank != b.viewRank)
+            return a.viewRank > b.viewRank;
+        return a.chat && chatActivityBefore(*a.chat, *b.chat);
+    });
+    if (!text.empty() && (scope == PaletteScope::History || mixed))
+        found.push_back({{PaletteKind::History, std::string(text),
+                          "Search messages for “" + std::string(text) + "”", "search"},
+                         0});
+
+    if (keepSelection && selected < matches.size()) {
+        const auto &previous = matches[selected];
+        const auto retained = std::ranges::find_if(found, [&](const Ranked &item) {
+            return item.match.kind == previous.kind && item.match.id == previous.id;
         });
+        if (retained != found.end())
+            selected = std::size_t(retained - found.begin());
     }
     matches.clear();
+    matches.reserve(found.size());
     for (auto &item : found)
-        matches.emplace_back(std::move(item.id), std::move(item.label));
-    if (!preferred.empty()) {
-        const auto found = std::find_if(matches.begin(), matches.end(), [&](const auto &match) {
-            return match.first == preferred;
-        });
-        if (found != matches.end())
-            selected = std::size_t(found - matches.begin());
-    }
+        matches.push_back(std::move(item.match));
     selected = std::min(selected, matches.empty() ? std::size_t(0) : matches.size() - 1);
     rebuildPaletteRows();
-    paletteHelp->setText(commandLabel(
-        model, matches.empty() ? "No matches · Cancel" : "↑ ↓ select · Enter open · Cancel",
-        "cancel"));
+    if (scope == PaletteScope::All && text.empty())
+        paletteHelp->setText("> commands · # channels · @ DMs · settings: · messages:");
+    else if (scope == PaletteScope::History && text.empty())
+        paletteHelp->setText("Type text to search saved messages.");
+    else
+        paletteHelp->setText(commandLabel(
+            model, matches.empty() ? "No matches · Cancel" : "↑ ↓ select · Enter open · Cancel",
+            "cancel"));
 }
 void Ui::Impl::rebuildPaletteRows() {
     for (auto *row : paletteRows)
@@ -3594,7 +3716,7 @@ void Ui::Impl::rebuildPaletteRows() {
     paletteStart = (selected / 80) * 80;
     const auto end = std::min(matches.size(), paletteStart + 80);
     for (std::size_t i = paletteStart; i < end; ++i) {
-        auto row = ui::button({.text = matches[i].second,
+        auto row = ui::button({.text = matches[i].label,
                                .selected = i == selected,
                                .contentAlign = ButtonContentAlign::Start,
                                .variant = ButtonVariant::Ghost,
@@ -3607,15 +3729,7 @@ void Ui::Impl::rebuildPaletteRows() {
         row->label()->setFontFeatures(themeUiFont().features);
         row->label()->setFontWeight(themeUiFont().weight);
         row->setFontSize(14 * scale);
-        std::string_view icon = "terminal";
-        if (commandMode)
-            icon = paletteCommandIcon(matches[i].first);
-        else if (const auto buffer = model.buffers.find(matches[i].first);
-                 buffer != model.buffers.end())
-            icon = buffer->second.kind == "channel" ? "hash"
-                   : buffer->second.kind == "query" ? "user"
-                                                    : "server";
-        row->setGlyph(icon);
+        row->setGlyph(matches[i].icon);
         row->setGlyphSize(18 * scale);
         row->setControlHeight(std::max(32.f, 36 * scale));
         row->setRadius(themeCornerRadius());
@@ -3626,8 +3740,10 @@ void Ui::Impl::rebuildPaletteRows() {
 void Ui::Impl::choose() {
     if (matches.empty())
         return;
-    const auto value = matches[std::min(selected, matches.size() - 1)].first;
-    const bool commands = commandMode;
+    const auto &match = matches[std::min(selected, matches.size() - 1)];
+    const auto kind = match.kind;
+    const auto value = match.id;
+    const bool commands = kind == PaletteKind::Command;
     if (commands && value == "jump-channel") {
         startJump();
         if (!paletteOpen)
@@ -3648,10 +3764,20 @@ void Ui::Impl::choose() {
             run(value);
     } else {
         dismissPalette();
-        if (commands)
+        if (commands) {
             run(value);
-        else
-            changeBuffer(value);
+        } else if (kind == PaletteKind::Setting) {
+            dialogs->openSetting(value);
+            for (auto &[id, pane] : workspace.panes)
+                pane.focusComposer = false;
+        } else {
+            if (universalPalette && dialogs->settingsOpen())
+                dialogs->dismiss();
+            if (kind == PaletteKind::History)
+                queue(model, "global-search", {}, value);
+            else
+                changeBuffer(value);
+        }
     }
     refresh();
 }
@@ -4798,7 +4924,7 @@ void Ui::Impl::refresh(ShellResize resize) {
                                               : commandBinding->second;
     if (windowBindings[1] != commandValue) {
         windowBindings[1] = commandValue;
-        windowButtons[1]->hint(commandLabel(model, "Execute command", "execute-command"));
+        windowButtons[1]->hint(commandLabel(model, "Find Anything", "execute-command"));
     }
     const auto focused = workspace.panes.find(workspace.focused);
     const auto buffer = focused == workspace.panes.end()
@@ -4987,16 +5113,17 @@ void Ui::Impl::refresh(ShellResize resize) {
           footerHeight - footerRuleHeight);
     if (windowActive)
         repairFocus();
-    if (paletteOpen && !commandMode) {
+    if (paletteOpen && paletteTracksBuffers) {
         bool changed = paletteSources.size() != model.buffers.size();
         auto source = paletteSources.begin();
         for (auto buffer = model.buffers.begin(); !changed && buffer != model.buffers.end();
              ++buffer, ++source)
             changed = source->id != buffer->first || source->target != buffer->second.target ||
+                      source->title != buffer->second.title || source->kind != buffer->second.kind ||
+                      source->archived != buffer->second.archived ||
                       source->caption != serverDisplayName(model, buffer->second.server);
         if (changed) {
-            const std::string preferred = selected < matches.size() ? matches[selected].first : "";
-            rebuildMatches(preferred);
+            rebuildMatches(true);
         }
     }
     place(*palette, 0, 0, width, height);

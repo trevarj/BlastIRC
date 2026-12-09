@@ -7214,6 +7214,188 @@ void commandShortcutCheck() {
     dispatcher.setSceneRoot(nullptr);
 }
 
+void findAnythingNativeCheck() {
+    using namespace blast;
+    auto model = edgeModel();
+    constexpr auto remoteId = "remote/#review";
+    model.servers.front().alias = "NetworkA";
+    ServerConfig remote;
+    remote.name = "remote";
+    remote.alias = "NetworkB";
+    remote.host = "example.invalid";
+    model.servers.push_back(std::move(remote));
+    model.networks["remote"].nick = "Me";
+    constexpr std::array targets{"#review", "#review-archive", "#r-e-v-i-e-w"};
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        auto &buffer = model.buffers.at(edgeBuffers[i]);
+        buffer.target = targets[i];
+        buffer.kind = "channel";
+        buffer.joined = true;
+    }
+    auto &duplicate = model.buffers[remoteId];
+    duplicate.id = remoteId;
+    duplicate.server = "remote";
+    duplicate.target = "#review";
+    duplicate.kind = "channel";
+    duplicate.joined = true;
+    model.buffers.at(edgeBuffers[3]).target = "review-toggle-people";
+
+    Clipboard clipboard;
+    Theme theme;
+    theme.update(model);
+    InputDispatcher dispatcher;
+    PangoRenderer renderer;
+    Ui ui(model, clipboard);
+    dispatcher.setSceneRoot(&ui.root());
+    ui.setInputDispatcher(dispatcher);
+    ui.setWindowActive(true);
+    const auto frame = [&] {
+        ui.update(1600, 1000, 1);
+        ui.root().layout(renderer);
+    };
+    WindowActions actions{};
+    actions.synchronizeLayout = [&] {
+        frame();
+        return true;
+    };
+    ui.setWindowActions(std::move(actions));
+    frame();
+    ui.execute("buffer:" + std::string(remoteId));
+    frame();
+    ui.execute("buffer:" + std::string(edgeBuffers[2]));
+    frame();
+
+    const auto press = [&](std::uint32_t key) {
+        hostKey(ui, dispatcher, key);
+        frame();
+    };
+    const auto enter = [&] { press(XKB_KEY_Return); };
+    const auto queryFor = [&](std::string_view title, std::string_view text) {
+        frame();
+        auto *focus = dispatcher.focusedArea();
+        auto *query = focus ? dynamic_cast<Input *>(focus->textInputClient()) : nullptr;
+        assert(query && visible(*query) && query->value().empty());
+        auto *heading = labelWithText(*query->parent(), title);
+        assert(heading && visible(*heading));
+        if (!text.empty()) {
+            assert(query->insertText(std::string(text)));
+            frame();
+            assert(query->value() == text);
+        }
+        return query;
+    };
+    const auto open = [&](std::string_view text) {
+        hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Alt);
+        return queryFor("Find Anything", text);
+    };
+    const auto searches = [&] {
+        return std::ranges::count_if(model.actions,
+                                     [](const Action &a) { return a.type == "global-search"; });
+    };
+    constexpr auto localRow = "#review  ·  NetworkA";
+    constexpr auto remoteRow = "#review  ·  NetworkB";
+    constexpr auto prefixRow = "#review-archive  ·  NetworkA";
+    constexpr auto fuzzyRow = "#r-e-v-i-e-w  ·  NetworkA";
+    constexpr auto dmRow = "review-toggle-people  ·  NetworkA";
+    constexpr auto historyRow = "Search messages for “review”";
+
+    auto *query = open("");
+    enter();
+    assert(!visible(*query) && model.activeBuffer == edgeBuffers[2] && searches() == 0);
+    assert(model.buffers.at(edgeBuffers[2]).draft == edgeDrafts[2]);
+
+    query = open("review");
+    const auto rank = [&](std::string_view caption) {
+        auto *row = labelWithText(*query->parent(), caption);
+        assert(row && visible(*row));
+        return pointerPoint(*row)[1];
+    };
+    // Both exact hits beat the newer fuzzy hit; the more recently visited duplicate wins.
+    assert(rank(remoteRow) < rank(localRow));
+    assert(rank(localRow) < rank(prefixRow) && rank(prefixRow) < rank(fuzzyRow));
+    assert(rank(fuzzyRow) < rank(historyRow) && rank(dmRow) < rank(historyRow) && searches() == 0);
+    enter();
+    assert(!visible(*query) && model.activeBuffer == remoteId && searches() == 0);
+
+    query = open("review NetworkA");
+    assert(!visibleLabelContaining(*query->parent(), remoteRow));
+    enter();
+    assert(!visible(*query) && model.activeBuffer == edgeBuffers[0]);
+
+    query = open("#review");
+    assert(rank(localRow) < rank(fuzzyRow) && !visibleLabelContaining(*query->parent(), dmRow));
+    assert(!visibleLabelContaining(*query->parent(), "Search messages for"));
+    press(XKB_KEY_Escape);
+    query = open("@review");
+    assert(visibleLabelContaining(*query->parent(), dmRow));
+    assert(!visibleLabelContaining(*query->parent(), localRow) &&
+           !visibleLabelContaining(*query->parent(), remoteRow));
+    enter();
+    assert(!visible(*query) && model.activeBuffer == edgeBuffers[3]);
+
+    const auto people = model.settings.peopleMode;
+    query = open(">toggle-people");
+    assert(visibleLabelContaining(*query->parent(), "Toggle People") &&
+           !visibleLabelContaining(*query->parent(), dmRow));
+    enter();
+    assert(!visible(*query) && model.settings.peopleMode != people);
+
+    const bool timestamps = model.settings.timestamps;
+    query = open("settings: show timestamps");
+    assert(visibleLabelContaining(*query->parent(), "Show timestamps"));
+    enter();
+    auto *dialogs = visibleNode<Dialogs>(ui.root());
+    assert(!visible(*query) && dialogs && dialogs->settingsOpen());
+    auto *caption = labelWithText(*dialogs, "Show timestamps");
+    auto *toggle = caption ? visibleNode<Toggle>(*caption->parent()) : nullptr;
+    auto *toggleArea = toggle ? visibleNode<InputArea>(*toggle) : nullptr;
+    assert(toggleArea && dispatcher.focusedArea() == toggleArea);
+    assert(toggle->checked() == timestamps && model.settings.timestamps == timestamps);
+    press(XKB_KEY_Escape);
+    assert(!dialogs->settingsOpen());
+
+    query = open("show timestamps");
+    enter();
+    assert(!visible(*query) && dialogs->settingsOpen() && model.settings.timestamps == timestamps);
+    press(XKB_KEY_Escape);
+
+    query = open("messages: ");
+    enter();
+    assert(visible(*query) && searches() == 0);
+    press(XKB_KEY_Escape);
+
+    query = open("messages:  review  ");
+    assert(visibleLabelContaining(*query->parent(), historyRow) &&
+           visibleCount<Button>(*query->parent()) == 1 && searches() == 0);
+    enter();
+    assert(!visible(*query) && searches() == 1);
+    const auto search = std::ranges::find_if(
+        model.actions, [](const Action &a) { return a.type == "global-search"; });
+    assert(search->text == "review" && search->buffer.empty() && search->extra.empty() &&
+           search->attributes.empty());
+
+    query = open("zqx-none");
+    assert(visibleLabelContaining(*query->parent(), "Search messages for “zqx-none”") &&
+           searches() == 1);
+    enter();
+    assert(!visible(*query) && searches() == 2 &&
+           std::ranges::any_of(model.actions, [](const Action &a) {
+               return a.type == "global-search" && a.text == "zqx-none";
+           }));
+
+    hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Ctrl, 'x');
+    hostKey(ui, dispatcher, XKB_KEY_b, 0, 'b');
+    query = queryFor("Chats", "toggle-people");
+    assert(visibleLabelContaining(*query->parent(), dmRow) &&
+           !visibleLabelContaining(*query->parent(), "Toggle People") &&
+           !visibleLabelContaining(*query->parent(), "Search messages for"));
+    enter();
+    assert(!visible(*query) && model.activeBuffer == edgeBuffers[3] && searches() == 2);
+
+    dispatcher.setFocus(nullptr);
+    dispatcher.setSceneRoot(nullptr);
+}
+
 void unicodeChordCheck() {
     using namespace blast;
     auto model = edgeModel();
@@ -12140,6 +12322,11 @@ void runDccUiCheck() {
     frame();
     assert(visibleLabelContaining(ui.root(), "35 / 80 bytes") &&
            !visibleLabelContaining(ui.root(), "0 / 80 bytes"));
+}
+
+void runFindAnythingCheck() {
+    codecs::installImageDecoder();
+    findAnythingNativeCheck();
 }
 
 void runUiIntegrationCheck() {

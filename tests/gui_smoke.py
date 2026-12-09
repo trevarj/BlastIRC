@@ -530,8 +530,9 @@ def _open_native_palette(*shortcuts, window=None):
 
 def command(name, window=None):
     target = _open_native_palette("alt+x", window=window)
-    type_text(name)
-    _palette_query(target, name)
+    query = "> " + name
+    type_text(query)
+    _palette_query(target, query)
     marker = GUI_DEBUG[window][1].stat().st_size if window is not None else None
     key("Return")
     if window is not None:

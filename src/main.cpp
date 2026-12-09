@@ -279,7 +279,7 @@ Options options(int argc, char **argv) {
                    "[--size WIDTHxHEIGHT] [--screenshot FILE.bmp] [IRC-URL …]\n"
                    "--profile-dir keeps configuration, data, and cache under DIRECTORY.\n"
                    "Native Wayland IRCv3 client. C-x j jumps on the selected network; "
-                   "C-x b switches buffers globally; M-x lists commands.\n"
+                   "C-x b switches buffers; M-x finds buffers, settings, and commands.\n"
                    "Defaults: C-p/C-n select messages; C-r replies; C-e opens reaction search. "
                    "Arrow keys and End retain native text editing.\n"
                    "--frames closes after N rendered frames; --screenshot captures the last "

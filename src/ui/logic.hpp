@@ -210,6 +210,52 @@ inline int fuzzy(std::string_view needle, std::string_view haystack) {
     }
     return score - static_cast<int>(haystack.size() / 8);
 }
+inline int paletteScore(std::span<const std::string_view> terms, std::string_view primary,
+                        std::string_view secondary = {}, std::string_view aliases = {}) {
+    if (terms.empty())
+        return 0;
+    const auto starts = [](std::string_view text, std::string_view prefix) {
+        return text.size() >= prefix.size() &&
+               g_ascii_strncasecmp(text.data(), prefix.data(), prefix.size()) == 0;
+    };
+    auto phrase = primary;
+    for (std::size_t i = 0; i < terms.size(); ++i) {
+        if (!starts(phrase, terms[i]))
+            break;
+        phrase.remove_prefix(terms[i].size());
+        if (i + 1 == terms.size())
+            return phrase.empty() ? 6000 : 5000;
+        if (phrase.empty() || (phrase.front() != ' ' && phrase.front() != '-'))
+            break;
+        phrase.remove_prefix(1);
+    }
+
+    const auto quality = [&](std::string_view field, std::string_view term) {
+        if (starts(field, term))
+            return field.size() == term.size() ? 490 : 400;
+        int substring = 0;
+        for (std::size_t i = 1; i + term.size() <= field.size(); ++i)
+            if (starts(field.substr(i), term)) {
+                if (!word(field[i - 1]))
+                    return 300;
+                substring = 200;
+            }
+        if (substring)
+            return substring;
+        const int score = fuzzy(term, field);
+        return score > -100000 ? 100 + std::clamp(score, 0, 79) : 0;
+    };
+    int weakest = 490, total = 0;
+    for (const auto term : terms) {
+        const int score = std::max(
+            {quality(primary, term), quality(secondary, term) - 10, quality(aliases, term) - 20});
+        if (!score)
+            return 0;
+        weakest = std::min(weakest, score);
+        total += score;
+    }
+    return 9 * weakest + total / static_cast<int>(terms.size());
+}
 enum class SidebarFilter { All, Unread, Dms, Archived };
 inline bool sidebarMatches(const Settings &settings, const Buffer &buffer, std::string_view query,
                            SidebarFilter filter, std::string_view serverCaption = {}) {

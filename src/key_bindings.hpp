@@ -20,12 +20,15 @@ inline const auto &bindingCommands() {
         using enum BindingGroup;
         std::map<std::string, BindingCommand, std::less<>> entries{
             {"switch-buffer", {"Switch conversation", "C-x b", Navigation}},
-            {"execute-command", {"Execute command", "M-x", Navigation}},
+            {"execute-command", {"Find Anything", "M-x", Navigation}},
             {"jump-channel", {"Jump to channel or conversation", "C-x j", Navigation}},
             {"conversation-back", {"Previous viewed conversation", "C-o", Navigation}},
             {"conversation-forward", {"Next viewed conversation", "C-i", Navigation}},
             {"next-activity", {"Next conversation with activity", "C-x C-SPC", Navigation}},
             {"global-mentions", {"Global mentions", "", Other}},
+            {"bookmarks", {"Message bookmarks", "", Other}},
+            {"global-search", {"Global history search", "", Other}},
+            {"activity-filter", {"Filter activity", "", Other}},
             {"toggle-fools", {"Toggle fools in this conversation", "C-x f", Navigation}},
             {"show-fools", {"Show fools", "", Other}},
             {"hide-fools", {"Hide fools", "", Other}},

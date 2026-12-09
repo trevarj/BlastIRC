@@ -370,6 +370,7 @@ struct ApplicationRegression {
 void runComposerCheck();
 void runComposerNativeCheck(bool predictionOnly);
 void runComposerPaletteNativeCheck();
+void runFindAnythingCheck();
 void runSettingsCheck();
 void runTranscriptCheck();
 void runUiIntegrationCheck();
@@ -399,6 +400,8 @@ int main(int argc, char **argv) {
         runComposerNativeCheck(check == "composer-prediction-native");
     else if (check == "composer-palette-native")
         runComposerPaletteNativeCheck();
+    else if (check == "palette")
+        runFindAnythingCheck();
     else if (check == "settings")
         runSettingsCheck();
     else if (check == "transcript")

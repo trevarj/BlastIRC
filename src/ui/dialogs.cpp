@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <initializer_list>
 #include <iterator>
 #include <optional>
 #include <set>
@@ -447,12 +448,21 @@ struct Dialogs::Impl {
     std::vector<TreeEntry> treeEntries;
     std::vector<std::pair<Tab, std::string>> compactEntries;
     std::array<bool, std::size(tabNames)> expanded{true};
-    struct SearchTarget {
+    struct SettingMetadata {
         Tab category;
-        std::string label, key, pathKey, aliases, section, caption;
+        std::string id, label, key, pathKey, aliases, section, caption;
+    };
+    struct SearchTarget : SettingMetadata {
         Node *node;
     };
     std::vector<SearchTarget> searchTargets;
+    // Closed Settings keeps only metadata. Live Settings always uses the current control tree.
+    struct SettingsCatalogPage {
+        std::uint64_t shape = 0;
+        std::vector<SettingMetadata> targets;
+    };
+    std::array<SettingsCatalogPage, std::size(tabNames)> settingsCatalog;
+    bool catalogOnly = false;
     static constexpr std::size_t visibleSettingsResults = 20;
     std::array<Flex *, std::size(tabNames)> categoryPages{};
     struct BindingControls {
@@ -615,8 +625,13 @@ struct Dialogs::Impl {
     // Detached controls survive their own callbacks; destruction happens after native dispatch.
     std::vector<std::unique_ptr<Node>> retired;
 
-    Impl(Dialogs &owner_, Model &model_, std::function<void(std::string)> execute_)
-        : owner(owner_), model(model_), execute(std::move(execute_)) {
+    Impl(Dialogs &owner_, Model &model_, std::function<void(std::string)> execute_,
+         bool catalogOnly_ = false)
+        : owner(owner_), model(model_), execute(std::move(execute_)), catalogOnly(catalogOnly_) {
+        if (catalogOnly) {
+            mode = "settings";
+            return;
+        }
         auto shade = std::make_unique<Box>();
         dim = shade.get();
         dim->setFill(rgba(0, 0, 0, .58f));
@@ -852,7 +867,7 @@ struct Dialogs::Impl {
     }
 
     Button *button(Flex &parent, std::string_view text, std::function<void()> callback,
-                   ButtonVariant variant = ButtonVariant::Default) {
+                   ButtonVariant variant = ButtonVariant::Default, std::string_view id = {}) {
         auto result = std::make_unique<Button>();
         auto *ptr = result.get();
         result->setText(text);
@@ -861,13 +876,13 @@ struct Dialogs::Impl {
         result->setOnClick(std::move(callback));
         track(ptr, MetricKind::Button);
         if (&parent != categoryNavigation)
-            indexSetting(text, ptr, &parent);
+            indexSetting(text, ptr, &parent, id);
         parent.addChild(std::move(result));
         return ptr;
     }
 
     void addSettingsTarget(Tab category, std::string_view name, std::string_view sectionId,
-                           std::string_view sectionTitle, Node *node) {
+                           std::string_view sectionTitle, Node *node, std::string_view key) {
         const std::string_view categoryName = tabNames[std::size_t(category)];
         auto path = std::string(categoryName);
         if (!sectionTitle.empty())
@@ -875,25 +890,33 @@ struct Dialogs::Impl {
         auto caption = std::string(name);
         if (node != categoryPages[std::size_t(category)])
             caption += " · " + (name == sectionTitle ? std::string(categoryName) : path);
-        searchTargets.push_back({category, std::string(name), settingsSearchKey(name),
-                                 settingsSearchKey(path), std::string(settingsAliases(name)),
-                                 std::string(sectionId), std::move(caption), node});
+        auto id = std::to_string(std::size_t(category)) + "/" + std::string(sectionId) + "/";
+        if (!key.empty())
+            id += key;
+        else
+            id += "label:" + std::string(name);
+        searchTargets.push_back(
+            {{category, std::move(id), std::string(name), settingsSearchKey(name),
+              settingsSearchKey(path), std::string(settingsAliases(name)), std::string(sectionId),
+              std::move(caption)},
+             node});
     }
 
-    void indexSetting(std::string_view name, Node *node, Node *parent = nullptr) {
+    void indexSetting(std::string_view name, Node *node, Node *parent = nullptr,
+                      std::string_view key = {}) {
         if (!indexingSettings || name == "Record" || name == "Reset")
             return;
         if (parent == page) {
-            addSettingsTarget(tab, name, "", "", node);
+            addSettingsTarget(tab, name, "", "", node, key);
             return;
         }
         for (auto *ancestor = parent; ancestor; ancestor = ancestor->parent())
             for (const auto &section : sections)
                 if (section.node == ancestor) {
-                    addSettingsTarget(tab, name, section.id, section.title, node);
+                    addSettingsTarget(tab, name, section.id, section.title, node, key);
                     return;
                 }
-        addSettingsTarget(tab, name, currentSectionId, currentSection, node);
+        addSettingsTarget(tab, name, currentSectionId, currentSection, node, key);
     }
 
     void revealSetting(Tab category, std::string_view section, Node *node) {
@@ -963,6 +986,131 @@ struct Dialogs::Impl {
             if (!node->visible() && (target.section.empty() || node->parent() != page))
                 return false;
         return true;
+    }
+
+    std::uint64_t settingsCatalogShape(Tab category) const {
+        const auto pack = [](std::initializer_list<bool> flags) {
+            std::uint64_t result = 0;
+            for (const bool flag : flags)
+                result = (result << 1) | flag;
+            return result;
+        };
+        switch (category) {
+        case Tab::Chat:
+            return 2 * static_cast<std::uint64_t>(model.settings.uploads.provider) +
+                   !model.settings.uploads.passwordRef.empty();
+        case Tab::Sounds: {
+            std::uint64_t mask = 0;
+            for (const auto &entry : model.settings.cues) {
+                const auto event = std::ranges::find(soundEvents, entry.first);
+                if (event != soundEvents.end())
+                    mask |= std::uint64_t{1} << (event - soundEvents.begin());
+            }
+            return mask;
+        }
+        case Tab::Servers: {
+            if (model.servers.empty())
+                return 0;
+            const auto &server = model.servers[std::min(serverIndex, model.servers.size() - 1)];
+            const auto identity =
+                std::ranges::find(model.identities, server.identity, &Identity::name);
+            return pack({true, server.sojuAccount, !server.sojuParent.empty(),
+                         server.bouncer == "soju", server.bouncer.starts_with("soju"),
+                         identity != model.identities.end(),
+                         identity != model.identities.end() && !identity->passwordRef.empty(),
+                         server.sasl.empty(), !server.passwordRef.empty(), server.proxy.has_value(),
+                         pendingAddresses.contains(server.name),
+                         !reviewableCertificate(server.name).empty(),
+                         server.tls && server.trustedCertificate &&
+                             server.trustedCertificate->matches(server.host, server.port),
+                         sojuEditMode && sojuEditParent == server.name});
+        }
+        case Tab::Identities: {
+            if (model.identities.empty())
+                return 0;
+            const auto &identity =
+                model.identities[std::min(identityIndex, model.identities.size() - 1)];
+            return pack({true, !identity.passwordRef.empty()});
+        }
+        default:
+            return 0;
+        }
+    }
+
+    void refreshSettingsCatalog() {
+        for (std::size_t i = 0; i < settingsCatalog.size(); ++i) {
+            const auto category = Tab(i);
+            auto &catalog = settingsCatalog[i];
+            const auto shape = settingsCatalogShape(category);
+            if (!catalog.targets.empty() && catalog.shape == shape)
+                continue;
+
+            // Builders initialize detached controls; mutations are deferred to their callbacks.
+            // No startup scan, panel attachment, dispatcher, or rendering is involved here.
+            Impl probe(owner, model, {}, true);
+            probe.tab = category;
+            if (category == Tab::Servers && !model.servers.empty()) {
+                probe.serverIndex = std::min(serverIndex, model.servers.size() - 1);
+                const auto &server = model.servers[probe.serverIndex];
+                if (pendingAddresses.contains(server.name))
+                    probe.pendingAddresses.try_emplace(server.name);
+                if (sojuEditMode && sojuEditParent == server.name) {
+                    probe.sojuEditMode = true;
+                    probe.sojuEditParent = server.name;
+                    probe.sojuEditId = sojuEditId;
+                }
+                probe.pendingSaveRequest = pendingSaveRequest;
+            }
+            probe.identityIndex = identityIndex;
+            auto body = probe.column(16);
+            probe.page = probe.categoryPages[i] = body.get();
+            probe.buildSettingsCategory();
+            catalog.targets.clear();
+            for (auto &target : probe.searchTargets)
+                if (probe.settingAvailable(target))
+                    catalog.targets.push_back(std::move(target));
+            catalog.shape = shape;
+        }
+    }
+
+    std::vector<SettingMatch> matchSettings(std::span<const std::string_view> terms) {
+        std::vector<SettingMatch> matches;
+        const auto score = [&](const SettingMetadata &target) {
+            return terms.empty() ? 1
+                                 : ui_logic::paletteScore(terms, target.label, target.pathKey,
+                                                          target.aliases);
+        };
+        if (mode == "settings") {
+            for (const auto &target : searchTargets)
+                if (const int rank = score(target); rank > 0 && settingAvailable(target))
+                    matches.push_back({target.id, target.caption, rank});
+        } else {
+            refreshSettingsCatalog();
+            for (const auto &catalog : settingsCatalog)
+                for (const auto &target : catalog.targets)
+                    if (const int rank = score(target); rank > 0)
+                        matches.push_back({target.id, target.caption, rank});
+        }
+        return matches;
+    }
+
+    void openSetting(std::string_view id) {
+        if (pendingData || !confirmation.empty() || recordingButton ||
+            (!mode.empty() && mode != "settings"))
+            return;
+        // A caller can pass a stale ID. Check the current catalog before opening anything.
+        if (mode.empty()) {
+            refreshSettingsCatalog();
+            if (std::ranges::none_of(settingsCatalog, [id](const auto &catalog) {
+                    return std::ranges::find(catalog.targets, id, &SettingMetadata::id) !=
+                           catalog.targets.end();
+                }))
+                return;
+            open("settings");
+        }
+        const auto target = std::ranges::find(searchTargets, id, &SettingMetadata::id);
+        if (target != searchTargets.end() && settingAvailable(*target))
+            revealSetting(target->category, target->section, target->node);
     }
 
     void filterSettings() {
@@ -1068,7 +1216,7 @@ struct Dialogs::Impl {
         if (mode == "settings")
             sections.push_back({std::string(id), std::string(title), tab, body});
         if (id != "data.reset")
-            indexSetting(title, body);
+            indexSetting(title, body, nullptr, "section");
         label(*body, title, true);
         if (!description.empty())
             label(*body, description)->setColor(colorSpecFromRole(ColorRole::OnSurfaceVariant));
@@ -1085,12 +1233,14 @@ struct Dialogs::Impl {
     }
 
     Input *text(Flex &parent, std::string_view name, std::string_view value,
-                std::function<void(const std::string &)> changed, bool password = false) {
+                std::function<void(const std::string &)> changed, bool password = false,
+                std::string_view id = {}) {
         auto group = column(4);
         label(*group, name)->setColor(colorSpecFromRole(ColorRole::OnSurface));
         auto result = std::make_unique<Input>();
         auto *ptr = result.get();
-        result->setValue(value);
+        if (!catalogOnly)
+            result->setValue(value);
         result->setPasswordMode(password);
         result->setFontFamily(themeUiFont().family);
         result->setFontFeatures(themeUiFont().features);
@@ -1112,7 +1262,7 @@ struct Dialogs::Impl {
                 scroll->requestScrollIntoView(unit);
         });
         track(ptr, MetricKind::Input);
-        indexSetting(name, ptr, &parent);
+        indexSetting(name, ptr, &parent, id);
         group->addChild(std::move(result));
         parent.addChild(std::move(group));
         return ptr;
@@ -1836,7 +1986,7 @@ struct Dialogs::Impl {
     void buildSettingsCategory() {
         currentSection.clear();
         currentSectionId.clear();
-        addSettingsTarget(tab, tabNames[std::size_t(tab)], "", "", page);
+        addSettingsTarget(tab, tabNames[std::size_t(tab)], "", "", page, "page");
         indexingSettings = true;
         switch (tab) {
         case Tab::Appearance:
@@ -2150,7 +2300,7 @@ struct Dialogs::Impl {
         label(
             *theme,
             "Interface scale resizes controls; message text scale changes conversation text only.");
-        if (!fontsLoaded) {
+        if (!catalogOnly && !fontsLoaded) {
             fonts = installedFonts();
             fontsLoaded = true;
         }
@@ -2391,7 +2541,8 @@ struct Dialogs::Impl {
             }
             updateStatus(unavailable);
         };
-        refreshLanguages();
+        if (!catalogOnly)
+            refreshLanguages();
         const auto reload = [this, refreshLanguages] {
             ++model.spellcheckDictionaryRevision;
             refreshLanguages();
@@ -2567,7 +2718,8 @@ struct Dialogs::Impl {
                 track(group.get(), MetricKind::Flex);
                 auto *field = text(
                     *group, command.label, appliedBinding(name),
-                    [this, name](const std::string &value) { changeBinding(name, value, true); });
+                    [this, name](const std::string &value) { changeBinding(name, value, true); },
+                    false, "binding:" + name);
                 auto *fieldGroup = dynamic_cast<Flex *>(field->parent());
                 fieldGroup->setFillWidth(false);
                 fieldGroup->setMinWidth(200);
@@ -3028,6 +3180,8 @@ struct Dialogs::Impl {
         auto *colors = section("chat.colors", "Nick colors");
         indexingSettings = false;
         for (const auto &[name, value] : model.settings.nickColors) {
+            if (catalogOnly)
+                break;
             (void)value;
             auto group = column(4);
             color(*group, name);
@@ -3055,7 +3209,7 @@ struct Dialogs::Impl {
                           "messages and replay as they arrive. An exception suppresses only its rule.");
         const auto &rules = model.settings.notifications.rules;
         indexingSettings = false;
-        for (std::size_t i = 0; i < rules.size(); ++i) {
+        for (std::size_t i = 0; !catalogOnly && i < rules.size(); ++i) {
             const auto &rule = rules[i];
             auto group = column(4);
             text(*group, "Highlight word or phrase", rule.phrase,
@@ -3773,7 +3927,7 @@ struct Dialogs::Impl {
             updateIdentityScope();
         });
         if (password && !model.identities.at(index).passwordRef.empty())
-            savedPassword(parent, [this, index] {
+            savedPassword(parent, "shared-password", [this, index] {
                 auto &identity = model.identities.at(index);
                 identity.password.clear();
                 identity.passwordRef.clear();
@@ -3783,13 +3937,16 @@ struct Dialogs::Impl {
             });
         return field;
     }
-    void savedPassword(Flex &parent, std::function<void()> remove) {
+    void savedPassword(Flex &parent, std::string_view id, std::function<void()> remove) {
         label(parent, "Saved in the system keyring. Enter a new password to replace it.");
-        button(parent, "Remove saved password", [this, remove = std::move(remove)] {
-            remove();
-            rebuildPage();
-            setFeedback("Save to remove this password from the current configuration.");
-        });
+        button(
+            parent, "Remove saved password",
+            [this, remove = std::move(remove)] {
+                remove();
+                rebuildPage();
+                setFeedback("Save to remove this password from the current configuration.");
+            },
+            ButtonVariant::Default, id);
     }
     void identityFields(Flex &parent, std::size_t index) {
         const auto &identity = model.identities.at(index);
@@ -3823,6 +3980,9 @@ struct Dialogs::Impl {
     }
 
     void sojuAssociation(const std::string &legacy, Flex &parent) {
+        // Individual catalog rows are only searchable in the live Settings tree.
+        if (catalogOnly)
+            return;
         for (const auto &account : model.servers) {
             if (!account.sojuAccount)
                 continue;
@@ -3846,7 +4006,9 @@ struct Dialogs::Impl {
                                     {"soju-associate-network", legacy, name, id});
                                 rebuildPage();
                             });
-                    });
+                    },
+                    ButtonVariant::Default,
+                    "associate:" + std::to_string(account.name.size()) + ":" + account.name + id);
             }
         }
         label(parent, "Ambiguous legacy profiles are never merged automatically. Connect the "
@@ -3884,7 +4046,7 @@ struct Dialogs::Impl {
               "BlastIRC’s connection to Soju. Local attachment is independent of the upstream "
               "connection; remote deletion retains local conversation data.");
         button(*manager, "Refresh displayed catalog", [this] { rebuildPage(); });
-        if (found != model.networks.end()) {
+        if (!catalogOnly && found != model.networks.end()) {
             indexingSettings = false;
             for (const auto &[id, info] : found->second.sojuNetworks) {
                 const auto name = info.attributes.find("name");
@@ -4012,11 +4174,13 @@ struct Dialogs::Impl {
                            }),
                            true);
         if (!server.passwordRef.empty())
-            savedPassword(*static_cast<Flex *>(field->parent()), onServer(source, [this](std::size_t i) {
-                auto &profile = model.servers[i];
-                profile.password.clear();
-                profile.passwordRef.clear();
-            }));
+            savedPassword(
+                *static_cast<Flex *>(field->parent()), "server-password",
+                onServer(source, [this](std::size_t i) {
+                    auto &profile = model.servers[i];
+                    profile.password.clear();
+                    profile.passwordRef.clear();
+                }));
         return field;
     }
 
@@ -4024,7 +4188,7 @@ struct Dialogs::Impl {
         auto *profiles = section("networks.saved", "Saved networks");
         if (!model.servers.empty()) {
             serverIndex = std::min(serverIndex, model.servers.size() - 1);
-            auto labels = networkLabels();
+            auto labels = catalogOnly ? std::vector<std::string>{} : networkLabels();
             networkPicker =
                 select(*profiles, "Network", std::move(labels), {},
                        [this](std::size_t index, std::string_view) {
@@ -6409,6 +6573,10 @@ Dialogs::~Dialogs() {
         removeChild(children().back().get());
 }
 void Dialogs::open(std::string_view name) { impl_->open(name); }
+std::vector<Dialogs::SettingMatch> Dialogs::matchSettings(std::span<const std::string_view> terms) {
+    return impl_->matchSettings(terms);
+}
+void Dialogs::openSetting(std::string_view id) { impl_->openSetting(id); }
 bool Dialogs::moderationAllowed(const Model &model, std::string_view buffer,
                                 std::string_view nick) {
     const auto source = model.buffers.find(std::string(buffer));

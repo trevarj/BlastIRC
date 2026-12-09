@@ -6,8 +6,10 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 class InputDispatcher;
 
@@ -19,6 +21,12 @@ class Dialogs final : public Node {
     Dialogs(Model &, std::function<void(std::string)> execute);
     ~Dialogs() override;
     void open(std::string_view name);
+    struct SettingMatch {
+        std::string id, label;
+        int score;
+    };
+    std::vector<SettingMatch> matchSettings(std::span<const std::string_view> terms);
+    void openSetting(std::string_view id);
     static std::string_view certificateReviewNetwork(const Model &, std::string_view name);
     static bool moderationAllowed(const Model &, std::string_view buffer, std::string_view nick);
     void moderate(std::string_view buffer, std::string_view nick, std::string_view operation);

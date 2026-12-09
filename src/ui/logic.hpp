@@ -100,7 +100,7 @@ inline void forEachUnreadMention(const Model &model, const Buffer &live, const B
             continue;
         }
         if (!message.mention || message.own || message.presence || message.deleted ||
-            (!model.settings.foolUnread && isFool(model, live.server, message.nick)))
+            isFool(model, live.server, message.nick))
             continue;
         bool newer = after;
         if (key) {
@@ -387,12 +387,7 @@ inline bool sidebarPreview(const Model &model, const Buffer &buffer, std::string
         size_t scanned = 0;
         for (auto it = buffer.messages.rbegin(); it != buffer.messages.rend() && scanned < 64;
              ++it, ++scanned) {
-            if (it->deleted || it->presence ||
-                (isFool(model, buffer.server, it->nick) &&
-                 effectiveFoolDisplay(model.settings, buffer.id, buffer.target) !=
-                     FoolDisplay::Shown &&
-                 effectiveFoolDisplay(model.settings, buffer.id, buffer.target) !=
-                     FoolDisplay::Dimmed))
+            if (it->deleted || it->presence || !sourceBodyVisible(model, buffer, it->nick, it->own))
                 continue;
             if (it->pending)
                 out = "[Pending] ";

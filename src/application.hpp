@@ -179,7 +179,9 @@ class Application {
     vector<Action> activeActions_;
     size_t nextAction_ = 0;
     bool savingAllowed_ = true, typingEnabled_ = true;
-    set<string> fools_;
+    vector<FoolRule> foolRules_;
+    FoolDisplay foolDisplay_ = FoolDisplay::Minimized;
+    map<string, bool> bufferFools_;
     bool foolUnread_ = false;
     size_t messageCount_ = 0;
     uint64_t sequence_ = 0, messageRevision_ = 0;
@@ -232,7 +234,8 @@ class Application {
     string fold(const string &server, std::string_view value) const;
     bool channel(const string &server, const string &target) const;
     bool visible(const Buffer &) const;
-    Buffer &buffer(const string &server, const string &target, const string &kind = "");
+    Buffer &buffer(const string &server, const string &target, const string &kind = "",
+                   bool quiet = false);
     void renameBuffer(string id, string target);
     Buffer *findBuffer(const string &id);
     NetworkClient *client(const string &server);

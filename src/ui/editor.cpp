@@ -353,8 +353,9 @@ struct EditorStore::Impl {
             predictionOwn;
         std::vector<std::string> predictionHistory;
         size_t completionCaret = 0, completionAnchor = 0;
-        std::set<std::string> predictionFools;
-        FoolDisplay predictionFoolDisplay = FoolDisplay::Shown;
+        std::vector<FoolRule> predictionFoolRules;
+        std::optional<bool> predictionFoolOverride;
+        FoolDisplay predictionFoolDisplay = FoolDisplay::Minimized;
         void updatePrediction();
         bool hasLiteralCandidate(std::string_view) const;
         bool acceptPrediction();
@@ -916,7 +917,8 @@ void EditorStore::Impl::send(PaneState &pane, Draft &d) {
         const auto source =
             std::find_if(b.messages.begin(), b.messages.end(),
                          [&](const Message &m) { return ui_logic::messageKey(m) == pane.reply; });
-        if (source == b.messages.end() || source->nick.empty()) {
+        if (source == b.messages.end() || source->nick.empty() ||
+            effectiveFoolDisplay(model, b, source->nick, source->own) == FoolDisplay::Hidden) {
             model.status =
                 "Reply source or author is unavailable. Cancel the reply to send normally.";
             return;
@@ -2662,10 +2664,10 @@ void EditorStore::Impl::Composer::updateCompletion(bool force) {
     const std::string_view channelTypes = network == owner.model.networks.end()
                                               ? std::string_view("#&+!")
                                               : std::string_view(network->second.channelTypes);
-    const auto foolDisplay =
-        context == owner.model.buffers.end()
-            ? FoolDisplay::Shown
-            : effectiveFoolDisplay(owner.model.settings, buffer, context->second.target);
+    const auto &settings = owner.model.settings;
+    const auto foolOverride = context == owner.model.buffers.end()
+                                  ? std::nullopt
+                                  : foolBufferOverride(settings, buffer, context->second.target);
     const std::string_view server =
         context == owner.model.buffers.end() ? std::string_view{} : context->second.server;
     const std::string_view target =
@@ -2679,7 +2681,8 @@ void EditorStore::Impl::Composer::updateCompletion(bool force) {
         predictionBuffer != buffer || predictionMessages != messages ||
         predictionMessagesRevision != messagesRevision || predictionServer != server ||
         predictionTarget != target || predictionMapping != mapping || predictionOwn != own ||
-        predictionFools != owner.model.settings.fools || predictionFoolDisplay != foolDisplay;
+        predictionFoolRules != settings.foolRules ||
+        predictionFoolDisplay != settings.foolDisplay || predictionFoolOverride != foolOverride;
     if (literalCompletion && owner.commandOwner == this && eligible &&
         commandRevision == revision && input->cursorPosition() == commandEnd &&
         completionKind == kind && completionChannelTypes == channelTypes &&
@@ -2690,14 +2693,12 @@ void EditorStore::Impl::Composer::updateCompletion(bool force) {
     }
     if (predict && (sourceChanged || !predictionEnabled)) {
         predictionHistory.clear();
-        const bool concealFools =
-            foolDisplay != FoolDisplay::Shown && foolDisplay != FoolDisplay::Dimmed;
         if (context != owner.model.buffers.end()) {
             size_t remaining = 32;
             for (auto entry = context->second.messages.rbegin();
                  entry != context->second.messages.rend() && remaining; ++entry, --remaining) {
                 if (!entry->own || entry->deleted || entry->presence ||
-                    (concealFools && isFool(owner.model, server, entry->nick)))
+                    !sourceBodyVisible(owner.model, context->second, entry->nick))
                     continue;
                 const std::string_view raw = entry->text;
                 auto end = std::min<size_t>(raw.size(), 512);
@@ -2739,9 +2740,10 @@ void EditorStore::Impl::Composer::updateCompletion(bool force) {
     predictionBuffer = buffer;
     predictionMessages = messages;
     predictionMessagesRevision = messagesRevision;
-    if (predictionFools != owner.model.settings.fools)
-        predictionFools = owner.model.settings.fools;
-    predictionFoolDisplay = foolDisplay;
+    if (predictionFoolRules != settings.foolRules)
+        predictionFoolRules = settings.foolRules;
+    predictionFoolDisplay = settings.foolDisplay;
+    predictionFoolOverride = foolOverride;
     predictionServer = server;
     predictionTarget = target;
     predictionMapping = mapping;
@@ -3825,14 +3827,13 @@ void EditorStore::Impl::Composer::sync() {
                               ? sourceMessage(owner.model, message->sourceBuffer, message->sourceId)
                               : nullptr;
         }
-        const auto policy =
-            source ? effectiveFoolDisplay(owner.model.settings, source->id, source->target)
-                   : FoolDisplay::Hidden;
+        const auto policy = source && message ? effectiveFoolDisplay(owner.model, *source,
+                                                                     message->nick, message->own)
+                                              : FoolDisplay::Hidden;
         const bool concealed =
-            message && (!source || (isFool(owner.model, source->server, message->nick) &&
-                                    policy != FoolDisplay::Shown && policy != FoolDisplay::Dimmed &&
-                                    (policy == FoolDisplay::Hidden || !owner.replyReadable ||
-                                     !owner.replyReadable(pane.id, pane.reply))));
+            policy == FoolDisplay::Hidden ||
+            (policy != FoolDisplay::Shown && policy != FoolDisplay::Dimmed &&
+             (!owner.replyReadable || !owner.replyReadable(pane.id, pane.reply)));
         if (!message)
             replyScratch = "Unavailable message (not loaded or removed)";
         else if (message->deleted)

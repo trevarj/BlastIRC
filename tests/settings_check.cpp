@@ -1790,23 +1790,69 @@ void whoisProfileControls() {
     Input::setTextClipboard(previousClipboard);
 }
 
+class TestPopupHost final : public SelectPopupContext {
+  public:
+    DropdownRequest request;
+    DropdownCallbacks callbacks;
+    void openSelectDropdown(const DropdownRequest &value, DropdownCallbacks handlers) override {
+        request = value;
+        callbacks = std::move(handlers);
+    }
+    void closeSelectDropdown() override {
+        auto dismiss = std::move(callbacks.onDismiss);
+        callbacks = {};
+        if (dismiss)
+            dismiss();
+    }
+    bool isSelectDropdownOpen() const override { return bool(callbacks.onSelect); }
+};
+
+void nativeFoolMenus() {
+    using namespace blast;
+    Model model;
+    model.firstRun = false;
+    model.activeBuffer = "test/#chat";
+    auto &source = model.buffers[model.activeBuffer];
+    source.id = model.activeBuffer;
+    source.server = "test";
+    source.target = "#chat";
+    source.kind = "channel";
+    struct Clipboard final : TextClipboard {
+        std::optional<std::string> clipboardText() override { return std::nullopt; }
+        void setClipboardText(std::string) override {}
+    } clipboard;
+    Theme theme;
+    theme.update(model);
+    TestPopupHost host;
+    Ui ui(model, clipboard);
+    ui.root().setPopupContext(&host);
+    ui.update(960, 600, 1);
+    const auto pick = [&](std::string_view scope, std::string_view action) {
+        ui.execute("nick:test/#chat\nSilent");
+        const auto item = [](const auto &entries,
+                             std::string_view name) -> const ContextMenuEntry & {
+            const auto found = std::ranges::find(entries, name, &ContextMenuEntry::label);
+            assert(found != entries.end());
+            return *found;
+        };
+        const auto &relationship = item(host.request.menu, "Relationship");
+        const auto &fool = item(relationship.children, "Fool");
+        assert(item(fool.children, scope).header);
+        host.callbacks.onSelect(item(fool.children, action).value);
+        ui.update(960, 600, 1);
+    };
+    pick("This network", "Always hidden");
+    assert(isAlwaysHiddenFool(model, "test", "silent") && !isFool(model, "other", "silent"));
+    pick("This network", "Remove from Fools");
+    assert(!isFool(model, "test", "silent"));
+    setFoolRule(model, {"Silent", {}, FoolDisplay::Dimmed});
+    pick("All networks", "Use default (Minimized)");
+    const auto *global = findFoolRule(model, "other", "Silent");
+    assert(global && !global->display);
+}
+
 void nativePopupFonts() {
-    class MenuHost final : public SelectPopupContext {
-      public:
-        DropdownRequest request;
-        DropdownCallbacks callbacks;
-        void openSelectDropdown(const DropdownRequest &value, DropdownCallbacks handlers) override {
-            request = value;
-            callbacks = std::move(handlers);
-        }
-        void closeSelectDropdown() override {
-            auto dismiss = std::move(callbacks.onDismiss);
-            callbacks = {};
-            if (dismiss)
-                dismiss();
-        }
-        bool isSelectDropdownOpen() const override { return bool(callbacks.onDismiss); }
-    } host;
+    TestPopupHost host;
     PangoRenderer renderer;
     Select select;
     select.setOptions({"Wide popup option WWWWWiiii"});
@@ -1880,6 +1926,7 @@ void runSettingsCheck() {
     using namespace blast;
     codecs::installImageDecoder();
     nativePopupFonts();
+    nativeFoolMenus();
     welcomeControls();
     certificateControls();
     dataStorageControls();
@@ -2431,6 +2478,34 @@ void runSettingsCheck() {
     }
     activate(dispatcher, *named<Toggle>(dialogs, "Count fool messages as unread"));
     assert(model.settings.foolUnread);
+    auto *foolNick = named<Input>(dialogs, "Fools");
+    auto *foolNetwork = named<Select>(dialogs, "Fool network");
+    auto *foolTreatment = named<Select>(dialogs, "Treatment");
+    edit(dispatcher, *foolNick, "Absent[");
+    press(dispatcher, *button(dialogs, "Add to Fools"));
+    assert(findFoolRule(model, alpha.name, "absent{") &&
+           !findFoolRule(model, alpha.name, "absent{")->display);
+    edit(dispatcher, *foolNick, "absent{");
+    foolNetwork->setSelectedIndex(2);
+    foolTreatment->setSelectedIndex(4);
+    press(dispatcher, *button(dialogs, "Add to Fools"));
+    assert(isAlwaysHiddenFool(model, beta.name, "Absent[") &&
+           !isAlwaysHiddenFool(model, alpha.name, "Absent["));
+    press(dispatcher, *button(dialogs, "absent{ | Beta network | Always hidden"));
+    edit(dispatcher, *foolNick, "AwayNick");
+    foolNetwork->setSelectedIndex(1);
+    foolTreatment->setSelectedIndex(2);
+    press(dispatcher, *button(dialogs, "Update fool rule"));
+    assert(!isAlwaysHiddenFool(model, beta.name, "Absent[") &&
+           findFoolRule(model, alpha.name, "awaynick") &&
+           findFoolRule(model, alpha.name, "awaynick")->display == FoolDisplay::Blurred &&
+           !isFool(model, beta.name, "awaynick"));
+    press(dispatcher, *button(dialogs, "Absent[ | All networks | Use default (Hidden)"));
+    press(dispatcher, *button(dialogs, "Remove from Fools"));
+    assert(!isFool(model, alpha.name, "Absent[") && !isFool(model, beta.name, "Absent[") &&
+           isFool(model, alpha.name, "AwayNick"));
+    press(dispatcher, *button(dialogs, "AwayNick | Alpha network | Blurred"));
+    press(dispatcher, *button(dialogs, "Remove from Fools"));
     activate(dispatcher, *named<Toggle>(dialogs, "Send typing indicators"));
     assert(model.settings.presence == PresenceMode::Hidden && !model.settings.typingSend);
     named<Select>(dialogs, "Default file host")
@@ -3017,6 +3092,14 @@ void runSettingsCheck() {
     assert(networkName->invalid() && model.servers[1].name == beta.name);
     edit(dispatcher, *networkName, beta.name);
     assert(!networkName->invalid());
+    model.settings.foolRules = {{"Silent", beta.name, FoolDisplay::Hidden}};
+    edit(dispatcher, *networkName, "Beta replacement");
+    dispatcher.setFocus(named<Input>(dialogs, "Server address")->inputArea());
+    assert(isAlwaysHiddenFool(model, beta.name, "silent") &&
+           isAlwaysHiddenFool(model, "Beta replacement", "silent"));
+    edit(dispatcher, *networkName, beta.name);
+    dispatcher.setFocus(named<Input>(dialogs, "Server address")->inputArea());
+    model.settings.foolRules.clear();
 
     auto *address = named<Input>(dialogs, "Server address");
     edit(dispatcher, *address, newAddress);

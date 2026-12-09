@@ -165,8 +165,8 @@ struct ModeLine::Impl {
     std::optional<Group> hoverGroup;
     InputArea *pointerFocused = nullptr;
     size_t firstOmitted = 0, historyRemaining = 0;
-    decltype(Settings::fools) fools;
-    bool foolUnread = false, visible = false, allowed = true, layoutReady = false;
+    decltype(Settings::foolRules) foolRules;
+    bool visible = false, allowed = true, layoutReady = false;
     bool healthy = false, failureFeedback = false;
     float scale = 1, contentBottomInset = 0;
     Color activityInk{}, focusInk{};
@@ -929,12 +929,9 @@ void ModeLine::sync(float userScale, SidebarMode effectiveNavigation, std::strin
         return;
     }
 
-    const bool foolRulesChanged =
-        p.foolUnread != model.settings.foolUnread || p.fools != model.settings.fools;
-    if (foolRulesChanged) {
-        p.foolUnread = model.settings.foolUnread;
-        p.fools = model.settings.fools;
-    }
+    const bool foolRulesChanged = p.foolRules != model.settings.foolRules;
+    if (foolRulesChanged)
+        p.foolRules = model.settings.foolRules;
     bool presentationChanged = false;
     auto cached = p.activity.begin();
     for (const auto &[id, chat] : model.buffers) {

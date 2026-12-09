@@ -1137,7 +1137,7 @@ void traditionalClocks(TranscriptTestRenderer &renderer, float zoom) {
     model.settings.friends.insert("Peer");
     model.settings.presence = blast::PresenceMode::Smart;
     model.settings.foolDisplay = blast::FoolDisplay::Hidden;
-    model.settings.fools.insert("Muted");
+    model.settings.foolRules.push_back({"Muted"});
     model.settings.reducedMotion = true;
     model.settings.themeSource = "builtin";
     blast::Theme theme;
@@ -2960,7 +2960,7 @@ void minuteAuthorGroups(TranscriptTestRenderer &renderer, const char *kind) {
     model.settings.avatarStyle = "monogram";
     model.settings.presence = blast::PresenceMode::Hidden;
     model.settings.foolDisplay = blast::FoolDisplay::Hidden;
-    model.settings.fools.insert("Muted");
+    model.settings.foolRules.push_back({"Muted"});
     model.settings.reducedMotion = true;
     model.settings.themeSource = "builtin";
     blast::Theme theme;
@@ -3097,6 +3097,9 @@ void minuteAuthorGroups(TranscriptTestRenderer &renderer, const char *kind) {
         clock("OwnNextMinute", "12:36", true);
         model.settings.presence = blast::PresenceMode::Hidden;
     }
+    model.settings.foolRules.front().display = blast::FoolDisplay::Hidden;
+    arrange();
+    header("AfterHiddenChat", false);
     unchanged(buffer, before);
     view.setWindowActive(false);
     buffer.messages.back().time = "2026-11-08T12:36:05Z";
@@ -5882,8 +5885,9 @@ void messageLinkEnter(TranscriptTestRenderer &renderer) {
     denied([&] { buffer.server = "other-network"; }, [&] { buffer.server = "network"; });
     denied([&] { buffer.target = "other-target"; }, [&] { buffer.target = buffer.id; });
     model.settings.foolDisplay = blast::FoolDisplay::Hidden;
-    denied([&] { model.settings.fools.insert("Peer"); }, [&] { model.settings.fools.clear(); });
-    model.settings.fools.insert("Peer");
+    denied([&] { model.settings.foolRules.push_back({"Peer"}); },
+           [&] { model.settings.foolRules.clear(); });
+    model.settings.foolRules.push_back({"Peer"});
     arrange();
     host.request = {};
     assert(!enter() && !host.open && host.request.menu.empty());
@@ -5910,6 +5914,10 @@ void messageLinkEnter(TranscriptTestRenderer &renderer) {
     host.request = {};
     assert(!enter() && !host.open && host.request.menu.empty()); // Feed Show fools grants nothing.
     model.settings.bufferFools[source.id] = true;
+    arrange();
+    assert(!enter() && !host.open &&
+           host.request.menu.empty()); // Shown fools never enter mentions.
+    model.settings.foolRules.clear();
     selectMessage();
     assert(enter() && host.open && host.request.menu.size() == 2);
     host.closeSelectDropdown();
@@ -5919,8 +5927,8 @@ void messageLinkEnter(TranscriptTestRenderer &renderer) {
            [&] { source.messages.front().deleted = false; });
     denied([&] { buffer.messages.front().sourceServer = "wrong"; },
            [&] { buffer.messages.front().sourceServer = source.server; });
-    denied([&] { model.settings.bufferFools[source.id] = false; },
-           [&] { model.settings.bufferFools[source.id] = true; });
+    denied([&] { model.settings.foolRules.push_back({"Peer"}); },
+           [&] { model.settings.foolRules.clear(); });
     const auto feedRow = buffer.messages.front();
     auto &other = model.buffers["other-source"];
     other = source;
@@ -6235,7 +6243,8 @@ void linkPreviewMenus(TranscriptTestRenderer &renderer) {
     denied([&] { entry.deleted = true; }, [&] { entry.deleted = false; });
     denied([&] { entry.presence = true; }, [&] { entry.presence = false; });
     denied([&] { pane.buffer = "other"; }, [&] { pane.buffer = buffer.id; });
-    denied([&] { model.settings.fools.insert("Peer"); }, [&] { model.settings.fools.clear(); });
+    denied([&] { model.settings.foolRules.push_back({"Peer"}); },
+           [&] { model.settings.foolRules.clear(); });
     denied([&] { model.settings.linkPreviews = blast::PreviewMode::Off; },
            [&] { model.settings.linkPreviews = blast::PreviewMode::Click; });
     model.settings.linkPreviews = blast::PreviewMode::Off;
@@ -7506,7 +7515,7 @@ void visitSeparator(TranscriptTestRenderer &renderer) {
     restored.arrange(renderer, {17, 23, 700, 1000});
     assert(plainText(body(restored, "RemoteArrival").row, "New messages"));
     model.settings.foolDisplay = blast::FoolDisplay::Dimmed;
-    model.settings.fools.insert("Peer");
+    model.settings.foolRules.push_back({"Peer"});
     buffer.unread = 0;
     restored.sync();
     restored.arrange(renderer, {17, 23, 700, 1000});
@@ -8510,7 +8519,7 @@ void typingFooterGeometry(TranscriptTestRenderer &renderer) {
                 buffer.typing[nick] = model.now;
             buffer.typing["Expired"] = model.now - 13;
             buffer.typing["Muted"] = model.now;
-            model.settings.fools.insert("Muted");
+            model.settings.foolRules.push_back({"Muted"});
             model.settings.avatars = true;
             model.settings.avatarStyle = "monogram";
             arrange();
@@ -8886,7 +8895,7 @@ void sourceMentionConsumers(TranscriptTestRenderer &renderer) {
     model.settings.messageFont = "serif";
     model.settings.reducedMotion = true;
     model.settings.foolDisplay = blast::FoolDisplay::Hidden;
-    model.settings.fools.insert("MutedPeer");
+    model.settings.foolRules.push_back({"MutedPeer"});
     blast::Theme theme;
     theme.update(model);
     auto &source = model.buffers["network/#source"];
@@ -8971,6 +8980,9 @@ void sourceMentionConsumers(TranscriptTestRenderer &renderer) {
     assert(!view.messageReadable("message:" + row.id));
     model.settings.bufferFools[source.id] = true;
     arrange();
+    assert(!view.messageReadable("message:" + row.id) && !bodyText(view, "SourcePrivate"));
+    model.settings.foolRules.clear();
+    arrange();
     assert(view.messageReadable("message:" + row.id));
     near(body(view, "SourcePrivate").content.opacity(), 1);
     assert(plainText(view, "Network / " + source.target));
@@ -9041,10 +9053,10 @@ void sourceMentionConsumers(TranscriptTestRenderer &renderer) {
     dispatcher.pointerMotion(textX + 30, textY, 106);
     dispatcher.pointerButton(textX + 30, textY, BTN_LEFT, false, 107, 1070, false);
     assert(model.actions.empty() && !host.open && view.copySelection());
-    model.settings.bufferFools[source.id] = false;
+    model.settings.foolRules.push_back({"MutedPeer"});
     clickActor(); // The materialized sender cannot retain permission after its source is hidden.
     assert(model.actions.empty() && commands.empty());
-    model.settings.bufferFools[source.id] = true;
+    model.settings.foolRules.clear();
     menu();
     host.select("Copy text");
     assert(clipboard.clipboardText() == original.text);
@@ -9062,13 +9074,13 @@ void sourceMentionConsumers(TranscriptTestRenderer &renderer) {
     model.actions.clear();
     menu();
     clipboard.setClipboardText("sentinel");
-    model.settings.bufferFools[source.id] = false;
+    model.settings.foolRules.push_back({"MutedPeer"});
     host.select("Copy text");
     assert(clipboard.clipboardText() == "sentinel" && !view.resolveMessage(*selected));
     arrange();
     assert(!bodyText(view, "SourcePrivate"));
     assert(!actorInk());
-    model.settings.bufferFools[source.id] = true;
+    model.settings.foolRules.clear();
     arrange();
     menu();
     // A source tombstone beats a retained positive snapshot before feed reflow.
@@ -9077,13 +9089,11 @@ void sourceMentionConsumers(TranscriptTestRenderer &renderer) {
     host.select("Copy text");
     assert(clipboard.clipboardText() == "sentinel");
     source.messages.front().deleted = false;
-    model.settings.bufferFools[source.id] = false;
     feed.messages.front().own = true;
     ++feed.messagesRevision;
     arrange();
     assert(!bodyText(view, "SourcePrivate"));
     feed.messages.front().own = false;
-    model.settings.bufferFools[source.id] = true;
     feed.messages.front().sourceServer = "wrong-network";
     ++feed.messagesRevision;
     arrange();
@@ -9207,7 +9217,7 @@ void searchSourceConsumers(TranscriptTestRenderer &renderer) {
     source.messages.front().deleted = false;
     ++source.participationRevision;
     arrange();
-    model.settings.fools.insert("Peer");
+    model.settings.foolRules.push_back({"Peer"});
     arrange();
     assert(!view.messageReadable("message:" + row.id));
     assert(!bodyText(view, "SearchBody") && model.actions.empty());
@@ -9475,7 +9485,7 @@ void foolTranscriptPolicy(TranscriptTestRenderer &renderer) {
     blast::Model model;
     model.settings.timestamps = model.settings.avatars = false;
     model.settings.reducedMotion = true;
-    model.settings.fools.insert("MutedPeer");
+    model.settings.foolRules.push_back({"MutedPeer"});
     blast::Theme theme;
     theme.update(model);
     auto &buffer = model.buffers["fool-transcript"];
@@ -9564,14 +9574,14 @@ void foolTranscriptPolicy(TranscriptTestRenderer &renderer) {
             host.select("Copy text");
             assert(clipboard.clipboardText() == "SecretBody-1");
         } else if (mode == blast::FoolDisplay::Minimized) {
-            const auto summary = body(view, "2 minimized messages");
+            const auto summary = body(view, "MutedPeer · 2 messages");
             near(summary.body.foregroundBlurRadius(), 0);
             for (const float width : {240.f, 1200.f}) {
                 buffer.kind = "channel";
                 model.settings.messageLayouts[buffer.id] = blast::MessageLayout::Irc;
                 view.sync();
                 view.arrange(renderer, {17, 23, width, 1000});
-                const auto compactSummary = body(view, "2 minimized messages");
+                const auto compactSummary = body(view, "MutedPeer · 2 messages");
                 assert(!plainText(compactSummary.content, "MutedPeer"));
                 const auto summaryBounds = bounds(compactSummary);
                 const auto beforeBounds = bounds(body(view, "VisibleBefore"));
@@ -9582,12 +9592,12 @@ void foolTranscriptPolicy(TranscriptTestRenderer &renderer) {
             buffer.kind = "query";
             model.settings.messageLayouts.erase(buffer.id);
             arrange();
-            dispatcher.setFocus(&body(view, "2 minimized messages").row);
+            dispatcher.setFocus(&body(view, "MutedPeer · 2 messages").row);
             dispatcher.keyEvent(XKB_KEY_Menu, 0, 0, true);
             dispatcher.keyEvent(XKB_KEY_Menu, 0, 0, false);
             assert(!host.open || !host.contains("Copy text"));
             host.closeSelectDropdown();
-            dispatcher.setFocus(&body(view, "2 minimized messages").row);
+            dispatcher.setFocus(&body(view, "MutedPeer · 2 messages").row);
             dispatcher.keyEvent(XKB_KEY_Return, 0, 0, true);
             dispatcher.keyEvent(XKB_KEY_Return, 0, 0, false);
             arrange();
@@ -9630,7 +9640,122 @@ void foolTranscriptPolicy(TranscriptTestRenderer &renderer) {
     model.settings.bufferFools[buffer.target] = true;
     arrange();
     assert(view.messageReadable("message:policy-1"));
+    model.settings.foolRules.front().display = blast::FoolDisplay::Hidden;
+    assert(!view.messageReadable("message:policy-1"));
+    arrange();
+    assert(!bodyText(view, "SecretBody-1") && !bodyText(view, "SecretBody-2"));
+    const auto visibleNick = [](auto &&self, const Node &node) -> bool {
+        if (!node.visible())
+            return false;
+        if (const auto *text = dynamic_cast<const TextNode *>(&node);
+            text && !text->useMarkup() && text->text() == "MutedPeer")
+            return true;
+        const auto containsNick = [&](const auto &child) { return self(self, *child); };
+        return std::ranges::any_of(node.children(), containsNick);
+    };
+    assert(!bodyText(view, "MutedPeer ·") && !visibleNick(visibleNick, view));
+    selectAcross("VisibleBefore\nVisibleAfter");
     assert(model.actions.empty());
+    dispatcher.setFocus(nullptr);
+    dispatcher.setSceneRoot(nullptr);
+}
+
+void foolFoldBoundaries(TranscriptTestRenderer &renderer) {
+    using blast::FoolDisplay;
+    blast::Model model;
+    model.settings.timestamps = model.settings.avatars = false;
+    model.settings.reducedMotion = true;
+    model.settings.foolUnread = true;
+    model.settings.foolRules = {
+        {"Build[Bot", "network", FoolDisplay::Minimized},
+        {"OtherBot"},
+        {"UnseenBot", "network", FoolDisplay::Hidden},
+    };
+    auto &buffer = model.buffers["network/#folds"];
+    buffer.id = "network/#folds";
+    buffer.server = "network";
+    buffer.target = "#folds";
+    buffer.kind = "channel";
+    model.networks[buffer.server].caseMapping = "rfc1459";
+    blast::Theme theme;
+    theme.update(model);
+    constexpr int64_t day = 1700000000, nextDay = day + 48 * 60 * 60;
+    const auto append = [&](const char *id, const char *nick, const char *text, int64_t timestamp) {
+        blast::Message entry;
+        entry.id = id;
+        entry.nick = nick;
+        entry.text = text;
+        entry.timestamp = timestamp;
+        buffer.messages.push_back(std::move(entry));
+    };
+    append("fold-1", "Build[Bot", "Build first", day);
+    append("never", "UnseenBot", "No visible trace", day);
+    append("fold-2", "bUILD{bot", "Build second", day);
+    append("other", "OtherBot", "Other first", day);
+    append("fold-3", "Build[Bot", "Build after other author", day);
+    append("visible", "Peer", "Ordinary interlude", day);
+    append("fold-4", "BUILD[BOT", "Build after ordinary author", day);
+    append("day", "build{bot", "Build on next day", nextDay);
+    append("divider", "Build{Bot", "Build after unread divider", nextDay);
+    append("read-2", "Build[Bot", "Build unread again", nextDay);
+    buffer.readMarker = "day";
+    buffer.unread = 2;
+    blast::PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
+    Clipboard clipboard;
+    blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+    view.setReadEligible(false);
+    view.setWindowActive(false);
+    InputDispatcher dispatcher;
+    dispatcher.setSceneRoot(&view);
+    view.setInputDispatcher(dispatcher);
+    const auto arrange = [&] {
+        view.sync();
+        view.arrange(renderer, {17, 23, 1000, 900});
+    };
+    const auto key = [&](InputArea &area, uint32_t sym) {
+        dispatcher.setFocus(&area);
+        assert(dispatcher.focusedArea() == &area);
+        dispatcher.keyEvent(sym, 0, 0, true);
+        dispatcher.keyEvent(sym, 0, 0, false);
+        arrange();
+    };
+    const auto click = [&](Node &node) {
+        float x, y;
+        Node::mapToScene(&node, node.width() * .5f, node.height() * .5f, x, y);
+        assert(dispatcher.pointerButton(x, y, BTN_LEFT, true, 21, 210, false));
+        dispatcher.pointerButton(x, y, BTN_LEFT, false, 22, 220, false);
+        arrange();
+    };
+    arrange();
+    const auto first = body(view, "Build[Bot · 2 messages", true);
+    assert(!bubbleSurface(first) && first.row.focusable());
+    assert(bodyText(view, "OtherBot · 1 message", true));
+    assert(bodyText(view, "Build[Bot · 1 message", true));
+    assert(bodyText(view, "BUILD[BOT · 1 message", true));
+    assert(bodyText(view, "build{bot · 1 message", true));
+    const auto unread = body(view, "Build{Bot · 2 messages", true);
+    assert(plainText(unread.row, "New messages"));
+    assert(!bodyText(view, "No visible trace") && !plainText(view, "UnseenBot"));
+    click(first.fragment);
+    assert(bodyText(view, "Build first") && bodyText(view, "Build second"));
+    assert(!bodyText(view, "Other first") && !view.messageReadable("message:never"));
+    key(body(view, "Build first").row, XKB_KEY_space);
+    assert(!bodyText(view, "Build second"));
+    key(body(view, "Build{Bot · 2 messages").row, XKB_KEY_Return);
+    assert(view.messageReadable("message:divider") && view.messageReadable("message:read-2"));
+    append("arrival", "Build[BOT", "Build fresh arrival", nextDay);
+    ++buffer.unread;
+    arrange();
+    assert(view.messageReadable("message:read-2") && !view.messageReadable("message:arrival"));
+    assert(!bodyText(view, "Build fresh arrival"));
+    click(body(view, "Build[BOT · 1 message", true).fragment);
+    assert(view.messageReadable("message:arrival"));
+    auto *chevron = find<GlyphNode>(body(view, "Build after unread divider").content);
+    assert(chevron && chevron->codepoint() == GlyphRegistry::lookup("chevron-down"));
+    click(*chevron);
+    assert(!view.messageReadable("message:arrival"));
+    assert(plainText(body(view, "Build{Bot · 3 messages", true).row, "New messages"));
+    assert(buffer.unread == 3 && buffer.readMarker == "day" && model.actions.empty());
     dispatcher.setFocus(nullptr);
     dispatcher.setSceneRoot(nullptr);
 }
@@ -9639,7 +9764,7 @@ void blurredBodyAndReplyPrivacy(TranscriptTestRenderer &renderer) {
     blast::Model model;
     model.settings.timestamps = model.settings.avatars = false;
     model.settings.reducedMotion = true;
-    model.settings.fools.insert("MutedPeer");
+    model.settings.foolRules.push_back({"MutedPeer"});
     model.settings.foolDisplay = blast::FoolDisplay::Blurred;
     blast::Theme theme;
     theme.update(model);
@@ -9676,9 +9801,9 @@ void blurredBodyAndReplyPrivacy(TranscriptTestRenderer &renderer) {
         view.sync();
         view.arrange(renderer, {17, 23, 1400, 1000});
     };
-    const auto quote = [&](bool readable) {
+    const auto quote = [&](bool readable, bool omitted = false) {
         const auto rendered = body(view, "ReplyBody");
-        bool author = false, excerpt = false;
+        bool author = false, excerpt = false, neutral = false;
         const auto inspect = [&](auto &&self, Node &node) -> void {
             if (!node.visible())
                 return;
@@ -9686,6 +9811,7 @@ void blurredBodyAndReplyPrivacy(TranscriptTestRenderer &renderer) {
                 const auto value = text->useMarkup() ? decodedMarkup(text->text()) : text->text();
                 author |= value == "MutedPeer";
                 excerpt |= value == secret;
+                neutral |= value == "Reply";
                 if (!readable) {
                     assert(value.find("MutedPeer") == std::string::npos);
                     assert(value.find("Private body") == std::string::npos);
@@ -9704,6 +9830,7 @@ void blurredBodyAndReplyPrivacy(TranscriptTestRenderer &renderer) {
         };
         inspect(inspect, rendered.content);
         assert(author == readable && excerpt == readable);
+        assert(neutral == (!readable && !omitted));
     };
     const auto toggle = [&](InputArea &row) {
         dispatcher.setFocus(&row);
@@ -9717,6 +9844,13 @@ void blurredBodyAndReplyPrivacy(TranscriptTestRenderer &renderer) {
     model.settings.foolDisplay = blast::FoolDisplay::Hidden;
     arrange();
     quote(false);
+    model.settings.foolRules.front().display = blast::FoolDisplay::Hidden;
+    model.settings.bufferFools[buffer.id] = true;
+    arrange();
+    quote(false, true);
+    assert(!bodyText(view, "Private body"));
+    model.settings.foolRules.front().display.reset();
+    model.settings.bufferFools.clear();
     model.settings.foolDisplay = blast::FoolDisplay::Blurred;
     arrange();
     const auto masked = body(view, "Private body");
@@ -9761,7 +9895,7 @@ void blurredBodyAndReplyPrivacy(TranscriptTestRenderer &renderer) {
     arrange();
     assert(view.messageReadable("message:blur-0") && commands.empty());
     near(body(view, "Private body").body.foregroundBlurRadius(), 0);
-    quote(true);
+    quote(false);
     dispatcher.setFocus(&body(view, "Private body").row);
     dispatcher.keyEvent(XKB_KEY_Menu, 0, 0, true);
     dispatcher.keyEvent(XKB_KEY_Menu, 0, 0, false);
@@ -9774,14 +9908,14 @@ void blurredBodyAndReplyPrivacy(TranscriptTestRenderer &renderer) {
     arrange();
     assert(!view.messageReadable("message:blur-0"));
     quote(false);
-    toggle(body(view, "1 minimized messages").row);
+    toggle(body(view, "MutedPeer · 1 message").row);
     assert(view.messageReadable("message:blur-0"));
-    quote(true);
+    quote(false);
     toggle(body(view, "Private body").row);
     assert(!view.messageReadable("message:blur-0"));
     quote(false);
     unchanged(buffer, before);
-    toggle(body(view, "1 minimized messages").row);
+    toggle(body(view, "MutedPeer · 1 message").row);
     assert(view.messageReadable("message:blur-0"));
     auto inserted = buffer.messages.front();
     inserted.id = "new-unrevealed-fool";
@@ -9799,6 +9933,10 @@ void blurredBodyAndReplyPrivacy(TranscriptTestRenderer &renderer) {
     arrange();
     near(body(view, "OrdinaryIntervening").body.foregroundBlurRadius(), 0);
     assert(view.messageReadable("message:blur-1"));
+    model.settings.bufferFools[buffer.id] = true;
+    arrange();
+    quote(true);
+    model.settings.bufferFools.clear();
     buffer.messages.front().deleted = true;
     ++buffer.participationRevision;
     arrange();
@@ -11368,7 +11506,7 @@ void actionPresentation(TranscriptTestRenderer &renderer) {
             ++buffer.messagesRevision;
             model.settings.avatars = false;
             arrange();
-            model.settings.fools.insert("A");
+            model.settings.foolRules.push_back({"A"});
             for (const auto privacy : {blast::FoolDisplay::Hidden, blast::FoolDisplay::Blurred}) {
                 model.settings.foolDisplay = privacy;
                 arrange();
@@ -11795,6 +11933,7 @@ void runTranscriptCheck() {
     searchSourceConsumers(renderer);
     retainedMentionFooter(renderer);
     foolTranscriptPolicy(renderer);
+    foolFoldBoundaries(renderer);
     blurredBodyAndReplyPrivacy(renderer);
     smartPresenceNickTransfer(renderer);
     smartPresenceRedactionInvalidation(renderer);

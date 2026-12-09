@@ -411,7 +411,8 @@ bool Application::visible(const Buffer &b) const {
     const auto i = model.settings.workspace.find("visible_buffers");
     return (i == model.settings.workspace.end() ? model.activeBuffer : i->second) == b.id;
 }
-Buffer &Application::buffer(const string &server, const string &target, const string &kind) {
+Buffer &Application::buffer(const string &server, const string &target, const string &kind,
+                            bool quiet) {
     string id = server + "/" + fold(server, target);
     auto it = model.buffers.find(id);
     if (it != model.buffers.end() && fold(server, it->second.target) != fold(server, target))
@@ -431,11 +432,13 @@ Buffer &Application::buffer(const string &server, const string &target, const st
         value.target = target;
         value.title = target;
         value.kind = kind.empty() ? (channel(server, target) ? "channel" : "query") : kind;
+        value.archived = quiet && value.kind == "query";
         peersDirty_ |= value.kind == "query";
         if (savingAllowed_) {
             if (const auto stored = storage_.sourceBuffer(id)) {
                 value.setConversationNotificationLevel(stored->conversationNotificationLevel());
                 value.readMarker = stored->readMarker;
+                value.archived |= stored->archived;
             }
             storage_.seedChatActivity(value);
             storage_.loadHistoryState(value);
@@ -1874,7 +1877,7 @@ int Application::unreadAfter(const Buffer &b, const std::optional<ReadPosition> 
     for (size_t i = 0; i < b.messages.size(); ++i) {
         const auto &m = b.messages[i];
         if (!m.own && !m.presence && (!position || afterReadPosition(m, i, *position)) &&
-            (model.settings.foolUnread || !isFool(model, b.server, m.nick)))
+            countsFoolUnread(model, b, m.nick))
             ++unread;
     }
     return unread;
@@ -1886,6 +1889,8 @@ void Application::recount(Buffer &b) {
 }
 void Application::receive(Event e) {
     auto &network = model.networks[e.server];
+    e.own =
+        e.own || (!network.nick.empty() && fold(e.server, e.nick) == fold(e.server, network.nick));
     if (!e.history && (e.own || flag(e, "pending")) && failedSubmission(e.label))
         return;
     if (flag(e, "search")) {
@@ -1900,7 +1905,8 @@ void Application::receive(Event e) {
                 ? e.nick
                 : e.target;
         if (!source || source->server != e.server || source->target != request->second.target ||
-            fold(e.server, target) != fold(e.server, source->target))
+            fold(e.server, target) != fold(e.server, source->target) ||
+            !sourceBodyVisible(model, *source, e.nick, e.own))
             return;
         auto &results = buffer(e.server, "*search*", "search");
         Message m;
@@ -1944,9 +1950,8 @@ void Application::receive(Event e) {
         e.target = "*server*";
     if (fold(e.server, e.target) == fold(e.server, network.nick) && !e.own && !e.nick.empty())
         e.target = e.nick;
-    auto &b = buffer(e.server, e.target, e.target == "*server*" ? "server" : "");
-    e.own =
-        e.own || (!network.nick.empty() && fold(e.server, e.nick) == fold(e.server, network.nick));
+    const bool foolish = !e.own && isFool(model, e.server, e.nick);
+    auto &b = buffer(e.server, e.target, e.target == "*server*" ? "server" : "", foolish);
     const bool pending = flag(e, "pending");
     const auto reaction =
         pending || e.reply.empty() ? irc::ReactionTag{} : irc::reactionTag(e.tags);
@@ -2206,8 +2211,7 @@ void Application::receive(Event e) {
     }
     const auto notificationLevel = effectiveNotificationLevel(model.settings, b);
     bool restoreArchive = b.archived && notificationLevel != NotificationLevel::Muted &&
-                          !e.history && !e.own &&
-                          !isFool(model, b.server, e.nick) &&
+                          !e.history && !e.own && !foolish &&
                           (b.kind == "channel" || b.kind == "query");
     if (restoreArchive && savingAllowed_ && !e.id.empty())
         try {
@@ -2232,7 +2236,6 @@ void Application::receive(Event e) {
     m.pending = pending;
     m.sendStatus = !m.own ? SendStatus::None : pending ? SendStatus::Queued : SendStatus::Confirmed;
     m.action = e.type == "action";
-    const bool foolish = !m.own && isFool(model, e.server, m.nick);
     if (!m.own && b.kind != "server") {
         m.mention = actualNickMention(m.text, network.nick, network.caseMapping);
         if (m.mention)
@@ -2576,8 +2579,10 @@ void Application::reduce(const Event &input) {
             n.channelModeTypes = "b,k,l,imnpst";
             historyReferences_.erase(e.server);
             for (auto &[id, b] : model.buffers)
-                if (b.server == e.server)
+                if (b.server == e.server) {
+                    recount(b);
                     clearAvatar(b);
+                }
         }
         if (!n.error.empty())
             report(n.error, e.server);
@@ -3236,9 +3241,18 @@ void Application::reduce(const Event &input) {
             }
         return;
     }
-    if ((e.type == "typing" || e.type == "reaction" || e.type == "redact") && !e.nick.empty() &&
-        !e.own && fold(e.server, e.target) == fold(e.server, n.nick))
+    const bool actorEvent = e.type == "typing" || e.type == "reaction" || e.type == "redact";
+    if (actorEvent && !e.nick.empty() && !e.own &&
+        fold(e.server, e.target) == fold(e.server, n.nick))
         e.target = e.nick;
+    const bool foolish = actorEvent && !e.own && isFool(model, e.server, e.nick);
+    if (e.type == "typing" && foolish) {
+        if (auto *chat = findBuffer(e.server + "/" + fold(e.server, e.target)))
+            std::erase_if(chat->typing, [&](const auto &item) {
+                return fold(e.server, item.first) == fold(e.server, e.nick);
+            });
+        return;
+    }
     if (e.type == "history_begin" || e.type == "history_end")
         e.label = historyOwner(e);
     const bool searchBatch =
@@ -3260,7 +3274,8 @@ void Application::reduce(const Event &input) {
     auto &b = buffer(e.server, e.target.empty() ? "*server*" : e.target,
                      searchBatch        ? "search"
                      : e.target.empty() ? "server"
-                                        : "");
+                                        : "",
+                     foolish);
     if (e.type == "history_begin") {
         b.loading = true;
         if (!e.label.empty())
@@ -3282,6 +3297,8 @@ void Application::reduce(const Event &input) {
             const auto *source = findBuffer(jump.sourceBuffer);
             const auto *search = findBuffer(jump.searchBuffer);
             const auto *original = sourceMessage(model, jump.sourceBuffer, jump.matchedId);
+            if (source && !sourceBodyVisible(model, *source, jump.row.nick, jump.row.own))
+                return;
             const bool rowPresent =
                 search && std::any_of(search->messages.begin(), search->messages.end(),
                                       [&](const Message &row) {
@@ -3455,7 +3472,7 @@ void Application::reduce(const Event &input) {
             return fold(e.server, item.first) == fold(e.server, e.nick);
         });
         if (model.settings.typingReceive && e.text == "active" && !e.own &&
-            !isFool(model, e.server, e.nick) && fold(e.server, e.nick) != fold(e.server, n.nick))
+            fold(e.server, e.nick) != fold(e.server, n.nick))
             b.typing[e.nick] = model.now;
         return;
     }
@@ -3581,7 +3598,8 @@ void Application::reduce(const Event &input) {
                         activity(b, row);
                 }
             }
-            if (inMemory && !flag(e, "rollback"))
+            if (inMemory && !flag(e, "rollback") &&
+                (e.type != "reaction" || sourceBodyVisible(model, b, m->nick, m->own)))
                 effect(e, b);
         }
         return;
@@ -3759,6 +3777,22 @@ void Application::send(Buffer &b, const string &text, const string &reply, bool 
         restoreDraft(b, recovered, true);
         report("Cannot reply until this message has a server ID", b.server, origin);
         return;
+    }
+    if (!reply.empty() || !fallbackNick.empty()) {
+        const auto *parent = reply.empty() ? nullptr : sourceMessage(model, b.id, reply);
+        const auto &network = model.networks.at(b.server);
+        const auto display =
+            parent ? effectiveFoolDisplay(model, b, parent->nick, parent->own)
+                   : effectiveFoolDisplay(
+                         model, b, fallbackNick,
+                         irc::casefoldEqual(network.nick, fallbackNick, network.caseMapping));
+        if ((!reply.empty() && (!parent || parent->presence || parent->pending)) ||
+            display == FoolDisplay::Hidden) {
+            restoreDraft(b, recovered, true);
+            report("Reply source is unavailable. Send without a reply to continue.", b.server,
+                   origin);
+            return;
+        }
     }
     const auto mode = formatting.value_or(model.settings.typedFormatting);
     std::optional<string> formatted;
@@ -5563,6 +5597,8 @@ void Application::action(const Action &a) {
                                               [&](const auto &m) { return m.id == a.extra; });
             if (network == model.networks.end() || message == b->messages.end() ||
                 message->deleted || message->presence || message->pending || unsafeLine(a.extra) ||
+                effectiveFoolDisplay(model, *b, message->nick, message->own) ==
+                    FoolDisplay::Hidden ||
                 a.extra.find_first_of(" \t") != string::npos)
                 return;
             const auto &net = network->second;
@@ -5668,10 +5704,9 @@ void Application::action(const Action &a) {
             const auto limit = static_cast<size_t>(std::clamp(model.settings.maxMessages, 1, 2000));
             // ponytail: a 2k search view; page results if larger searches need navigation.
             auto match = [&](const Message &m) {
-                if (m.deleted || !seen.insert(m.id).second ||
-                    lower(m.text).find(query) == string::npos || results.messages.size() >= limit)
-                    return;
-                if (m.presence || m.pending)
+                if (m.deleted || m.presence || m.pending || results.messages.size() >= limit ||
+                    !sourceBodyVisible(model, *b, m.nick, m.own) || !seen.insert(m.id).second ||
+                    lower(m.text).find(query) == string::npos)
                     return;
                 Message row = m;
                 row.id = "search:" + fold(name, b->target) + ":" + m.id;
@@ -5890,10 +5925,12 @@ void Application::refreshMentions() {
                       network.caseMapping;
     networkKey += ":" + std::to_string(int(model.settings.foolDisplay)) + ":" +
                   std::to_string(model.settings.retentionDays);
-    for (const auto &nick : model.settings.fools)
-        networkKey += std::to_string(nick.size()) + ":" + nick;
+    for (const auto &rule : model.settings.foolRules)
+        networkKey += "|" + std::to_string(rule.nick.size()) + ":" + rule.nick +
+                      std::to_string(rule.server.size()) + ":" + rule.server +
+                      char('0' + (rule.display ? 1 + int(*rule.display) : 0));
     for (const auto &[id, shown] : model.settings.bufferFools)
-        networkKey += std::to_string(id.size()) + ":" + id + (shown ? "+" : "-");
+        networkKey += "|" + std::to_string(id.size()) + ":" + id + (shown ? "+" : "-");
     if (mentionsStorageRevision_ == storage_.revision() &&
         mentionsBuiltRevision_ == mentionsLiveRevision_ && networkKey == mentionsNetworkKey_)
         return;
@@ -5982,14 +6019,21 @@ void Application::refreshMentions() {
             report(error.what(), row.sourceServer);
         }
     };
-    if (savingAllowed_) {
-        for (const auto &[id, results] : model.buffers)
-            if (results.kind == "search")
-                for (const auto &row : results.messages)
+    for (auto &[id, results] : model.buffers) {
+        if (results.kind != "search" || results.server.empty())
+            continue;
+        if (std::erase_if(results.messages, [&](const Message &row) {
+                if (savingAllowed_)
                     retainContext(row);
+                const auto source = sources.find(row.sourceBuffer);
+                return source == sources.end() ||
+                       !sourceBodyVisible(model, source->second, row.nick, row.own);
+            }))
+            reviseMessages(results);
+    }
+    if (savingAllowed_)
         for (const auto &row : reactions.messages)
             retainContext(row);
-    }
     const auto cutoff = epoch() - int64_t(std::max(0, model.settings.retentionDays)) * 86400;
     auto older = [](const Message &a, const Message &b) {
         const auto at = a.orderingTimestamp > 0 ? a.orderingTimestamp : a.timestamp;
@@ -6061,7 +6105,8 @@ void Application::refreshMentions() {
     if (activityKind_ != "Reactions")
         for (const auto &[id, source] : model.mentionSources)
             for (const auto &message : source.messages) {
-                if (!collectionMatches(model, activityFilter_, source, message.nick))
+                if (isFool(model, source.server, message.nick) ||
+                    !collectionMatches(model, activityFilter_, source, message.nick))
                     continue;
                 auto row = message;
                 row.sourceBuffer = id;
@@ -6077,11 +6122,21 @@ void Application::refreshMentions() {
     reviseMessages(feed);
     if (!model.pendingSourceJump.buffer.empty()) {
         const auto &request = model.pendingSourceJump;
-        bool valid = sourceMessage(model, request.buffer, request.message) != nullptr;
+        const auto *live = findBuffer(request.buffer);
+        const auto *row = sourceMessage(model, request.buffer, request.message);
+        const auto retained = model.mentionSources.find(request.buffer);
+        const auto *source = live                                     ? live
+                             : retained == model.mentionSources.end() ? nullptr
+                                                                      : &retained->second;
+        bool valid = source && row && sourceBodyVisible(model, *source, row->nick, row->own);
         try {
-            if (!valid && savingAllowed_) {
-                auto message = storage_.message(request.buffer, request.message);
-                valid = message && !message->deleted;
+            if (!row && savingAllowed_) {
+                const auto message = storage_.message(request.buffer, request.message);
+                const auto context = source ? std::nullopt : storage_.sourceBuffer(request.buffer);
+                if (!source && context)
+                    source = &*context;
+                valid = message && !message->deleted && source &&
+                        sourceBodyVisible(model, *source, message->nick, message->own);
             }
         } catch (...) {
             valid = false;
@@ -6600,13 +6655,19 @@ void Application::tick(double now) {
     }
     std::erase_if(commandOrigins_,
                   [&](const auto &item) { return model.now - item.second.started >= 120; });
-    if (fools_ != model.settings.fools || foolUnread_ != model.settings.foolUnread) {
-        fools_ = model.settings.fools;
+    if (foolRules_ != model.settings.foolRules || foolUnread_ != model.settings.foolUnread ||
+        foolDisplay_ != model.settings.foolDisplay || bufferFools_ != model.settings.bufferFools) {
+        foolRules_ = model.settings.foolRules;
+        foolDisplay_ = model.settings.foolDisplay;
+        bufferFools_ = model.settings.bufferFools;
         foolUnread_ = model.settings.foolUnread;
         // Policy changes recompute from retained rows and existing read markers;
         // they never mark unrelated conversations read.
-        for (auto &[id, b] : model.buffers)
+        for (auto &[id, b] : model.buffers) {
             recount(b);
+            if (b.unread == 0)
+                clearActivityStatus(id);
+        }
     }
     if (typingEnabled_ && !model.settings.typingSend) {
         for (const auto &[id, b] : model.buffers)

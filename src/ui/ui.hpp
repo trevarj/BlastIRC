@@ -15,6 +15,10 @@ class TextClipboard;
 namespace blast {
 struct Model;
 enum class SidebarMode;
+enum class FoolDisplay;
+inline constexpr std::string_view foolTreatmentNames[] = {"Minimized", "Blurred", "Dimmed",
+                                                          "Always hidden"};
+std::string foolDefaultLabel(FoolDisplay);
 struct WindowActions {
     std::function<void()> minimize, toggleMaximize, close;
     std::function<void(std::uint32_t)> beginMove;

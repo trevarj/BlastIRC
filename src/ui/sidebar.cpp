@@ -1443,9 +1443,8 @@ struct Sidebar::Impl {
     std::map<std::string, std::size_t> manualRanks;
     bool manual = false;
     std::vector<std::string> cachedPins;
-    decltype(Settings::fools) cachedFools;
+    decltype(Settings::foolRules) cachedFoolRules;
     decltype(Settings::friends) cachedFriends;
-    bool cachedFoolUnread = false;
     std::map<std::string, std::size_t> pinRanks;
     ui_logic::SidebarFilter filter = ui_logic::SidebarFilter::All;
     std::uint64_t epoch = 0;
@@ -2304,12 +2303,9 @@ struct Sidebar::Impl {
             for (std::size_t i = 0; i < cachedPins.size(); ++i)
                 pinRanks.emplace(cachedPins[i], i);
         }
-        const bool foolRulesChanged =
-            cachedFoolUnread != model.settings.foolUnread || cachedFools != model.settings.fools;
-        if (foolRulesChanged) {
-            cachedFoolUnread = model.settings.foolUnread;
-            cachedFools = model.settings.fools;
-        }
+        const bool foolRulesChanged = cachedFoolRules != model.settings.foolRules;
+        if (foolRulesChanged)
+            cachedFoolRules = model.settings.foolRules;
         const bool friendRulesChanged = cachedFriends != model.settings.friends;
         if (friendRulesChanged)
             cachedFriends = model.settings.friends;

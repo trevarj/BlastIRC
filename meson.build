@@ -353,6 +353,7 @@ if get_option('tests')
     override_options: check_driver_options,
     include_directories: src_inc, dependencies: [irc_dep] + storage_deps, cpp_args: check_args)
   test('storage', python_test, args: keyring_fixture + [storage_check])
+  test('fool_storage', storage_check, args: ['--fool-rules'])
   test('credentials', python_test, args: keyring_fixture + [storage_check, '--keyring'])
 
   fx_check = executable('blastirc-fx-check', 'tests/fx_check.cpp', cpp_args: check_args)

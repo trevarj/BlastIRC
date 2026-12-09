@@ -27,6 +27,12 @@ enum class FxLevel { Off, Subtle, Full };
 enum class SendMotion { None, Flight, Rise, Pop, Slide };
 enum class SendReveal { None, Fade };
 enum class FoolDisplay { Minimized, Blurred, Dimmed, Hidden, Shown };
+struct FoolRule {
+    string nick;
+    string server{};
+    std::optional<FoolDisplay> display{};
+    bool operator==(const FoolRule &) const = default;
+};
 enum class PreviewMode { Off, Click, Automatic };
 enum class PresenceMode { All, Smart, Hidden, Global };
 enum class MessageLayout { Bubbles, Irc, Stacked };
@@ -212,7 +218,8 @@ struct Settings {
     SidebarMode peopleMode = SidebarMode::Hidden;
     map<string, Cue> cues;
     map<string, string> bindings, nickColors, workspace;
-    set<string> friends, fools;
+    set<string> friends;
+    vector<FoolRule> foolRules;
     MessageLayout channelMessageLayout = MessageLayout::Stacked;
     MessageLayout directMessageLayout = MessageLayout::Bubbles;
     map<string, MessageLayout> messageLayouts;
@@ -230,14 +237,12 @@ inline PresenceMode effectivePresenceMode(const Settings &settings, const string
                ? settings.presence
                : mode->second;
 }
-inline FoolDisplay effectiveFoolDisplay(const Settings &settings, const string &bufferId,
-                                        const string &target) {
+inline std::optional<bool> foolBufferOverride(const Settings &settings, const string &bufferId,
+                                              const string &target) {
     auto found = settings.bufferFools.find(bufferId);
     if (found == settings.bufferFools.end())
         found = settings.bufferFools.find(target);
-    return found == settings.bufferFools.end() ? settings.foolDisplay
-           : found->second                     ? FoolDisplay::Shown
-                                               : FoolDisplay::Hidden;
+    return found == settings.bufferFools.end() ? std::nullopt : std::optional(found->second);
 }
 // Shared ingestion/backfill classifier; case mapping follows the source network.
 bool actualNickMention(std::string_view text, std::string_view nick, std::string_view caseMapping);
@@ -843,25 +848,78 @@ inline bool isFriend(const Model &model, std::string_view server, std::string_vi
     return std::any_of(model.settings.friends.begin(), model.settings.friends.end(),
                        [&](const auto &entry) { return irc::casefold(entry, mapping) == folded; });
 }
-inline bool isFool(const Model &model, std::string_view server, std::string_view nick) {
-    if (nick.empty() || model.settings.fools.empty())
-        return false;
+inline std::string_view foolCaseMapping(const Model &model, std::string_view server) {
     const auto network = model.networks.find(string(server));
-    const std::string_view mapping = network == model.networks.end()
-                                         ? std::string_view{"rfc1459"}
-                                         : std::string_view{network->second.caseMapping};
-    const auto folded = irc::casefold(nick, mapping);
-    return std::any_of(model.settings.fools.begin(), model.settings.fools.end(),
-                       [&](const auto &entry) { return irc::casefold(entry, mapping) == folded; });
+    return network == model.networks.end() ? std::string_view{"rfc1459"}
+                                           : std::string_view{network->second.caseMapping};
+}
+inline const FoolRule *findFoolRule(const Model &model, std::string_view server,
+                                    std::string_view nick) {
+    if (nick.empty() || model.settings.foolRules.empty())
+        return nullptr;
+    const auto mapping = foolCaseMapping(model, server);
+    const FoolRule *scoped = nullptr, *fallback = nullptr;
+    for (const auto &rule : model.settings.foolRules) {
+        if (!rule.server.empty() && rule.server != server)
+            continue;
+        if (!irc::casefoldEqual(rule.nick, nick, mapping))
+            continue;
+        if (!rule.server.empty()) {
+            if (rule.display == FoolDisplay::Hidden)
+                return &rule;
+            if (!scoped)
+                scoped = &rule;
+        } else if (!fallback || rule.display == FoolDisplay::Hidden)
+            fallback = &rule;
+    }
+    return scoped ? scoped : fallback;
+}
+inline void setFoolRule(Model &model, FoolRule rule) {
+    const auto mapping =
+        rule.server.empty() ? std::string_view{"ascii"} : foolCaseMapping(model, rule.server);
+    auto &rules = model.settings.foolRules;
+    const auto found = std::ranges::find_if(rules, [&](const FoolRule &entry) {
+        return entry.server == rule.server && irc::casefoldEqual(entry.nick, rule.nick, mapping);
+    });
+    if (found == rules.end())
+        rules.push_back(std::move(rule));
+    else
+        *found = std::move(rule);
+}
+inline bool isFool(const Model &model, std::string_view server, std::string_view nick) {
+    return findFoolRule(model, server, nick) != nullptr;
+}
+inline bool isAlwaysHiddenFool(const Model &model, std::string_view server, std::string_view nick) {
+    const auto *rule = findFoolRule(model, server, nick);
+    return rule && rule->display == FoolDisplay::Hidden;
+}
+inline FoolDisplay resolvedFoolDisplay(const Settings &settings, const Buffer &source,
+                                       const FoolRule *rule) {
+    if (!rule)
+        return FoolDisplay::Shown;
+    if (rule->display == FoolDisplay::Hidden)
+        return FoolDisplay::Hidden;
+    if (const auto override = foolBufferOverride(settings, source.id, source.target))
+        return *override ? FoolDisplay::Shown : FoolDisplay::Hidden;
+    return rule->display.value_or(settings.foolDisplay);
+}
+inline FoolDisplay effectiveFoolDisplay(const Model &model, const Buffer &source,
+                                        std::string_view nick, bool own = false) {
+    return resolvedFoolDisplay(model.settings, source,
+                               own ? nullptr : findFoolRule(model, source.server, nick));
+}
+inline bool countsFoolUnread(const Model &model, const Buffer &source, std::string_view nick) {
+    const auto *rule = findFoolRule(model, source.server, nick);
+    return !rule || (model.settings.foolUnread &&
+                     resolvedFoolDisplay(model.settings, source, rule) != FoolDisplay::Hidden);
 }
 inline bool sourceBodyVisible(const Model &model, const Buffer &source, std::string_view nick,
                               bool own = false) {
     if (source.server.empty() || source.target.empty() || source.target == "*server*" ||
         (source.kind != "channel" && source.kind != "query"))
         return false;
-    const auto policy = effectiveFoolDisplay(model.settings, source.id, source.target);
-    return own || !isFool(model, source.server, nick) || policy == FoolDisplay::Shown ||
-           policy == FoolDisplay::Dimmed;
+    const auto policy = effectiveFoolDisplay(model, source, nick, own);
+    return policy == FoolDisplay::Shown || policy == FoolDisplay::Dimmed;
 }
 inline bool collectionMatches(const Model &model, const CollectionFilter &filter,
                               const Buffer &source, std::string_view sender) {

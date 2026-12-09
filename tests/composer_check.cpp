@@ -827,7 +827,7 @@ void checkComposerReplyCard(Renderer &renderer) {
     for (const bool deleted : {false, true}) {
         buffer.messages.front().deleted = deleted;
         if (!deleted)
-            model.settings.fools.insert(source.nick);
+            model.settings.foolRules.push_back({source.nick});
         frame(280);
         auto *heading = contextText(*composer, "Replying to");
         auto *excerpt = contextText(*composer, deleted ? "Message deleted" : "Message hidden");
@@ -840,7 +840,7 @@ void checkComposerReplyCard(Renderer &renderer) {
             const auto *value = std::get_if<std::string>(&tooltip);
             assert(!value || value->empty());
         }
-        model.settings.fools.clear();
+        model.settings.foolRules.clear();
     }
     for (const auto layout : {MessageLayout::Bubbles, MessageLayout::Irc, MessageLayout::Stacked}) {
         buffer.kind = "channel";
@@ -930,13 +930,13 @@ void checkComposerReplyCard(Renderer &renderer) {
     for (const bool deleted : {false, true}) {
         buffer.messages.front().deleted = deleted;
         if (!deleted)
-            model.settings.fools.insert(source.nick);
+            model.settings.foolRules.push_back({source.nick});
         frame(640, 260);
         const auto tooltip = static_cast<Label *>(replyAuthor->parent())->tooltipContent();
         const auto *details = std::get_if<std::string>(&tooltip);
         assert((!details || details->empty()) && !displays(*replyCard, "作者") &&
                !displays(*replyCard, "private.invalid") && !displays(*replyCard, "context"));
-        model.settings.fools.clear();
+        model.settings.foolRules.clear();
     }
     buffer.messages.front() = source;
     frame(640, 260);
@@ -2361,15 +2361,14 @@ void checkComposerWordPrediction(Renderer &renderer) {
     input->setValue("can you recontextunique");
     frame();
     assert(ghost("word"));
-    model.settings.fools.insert("writer{");
-    model.settings.foolDisplay = FoolDisplay::Hidden;
+    model.settings.foolRules.push_back({"writer{", buffer.server, FoolDisplay::Hidden});
     model.networks["test"].caseMapping = "rfc1459";
     frame();
     assert(!ghost("word"));
     model.networks["test"].caseMapping = "ascii";
     frame();
     assert(ghost("word"));
-    model.settings.fools.clear();
+    model.settings.foolRules.clear();
     for (auto &message : buffer.messages)
         message.deleted = true;
     ++buffer.messagesRevision;
@@ -3932,12 +3931,21 @@ void runComposerCheck() {
         a.reply = echoKey;
         checkSend("acknowledged-id");
         buffer.messages.front() = target;
-        model.settings.fools.insert(target.nick);
+        model.settings.foolRules.push_back({target.nick});
         a.reply = replyKey;
         selectDraft();
         assert(displays(*first, "Message hidden") && !displays(*first, "visible context"));
         checkSend(target.id); // A masked source supplies only its author, never its body.
-        model.settings.fools.erase(target.nick);
+        setFoolRule(model, {target.nick, buffer.server, FoolDisplay::Hidden});
+        model.settings.bufferFools[buffer.id] = true;
+        a.reply = replyKey;
+        selectDraft();
+        const auto concealedDraft = input->editingState();
+        assert(displays(*first, "Message hidden") && !displays(*first, "visible context"));
+        assert(editors.execute("send", a) && model.actions.empty() && a.reply == replyKey &&
+               input->editingStateMatches(concealedDraft));
+        model.settings.bufferFools.erase(buffer.id);
+        model.settings.foolRules.clear();
         buffer.messages.front().deleted = true;
         a.reply = replyKey;
         checkSend(target.id); // Redacted body is never copied into outgoing text.
@@ -4172,7 +4180,7 @@ void runComposerCheck() {
     assert(!displays(*first, target.id));
     // Excerpts retain formatted source text; checkComposerReplyCard exercises native two-line
     // clipping.
-    model.settings.fools.insert(target.nick);
+    model.settings.foolRules.push_back({target.nick});
     for (const auto display : {FoolDisplay::Minimized, FoolDisplay::Blurred, FoolDisplay::Hidden}) {
         model.settings.foolDisplay = display;
         editors.sync();
@@ -4256,7 +4264,7 @@ void runComposerCheck() {
     }
     editors.setReplyReadable({});
     model.settings.bufferFools.erase(buffer.id);
-    model.settings.fools.erase(target.nick);
+    model.settings.foolRules.clear();
     model.settings.foolDisplay = FoolDisplay::Minimized;
     buffer.messages.front().deleted = true;
     editors.sync();

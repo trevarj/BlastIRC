@@ -54,22 +54,34 @@ std::size_t retainedBytes(const WireMessage &message);
 // Reject IRC separators/ASCII controls and names too large for initial NICK.
 bool validNickname(std::string_view value) noexcept;
 // ASCII and strict-rfc1459 are explicit; unknown/empty mappings use RFC1459.
+inline char casefoldByte(char c, bool rfc, bool foldCaret) {
+    if (c >= 'A' && c <= 'Z')
+        return static_cast<char>(c - 'A' + 'a');
+    if (rfc && c == '[')
+        return '{';
+    if (rfc && c == ']')
+        return '}';
+    if (rfc && c == '\\')
+        return '|';
+    if (foldCaret && c == '^')
+        return '~';
+    return c;
+}
 inline std::string casefold(std::string_view value, std::string_view mapping = "rfc1459") {
     std::string result(value);
-    const bool rfc = mapping != "ascii";
-    for (char &c : result) {
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c - 'A' + 'a');
-        else if (rfc && c == '[')
-            c = '{';
-        else if (rfc && c == ']')
-            c = '}';
-        else if (rfc && c == '\\')
-            c = '|';
-        else if (rfc && mapping != "strict-rfc1459" && c == '^')
-            c = '~';
-    }
+    const bool rfc = mapping != "ascii", foldCaret = rfc && mapping != "strict-rfc1459";
+    for (char &c : result)
+        c = casefoldByte(c, rfc, foldCaret);
     return result;
+}
+inline bool casefoldEqual(std::string_view left, std::string_view right, std::string_view mapping) {
+    if (left.size() != right.size())
+        return false;
+    const bool rfc = mapping != "ascii", foldCaret = rfc && mapping != "strict-rfc1459";
+    for (std::size_t i = 0; i < left.size(); ++i)
+        if (casefoldByte(left[i], rfc, foldCaret) != casefoldByte(right[i], rfc, foldCaret))
+            return false;
+    return true;
 }
 std::string escapeTag(std::string_view value);
 std::string unescapeTag(std::string_view value);

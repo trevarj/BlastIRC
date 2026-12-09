@@ -68,7 +68,7 @@ constexpr auto settingsFields = std::tuple{
     &Settings::bindings,
     &Settings::nickColors,
     &Settings::friends,
-    &Settings::fools,
+    &Settings::foolRules,
     &Settings::channelMessageLayout,
     &Settings::directMessageLayout,
     &Settings::pinnedBuffers,

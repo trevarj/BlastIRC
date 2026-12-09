@@ -1981,10 +1981,11 @@ def set_message_style(proc, window, preferences, database_path, args, destinatio
 
 
 def database_buffer_kind(path, buffer):
-    # The public global feed is deliberately transient, not a durable source
-    # buffer. Other missing IDs must still fail the exact database assertion.
+    # Synthetic feeds and search panes have no durable buffer row.
     if buffer == "!global-mentions":
         return "mentions"
+    if buffer.endswith("/*search*"):
+        return "search"
     database = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         row = database.execute("SELECT kind FROM buffers WHERE id=?", (buffer,)).fetchone()

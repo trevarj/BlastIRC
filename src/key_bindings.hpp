@@ -32,6 +32,7 @@ inline const auto &bindingCommands() {
             {"toggle-fools", {"Toggle fools in this conversation", "C-x f", Navigation}},
             {"show-fools", {"Show fools", "", Other}},
             {"hide-fools", {"Hide fools", "", Other}},
+            {"individual-fools", {"Use individual fool settings", "", Other}},
             {"message-prev", {"Select previous message", "C-p", Other}},
             {"message-next", {"Select next message", "C-n", Other}},
             {"scroll-up", {"Scroll chat up half a page", "PRIOR", Other}},

@@ -113,7 +113,7 @@ std::string_view settingsAliases(std::string_view name) {
         {"Keyboard shortcuts", "keybinds keybindings hotkeys"},
         {"Spelling & prediction", "spellcheck dictionary"},
         {"Predict words", "autocomplete suggestions"},
-        {"Fools", "ignore block mute"},
+        {"Fools", "ignore block mute rules nickname treatment"},
         {"Direct message layout", "dm query private bubbles"},
         {"Channel message layout", "two-line bubbles"},
         {"Message spacing (px)", "gap vertical density line spacing"},
@@ -465,6 +465,15 @@ struct Dialogs::Impl {
     bool catalogOnly = false;
     static constexpr std::size_t visibleSettingsResults = 20;
     std::array<Flex *, std::size(tabNames)> categoryPages{};
+    struct FoolEditor {
+        Input *nick = nullptr;
+        Select *network = nullptr, *treatment = nullptr;
+        Button *apply = nullptr, *remove = nullptr, *cancel = nullptr;
+        Label *error = nullptr;
+        Flex *list = nullptr;
+        std::vector<std::string> scopes;
+        std::optional<std::size_t> editing;
+    } foolEditor;
     struct BindingControls {
         Input *field;
         Label *warning;
@@ -1510,10 +1519,16 @@ struct Dialogs::Impl {
         clearSettingsSearch();
         if (tab != next || selectedSection != section)
             stopRecording(false);
+        const bool enteringChat = tab != Tab::Chat && next == Tab::Chat;
         tab = next;
         selectedSection = std::move(section);
         if (!selectedSection.empty())
             expanded[std::size_t(tab)] = true;
+        if (enteringChat && foolEditor.list) {
+            const auto scope = foolEditor.network->selectedIndex();
+            refreshFoolNetworks(scope < foolEditor.scopes.size() ? foolEditor.scopes[scope] : "");
+            refreshFoolRuleList();
+        }
         applyLocation();
         scroll->setScrollOffset(0);
     }
@@ -2979,6 +2994,156 @@ struct Dialogs::Impl {
         }
     }
 
+    std::string foolNetworkCaption(std::string_view key) const {
+        if (key.empty())
+            return "All networks";
+        const auto profile = std::ranges::find(model.servers, key, &ServerConfig::name);
+        if (profile == model.servers.end())
+            return std::string(key) + " (not configured)";
+        const auto caption = networkCaption(*profile);
+        return caption == key ? std::string(key) : std::string(caption) + " · " + std::string(key);
+    }
+
+    void refreshFoolNetworks(std::string selected) {
+        auto &editor = foolEditor;
+        editor.scopes = {{}};
+        for (const auto &profile : model.servers)
+            editor.scopes.push_back(profile.name);
+        for (const auto &rule : model.settings.foolRules)
+            if (std::ranges::find(editor.scopes, rule.server) == editor.scopes.end())
+                editor.scopes.push_back(rule.server);
+        if (std::ranges::find(editor.scopes, selected) == editor.scopes.end())
+            editor.scopes.push_back(selected);
+        std::vector<std::string> captions;
+        captions.reserve(editor.scopes.size());
+        for (const auto &key : editor.scopes)
+            captions.push_back(foolNetworkCaption(key));
+        editor.network->setOptions(std::move(captions));
+        editor.network->setSelectedIndexSilently(std::ranges::find(editor.scopes, selected) -
+                                                 editor.scopes.begin());
+    }
+
+    void foolRuleError(std::string_view error) {
+        foolEditor.nick->setInvalid(!error.empty());
+        foolEditor.error->setText(error);
+        foolEditor.error->setVisible(!error.empty());
+        foolEditor.error->setParticipatesInLayout(!error.empty());
+    }
+
+    void editFoolRule(std::optional<std::size_t> selected, bool focus = true) {
+        auto &editor = foolEditor;
+        editor.editing = selected;
+        const auto *rule = selected ? &model.settings.foolRules[*selected] : nullptr;
+        const auto buffer = model.buffers.find(model.activeBuffer);
+        const auto activeNetwork = buffer != model.buffers.end() ? buffer->second.server : "";
+        refreshFoolNetworks(rule ? rule->server : activeNetwork);
+        editor.nick->setValue(rule ? rule->nick : "");
+        const auto treatment = rule && rule->display ? 1 + std::size_t(*rule->display) : 0;
+        editor.treatment->setSelectedIndexSilently(treatment);
+        editor.apply->setText(rule ? "Update fool rule" : "Add to Fools");
+        for (auto *action : {editor.remove, editor.cancel}) {
+            action->setVisible(rule != nullptr);
+            action->setParticipatesInLayout(rule != nullptr);
+        }
+        foolRuleError("");
+        if (focus && dispatcher)
+            dispatcher->setFocus(editor.nick->inputArea());
+    }
+
+    void refreshFoolRuleList() {
+        auto &list = *foolEditor.list;
+        while (!list.children().empty())
+            detach(list.children().back().get(), list);
+        const bool index = std::exchange(indexingSettings, false);
+        const auto &rules = model.settings.foolRules;
+        if (rules.empty())
+            label(list, "No fool rules.");
+        for (std::size_t i = 0; i < rules.size(); ++i) {
+            const auto &rule = rules[i];
+            const auto style = rule.display
+                                   ? std::string(foolTreatmentNames[std::size_t(*rule.display)])
+                                   : foolDefaultLabel(model.settings.foolDisplay);
+            const auto caption =
+                rule.nick + " | " + foolNetworkCaption(rule.server) + " | " + style;
+            auto *edit =
+                button(list, caption, [this, i] { editFoolRule(i); }, ButtonVariant::Ghost);
+            edit->setFillWidth(true);
+            edit->setMinWidth(0);
+            edit->setContentAlign(ButtonContentAlign::Start);
+            edit->setTooltip(caption);
+        }
+        indexingSettings = index;
+    }
+
+    void foolRuleSettings(Flex &parent) {
+        foolEditor = {};
+        auto &editor = foolEditor;
+        editor.nick = text(parent, "Fools", "", [this](const std::string &) { foolRuleError(""); });
+        if (catalogOnly)
+            return;
+        editor.nick->setPlaceholder("Nickname");
+        const bool index = std::exchange(indexingSettings, false);
+        editor.network = select(parent, "Fool network", {}, "",
+                                [this](std::size_t, std::string_view) { foolRuleError(""); });
+        std::vector<std::string> treatments{"Use default"};
+        treatments.insert(treatments.end(), std::begin(foolTreatmentNames),
+                          std::end(foolTreatmentNames));
+        editor.treatment = select(parent, "Treatment", std::move(treatments), "Use default", {});
+        editor.error = label(parent, "");
+        editor.error->setColor(colorSpecFromRole(ColorRole::Error));
+        auto *actions = row(parent);
+        const auto apply = [this] {
+            auto &editor = foolEditor;
+            auto &rules = model.settings.foolRules;
+            auto *existing = editor.editing ? &rules[*editor.editing] : nullptr;
+            const auto &nick = editor.nick->value();
+            if (!irc::validNickname(nick) && (!existing || nick != existing->nick)) {
+                foolRuleError("Enter a valid IRC nickname.");
+                return;
+            }
+            const auto &server = editor.scopes[editor.network->selectedIndex()];
+            const auto mapping =
+                server.empty() ? std::string_view{"ascii"} : foolCaseMapping(model, server);
+            if ((!existing || nick != existing->nick || server != existing->server) &&
+                std::ranges::any_of(rules, [&](const auto &rule) {
+                    return &rule != existing && rule.server == server &&
+                           irc::casefoldEqual(rule.nick, nick, mapping);
+                })) {
+                foolRuleError("That nickname already has a rule for this network scope.");
+                return;
+            }
+            const auto treatment = editor.treatment->selectedIndex();
+            FoolRule rule{nick, server,
+                          treatment ? std::optional(FoolDisplay(treatment - 1)) : std::nullopt};
+            if (existing)
+                *existing = std::move(rule);
+            else
+                setFoolRule(model, std::move(rule));
+            editFoolRule(std::nullopt);
+            refreshFoolRuleList();
+        };
+        editor.apply = button(*actions, "Add to Fools", apply);
+        editor.nick->setOnSubmit([apply](const std::string &) { apply(); });
+        editor.remove = button(
+            *actions, "Remove from Fools",
+            [this] {
+                auto &rules = model.settings.foolRules;
+                rules.erase(rules.begin() + *foolEditor.editing);
+                editFoolRule(std::nullopt);
+                refreshFoolRuleList();
+            },
+            ButtonVariant::Destructive);
+        editor.cancel = button(
+            *actions, "Cancel edit", [this] { editFoolRule(std::nullopt); }, ButtonVariant::Ghost);
+        label(parent, "Select a rule below to edit or remove it.");
+        auto list = column(4);
+        editor.list = list.get();
+        parent.addChild(std::move(list));
+        indexingSettings = index;
+        editFoolRule(std::nullopt, false);
+        refreshFoolRuleList();
+    }
+
     void chat() {
         auto *uploads = section("chat.uploads", "Uploads");
         const auto uploadGroup = [this, uploads](std::string_view title) -> Flex & {
@@ -3156,27 +3321,26 @@ struct Dialogs::Impl {
         label(*presence, "Requires a Wayland compositor with idle notifications. Manual away "
                          "status is left alone.");
         auto *people = section("chat.people", "Friends & fools");
-        label(*people, "Enter nicknames separated by spaces.");
+        label(*people, "Enter friends’ nicknames separated by spaces.");
         text(*people, "Friends", joined(model.settings.friends), [this](const std::string &value) {
             const auto parsed = words(value);
             model.settings.friends = {parsed.begin(), parsed.end()};
         });
-        text(*people, "Fools", joined(model.settings.fools), [this](const std::string &value) {
-            const auto parsed = words(value);
-            model.settings.fools = {parsed.begin(), parsed.end()};
-        });
+        foolRuleSettings(*people);
         static constexpr const char *foolStyles[] = {"Minimized", "Blurred", "Dimmed", "Hidden"};
         select(*people, "Fool messages", {std::begin(foolStyles), std::end(foolStyles)},
                foolStyles[std::clamp(int(model.settings.foolDisplay), 0, 3)],
                [this](std::size_t index, std::string_view) {
-                   if (index < std::size(foolStyles))
+                   if (index < std::size(foolStyles)) {
                        model.settings.foolDisplay = FoolDisplay(index);
+                       refreshFoolRuleList();
+                   }
                });
         toggle(*people, "Count fool messages as unread", model.settings.foolUnread,
                [this](bool value) { model.settings.foolUnread = value; });
         label(*people, "Fools never trigger notifications, sounds, typing or effects. Hidden "
-                       "messages are still saved; minimized and blurred messages must be "
-                       "revealed before copying.");
+                       "messages are still saved. Minimized and blurred messages open for reading "
+                       "only. Always hidden rules cannot be shown by a conversation override.");
         auto *colors = section("chat.colors", "Nick colors");
         indexingSettings = false;
         for (const auto &[name, value] : model.settings.nickColors) {
@@ -4370,6 +4534,25 @@ struct Dialogs::Impl {
                     }
                     updateIdentityScope();
                 }));
+            profileName->setOnFocusLoss([this, source, previous = server.name]() mutable {
+                if (previous == *source)
+                    return;
+                const auto old = std::exchange(previous, *source);
+                // Saved conversations keep the old network key. Keep their rules too.
+                auto &rules = model.settings.foolRules;
+                // Preserve distinct spellings before the new key has a negotiated CASEMAPPING.
+                const auto count = rules.size();
+                for (std::size_t i = 0; i < count; ++i)
+                    if (const auto &rule = rules[i];
+                        rule.server == old &&
+                        std::ranges::none_of(rules, [&](const auto &candidate) {
+                            return candidate.server == *source &&
+                                   irc::casefoldEqual(candidate.nick, rule.nick, "ascii");
+                        }))
+                        rules.push_back({rule.nick, *source, rule.display});
+                if (rules.size() != count && mode == "settings" && tab == Tab::Chat)
+                    refreshFoolRuleList();
+            });
         }
         text(*endpoint, server.sojuAccount ? "Account alias" : "Display alias", server.alias,
              onServer(source, [this](std::size_t si, const std::string &value) {

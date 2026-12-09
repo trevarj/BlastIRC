@@ -689,7 +689,7 @@ SendReveal revealValue(const string &token, const char *key) {
             return reveal;
     invalid(key, "none or fade");
 }
-string foolDisplayName(FoolDisplay value) {
+string foolDisplayName(FoolDisplay value, const char *key = "appearance.fool_display") {
     switch (value) {
     case FoolDisplay::Minimized:
         return "minimized";
@@ -703,7 +703,14 @@ string foolDisplayName(FoolDisplay value) {
         // Fully shown is a per-buffer effective policy, never a global preference.
         break;
     }
-    invalid("appearance.fool_display", "minimized, blurred, dimmed, or hidden");
+    invalid(key, "minimized, blurred, dimmed, or hidden");
+}
+FoolDisplay foolDisplayValue(std::string_view token, const char *key) {
+    for (auto style :
+         {FoolDisplay::Minimized, FoolDisplay::Blurred, FoolDisplay::Dimmed, FoolDisplay::Hidden})
+        if (token == foolDisplayName(style))
+            return style;
+    invalid(key, "minimized, blurred, dimmed, or hidden");
 }
 string previewModeName(PreviewMode value) {
     switch (value) {
@@ -768,6 +775,12 @@ void validate(const Settings &settings) {
     sendRevealName(settings.incomingReveal);
     range(settings.incomingDurationMs, 100, 2000, "appearance.incoming_duration_ms");
     foolDisplayName(settings.foolDisplay);
+    for (const auto &rule : settings.foolRules) {
+        if (rule.nick.empty())
+            invalid("fools.rules.nick", "a nonempty nickname");
+        if (rule.display)
+            foolDisplayName(*rule.display, "fools.rules.display");
+    }
     if (settings.messageWrapColumns < 0 || settings.messageWrapColumns > 1000)
         invalid("appearance.message_wrap_columns", "an integer from 0 through 1000");
     previewModeName(settings.linkPreviews);
@@ -1194,16 +1207,7 @@ void parseSettings(const toml::table &document, Settings &settings, bool &migrat
         field(*row, "incoming_duration_ms", settings.incomingDurationMs);
         string fools = foolDisplayName(settings.foolDisplay);
         exactField(*row, "fool_display", fools);
-        bool foundFoolDisplay = false;
-        for (auto style : {FoolDisplay::Minimized, FoolDisplay::Blurred, FoolDisplay::Dimmed,
-                           FoolDisplay::Hidden})
-            if (fools == foolDisplayName(style)) {
-                settings.foolDisplay = style;
-                foundFoolDisplay = true;
-                break;
-            }
-        if (!foundFoolDisplay)
-            invalid("appearance.fool_display", "minimized, blurred, dimmed, or hidden");
+        settings.foolDisplay = foolDisplayValue(fools, "appearance.fool_display");
         exactField(*row, "fool_unread", settings.foolUnread);
         exactField(*row, "message_wrap_columns", settings.messageWrapColumns);
         field(*row, "opacity", settings.opacity);
@@ -1460,10 +1464,34 @@ void parseSettings(const toml::table &document, Settings &settings, bool &migrat
         settings.friends = set<string>(names.begin(), names.end());
     }
     if (const auto *node = document.get("fools")) {
+        const auto legacyRules = [&](const toml::node &list, const char *key) {
+            auto names = stringArray(list, key);
+            std::ranges::sort(names);
+            const auto duplicates = std::ranges::unique(names);
+            for (auto it = names.begin(); it != duplicates.begin(); ++it)
+                if (!it->empty())
+                    settings.foolRules.push_back({std::move(*it)});
+        };
         if (const auto *row = node->as_table()) {
-            if (const auto *list = row->get("names")) {
-                const auto names = stringArray(*list, "fools.names");
-                settings.fools = set<string>(names.begin(), names.end());
+            if (const auto *list = row->get("rules")) {
+                const auto *rules = list->as_array();
+                if (!rules)
+                    invalid("fools.rules", "an array of tables");
+                for (const auto &entry : *rules) {
+                    const auto *rule = entry.as_table();
+                    if (!rule)
+                        invalid("fools.rules", "an array of tables");
+                    FoolRule value;
+                    string display;
+                    exactField(*rule, "nick", value.nick);
+                    exactField(*rule, "server", value.server);
+                    exactField(*rule, "display", display);
+                    if (!display.empty() && display != "default")
+                        value.display = foolDisplayValue(display, "fools.rules.display");
+                    settings.foolRules.push_back(std::move(value));
+                }
+            } else if (const auto *legacy = row->get("names")) {
+                legacyRules(*legacy, "fools.names");
             }
             if (const auto *buffers = table(*row, "buffers"))
                 for (const auto &[name, value] : *buffers) {
@@ -1473,8 +1501,7 @@ void parseSettings(const toml::table &document, Settings &settings, bool &migrat
                     settings.bufferFools[string(name.str())] = *shown;
                 }
         } else {
-            const auto names = stringArray(*node, "fools");
-            settings.fools = set<string>(names.begin(), names.end());
+            legacyRules(*node, "fools");
         }
     }
     validate(settings);
@@ -1578,6 +1605,13 @@ toml::table settingsDocument(Settings &settings, PasswordWrites &passwords) {
         channels.insert(name, presenceName(mode));
     for (const auto &[name, shown] : settings.bufferFools)
         bufferFools.insert(name, shown);
+    toml::array foolRules;
+    for (const auto &rule : settings.foolRules)
+        foolRules.push_back(toml::table{
+            {"nick", rule.nick},
+            {"server", rule.server},
+            {"display",
+             rule.display ? foolDisplayName(*rule.display, "fools.rules.display") : "default"}});
     for (const auto &[name, layout] : settings.messageLayouts)
         messageLayouts.insert(name,
                               messageLayoutName(layout, "presentation.message_layouts.", name));
@@ -1616,7 +1650,7 @@ toml::table settingsDocument(Settings &settings, PasswordWrites &passwords) {
                                 {"check_releases", settings.checkReleases}}},
         {"friends", array(settings.friends)},
         {"fools",
-         toml::table{{"names", array(settings.fools)}, {"buffers", std::move(bufferFools)}}},
+         toml::table{{"rules", std::move(foolRules)}, {"buffers", std::move(bufferFools)}}},
         {"appearance", toml::table{{"fx", fxName(settings.fx)},
                                    {"send_motion", sendMotionName(settings.sendMotion)},
                                    {"send_reveal", sendRevealName(settings.sendReveal)},
@@ -1661,11 +1695,11 @@ toml::table settingsDocument(Settings &settings, PasswordWrites &passwords) {
              {"message_layouts", std::move(messageLayouts)},
              {"pinned_buffers", array(settings.pinnedBuffers)}}},
         {"sidebar", toml::table{{"manual_order", sidebar.manualOrder},
-                                 {"hide_muted", array(sidebar.hideMuted)},
-                                 {"networks", array(sidebar.networks)},
-                                 {"conversations", array(sidebar.conversations)},
-                                 {"categories", std::move(categories)},
-                                 {"membership", mapping(sidebar.membership)}}},
+                                {"hide_muted", array(sidebar.hideMuted)},
+                                {"networks", array(sidebar.networks)},
+                                {"conversations", array(sidebar.conversations)},
+                                {"categories", std::move(categories)},
+                                {"membership", mapping(sidebar.membership)}}},
         {"composer",
          toml::table{{"spellcheck", settings.spellcheck},
                      {"spellcheck_language", settings.spellcheckLanguage},
@@ -2143,7 +2177,7 @@ struct Storage::Impl {
         Transaction transaction(db);
         if (source && (source->kind == "channel" || source->kind == "query")) {
             Statement context(
-                db, "INSERT INTO buffers(id,server,target,title,kind) VALUES(?,?,?,?,?) "
+                db, "INSERT INTO buffers(id,server,target,title,kind,archived) VALUES(?,?,?,?,?,?) "
                     "ON CONFLICT(id) DO UPDATE SET server=excluded.server,target=excluded.target,"
                     "title=excluded.title,kind=excluded.kind WHERE server<>excluded.server OR "
                     "target<>excluded.target OR title<>excluded.title OR kind<>excluded.kind");
@@ -2152,6 +2186,7 @@ struct Storage::Impl {
             context.bind(3, source->target);
             context.bind(4, source->title);
             context.bind(5, source->kind);
+            context.bind(6, int64_t(source->archived));
             context.step();
         }
         int64_t sequence = 0, received = nowSeconds();
@@ -2743,6 +2778,7 @@ vector<Message> Storage::collection(
         query.bind(3, filter.text);
     vector<Message> rows;
     Buffer source;
+    // Apply the source policy before counting rows toward the result limit.
     while (rows.size() < 500 && query.step()) {
         source.id.assign(query.textView(20));
         source.server.assign(query.textView(21));

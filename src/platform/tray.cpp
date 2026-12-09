@@ -199,15 +199,12 @@ template <typename Visit>
 void forEachTrayMention(const Model &model, const Buffer &buffer, Visit visit) {
     if (buffer.kind != "channel" && buffer.kind != "query")
         return;
-    const auto display = effectiveFoolDisplay(model.settings, buffer.id, buffer.target);
-    ui_logic::forEachUnreadMention(model, buffer, ui_logic::retainedMentionRows(model, buffer),
-                                   [&](const Message &message) {
-        if (!message.deleted && !message.nick.empty() && !message.id.empty() &&
-            (display == FoolDisplay::Shown || display == FoolDisplay::Dimmed ||
-             !isFool(model, buffer.server, message.nick)))
-            visit(message);
-        return true;
-    });
+    ui_logic::forEachUnreadMention(
+        model, buffer, ui_logic::retainedMentionRows(model, buffer), [&](const Message &message) {
+            if (!message.deleted && !message.nick.empty() && !message.id.empty())
+                visit(message);
+            return true;
+        });
 }
 
 auto mentionOrder(std::string_view buffer, const Message &message) {

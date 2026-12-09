@@ -9168,7 +9168,7 @@ void hiddenUnreadStatusCheck(
     incoming(system);
     incoming(dm);
     incoming(dm);
-    model.settings.fools.insert("FOOL");
+    model.settings.foolRules.push_back({"FOOL", "test"});
     incoming(fools);
     incoming(fools, false, false, true, "fool");
     assert(model.buffers.at(fools).unread == 1);
@@ -9533,15 +9533,15 @@ void hiddenUnreadStatusCheck(
     model.settings.foolUnread = true;
     incoming(fools, false, false, true, "fool");
     frame();
-    assert(marker(fools) && model.buffers.at(fools).unread == 3);
+    assert(!marker(fools) && model.buffers.at(fools).unread == 3);
     // Eligibility changes invalidate style without an unread/message revision.
     model.settings.foolUnread = false;
     frame();
     assert(!marker(fools) && model.buffers.at(fools).unread == 3);
-    model.settings.fools.clear();
+    model.settings.foolRules.clear();
     frame();
     assert(marker(fools));
-    model.settings.fools = {"FOOL", "{FOOL}"};
+    model.settings.foolRules = {{"FOOL", "test"}, {"{FOOL}", "test"}};
     incoming(fools, false, false, true, "[fool]");
     frame();
     assert(!marker(fools));
@@ -9558,7 +9558,7 @@ void hiddenUnreadStatusCheck(
     model.networks["test"].caseMapping = "rfc1459";
     frame();
     assert(labelWithText(*foolRow, "1") && !labelWithText(*foolRow, "@1"));
-    model.settings.fools.clear();
+    model.settings.foolRules.clear();
     frame();
     assert(labelWithText(*foolRow, "@3"));
     ui.execute("toggle-navigation");
@@ -11303,8 +11303,7 @@ void messagingSourceControlsCheck() {
     frame();
     ui.execute("buffer-command:" + origin + "\nshow-fools");
     frame();
-    assert(effectiveFoolDisplay(model.settings, origin, model.buffers.at(origin).target) ==
-           FoolDisplay::Shown);
+    assert(foolBufferOverride(model.settings, origin, model.buffers.at(origin).target) == true);
     ui.execute("buffer:" + std::string(edgeBuffers[1]));
     frame();
     const auto active = model.activeBuffer;
@@ -11312,6 +11311,20 @@ void messagingSourceControlsCheck() {
     frame();
     assert(model.activeBuffer == active && !model.settings.bufferFools.at(origin));
     assert(model.settings.foolDisplay == FoolDisplay::Blurred);
+    auto &source = model.buffers.at(origin);
+    ui.execute("nick-action:" + origin + "\nPeer\nfool-network:3");
+    ui.execute("buffer-command:" + origin + "\nshow-fools");
+    frame();
+    assert(!sourceBodyVisible(model, source, retained.nick));
+    ui.execute("nick-action:" + origin + "\nPeer\nfool-network:default");
+    frame();
+    assert(sourceBodyVisible(model, source, retained.nick));
+    ui.execute("buffer-command:" + origin + "\nindividual-fools");
+    frame();
+    assert(effectiveFoolDisplay(model, source, retained.nick) == FoolDisplay::Blurred);
+    ui.execute("nick-action:" + origin + "\nPeer\nfool-network:remove");
+    frame();
+    assert(sourceBodyVisible(model, source, retained.nick));
     ui.execute("buffer:" + origin);
     frame();
     auto *input = inputWithText(ui.root(), model.buffers.at(origin).draft);

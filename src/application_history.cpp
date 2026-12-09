@@ -946,7 +946,7 @@ void Application::planHistory(const string &server, bool seeds) {
         if (discarded &&
             (discarded->empty() || historyMillis(advertised.time) <= historyMillis(*discarded)))
             continue;
-        buffer(server, advertised.name, "query");
+        buffer(server, advertised.name, "query", isFool(model, server, advertised.name));
     }
     for (auto &[id, b] : model.buffers) {
         if (b.server != server || (b.kind != "query" && b.kind != "channel") ||

@@ -2118,12 +2118,15 @@ static void retainedMentions(const fs::path &database, int64_t now) {
     auto first = sendBuffer("MentionsA/#first-message");
     first.draft = "unsaved live draft";
     auto firstMessage = message("first-context", now, "renamed!");
+    first.archived = true;
     storage.append(first.id, firstMessage, "", 0, false, &first);
     assert(storage.sourceBuffer(first.id)->target == first.target);
+    assert(storage.sourceBuffer(first.id)->archived);
     assert(storage.mentionSources(networks).at(first.id).messages.size() == 1);
     sql(database, "UPDATE buffers SET draft='durable draft',read_marker='durable marker',"
                   "unread=7 WHERE id='MentionsA/#first-message'");
     first.target = "#FIRST-MESSAGE";
+    first.archived = false; // A context refresh must not overwrite the durable flag.
     storage.update(first.id, firstMessage, "", 0, false, &first);
     assert(scalar(database, "SELECT COUNT(*) FROM buffers WHERE id='MentionsA/#first-message' "
                             "AND draft='durable draft' AND read_marker='durable marker' "
@@ -2133,6 +2136,7 @@ static void retainedMentions(const fs::path &database, int64_t now) {
         Model persisted;
         restarted.load(persisted);
         assert(persisted.buffers.at(first.id).target == "#FIRST-MESSAGE" &&
+               persisted.buffers.at(first.id).archived &&
                persisted.buffers.at(first.id).messages.front().id == firstMessage.id);
         assert(restarted.mentionSources(networks).at(first.id).messages.size() == 1);
     }
@@ -3116,6 +3120,62 @@ static void keyringMigration(const fs::path &root) {
            Storage::identityPassword(independent.identities.front()) == "different profile");
 }
 
+static void foolRulesPersistence(const fs::path &config, int64_t now) {
+    Storage storage;
+    for (bool bare : {false, true}) {
+        const string names = "['alice', 'mallory', 'mallory']\n";
+        const string source =
+            bare ? "fools = " + names
+                 : "[fools]\nnames = " + names + "[fools.buffers]\n'Libera/#a' = false\n";
+        std::ofstream(config / "settings.toml") << source;
+        Model legacy;
+        storage.load(legacy);
+        assert((legacy.settings.foolRules == vector<FoolRule>{{"alice"}, {"mallory"}}));
+        const map<string, bool> overrides =
+            bare ? map<string, bool>{} : map<string, bool>{{"Libera/#a", false}};
+        assert(legacy.settings.bufferFools == overrides);
+        assert(contents(config / "settings.toml") == source);
+        storage.saveSettings(legacy.settings);
+        const auto saved = toml::parse_file((config / "settings.toml").string());
+        assert(saved["fools"]["rules"].is_array() && !saved["fools"]["names"]);
+        Model reopened;
+        storage.load(reopened);
+        assert(reopened.settings.foolRules == legacy.settings.foolRules &&
+               reopened.settings.bufferFools == overrides);
+    }
+
+    Model model;
+    storage.load(model);
+    const auto visible = sendBuffer("FoolScopeA/#one"), hidden = sendBuffer("FoolScopeB/#two");
+    model.settings.foolRules = {{"mallory", "", FoolDisplay::Dimmed},
+                                {"mallory", hidden.server, FoolDisplay::Hidden}};
+    model.settings.bufferFools = {{hidden.id, true}};
+    storage.saveSettings(model.settings);
+    Model reopened;
+    storage.load(reopened);
+    assert(reopened.settings.foolRules == model.settings.foolRules &&
+           reopened.settings.bufferFools == model.settings.bufferFools);
+    {
+        auto write = storage.historyWrite();
+        auto candidate = message("visible-fold", now, "fold-policy-probe");
+        candidate.nick = "MALLORY";
+        storage.append(visible.id, candidate, {}, 0, false, &visible);
+        for (int i = 0; i < 500; ++i) {
+            candidate.id = "hidden-fold-" + std::to_string(i);
+            candidate.timestamp = now + i + 1;
+            storage.append(hidden.id, candidate, {}, 0, false, &hidden);
+        }
+        write.commit();
+    }
+    CollectionFilter filter;
+    filter.text = "fold-policy-probe";
+    const auto result = storage.collection(reopened, Collection::Search, filter, {});
+    assert(result.size() == 1 && result.front().sourceBuffer == visible.id &&
+           result.front().sourceId == "visible-fold");
+    storage.clearHistory(hidden.id);
+    storage.clearHistory(visible.id);
+}
+
 int main(int argc, char **argv) {
     char temporary[] = "/tmp/blastirc-storage-XXXXXX";
     const char *directory = ::mkdtemp(temporary);
@@ -3128,10 +3188,16 @@ int main(int argc, char **argv) {
                             std::chrono::system_clock::now().time_since_epoch())
                             .count();
     try {
-        if (argc == 2 && std::string_view(argv[1]) == "--keyring") {
-            keyringMigration(root / "credentials");
-            fs::remove_all(root);
-            return 0;
+        if (argc == 2) {
+            const std::string_view check(argv[1]);
+            if (check == "--keyring" || check == "--fool-rules") {
+                if (check == "--keyring")
+                    keyringMigration(root / "credentials");
+                else
+                    foolRulesPersistence(config, now);
+                fs::remove_all(root);
+                return 0;
+            }
         }
         Model expected;
         {
@@ -3227,7 +3293,10 @@ int main(int argc, char **argv) {
             s.cues["mention"] = {false, .2f, 1.3f};
             s.nickColors["alice"] = "#ff00aa";
             s.friends = {"alice", "bob"};
-            s.fools = {"mallory"};
+            s.foolRules = {{"mallory"},
+                           {"mallory", "Libera", FoolDisplay::Hidden},
+                           {"mallory", "Other", FoolDisplay::Dimmed},
+                           {"someone", "Libera"}};
             s.channelPresence["Libera/#a"] = PresenceMode::All;
             s.channelMessageLayout = MessageLayout::Bubbles;
             s.directMessageLayout = MessageLayout::Stacked;
@@ -3353,7 +3422,7 @@ int main(int argc, char **argv) {
             assert(a.bindings == e.bindings && a.nickColors == e.nickColors &&
                    a.workspace == e.workspace && a.peopleMode == e.peopleMode &&
                    a.channelPresence == e.channelPresence);
-            assert(a.friends == e.friends && a.fools == e.fools);
+            assert(a.friends == e.friends && a.foolRules == e.foolRules);
             assert(!a.cues.at("mention").enabled && a.cues.at("mention").volume == .2f &&
                    a.cues.at("mention").pitch == 1.3f);
             const auto &buffer = actual.buffers.at("Libera/#a");
@@ -3891,6 +3960,7 @@ int main(int argc, char **argv) {
                    !actual.settings.foolUnread && actual.settings.messageWrapColumns == 80);
             assert(contents(config / "settings.toml") == source);
         }
+        foolRulesPersistence(config, now);
         for (bool ui : {true, false})
             for (int weight : {300, 400, 500, 600, 700}) {
                 const string key = ui ? "ui_font_weight" : "message_font_weight";

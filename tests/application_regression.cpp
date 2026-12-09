@@ -471,14 +471,14 @@ struct ApplicationRegression {
         start("hidden");
         original.label = "hidden";
         app.reduce(original);
-        app.model.settings.fools.insert(row.nick);
-        app.model.settings.foolDisplay = FoolDisplay::Hidden;
+        app.model.settings.foolRules.push_back({row.nick, source.server, FoolDisplay::Hidden});
+        app.model.settings.bufferFools[source.id] = true;
         end.label = "hidden";
         app.reduce(end);
         assert(!app.searchJump_ && !source.loading &&
                app.model.pendingSourceJump.revision == initialRevision + 1 &&
                app.model.activeBuffer == results.id);
-        app.model.settings.fools.clear();
+        app.model.settings.foolRules.clear();
         start("closed");
         const string sourceId = source.id;
         app.action({"close_buffer", sourceId, {}, {}});
@@ -1573,6 +1573,7 @@ struct ApplicationRegression {
         // Exercise composer metadata through the real application/network boundary.
         app.model.settings.typingSend = false;
         app.savingAllowed_ = true;
+        app.model.settings.foolRules.push_back({"ParentNick", server.name, FoolDisplay::Minimized});
         Action localReply{"send", origin, "raw reply body", {}};
         localReply.attributes["reply-nick"] = "ParentNick";
         app.action(localReply);
@@ -1582,6 +1583,13 @@ struct ApplicationRegression {
                !replyFrame.tags.contains("+reply"));
         drain();
         assert(app.model.buffers.at(origin).messages.back().text == "ParentNick: raw reply body");
+        setFoolRule(app.model, {"ParentNick", server.name, FoolDisplay::Hidden});
+        app.model.settings.bufferFools[origin] = true;
+        localReply.text = "stale hidden reply";
+        app.action(localReply);
+        assert(app.model.buffers.at(origin).draft == localReply.text);
+        app.model.buffers.at(origin).draft.clear();
+        app.model.settings.foolRules.clear();
         app.action({"send", origin, "> first line\n> second line\nmy answer", {}});
         for (const string line : {"> first line", "> second line", "my answer"}) {
             const auto frame = peer.read();
@@ -4090,12 +4098,16 @@ struct ApplicationRegression {
         incoming.id = "archived-history"; // A replayed ID is not a new arrival.
         app.reduce(incoming);
         assert(room.archived);
-        app.model.settings.fools.insert("Speaker");
+        app.model.settings.foolRules.push_back({"Speaker", room.server, FoolDisplay::Hidden});
+        app.model.settings.bufferFools[room.id] = true;
         app.model.settings.foolUnread = true;
+        const auto beforeFool = room.unread;
         incoming.id = "archived-fool";
         app.reduce(incoming);
-        assert(room.archived && room.messages.back().id == incoming.id);
-        app.model.settings.fools.clear();
+        assert(room.archived && room.unread == beforeFool &&
+               room.messages.back().id == incoming.id);
+        app.model.settings.foolRules.clear();
+        app.model.settings.bufferFools.erase(room.id);
         app.model.settings.foolUnread = false;
         // Retained replay outside the in-memory window must not count as new activity.
         Message older;
@@ -4262,8 +4274,9 @@ struct ApplicationRegression {
         app.messageCount_ = 0;
         app.model.now = 100;
         app.model.settings.retentionDays = 0;
+        app.storage_.prune(app.model.settings);
         app.model.settings.typingSend = false;
-        app.model.settings.fools = {"Noisy[", "Caret^"};
+        app.model.settings.foolRules = {{"Noisy["}, {"Caret^"}};
         auto &network = app.model.networks["fool-policy"];
         network.nick = "Me";
         auto &room = app.buffer("fool-policy", "#room");
@@ -4290,19 +4303,16 @@ struct ApplicationRegression {
         for (const auto style : {FoolDisplay::Minimized, FoolDisplay::Blurred, FoolDisplay::Dimmed,
                                  FoolDisplay::Hidden}) {
             app.model.settings.foolDisplay = style;
-            assert(effectiveFoolDisplay(app.model.settings, room.id, room.target) == style);
+            assert(effectiveFoolDisplay(app.model, room, "Noisy{") == style);
             app.model.settings.bufferFools[room.target] = true;
-            assert(effectiveFoolDisplay(app.model.settings, room.id, room.target) ==
-                   FoolDisplay::Shown);
+            assert(effectiveFoolDisplay(app.model, room, "Noisy{") == FoolDisplay::Shown);
             app.model.settings.bufferFools[room.id] = false;
-            assert(effectiveFoolDisplay(app.model.settings, room.id, room.target) ==
-                   FoolDisplay::Hidden);
+            assert(effectiveFoolDisplay(app.model, room, "Noisy{") == FoolDisplay::Hidden);
             app.model.settings.bufferFools[room.target] = false;
             app.model.settings.bufferFools[room.id] = true;
-            assert(effectiveFoolDisplay(app.model.settings, room.id, room.target) ==
-                   FoolDisplay::Shown);
+            assert(effectiveFoolDisplay(app.model, room, "Noisy{") == FoolDisplay::Shown);
             app.model.settings.bufferFools.clear();
-            assert(effectiveFoolDisplay(app.model.settings, room.id, room.target) == style);
+            assert(effectiveFoolDisplay(app.model, room, "Noisy{") == style);
         }
 
         Event message;
@@ -4324,6 +4334,12 @@ struct ApplicationRegression {
         const auto &foolMentions = app.model.mentionSources.at(room.id).messages;
         assert(foolMentions.size() == 1 && foolMentions.front().id == message.id &&
                foolMentions.front().mention && app.model.effects.empty());
+        assert(!std::ranges::any_of(app.model.buffers.at(GlobalMentionsBufferId).messages,
+                                    [&](const Message &row) {
+                                        return row.sourceBuffer == room.id &&
+                                               row.sourceId == message.id;
+                                    }) &&
+               !ui_logic::hasUnreadMention(app.model, room));
 
         Event typing = message;
         typing.type = "typing";
@@ -4333,7 +4349,7 @@ struct ApplicationRegression {
         typing.nick = "Speaker";
         app.reduce(typing);
         assert(room.typing.contains("Speaker"));
-        app.model.settings.fools.insert("speaker");
+        app.model.settings.foolRules.push_back({"speaker"});
         app.tick(101);
         assert(room.typing.empty() && app.model.effects.empty());
 
@@ -4346,19 +4362,27 @@ struct ApplicationRegression {
         app.model.effects.clear();
         app.model.settings.foolUnread = true;
         app.tick(102);
+        assert(room.unread == 1 && app.model.effects.empty());
+        app.model.settings.foolDisplay = FoolDisplay::Dimmed;
+        app.tick(103);
         assert(room.unread == 2 && app.model.effects.empty());
         message.nick = "Noisy{";
         message.id = "fool-counted";
         app.reduce(message);
         assert(room.unread == 3 && app.model.effects.empty());
-        app.model.settings.foolUnread = false;
-        app.tick(103);
-        assert(room.unread == 1 && room.readMarker.empty());
-        app.model.settings.fools.clear();
+        assert(ui_logic::unreadMentionCount(app.model, room) == 1);
+        app.model.settings.bufferFools[room.id] = false;
         app.tick(104);
-        assert(room.unread == 3 && app.model.effects.empty());
-        app.model.settings.fools.insert("Noisy[");
+        assert(room.unread == 1 && app.model.effects.empty());
+        app.model.settings.bufferFools.clear();
+        app.model.settings.foolUnread = false;
         app.tick(105);
+        assert(room.unread == 1 && room.readMarker.empty());
+        app.model.settings.foolRules.clear();
+        app.tick(106);
+        assert(room.unread == 3 && app.model.effects.empty());
+        app.model.settings.foolRules.push_back({"Noisy["});
+        app.tick(107);
         assert(room.unread == 1);
 
         // Own sends must retain send effects even if our nick is listed globally.
@@ -4420,6 +4444,59 @@ struct ApplicationRegression {
         assert(deletedSpeaker && deletedSpeaker->deleted);
         app.reduce(redact);
         assert(room.participationRevision == participationRevision + 1);
+
+        // A scoped Always hidden rule stays quiet through Show fools, without losing history
+        // or affecting the same nick on another network.
+        const string other = "fool-policy-other";
+        app.model.networks[other].nick = "Me";
+        const string quietId = room.server + "/relay{";
+        setFoolRule(app.model, {"Relay[", room.server, FoolDisplay::Hidden});
+        app.model.settings.foolUnread = true;
+        app.model.settings.bufferFools[quietId] = true;
+        Event dm = message;
+        dm.history = false;
+        dm.target = "Me";
+        dm.nick = "RELAY{";
+        dm.id = "retained-quiet-dm";
+        dm.text = "Me: private relay output";
+        typing.server = dm.server;
+        typing.target = dm.target;
+        typing.nick = dm.nick;
+        app.reduce(typing);
+        assert(!app.model.buffers.contains(quietId));
+        app.reduce(dm);
+        auto &quiet = app.model.buffers.at(quietId);
+        assert(quiet.archived && quiet.unread == 0 && app.model.activeBuffer == room.id &&
+               app.model.effects.empty() && quiet.messages.back().text == dm.text);
+        const auto source = app.storage_.sourceBuffer(quiet.id);
+        assert(source && source->archived && !sourceBodyVisible(app.model, *source, dm.nick));
+
+        app.messageCount_ -= quiet.messages.size();
+        quiet.messages.clear();
+        app.reviseMessages(quiet);
+        assert(app.loadLocalHistory(quiet, 10, {}) == 1 && quiet.messages.front().history &&
+               quiet.messages.front().text == dm.text && quiet.unread == 0);
+        app.action({"search", quiet.id, "private relay", {}});
+        assert(app.model.buffers.at(room.server + "/*search*").messages.empty());
+
+        dm.server = other;
+        app.reduce(dm);
+        const auto &ordinary = app.model.buffers.at(other + "/relay{");
+        assert(!ordinary.archived && ordinary.unread == 1 &&
+               std::ranges::any_of(app.model.effects, [&](const Event &effect) {
+                   return effect.type == "notify" && effect.sourceBuffer == ordinary.id;
+               }));
+        setFoolRule(app.model, {"relay{", room.server, FoolDisplay::Dimmed});
+        app.tick(108);
+        assert(quiet.archived && quiet.unread == 1 && app.model.effects.empty() &&
+               !ui_logic::hasUnreadMention(app.model, quiet));
+        app.action({"search", quiet.id, "private relay", {}});
+        const auto &results = app.model.buffers.at(room.server + "/*search*");
+        assert(results.messages.size() == 1 && results.messages.front().sourceId == dm.id);
+        setFoolRule(app.model, {"Relay[", room.server, FoolDisplay::Hidden});
+        app.tick(109);
+        assert(results.messages.empty() && quiet.unread == 0 &&
+               quiet.messages.front().text == dm.text && app.model.effects.empty());
     }
     static void collections() {
         Application app;
@@ -4459,14 +4536,26 @@ struct ApplicationRegression {
         }
         app.action({"global-search", {}, {}, {}, 0, {{"sender", "PEER{"}}});
         assert(search.messages.size() == 1 && search.messages.front().sourceBuffer == firstId);
-        app.model.settings.fools = {"Peer["};
+        app.model.settings.foolRules = {{"Peer["}};
         app.model.settings.foolDisplay = FoolDisplay::Blurred;
         app.refreshMentions();
         assert(search.messages.empty());
-        app.model.settings.fools.clear();
+        app.model.settings.foolRules.clear();
 
         app.action({"bookmark", firstId, post.id, {}});
         app.action({"bookmark", secondId, post.id, {}});
+        app.action({"bookmarks", {}, {}, {}});
+        auto &bookmarkFeed = app.model.buffers.at(BookmarksBufferId);
+        setFoolRule(app.model, {"Peer[", one, FoolDisplay::Hidden});
+        app.model.settings.bufferFools[firstId] = true;
+        app.refreshMentions();
+        assert(bookmarkFeed.messages.size() == 1 &&
+               bookmarkFeed.messages.front().sourceBuffer == secondId &&
+               app.storage_.message(firstId, post.id)->text == post.text);
+        app.model.settings.foolRules.clear();
+        app.model.settings.bufferFools.erase(firstId);
+        app.refreshMentions();
+        assert(bookmarkFeed.messages.size() == 2);
         app.renameBuffer(firstId, "Renamed");
         const auto renamedId = one + "/renamed";
         {
@@ -4549,6 +4638,15 @@ struct ApplicationRegression {
                activity.messages.front().sourceId == post.id &&
                activity.messages.front().time == reaction.time);
         const auto savedReaction = activity.messages.front();
+        setFoolRule(app.model, {"Visitor", one, FoolDisplay::Blurred});
+        app.refreshMentions();
+        assert(std::ranges::none_of(activity.messages, [&](const Message &row) {
+            return row.sourceBuffer == renamedId &&
+                   (row.reactionActor == reaction.nick || row.nick == reaction.nick);
+        }));
+        app.model.settings.foolRules.clear();
+        app.refreshMentions();
+        assert(activity.messages.front() == savedReaction);
         reaction.history = true;
         app.reduce(reaction);
         app.refreshMentions();
@@ -9096,7 +9194,7 @@ struct ApplicationRegression {
         assert(std::none_of(app.model.effects.begin(), app.model.effects.end(),
                             [](const auto &e) { return e.type == "mention"; }));
         app.model.effects.clear();
-        app.model.settings.fools.insert("OTHER");
+        app.model.settings.foolRules.push_back({"OTHER"});
         mention.id = "mention-2";
         app.reduce(mention);
         assert(app.model.effects.empty());
@@ -9525,9 +9623,10 @@ int main() {
         blast::ApplicationRegression::directTransferLifecycle();
     else if (std::getenv("BLAST_TEST_SIDEBAR"))
         blast::ApplicationRegression::sidebarPreferences();
-    else if (std::getenv("BLAST_TEST_ATTENTION"))
+    else if (std::getenv("BLAST_TEST_ATTENTION")) {
         blast::ApplicationRegression::notificationPolicies();
-    else if (std::getenv("BLAST_TEST_DESKTOP"))
+        blast::ApplicationRegression::foolPolicy();
+    } else if (std::getenv("BLAST_TEST_DESKTOP"))
         blast::ApplicationRegression::desktopLinkAndAway();
     else if (std::getenv("BLAST_TEST_PRESENCE"))
         blast::ApplicationRegression::userProfiles();

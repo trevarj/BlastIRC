@@ -106,6 +106,12 @@ std::string commandLabel(const Model &model, std::string_view label, std::string
         result.append(" · ").append(binding->second);
     return result;
 }
+std::string foolDefaultLabel(FoolDisplay display) {
+    const auto name = display == FoolDisplay::Hidden  ? "Hidden"
+                      : display == FoolDisplay::Shown ? "Shown"
+                                                      : foolTreatmentNames[std::size_t(display)];
+    return "Use default (" + std::string(name) + ")";
+}
 namespace {
 constexpr float panePaddingX = 12.f;
 constexpr float navigationExpandedExtent = 250.f, peopleExpandedExtent = 220.f;
@@ -919,7 +925,7 @@ struct Ui::Impl {
     // Editors outlive all composer nodes registered with them.
     std::unique_ptr<UiRoot> scene = std::make_unique<UiRoot>();
     std::unique_ptr<MediaPreviewController> media;
-    std::set<std::string> mediaFools;
+    std::vector<FoolRule> mediaFoolRules;
     std::optional<FoolDisplay> mediaFoolDisplay;
     std::map<std::string, bool> mediaBufferFools;
     std::uint64_t sourceJumpRevision = 0;
@@ -1511,17 +1517,36 @@ struct Ui::Impl {
     void beginUploadSource();
     void prepareUploadBytes();
     bool chatControl(std::string_view command, std::string_view buffer) {
-        const bool fools =
-            command == "toggle-fools" || command == "show-fools" || command == "hide-fools";
-        if (fools) {
+        if (command == "toggle-fools" || command == "show-fools" || command == "hide-fools" ||
+            command == "individual-fools") {
             const auto source = model.buffers.find(std::string(buffer));
             if (source == model.buffers.end() ||
                 (source->second.kind != "channel" && source->second.kind != "query"))
                 return true;
-            const bool shown = effectiveFoolDisplay(model.settings, source->first,
-                                                    source->second.target) == FoolDisplay::Shown;
-            model.settings.bufferFools[source->first] =
-                command == "show-fools" || (command == "toggle-fools" && !shown);
+            auto &overrides = model.settings.bufferFools;
+            const auto &target = source->second.target;
+            if (command == "individual-fools") {
+                if (const auto legacy = overrides.find(target); legacy != overrides.end()) {
+                    // Retire this target-only setting without clearing the choice in other chats.
+                    const bool shown = legacy->second;
+                    for (const auto &[id, chat] : model.buffers)
+                        if (chat.target == target &&
+                            (chat.kind == "channel" || chat.kind == "query"))
+                            overrides.try_emplace(id, shown);
+                    for (const auto &profile : model.servers)
+                        overrides.try_emplace(
+                            profile.name + "/" +
+                                irc::casefold(target, foolCaseMapping(model, profile.name)),
+                            shown);
+                    overrides.erase(legacy);
+                }
+                overrides.erase(source->first);
+            } else {
+                const bool shown = foolBufferOverride(model.settings, source->first, target)
+                                       .value_or(model.settings.foolDisplay == FoolDisplay::Shown);
+                overrides[source->first] =
+                    command == "show-fools" || (command == "toggle-fools" && !shown);
+            }
             if (scene->popupContext())
                 scene->popupContext()->closeSelectDropdown();
             finishReactionPicker();
@@ -3966,11 +3991,18 @@ void Ui::Impl::paneMenu(std::uint64_t id, Node &anchor, bool includeHiddenTools,
             entries.push_back(menuLeaf(commands, pinned ? "Unpin chat" : "Pin chat",
                                        pinned ? "unpin" : "pin",
                                        prefix + (pinned ? "unpin-buffer" : "pin-buffer")));
-            const bool shown = effectiveFoolDisplay(model.settings, source->first, buffer.target) ==
-                               FoolDisplay::Shown;
-            entries.push_back(menuLeaf(
-                commands, commandLabel(model, shown ? "Hide fools" : "Show fools", "toggle-fools"),
-                shown ? "eye-off" : "eye", prefix + (shown ? "hide-fools" : "show-fools")));
+            const auto foolOverride =
+                foolBufferOverride(model.settings, source->first, buffer.target);
+            ContextMenuEntry fools{};
+            fools.label = "Fools";
+            fools.icon = "user-x";
+            fools.children.push_back(menuRadio(commands, "Use individual settings", "",
+                                               prefix + "individual-fools", !foolOverride));
+            fools.children.push_back(menuRadio(commands, "Show fools", "eye", prefix + "show-fools",
+                                               foolOverride == true));
+            fools.children.push_back(menuRadio(commands, "Hide fools", "eye-off",
+                                               prefix + "hide-fools", foolOverride == false));
+            entries.push_back(std::move(fools));
             const auto notificationOverride = buffer.conversationNotificationLevel();
             const bool muted = effectiveNotificationLevel(model.settings, buffer) ==
                                NotificationLevel::Muted;
@@ -4088,10 +4120,28 @@ void Ui::Impl::nickMenu(std::string_view buffer, std::string_view nick,
     friendEntry.checkmark = true;
     friendEntry.toggleState = isFriend(model, source->second.server, identity) ? 1 : 0;
     relationship.children.push_back(std::move(friendEntry));
-    auto foolEntry = menuLeaf(commands, "Fool", "user-x", prefix + "fool");
-    foolEntry.checkmark = true;
-    foolEntry.toggleState = isFool(model, source->second.server, identity) ? 1 : 0;
-    relationship.children.push_back(std::move(foolEntry));
+    if (!source->second.server.empty()) {
+        const auto *rule = findFoolRule(model, source->second.server, identity);
+        const bool all = rule && rule->server.empty();
+        const auto foolPrefix = prefix + (all ? "fool-all:" : "fool-network:");
+        ContextMenuEntry fool{};
+        fool.label = "Fool";
+        fool.icon = "user-x";
+        ContextMenuEntry scope{};
+        scope.label = all ? "All networks" : "This network";
+        scope.header = true;
+        fool.children.push_back(std::move(scope));
+        fool.children.push_back(menuRadio(commands, foolDefaultLabel(model.settings.foolDisplay),
+                                          "", foolPrefix + "default", rule && !rule->display));
+        for (std::size_t i = 0; i < std::size(foolTreatmentNames); ++i)
+            fool.children.push_back(menuRadio(commands, std::string(foolTreatmentNames[i]), "",
+                                              foolPrefix + std::to_string(i),
+                                              rule && rule->display == FoolDisplay(i)));
+        if (rule)
+            fool.children.push_back(
+                menuLeaf(commands, "Remove from Fools", "trash", foolPrefix + "remove"));
+        relationship.children.push_back(std::move(fool));
+    }
     ContextMenuEntry appearance{};
     appearance.label = "Appearance";
     appearance.icon = "palette";
@@ -4484,20 +4534,41 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
         }
         if (action == "query" || action == "whois")
             queue(model, action, buffer, nick);
-        else if (action == "friend" || action == "fool") {
-            auto &set = action == "friend" ? model.settings.friends : model.settings.fools;
+        else if (action == "friend") {
+            auto &friends = model.settings.friends;
             const auto &server = model.buffers.at(buffer).server;
-            if (action == "friend" ? isFriend(model, server, nick) : isFool(model, server, nick)) {
-                const auto network = model.networks.find(server);
-                const std::string_view mapping =
-                    network == model.networks.end() ? std::string_view{"rfc1459"}
-                                                    : std::string_view{network->second.caseMapping};
-                const auto folded = irc::casefold(nick, mapping);
-                std::erase_if(set, [&](const auto &entry) {
-                    return irc::casefold(entry, mapping) == folded;
+            if (isFriend(model, server, nick)) {
+                const auto mapping = foolCaseMapping(model, server);
+                std::erase_if(friends, [&](const auto &entry) {
+                    return irc::casefoldEqual(entry, nick, mapping);
                 });
             } else
-                set.insert(nick);
+                friends.insert(nick);
+            queue(model, "save");
+        } else if (action.starts_with("fool-all:") || action.starts_with("fool-network:")) {
+            const auto &server = model.buffers.at(buffer).server;
+            if (server.empty() || !irc::validNickname(nick))
+                return;
+            const bool all = action.starts_with("fool-all:");
+            const auto *rule = findFoolRule(model, server, nick);
+            if (all && (!rule || !rule->server.empty()))
+                return;
+            if (!all && rule && rule->server.empty())
+                rule = nullptr;
+            const auto choice = std::string_view(action).substr(action.find(':') + 1);
+            if (choice == "remove" && rule) {
+                auto &rules = model.settings.foolRules;
+                rules.erase(rules.begin() + (rule - rules.data()));
+            } else if (choice == "default" ||
+                       (choice.size() == 1 && choice[0] >= '0' && choice[0] <= '3')) {
+                const auto display = choice == "default"
+                                         ? std::nullopt
+                                         : std::optional(FoolDisplay(choice[0] - '0'));
+                setFoolRule(model,
+                            {rule ? rule->nick : nick, all ? std::string{} : server, display});
+            } else
+                return;
+            finishReactionPicker();
             queue(model, "save");
         } else if (action == "palette") {
             model.settings.nickColors.erase(nick);
@@ -5071,12 +5142,12 @@ void Ui::Impl::refresh(ShellResize resize) {
     if (paletteOpen || jumpOpen || reactionTarget || dialogs->active())
         for (auto &[id, pane] : workspace.panes)
             pane.focusComposer = false;
-    if (mediaBuffer != model.activeBuffer || mediaFools != model.settings.fools ||
+    if (mediaBuffer != model.activeBuffer || mediaFoolRules != model.settings.foolRules ||
         mediaFoolDisplay != model.settings.foolDisplay ||
         mediaBufferFools != model.settings.bufferFools) {
         media->invalidate();
         mediaBuffer = model.activeBuffer;
-        mediaFools = model.settings.fools;
+        mediaFoolRules = model.settings.foolRules;
         mediaFoolDisplay = model.settings.foolDisplay;
         mediaBufferFools = model.settings.bufferFools;
     }

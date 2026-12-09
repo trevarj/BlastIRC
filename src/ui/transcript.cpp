@@ -1081,7 +1081,8 @@ struct TranscriptView::Impl {
         bool footerStacked = false;
         bool showClock = true;
         bool presence = false;
-        bool foolOpen = false;
+        bool foolOpen = false, foolFold = false;
+        FoolDisplay display = FoolDisplay::Shown;
         bool projected = false, hiddenActivity = false, activitySummary = false,
              activityExpanded = false, activityOpen = false;
         size_t previousVisible = absent, activityBegin = absent, activityEnd = absent;
@@ -1122,10 +1123,10 @@ struct TranscriptView::Impl {
         std::string marker, newest, readKey, readTime;
         std::string policy;
         std::string foolPolicy;
-        std::set<std::string> revealedFoolList;
+        decltype(Settings::foolRules) revealedFoolRules;
         decltype(Settings::bufferFools) revealedBufferFools;
         FoolDisplay revealedFoolDisplay = FoolDisplay::Minimized;
-        std::string revealedFoolMapping;
+        std::string revealedFoolMapping, revealedFoolServer, revealedFoolTarget;
         bool following = true, windowActive = false, initialized = false;
         bool historyDemandActive = false;
         std::set<std::string> historyDemandKeys;
@@ -1828,6 +1829,24 @@ struct TranscriptView::Impl {
         return buffer.kind == "mentions" || buffer.id == GlobalSearchBufferId ||
                buffer.id == BookmarksBufferId;
     }
+    static const Message *sourceRecord(const Buffer &source, const std::string &id) {
+        const auto indexed = source.sourceMessageIndex.find(id);
+        if (indexed != source.sourceMessageIndex.end() &&
+            indexed->second < source.messages.size() && source.messages[indexed->second].id == id)
+            return &source.messages[indexed->second];
+        const auto found = std::ranges::find(source.messages, id, &Message::id);
+        return found == source.messages.end() ? nullptr : &*found;
+    }
+    const Message *sourceRecord(const Buffer *live, const std::string &buffer,
+                                const std::string &id) const {
+        if (live)
+            if (const auto *message = sourceRecord(*live, id))
+                return message;
+        const auto retained = model.mentionSources.find(buffer);
+        return retained == model.mentionSources.end() || &retained->second == live
+                   ? nullptr
+                   : sourceRecord(retained->second, id);
+    }
     const Buffer *sourceContext(const Buffer &buffer, const Message &entry) const {
         const bool metadata = !entry.sourceBuffer.empty() || !entry.sourceId.empty() ||
                               !entry.sourceServer.empty() || !entry.sourceTarget.empty();
@@ -1841,54 +1860,40 @@ struct TranscriptView::Impl {
             else if (const auto retained = model.mentionSources.find(entry.sourceBuffer);
                      retained != model.mentionSources.end())
                 source = &retained->second;
-            if (!entry.sourceId.empty()) {
-                const auto findOriginal = [&](const Buffer &candidate) -> const Message * {
-                    const auto indexed = candidate.sourceMessageIndex.find(entry.sourceId);
-                    if (indexed != candidate.sourceMessageIndex.end() &&
-                        indexed->second < candidate.messages.size() &&
-                        candidate.messages[indexed->second].id == entry.sourceId)
-                        return &candidate.messages[indexed->second];
-                    const auto found = std::find_if(
-                        candidate.messages.begin(), candidate.messages.end(),
-                        [&](const Message &message) { return message.id == entry.sourceId; });
-                    return found == candidate.messages.end() ? nullptr : &*found;
-                };
-                const Message *original = nullptr;
-                if (const auto live = model.buffers.find(entry.sourceBuffer);
-                    live != model.buffers.end())
-                    original = findOriginal(live->second);
-                if (!original)
-                    if (const auto retained = model.mentionSources.find(entry.sourceBuffer);
-                        retained != model.mentionSources.end())
-                        original = findOriginal(retained->second);
-                if (original && original->deleted)
-                    return nullptr;
-            }
-            if (collection && (!source || !sourceBodyVisible(model, *source, entry.nick, entry.own) ||
-                               (!entry.reactionActor.empty() &&
-                                !sourceBodyVisible(model, *source, entry.reactionActor))))
+            if (!source || (source->kind != "channel" && source->kind != "query") ||
+                source->server != entry.sourceServer || source->target != entry.sourceTarget)
                 return nullptr;
-            return source && (source->kind == "channel" || source->kind == "query") &&
-                           source->server == entry.sourceServer &&
-                           source->target == entry.sourceTarget
-                       ? source
-                       : nullptr;
+            if (!entry.sourceId.empty())
+                if (const auto *original = sourceRecord(source, source->id, entry.sourceId);
+                    original && (original->deleted ||
+                                 !sourceBodyVisible(model, *source, original->nick, original->own)))
+                    return nullptr;
+            if (collection && (!sourceBodyVisible(model, *source, entry.nick, entry.own) ||
+                               isFool(model, source->server, entry.reactionActor) ||
+                               (buffer.kind == "mentions" && !entry.own &&
+                                isFool(model, source->server, entry.nick))))
+                return nullptr;
+            return source;
         }
         if (buffer.kind == "mentions") {
-            if (entry.own || entry.presence || entry.deleted || !entry.mention)
-                return nullptr;
-        } else if (metadata)
-            return nullptr;
-        // Original tombstones retain their non-readable deletion placeholder.
-        if (entry.deleted && buffer.kind != "mentions" && entry.sourceBuffer.empty() &&
-            entry.sourceId.empty() && entry.sourceServer.empty() && entry.sourceTarget.empty())
-            return &buffer;
-        return resolveMessageSource(model, buffer, entry);
+            const auto *source = resolveMessageSource(model, buffer, entry);
+            return source && !isFool(model, source->server, entry.nick) ? source : nullptr;
+        }
+        return metadata || buffer.kind == "search" ? nullptr : &buffer;
     }
     FoolDisplay foolPolicy(const Buffer &buffer, const Message &entry) const {
         const auto *source = sourceContext(buffer, entry);
-        return source ? effectiveFoolDisplay(model.settings, source->id, source->target)
+        return source ? effectiveFoolDisplay(model, *source, entry.nick, entry.own)
                       : FoolDisplay::Hidden;
+    }
+    FoolDisplay projectionPolicy(const Buffer &buffer, const Message &entry,
+                                 const Buffer *source) const {
+        if (!source || (entry.presence && entry.own && entry.activity == ActivityKind::Join))
+            return FoolDisplay::Hidden;
+        const auto policy = effectiveFoolDisplay(model, *source, entry.nick, entry.own);
+        return aggregate(buffer) && policy != FoolDisplay::Shown && policy != FoolDisplay::Dimmed
+                   ? FoolDisplay::Hidden
+                   : policy;
     }
     bool foolish(const Buffer &buffer, const Message &entry) const {
         const auto *source = sourceContext(buffer, entry);
@@ -1911,39 +1916,62 @@ struct TranscriptView::Impl {
             const auto index = resolve(buffer, entry.reply);
             if (index < buffer.messages.size())
                 return &buffer.messages[index];
-            // The live lookup already missed; the retained snapshot can change independently.
-            return retainedSourceMessage(model, buffer.id, entry.reply);
+            return sourceRecord(nullptr, buffer.id, entry.reply);
         }
-        return sourceMessage(model, source->id, entry.reply);
+        return sourceRecord(source, source->id, entry.reply);
     }
     bool quoteReadable(const Buffer &buffer, const Message &entry, const Message &quote) const {
         const auto *source = sourceContext(buffer, entry);
         if (!source || quote.deleted)
             return false;
-        if (source->id == buffer.id) {
+        if (source == &buffer) {
+            const auto display = effectiveFoolDisplay(model, *source, quote.nick, quote.own);
+            if (display != FoolDisplay::Shown && display != FoolDisplay::Dimmed)
+                return false;
             const auto index = resolve(buffer, quote.id);
             if (index < buffer.messages.size())
                 return readable(buffer, index);
         }
         return sourceBodyVisible(model, *source, quote.nick, quote.own);
     }
+    bool omitQuote(const Buffer &buffer, const Message &entry, const Message *quote) const {
+        const auto *source = quote && !quote->own ? sourceContext(buffer, entry) : nullptr;
+        return source && isAlwaysHiddenFool(model, source->server, quote->nick);
+    }
+    static bool aggregate(const Buffer &buffer) {
+        return buffer.kind == "search" || buffer.kind == "mentions";
+    }
+    bool revealPolicyCurrent(const Buffer &buffer) const {
+        return cache && !aggregate(buffer) &&
+               cache->revealedFoolRules == model.settings.foolRules &&
+               cache->revealedBufferFools == model.settings.bufferFools &&
+               cache->revealedFoolDisplay == model.settings.foolDisplay &&
+               cache->revealedFoolServer == buffer.server &&
+               cache->revealedFoolTarget == buffer.target &&
+               cache->revealedFoolMapping == foolCaseMapping(model, buffer.server);
+    }
+    bool unreadAuthor(const Buffer &buffer, const Message &entry) const {
+        const auto *source = sourceContext(buffer, entry);
+        return source && countsFoolUnread(model, *source, entry.nick);
+    }
     std::string privacyPolicy(const Buffer &buffer) const {
-        std::string result = std::to_string(int(model.settings.foolDisplay));
+        std::string result = std::to_string(int(model.settings.foolDisplay)) + ":" +
+                             std::to_string(model.settings.foolUnread) + ":" + buffer.kind + ":" +
+                             buffer.server + ":" + buffer.target;
         for (const auto &[id, shown] : model.settings.bufferFools)
             result += "|" + std::to_string(id.size()) + ":" + id + (shown ? "+" : "-");
-        for (const auto &nick : model.settings.fools)
-            result += "|" + std::to_string(nick.size()) + ":" + nick;
+        for (const auto &rule : model.settings.foolRules)
+            result += "|" + std::to_string(rule.nick.size()) + ":" + rule.nick +
+                      std::to_string(rule.server.size()) + ":" + rule.server +
+                      (rule.display ? std::to_string(int(*rule.display)) : "-");
         for (const auto &[id, network] : model.networks) {
             result += "|" + id + ":" +
-                      (model.settings.fools.empty() ? std::string{} : network.caseMapping) + ":" +
-                      network.nick + ":" + network.state + ":" + network.clientTagDeny;
+                      (model.settings.foolRules.empty() ? std::string{} : network.caseMapping) +
+                      ":" + network.nick + ":" + network.state + ":" + network.clientTagDeny;
             for (const auto &cap : network.caps)
                 result += "|" + cap;
         }
-        if (buffer.kind == "mentions")
-            for (const auto &[id, source] : model.mentionSources)
-                result += "|" + id + ":" + std::to_string(source.messagesRevision);
-        if (buffer.kind == "search") {
+        if (aggregate(buffer)) {
             for (const auto &[id, source] : model.buffers)
                 result += "|" + id + ":" + source.server + ":" + source.target + ":" + source.kind +
                           ":" + std::to_string(source.messagesRevision) + ":" +
@@ -1975,11 +2003,7 @@ struct TranscriptView::Impl {
         if (buffer.kind == "mentions" || retained == model.mentionSources.end())
             return result;
         ui_logic::forEachUnreadMention(model, buffer, retained->second, [&](const Message &entry) {
-            if (entry.deleted || entry.nick.empty() || !sourceContext(buffer, entry))
-                return true;
-            const auto policy = foolPolicy(buffer, entry);
-            if (foolish(buffer, entry) && policy != FoolDisplay::Shown &&
-                policy != FoolDisplay::Dimmed)
+            if (entry.deleted || entry.nick.empty() || foolish(buffer, entry))
                 return true;
             result.push_back(&entry);
             return true;
@@ -1995,7 +2019,7 @@ struct TranscriptView::Impl {
         if (selectedIdentity != mentionSelectionIdentity) {
             mentionSelectionIdentity = selectedIdentity;
             if (selected < buffer.messages.size() && buffer.messages[selected].mention &&
-                readable(buffer, selected))
+                readable(buffer, selected) && !foolish(buffer, buffer.messages[selected]))
                 mentionCursor = buffer.messages[selected].id;
         }
         for (size_t i = 0; i < mentions.size(); ++i)
@@ -2027,9 +2051,7 @@ struct TranscriptView::Impl {
         if (entry == buffer->messages.end() || entry->deleted || !sourceContext(*buffer, *entry))
             return false;
         const auto policy = foolPolicy(*buffer, *entry);
-        if (foolish(*buffer, *entry) && policy != FoolDisplay::Shown &&
-            policy != FoolDisplay::Dimmed &&
-            !readable(*buffer, size_t(entry - buffer->messages.begin())))
+        if (policy != FoolDisplay::Shown && policy != FoolDisplay::Dimmed)
             return false;
         cancelFocusReveal();
         if (cache) {
@@ -2057,27 +2079,16 @@ struct TranscriptView::Impl {
                 ? !key.starts_with("echo:") || key.substr(5) != entry.label
                 : !key.starts_with("message:") || key.substr(8) != entry.id)
             return false;
-        const auto *source = sourceContext(buffer, entry);
-        if (!source)
-            return false;
         const auto policy = foolPolicy(buffer, entry);
-        const auto network = model.networks.find(source->server);
-        const auto mapping =
-            network == model.networks.end() ? "rfc1459" : network->second.caseMapping;
-        return !foolish(buffer, entry) || policy == FoolDisplay::Shown ||
-               policy == FoolDisplay::Dimmed ||
-               (buffer.kind != "mentions" && policy != FoolDisplay::Hidden &&
-                cache->rows[index].foolOpen && cache->revealedFoolList == model.settings.fools &&
-                cache->revealedBufferFools == model.settings.bufferFools &&
-                cache->revealedFoolDisplay == model.settings.foolDisplay &&
-                cache->revealedFoolMapping == mapping);
+        return policy == FoolDisplay::Shown || policy == FoolDisplay::Dimmed ||
+               (policy != FoolDisplay::Hidden && cache->rows[index].foolOpen &&
+                cache->rows[index].display == policy && revealPolicyCurrent(buffer));
     }
     bool concealedFool(const Buffer &buffer, size_t index) const {
         if (index >= buffer.messages.size())
             return false;
         const auto &entry = buffer.messages[index];
-        if (entry.deleted || !foolish(buffer, entry) ||
-            foolPolicy(buffer, entry) != FoolDisplay::Blurred)
+        if (entry.deleted || aggregate(buffer) || foolPolicy(buffer, entry) != FoolDisplay::Blurred)
             return false;
         // Access restrictions also cover summaries and tombstones, not just concealment.
         return !readable(buffer, index);
@@ -3113,7 +3124,8 @@ struct TranscriptView::Impl {
                            "open it outside BlastIRC.";
             return;
         }
-        if (preview && mediaController && mediaController->openUrl(url, identity, server))
+        if (preview && mediaController && !foolish(*buffer, buffer->messages[index]) &&
+            mediaController->openUrl(url, identity, server))
             return;
         if (urlOpeners.size() >= 16) {
             model.status = "Too many URL open requests are still running.";
@@ -3485,39 +3497,45 @@ struct TranscriptView::Impl {
     }
     void rowState(Row &row, const Buffer &buffer, size_t index) {
         const auto &entry = buffer.messages[index];
-        row.presence = entry.presence;
         if (!row.projected)
             row.unread = index == cache->divider;
+        const bool folded = row.foolFold && !row.activityExpanded;
+        row.presence = entry.presence && !folded;
         const size_t previous = row.projected ? row.previousVisible : index ? index - 1 : absent;
         row.day = previous == absent ||
                   (entry.timestamp != buffer.messages[previous].timestamp &&
                    displayDay(entry.timestamp) != displayDay(buffer.messages[previous].timestamp));
         const auto &g = cache->geometry;
         row.grouped = false;
-        if (buffer.kind != "mentions" && buffer.kind != "search" &&
-            previous < buffer.messages.size() && row.gapHeight == 0 && !row.day && !row.unread &&
-            !entry.presence && !entry.action && !entry.deleted) {
+        if (!folded && !aggregate(buffer) && previous < cache->rows.size() && row.gapHeight == 0 &&
+            !row.day && !row.unread && !entry.presence && !entry.action && !entry.deleted) {
             const auto &prior = buffer.messages[previous];
             if (!prior.presence && !prior.action && !prior.deleted) {
-                if (g.groupsByMinute()) {
+                const bool byMinute = g.groupsByMinute();
+                if (byMinute) {
                     const auto network = model.networks.find(buffer.server);
                     const std::string_view mapping =
                         network == model.networks.end() ? "rfc1459" : network->second.caseMapping;
-                    const auto ordinary = [&](const Message &message) {
-                        return !foolish(buffer, message) ||
-                               foolPolicy(buffer, message) == FoolDisplay::Shown ||
-                               foolPolicy(buffer, message) == FoolDisplay::Dimmed;
+                    const auto ordinary = [](const Row &candidate) {
+                        return candidate.display == FoolDisplay::Shown ||
+                               candidate.display == FoolDisplay::Dimmed || candidate.foolOpen;
                     };
                     row.grouped = !entry.nick.empty() && entry.own == prior.own &&
                                   sameNick(entry.nick, prior.nick, mapping) &&
-                                  sameDisplayMinute(entry, prior) && ordinary(entry) &&
-                                  ordinary(prior);
-                    for (size_t i = previous + 1; row.grouped && i < index; ++i)
-                        row.grouped = typedActivity(buffer.messages[i]);
+                                  sameDisplayMinute(entry, prior) && ordinary(row) &&
+                                  ordinary(cache->rows[previous]);
                 } else {
-                    row.grouped = previous + 1 == index && !(g.channel && entry.own) &&
+                    row.grouped = !(g.channel && entry.own) &&
+                                  (!cache->rows[previous].foolFold ||
+                                   cache->rows[previous].activityExpanded) &&
                                   entry.nick == prior.nick && entry.timestamp >= prior.timestamp &&
                                   entry.timestamp - prior.timestamp < 300;
+                }
+                for (size_t i = previous + 1; row.grouped && i < index; ++i) {
+                    const auto &skipped = buffer.messages[i];
+                    row.grouped = (byMinute && typedActivity(skipped)) ||
+                                  (cache->rows[i].display == FoolDisplay::Hidden && !skipped.own &&
+                                   isAlwaysHiddenFool(model, buffer.server, skipped.nick));
                 }
             }
         }
@@ -3540,6 +3558,14 @@ struct TranscriptView::Impl {
     void estimateHeight(Row &row, const Buffer &buffer, size_t index, const Geometry &g,
                         float width) {
         const auto &entry = buffer.messages[index];
+        if (row.foolFold && !row.activityExpanded) {
+            row.bodyHeight = g.activityLine;
+            row.bodyOffset = (row.day ? g.day : 0) + (row.unread ? g.unread : 0) +
+                             g.groupGap(false, false) + g.activityPaddingY();
+            row.height = row.bodyOffset + row.bodyHeight + g.activityPaddingY() + g.rowGap(false) +
+                         row.gapHeight;
+            return;
+        }
         const bool notice = typedActivity(entry);
         const bool collapsed = row.activitySummary && !row.activityExpanded;
         const float paddingY = notice ? g.activityPaddingY() : g.paddingY(entry.presence);
@@ -3627,22 +3653,28 @@ struct TranscriptView::Impl {
         bool unreadPending = c.divider != absent && c.divider < first &&
                              (previous == absent || previous < c.divider);
         auto project = [&](size_t index, bool hidden, bool summary, bool expanded, size_t begin,
-                           size_t end, std::string_view label) {
+                           size_t end, std::string_view label,
+                           FoolDisplay display = FoolDisplay::Shown) {
             auto &row = c.rows[index];
             const auto &entry = buffer.messages[index];
             const size_t oldPrevious = row.projected ? row.previousVisible
                                        : index       ? index - 1
                                                      : absent;
             const bool unread = index == c.divider || unreadPending;
-            const bool muted = !entry.own && !model.settings.foolUnread && foolish(buffer, entry);
-            bool reshape = row.hiddenActivity != hidden || row.activitySummary != summary ||
-                           row.activityExpanded != expanded || row.activityLabel != label ||
-                           oldPrevious != previous ||
-                           row.unread != (hidden || muted ? false : unread) ||
-                           (reflow && typedActivity(entry));
+            const bool muted = !entry.own && !unreadAuthor(buffer, entry);
+            const bool fold = summary && display == FoolDisplay::Minimized;
+            bool reshape =
+                row.hiddenActivity != hidden || row.activitySummary != summary ||
+                row.activityExpanded != expanded || row.activityLabel != label ||
+                oldPrevious != previous || row.unread != (hidden || muted ? false : unread) ||
+                row.display != display || row.foolFold != fold || (reflow && typedActivity(entry));
             const double oldHeight = row.height;
             const bool oldClock = row.showClock;
             const bool oldGroup = row.grouped, oldDay = row.day;
+            if (row.display != display)
+                row.foolOpen = false;
+            row.display = display;
+            row.foolFold = fold;
             row.hiddenActivity = hidden;
             row.activitySummary = summary;
             row.activityExpanded = expanded;
@@ -3652,7 +3684,7 @@ struct TranscriptView::Impl {
             row.projected = true;
             row.unread = hidden || muted ? false : unread;
             row.activityLabel = label;
-            if (mediaController && !readable(buffer, index))
+            if (mediaController && (!readable(buffer, index) || foolish(buffer, entry)))
                 mediaController->bind(row.focusIdentity, "", false);
             if (hidden) {
                 row.day = row.grouped = false;
@@ -3679,48 +3711,59 @@ struct TranscriptView::Impl {
             if (row.height != oldHeight)
                 c.heights.add(index, row.height - oldHeight);
         };
+        const auto hiddenByPresence = [&](size_t index) {
+            const auto &entry = buffer.messages[index];
+            return typedActivity(entry) && (mode == PresenceMode::Hidden ||
+                                            (mode == PresenceMode::Smart && !smartEligible[index]));
+        };
         for (size_t index = first; index < c.rows.size();) {
             const auto &entry = buffer.messages[index];
-            if ((entry.presence && entry.own && entry.activity == ActivityKind::Join) ||
-                !sourceContext(buffer, entry)) {
-                project(index, true, false, false, index, index + 1, {});
+            const auto *source = sourceContext(buffer, entry);
+            const auto policy = projectionPolicy(buffer, entry, source);
+            if (policy == FoolDisplay::Hidden || policy == FoolDisplay::Blurred) {
+                project(index, policy == FoolDisplay::Hidden, false,
+                        policy == FoolDisplay::Blurred && c.rows[index].foolOpen, index, index + 1,
+                        {}, policy);
                 ++index;
                 continue;
             }
-            const auto policy = foolPolicy(buffer, entry);
-            if (buffer.kind == "mentions" && foolish(buffer, entry) &&
-                policy != FoolDisplay::Shown && policy != FoolDisplay::Dimmed) {
-                project(index, true, false, false, index, index + 1, {});
-                ++index;
-                continue;
-            }
-            if (foolish(buffer, entry) && policy != FoolDisplay::Shown) {
-                size_t end = index + 1;
-                const bool minimized = policy == FoolDisplay::Minimized;
-                if (minimized)
-                    while (end < c.rows.size() && foolish(buffer, buffer.messages[end]) &&
-                           foolPolicy(buffer, buffer.messages[end]) == policy &&
-                           sourceContext(buffer, buffer.messages[end]) ==
-                               sourceContext(buffer, entry))
-                        ++end;
-                bool open = false;
-                for (size_t i = index; i < end; ++i)
-                    open = open || c.rows[i].foolOpen;
-                project(index, policy == FoolDisplay::Hidden, minimized, open, index, end,
-                        minimized ? std::to_string(end - index) + " minimized messages" : "");
-                for (size_t i = index + 1; i < end; ++i)
-                    project(i, !open, false, open, index, end, {});
+            if (policy == FoolDisplay::Minimized) {
+                const bool open = c.rows[index].display == policy && c.rows[index].foolOpen;
+                const auto mapping = foolCaseMapping(model, source->server);
+                const auto day = displayDay(entry.timestamp);
+                size_t end = index + 1, count = 1;
+                for (; end < c.rows.size() && end != c.divider; ++end) {
+                    const auto &next = buffer.messages[end];
+                    const auto *nextSource = sourceContext(buffer, next);
+                    const auto nextPolicy = projectionPolicy(buffer, next, nextSource);
+                    if (nextPolicy == FoolDisplay::Hidden ||
+                        ((nextPolicy == FoolDisplay::Shown || nextPolicy == FoolDisplay::Dimmed) &&
+                         hiddenByPresence(end)))
+                        continue;
+                    if (nextPolicy != policy || nextSource != source ||
+                        !sameNick(entry.nick, next.nick, mapping) ||
+                        displayDay(next.timestamp) != day ||
+                        open != (c.rows[end].display == policy && c.rows[end].foolOpen))
+                        break;
+                    ++count;
+                }
+                const auto label = entry.nick + " · " + std::to_string(count) +
+                                   (count == 1 ? " message" : " messages");
+                project(index, false, true, open, index, end, label, policy);
+                for (size_t i = index + 1; i < end; ++i) {
+                    const auto &member = buffer.messages[i];
+                    const auto memberPolicy =
+                        projectionPolicy(buffer, member, sourceContext(buffer, member));
+                    const bool minimized = memberPolicy == policy;
+                    project(i, !open || !minimized, false, open && minimized, index,
+                            open && !minimized ? i + 1 : end, {}, memberPolicy);
+                }
                 index = end;
                 continue;
             }
-            if (typedActivity(entry) && mode == PresenceMode::Smart && !smartEligible[index]) {
-                project(index, true, false, false, index, index + 1, {});
-                ++index;
-                continue;
-            }
-            if (buffer.kind != "channel" || !typedActivity(entry)) {
-                project(index, typedActivity(entry) && mode == PresenceMode::Hidden, false, false,
-                        absent, absent, {});
+            if (hiddenByPresence(index) || policy == FoolDisplay::Dimmed ||
+                buffer.kind != "channel" || !typedActivity(entry)) {
+                project(index, hiddenByPresence(index), false, false, absent, absent, {}, policy);
                 ++index;
                 continue;
             }
@@ -3781,16 +3824,35 @@ struct TranscriptView::Impl {
         c.projectionFrom = absent;
     }
     void toggleActivity(uint64_t identity) {
+        const auto *buffer = current();
         const size_t index = identityIndex(identity);
-        if (!cache || index >= cache->rows.size() || !cache->rows[index].activitySummary)
+        if (!buffer || pane.buffer != active || !cache || index >= cache->rows.size() ||
+            index >= buffer->messages.size() ||
+            cache->messagesRevision != buffer->messagesRevision ||
+            !cache->rows[index].activitySummary)
             return;
         const auto &row = cache->rows[index];
         const bool open = !row.activityExpanded;
+        if (row.foolFold &&
+            (!revealPolicyCurrent(*buffer) ||
+             foolPolicy(*buffer, buffer->messages[index]) != FoolDisplay::Minimized))
+            return;
         for (size_t i = row.activityBegin; i < row.activityEnd; ++i) {
-            cache->rows[i].activityOpen = open;
-            cache->rows[i].foolOpen = open;
+            auto &member = cache->rows[i];
+            if (row.foolFold) {
+                if (member.display == FoolDisplay::Minimized)
+                    member.foolOpen = open;
+            } else
+                member.activityOpen = open;
         }
-        cache->projectionFrom = std::min(cache->projectionFrom, row.activityBegin);
+        size_t first = row.activityBegin;
+        // Adjacent open and closed runs may coalesce after an explicit toggle.
+        if (row.foolFold && row.previousVisible < first) {
+            const auto &prior = cache->rows[row.previousVisible];
+            if (prior.display == FoolDisplay::Minimized)
+                first = prior.activityBegin;
+        }
+        cache->projectionFrom = std::min(cache->projectionFrom, first);
         pane.following = false;
         view.markLayoutDirty();
     }
@@ -3805,14 +3867,14 @@ struct TranscriptView::Impl {
         const bool policyChanged = c.foolPolicy != foolPolicy;
         if (policyChanged) {
             c.foolPolicy = std::move(foolPolicy);
-            c.revealedFoolList = model.settings.fools;
+            c.revealedFoolRules = model.settings.foolRules;
             c.revealedBufferFools = model.settings.bufferFools;
             c.revealedFoolDisplay = model.settings.foolDisplay;
-            const auto network = model.networks.find(buffer.server);
-            c.revealedFoolMapping =
-                network == model.networks.end() ? "rfc1459" : network->second.caseMapping;
+            c.revealedFoolMapping = foolCaseMapping(model, buffer.server);
+            c.revealedFoolServer = buffer.server;
+            c.revealedFoolTarget = buffer.target;
             for (auto &row : c.rows)
-                row.foolOpen = row.activityOpen = false;
+                row.foolOpen = false;
             cancelFocusReveal();
             navigationRevealIdentity = selectedIdentity = 0;
             selectedIndexHint = absent;
@@ -3888,9 +3950,8 @@ struct TranscriptView::Impl {
                 }
             }
             // Restored unread survives hydration; later history replay is not a new arrival.
-            row.unreadEligible =
-                (buffer.unread > 0 || (!model.settings.foolUnread && foolish(buffer, entry))) &&
-                (!entry.history || (!c.initialized && entry.arrival == 0));
+            row.unreadEligible = (buffer.unread > 0 || !unreadAuthor(buffer, entry)) &&
+                                 (!entry.history || (!c.initialized && entry.arrival == 0));
             // Only newly observed live entries animate; retained row identity owns the lifetime.
             if (classifyArrivals && !switched && pane.following && effectivelyVisible() &&
                 c.initialized && !entry.history && !entry.presence && entry.arrival > 0 &&
@@ -3905,7 +3966,7 @@ struct TranscriptView::Impl {
                     c.arrivals.push_back(index);
             }
             if (observeArrivals && !entry.own && !entry.history && !entry.pending &&
-                !entry.presence && (model.settings.foolUnread || !foolish(buffer, entry))) {
+                !entry.presence && unreadAuthor(buffer, entry)) {
                 if (unsettled)
                     ++c.pendingArrivals;
                 else
@@ -4002,8 +4063,7 @@ struct TranscriptView::Impl {
                 int remaining = buffer.unread;
                 for (size_t n = buffer.messages.size(); n > 0; --n) {
                     const auto &entry = buffer.messages[n - 1];
-                    if (!entry.own && !entry.presence &&
-                        (model.settings.foolUnread || !foolish(buffer, entry))) {
+                    if (!entry.own && !entry.presence && unreadAuthor(buffer, entry)) {
                         counted = n - 1;
                         if (--remaining == 0)
                             break;
@@ -4014,8 +4074,7 @@ struct TranscriptView::Impl {
                 while (c.divider < buffer.messages.size()) {
                     const auto &entry = buffer.messages[c.divider];
                     if (!entry.own && !entry.pending && !entry.presence &&
-                        c.rows[c.divider].unreadEligible &&
-                        (model.settings.foolUnread || !foolish(buffer, entry)))
+                        c.rows[c.divider].unreadEligible && unreadAuthor(buffer, entry))
                         break;
                     ++c.divider;
                 }
@@ -4042,6 +4101,12 @@ struct TranscriptView::Impl {
         }
         if (mode == PresenceMode::Smart && c.smartEligible.size() < buffer.messages.size())
             extendSmartPresence(buffer, mapping);
+        if (!changed && !modeChanged && std::ranges::any_of(c.materialized, [&](size_t index) {
+                const auto &entry = buffer.messages[index];
+                return c.rows[index].display !=
+                       projectionPolicy(buffer, entry, sourceContext(buffer, entry));
+            }))
+            c.projectionFrom = 0;
         if (changed || reflow || markerChanged || modeChanged || c.projectionFrom != absent) {
             size_t first = 0;
             if (!reflow && !markerChanged && !modeChanged && appendOnly) {
@@ -4187,6 +4252,44 @@ struct TranscriptView::Impl {
         row.id = entry.id;
         c.ids[row.id] = index;
         row.friendAuthor = friendAuthor;
+        if (row.foolFold && collapsed) {
+            estimateHeight(row, buffer, index, g, c.width);
+            row.prefixWidth = g.activityChevron();
+            const auto ink = themeForegroundColor("on_surface_variant");
+            row.backdrop = {themeConversationBackdrop(),
+                            over(themeConversationBackdrop(), denseBackground(entry, true))};
+            for (size_t i = 0; i < row.backdrop.size(); ++i)
+                row.bodyInk[i] = themePairedForeground(row.backdrop[i], ink);
+            const float available = std::max(1.f, c.width - g.sideInsets(false) - row.prefixWidth -
+                                                      2 * g.activityPadding());
+            const auto &font = themeMessageFont();
+            const auto text =
+                renderer.measureText(row.activityLabel, g.activityFont, font, available, 1,
+                                     TextAlign::Start, TextEllipsize::End);
+            row.contentWidth = std::clamp(text.width, 1.f, available);
+            row.surfaceWidth = row.prefixWidth + row.contentWidth + 2 * g.activityPadding();
+            row.selectionWidth = row.surfaceWidth;
+            row.fragments.clear();
+            Fragment fragment;
+            auto *escaped =
+                g_markup_escape_text(row.activityLabel.data(), row.activityLabel.size());
+            fragment.text = escaped;
+            g_free(escaped);
+            fragment.font = font;
+            fragment.width = row.contentWidth;
+            fragment.height = row.bodyHeight;
+            fragment.baseline = (row.bodyHeight - text.bottom - text.top) * .5f;
+            row.fragments.push_back(std::move(fragment));
+            row.quoteAuthor.clear();
+            row.previewUrl.clear();
+            row.quoteHeight = row.footerHeight = row.previewHeight = 0;
+            row.contentEnd = row.bodyOffset + row.bodyHeight;
+            row.urlReplaced = false;
+            row.fragmentsReady = row.measured = true;
+            row.revision = ++c.revision;
+            c.heights.add(index, row.height - oldHeight);
+            return row.height - oldHeight;
+        }
         const auto &metrics = g.metrics;
         const float padding = notice ? g.activityPadding() : g.padding(entry.presence);
         const float paddingY = notice ? g.activityPaddingY() : g.paddingY(entry.presence);
@@ -4242,16 +4345,19 @@ struct TranscriptView::Impl {
         row.previewUrl = previewLinks.empty() ? std::string{} : previewLinks.front().url;
         if (mediaController)
             mediaController->bind(row.focusIdentity, row.previewUrl,
-                                  readable(buffer, index) && !entry.presence && !entry.deleted,
-                                  !foolish(buffer, entry), sourceServer(buffer, entry));
+                                  readable(buffer, index) && !entry.presence && !entry.deleted &&
+                                      !foolish(buffer, entry),
+                                  true, sourceServer(buffer, entry));
         row.bodyHeight = layout.height;
         row.fragmentsReady = true;
         row.selectionGeometryReady = false;
         row.quoteAuthor.clear();
         row.quoteMarkup.clear();
         row.quoteHeight = row.quoteAuthorHeight = row.quoteExcerptHeight = 0;
-        if (readable(buffer, index) && !entry.reply.empty()) {
-            const Message *parent = quotedMessage(buffer, entry);
+        const auto *parent = readable(buffer, index) && !entry.reply.empty()
+                                 ? quotedMessage(buffer, entry)
+                                 : nullptr;
+        if (readable(buffer, index) && !entry.reply.empty() && !omitQuote(buffer, entry, parent)) {
             const bool exposed = parent && quoteReadable(buffer, entry, *parent);
             row.quoteAuthor = exposed ? parent->nick : "Reply";
             row.quoteColor = exposed ? nickColor(model, parent->nick, sourceServer(buffer, entry))
@@ -4699,30 +4805,30 @@ struct TranscriptView::Impl {
         auto &c = *cache;
         auto &row = c.rows[index];
         const auto &entry = buffer.messages[index];
-        const bool notice = typedActivity(entry);
         const bool collapsed = row.activitySummary && !row.activityExpanded;
+        const bool folded = row.foolFold && collapsed;
+        const bool notice = !folded && typedActivity(entry);
         const auto &g = c.geometry;
         const auto &metrics = g.metrics;
         const float friendExtent = row.friendAuthor ? 18 * g.scale : 0;
         slot.index = index;
         slot.area->setPosition(0, float(c.header + c.heights.prefix(index) + row.gapHeight));
         slot.area->setSize(c.width, float(row.height - row.gapHeight) -
-                                        std::max(0.f, g.spacing(entry.presence)));
+                                        std::max(0.f, g.spacing(row.presence)));
         slot.area->setVisible(true);
         const bool rowReadable = readable(buffer, index);
         slot.area->setFocusable(rowReadable || row.activitySummary);
-        const bool foolish = this->foolish(buffer, entry);
         slot.area->setCursorShape(
-            row.activitySummary || concealedFool(buffer, index)     ? cursorPointer
+            (row.activitySummary && (!row.foolFold || folded)) || concealedFool(buffer, index)
+                ? cursorPointer
             : textDrag.armed && textDrag.owner == row.focusIdentity ? cursorText
                                                                     : cursorArrow);
         slot.area->setTooltip(
-            row.activitySummary
-                ? foolish ? row.activityExpanded ? "Minimize messages" : "Reveal minimized messages"
-                  : row.activityExpanded ? "Collapse channel activity"
-                                         : "Expand channel activity"
-            : foolish && !row.foolOpen && foolPolicy(buffer, entry) == FoolDisplay::Blurred
-                ? "Click to reveal blurred message"
+            row.activitySummary ? row.foolFold ? (row.activityExpanded ? "Collapse " : "Expand ") +
+                                                     row.activityLabel
+                                  : row.activityExpanded ? "Collapse channel activity"
+                                                         : "Expand channel activity"
+            : concealedFool(buffer, index)           ? "Click to reveal blurred message"
             : buffer.kind == "search" && rowReadable ? "Open original message"
                                                      : "");
         const bool rebound = slot.key != row.key || slot.buffer != active;
@@ -4786,7 +4892,7 @@ struct TranscriptView::Impl {
         if (slot.decorations)
             slot.area->removeChild(slot.decorations);
         const float top = (row.day ? g.day : 0) + (row.unread ? g.unread : 0) +
-                          g.groupGap(entry.presence, row.grouped);
+                          g.groupGap(row.presence, row.grouped);
         auto decorations = std::make_unique<Node>();
         slot.decorations = decorations.get();
         // Header controls must beat the full-row message node in native hit order,
@@ -4805,8 +4911,8 @@ struct TranscriptView::Impl {
         // Traditional entrances stay inside their stable row and the scroller viewport.
         slot.area->setClipChildren(false);
         slot.rowClip->addChild(std::move(content));
-        const float gap = g.rowGap(entry.presence);
-        const float padding = notice ? g.activityPadding() : g.padding(entry.presence);
+        const float gap = g.rowGap(row.presence);
+        const float padding = notice || folded ? g.activityPadding() : g.padding(entry.presence);
         const float avatarLane = g.avatarLane(entry.presence);
         const auto senderInk = [&](const Message &sender) {
             const auto &server = sourceServer(buffer, entry);
@@ -4819,7 +4925,8 @@ struct TranscriptView::Impl {
             slot.labelInk.emplace_back(label, ink);
         };
         const float surfaceX =
-            notice           ? (g.chatWidth - row.surfaceWidth) * .5f
+            folded           ? g.leftInset(false)
+            : notice         ? (g.chatWidth - row.surfaceWidth) * .5f
             : entry.presence ? (c.width - row.surfaceWidth) * .5f
             : entry.own && g.bubbles && !entry.action
                 ? c.width - metrics.inset * g.scale - avatarLane - row.surfaceWidth
@@ -4829,7 +4936,7 @@ struct TranscriptView::Impl {
         slot.material = material.get();
         slot.material->setPosition(surfaceX, top);
         slot.material->setSize(row.surfaceWidth, surfaceHeight);
-        slot.material->setVisible(g.bubbles && !entry.presence && !entry.action);
+        slot.material->setVisible(!folded && g.bubbles && !entry.presence && !entry.action);
         slot.material->setHitTestVisible(false);
         slot.content->addChild(std::move(material));
         if (row.mentionHighlight) {
@@ -4846,7 +4953,8 @@ struct TranscriptView::Impl {
             slot.dense = dense.get();
             dense->setPosition(surfaceX, top);
             dense->setSize(row.surfaceWidth, surfaceHeight);
-            dense->setVisible(notice || (!entry.presence && (g.dense() || entry.action)));
+            dense->setVisible(!folded &&
+                              (notice || (!entry.presence && (g.dense() || entry.action))));
             dense->setHitTestVisible(false);
             dense->setZIndex(-1);
             addRowPaint(*slot.content, std::move(dense));
@@ -4856,10 +4964,31 @@ struct TranscriptView::Impl {
             chevron->setGlyph(row.activityExpanded ? "chevron-down" : "chevron-right");
             chevron->setGlyphSize(g.statusSize());
             chevron->setColor(colorSpecFromRole(ColorRole::OnSurfaceVariant));
-            chevron->setPosition(surfaceX + row.surfaceWidth - padding - g.statusSize(),
-                                 top + (surfaceHeight - g.statusSize()) * .5f);
             chevron->setHitTestVisible(false);
-            slot.content->addChild(std::move(chevron));
+            const float left = folded ? surfaceX + padding
+                                      : surfaceX + row.surfaceWidth - padding - g.statusSize();
+            const float center = row.foolFold
+                                     ? row.bodyOffset + std::min(row.bodyHeight, g.bodyLine) * .5f
+                                     : top + surfaceHeight * .5f;
+            if (row.foolFold && row.activityExpanded) {
+                auto control = std::make_unique<InputArea>();
+                control->setPosition(left - 2 * g.scale, center - g.activityLine * .5f);
+                control->setSize(g.activityChevron() + 2 * g.scale, g.activityLine);
+                control->setCursorShape(cursorPointer);
+                control->setTooltip("Collapse " + row.activityLabel);
+                control->setAcceptedButtons(InputArea::buttonMask({BTN_LEFT}));
+                control->setFocusOnPointerPress(false);
+                control->setOnClick([this, identity = row.focusIdentity](const auto &) {
+                    toggleActivity(identity);
+                });
+                chevron->setPosition(2 * g.scale, (g.activityLine - g.statusSize()) * .5f);
+                control->addChild(std::move(chevron));
+                control->setZIndex(2);
+                addRowPaint(*slot.content, std::move(control));
+            } else {
+                chevron->setPosition(left, center - g.statusSize() * .5f);
+                slot.content->addChild(std::move(chevron));
+            }
         }
         float separatorY = 0;
         if (row.day) {
@@ -5208,7 +5337,7 @@ struct TranscriptView::Impl {
             });
             y += g.metadataHeader;
         }
-        if (readable(buffer, index) && !entry.reply.empty()) {
+        if (row.quoteHeight > 0) {
             const float height = row.quoteHeight - 4 * g.scale;
             auto target = std::make_unique<InputArea>();
             auto *reference = target.get();
@@ -5367,9 +5496,11 @@ struct TranscriptView::Impl {
             auto text = std::make_unique<TextNode>();
             text->setText(fragment.text);
             text->setUseMarkup(true);
-            text->setFontSize(notice ? g.activityFont : g.font);
+            text->setFontSize(notice || folded ? g.activityFont : g.font);
             setTextFont(*text, fragment.font);
             text->setMaxLines(1);
+            if (folded)
+                text->setMaxWidth(fragment.width);
             text->setPosition(fragment.inset, fragment.baseline);
             text->setSize(fragment.width - 2 * fragment.inset, fragment.height);
             text->setHitTestVisible(false);
@@ -5377,14 +5508,19 @@ struct TranscriptView::Impl {
             area->addChild(std::move(text));
             slot.body->addChild(std::move(hit));
         }
-        if (mediaController && row.previewHeight > 0 && readable(buffer, index)) {
+        if (mediaController && row.previewHeight > 0 && rowReadable) {
             auto preview = std::make_unique<MediaPreviewCard>(*mediaController);
             slot.preview = preview.get();
-            preview->setReadable([this](uint64_t identity) { return readableIdentity(identity); });
+            preview->setReadable([this](uint64_t identity) {
+                const auto *buffer = current();
+                const auto index = identityIndex(identity);
+                return buffer && readableIdentity(identity) &&
+                       !foolish(*buffer, buffer->messages[index]);
+            });
             preview->setOpenLink([this](std::string url, uint64_t identity) {
                 launch(std::move(url), identity, false);
             });
-            preview->bind(row.focusIdentity, row.previewUrl, true, !this->foolish(buffer, entry),
+            preview->bind(row.focusIdentity, row.previewUrl, true, true,
                           sourceServer(buffer, entry));
             preview->setPosition(x, row.previewOffset);
             preview->setSize(row.contentWidth, row.previewHeight);
@@ -5539,12 +5675,10 @@ struct TranscriptView::Impl {
             const auto &entry = buffer->messages[slot.index];
             const auto &g = cache->geometry;
             auto &row = cache->rows[slot.index];
-            const float opacity =
-                foolish(*buffer, entry) && foolPolicy(*buffer, entry) == FoolDisplay::Shown ? 1.f
-                : foolish(*buffer, entry) && foolPolicy(*buffer, entry) == FoolDisplay::Dimmed
-                    ? .38f
-                : entry.pending && g.dense() ? .52f
-                                             : 1;
+            const bool folded = row.foolFold && !row.activityExpanded;
+            const float opacity = !foolish(*buffer, entry) && entry.pending && g.dense() ? .52f
+                                  : row.display == FoolDisplay::Dimmed                   ? .38f
+                                                                                         : 1.f;
             slot.content->setPosition(0, 0);
             slot.content->setScale(1);
             float destinationX, destinationY;
@@ -5715,8 +5849,9 @@ struct TranscriptView::Impl {
                  highlightWidth * .5f, highlightHeight * .5f});
             if (slot.dense) {
                 slot.dense->setVisible(
-                    typedActivity(entry) ||
-                    (!entry.presence && (g.dense() || entry.action || highlighted)));
+                    folded ? highlighted
+                           : typedActivity(entry) ||
+                                 (!entry.presence && (g.dense() || entry.action || highlighted)));
                 slot.dense->setPosition(highlighted ? highlightX : slot.material->x(),
                                         highlighted ? highlightY : slot.material->y());
                 slot.dense->setSize(highlighted ? highlightWidth : contentWidth,
@@ -5884,9 +6019,12 @@ struct TranscriptView::Impl {
         if (entry.text.find('\x16') != std::string::npos)
             result ^= themeRevision();
         if (const auto *quoted = entry.reply.empty() ? nullptr : quotedMessage(buffer, entry)) {
-            result ^= std::hash<std::string>{}(quoted->text) +
-                      std::hash<std::string>{}(quoted->nick) + size_t(quoted->deleted);
-            result ^= size_t(quoteReadable(buffer, entry, *quoted)) << 10;
+            if (quoteReadable(buffer, entry, *quoted))
+                result ^=
+                    std::hash<std::string>{}(quoted->text) + std::hash<std::string>{}(quoted->nick);
+            else
+                result ^= size_t(quoted->deleted) << 10 | size_t(omitQuote(buffer, entry, quoted))
+                                                              << 11;
         }
         return result;
     }
@@ -6197,6 +6335,11 @@ struct TranscriptView::Impl {
             if (!orderedTextRange())
                 clearTextSelection();
         }
+        if (selectedIdentity &&
+            !readable(*buffer, identityIndex(selectedIdentity, selectedIndexHint))) {
+            selectedIdentity = navigationRevealIdentity = sourceJumpIdentity = 0;
+            selectedIndexHint = absent;
+        }
         c.policy.clear();
         if (const auto network = model.networks.find(buffer->server);
             network != model.networks.end()) {
@@ -6261,6 +6404,20 @@ struct TranscriptView::Impl {
             const auto found = c.keys.find(anchorKey);
             if (found != c.keys.end()) {
                 anchor = found->second;
+                if (c.rows[anchor].hiddenActivity) {
+                    const auto &hidden = c.rows[anchor];
+                    if (hidden.activityBegin < anchor && c.rows[hidden.activityBegin].foolFold &&
+                        !c.rows[hidden.activityBegin].activityExpanded)
+                        anchor = hidden.activityBegin;
+                    else {
+                        const auto next = c.heights.at(c.heights.prefix(anchor));
+                        anchor = next < c.rows.size() ? next : hidden.previousVisible;
+                    }
+                    anchorMeasured = false;
+                    footerAnchor.reset();
+                }
+            }
+            if (anchor < c.rows.size()) {
                 measure(renderer, *buffer, anchor);
                 const auto &row = c.rows[anchor];
                 const double rowTop = c.header + c.heights.prefix(anchor) + row.gapHeight;
@@ -6441,14 +6598,18 @@ struct TranscriptView::Impl {
                 if (consumeSelectionClick(slot.focusIdentity))
                     return;
                 if (pointer.button == BTN_LEFT && cache && slot.index < cache->rows.size() &&
-                    cache->rows[slot.index].activitySummary) {
+                    cache->rows[slot.index].activitySummary &&
+                    (!cache->rows[slot.index].foolFold ||
+                     !cache->rows[slot.index].activityExpanded)) {
                     toggleActivity(slot.focusIdentity);
                     return;
                 }
-                if (pointer.button == BTN_LEFT && cache && slot.index < cache->rows.size() &&
-                    !readable(*current(), slot.index) &&
-                    foolPolicy(*current(), current()->messages[slot.index]) ==
-                        FoolDisplay::Blurred) {
+                const auto *buffer = current();
+                if (pointer.button == BTN_LEFT && buffer && revealPolicyCurrent(*buffer) &&
+                    cache->messagesRevision == buffer->messagesRevision &&
+                    slot.index < cache->rows.size() &&
+                    cache->rows[slot.index].focusIdentity == slot.focusIdentity &&
+                    concealedFool(*buffer, slot.index)) {
                     cache->rows[slot.index].foolOpen = true;
                     cache->projectionFrom = std::min(cache->projectionFrom, slot.index);
                     view.markLayoutDirty();
@@ -6465,9 +6626,11 @@ struct TranscriptView::Impl {
             });
             area->setOnKeyDown([this, slotIndex](const auto &key) {
                 const auto &slot = slots[slotIndex];
-                if (key.pressed && !key.preedit && cache && slot.index < cache->rows.size() &&
-                    cache->rows[slot.index].activitySummary &&
-                    (key.sym == XKB_KEY_Return || key.sym == XKB_KEY_space)) {
+                if (key.pressed && !key.preedit && !key.modifiers && slot.buffer == active &&
+                    !slot.area->excludeSubtreeFromTabOrder() && cache &&
+                    slot.index < cache->rows.size() && cache->rows[slot.index].activitySummary &&
+                    (key.sym == XKB_KEY_Return || key.sym == XKB_KEY_KP_Enter ||
+                     key.sym == XKB_KEY_space)) {
                     toggleActivity(slot.focusIdentity);
                     return;
                 }

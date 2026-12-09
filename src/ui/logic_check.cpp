@@ -134,14 +134,32 @@ static void sidebarNavigation() {
            preview == "alex: bold 猫✨ red hex");
     assert(sidebarPreview(archivedModel, first, "\tshared\n draft✨", preview) &&
            preview == "Draft: shared draft✨");
-    archivedModel.settings.fools.insert("alex");
+    archivedModel.settings.foolRules.push_back({"alex"});
     archivedModel.settings.bufferFools[first.id] = false;
     sidebarPreview(archivedModel, first, "", preview);
     assert(preview == "mia: older");
     archivedModel.settings.bufferFools[first.id] = true;
     sidebarPreview(archivedModel, first, "", preview);
     assert(preview == "alex: bold 猫✨ red hex");
-    archivedModel.settings.fools.clear();
+    setFoolRule(archivedModel, {"ALEX", first.server, FoolDisplay::Hidden});
+    sidebarPreview(archivedModel, first, "", preview);
+    assert(preview == "mia: older");
+    archivedModel.settings.foolUnread = true;
+    assert(!countsFoolUnread(archivedModel, first, "alex"));
+    Buffer other = first;
+    other.server = query.server;
+    other.id = other.server + "/" + other.target;
+    assert(countsFoolUnread(archivedModel, other, "alex"));
+    assert(effectiveFoolDisplay(archivedModel, other, "alex") == FoolDisplay::Minimized);
+    assert(sourceBodyVisible(archivedModel, first, "alex", true));
+    auto &network = archivedModel.networks[first.server];
+    network.caseMapping = "ascii";
+    setFoolRule(archivedModel, {"build[", first.server, FoolDisplay::Dimmed});
+    setFoolRule(archivedModel, {"build{", first.server, FoolDisplay::Hidden});
+    assert(sourceBodyVisible(archivedModel, first, "BUILD["));
+    network.caseMapping = "rfc1459";
+    assert(!sourceBodyVisible(archivedModel, first, "BUILD["));
+    archivedModel.settings.foolRules.clear();
     // Redaction and echo reconciliation mutate the same message without changing count or ID.
     first.messages.back().deleted = true;
     assert(!sidebarPreview(archivedModel, first, "", preview) && preview == "mia: older");
@@ -473,12 +491,12 @@ static void unreadMentions() {
     live.messages.front().presence = true;
     assert(!hasUnreadMention(model, live));
     live.messages.front().presence = false;
-    model.settings.fools.insert("speaker");
+    model.settings.foolRules.push_back({"speaker"});
     assert(!hasUnreadMention(model, live));
     model.settings.foolUnread = true;
-    assert(hasUnreadMention(model, live));
+    assert(!hasUnreadMention(model, live) && countsFoolUnread(model, live, "Speaker"));
     model.settings.foolUnread = false;
-    model.settings.fools.clear();
+    model.settings.foolRules.clear();
 
     Buffer retained = live;
     retained.unread = 0; // Retained counters/markers are not live read state.

@@ -56,7 +56,7 @@ def run_smart_presence(ctx):
 
     def mode(value):
         root = gui.open_title_menu(w, gui.title_actions(gui.read_layout(prefs), ctx['args'].zoom))
-        child = gui.open_native_submenu(w, root, 3, from_end=True)
+        child = gui.open_native_submenu(w, root, 5, from_end=True)
         gui.capture_native_popup(w, child, Path(ctx['destination']), 'smart-presence-menu-' + value)
         gui.popup_keys(w, root, 'Home', *(['Down'] * ('global', 'all', 'smart', 'hidden').index(value)), 'Return')
         expected = dict(original, **{identity: value})
@@ -1759,7 +1759,17 @@ import tomllib
 from pathlib import Path
 
 
-def _policy_settings(ctx, category, edits):
+def _policy_select_row(ctx, index, count):
+    window = ctx['window']
+    popup = gui.open_native_popup(window, lambda: gui.key('Return'))
+    x, y, width, height = popup['rect']
+    chrome = 20 * ctx['args'].zoom
+    marker = gui.GUI_DEBUG[window][1].stat().st_size
+    gui.click(window, x + width / 2, y + chrome + (height - 2 * chrome) * (index + .5) / count)
+    gui.await_native_frame(window, marker, re.compile(rf"xdg_popup[@#]{popup['popup']}\.destroy\("))
+
+
+def _policy_settings(ctx, category, edits, *, before_save=None):
     """Drive real controls; edits are (tab stop, kind, value, section, key)."""
     w, prefs = ctx['window'], Path(ctx['preferences'])
     gui.open_settings(w, prefs)
@@ -1768,6 +1778,8 @@ def _policy_settings(ctx, category, edits):
         gui.framed_keys(w, *(['Tab'] * stop))
         if kind == 'select':
             gui.settings_select(w, value)
+        elif kind == 'select-row':
+            _policy_select_row(ctx, *value)
         elif kind == 'slider':
             # Home is the native slider minimum; Right is one declared step.
             minimum, step, target = value[:3]
@@ -1780,16 +1792,16 @@ def _policy_settings(ctx, category, edits):
             if current != value:
                 gui.framed_keys(w, 'Return')
         gui.framed_keys(w, *(['shift+Tab'] * stop))
+    if before_save is not None:
+        before_save()
     saved = gui.save_settings_footer(w, saved_path=prefs)
     for _, kind, value, section, name in edits:
         actual = saved[section][name] if section else saved[name]
-        if not section and name == 'fools' and isinstance(actual, dict):
-            actual = actual['names']
         if kind == 'slider':
             expected = value[3] if len(value) == 4 else value[2]
             assert abs(actual - expected) < .001, (name, actual, value)
-        elif kind != 'select':
-            expected = value.split() if not section and name in ('friends', 'fools') else value
+        elif kind not in ('select', 'select-row'):
+            expected = value.split() if not section and name == 'friends' else value
             assert actual == expected, (name, actual, expected)
     gui.close_settings_navigation(w)
     gui.wait_layout(ctx['proc'], prefs, predicate=lambda layout: 'settings' not in layout)
@@ -1801,28 +1813,89 @@ def _policy_appearance(ctx, *, wrap):
         (24, 'slider', (0, 1, wrap), 'appearance', 'message_wrap_columns')])
 
 
-def _policy_chat(ctx, *, friends=None, fools=None, receive=None, treatment=None, unread=None):
-    saved = tomllib.loads(Path(ctx['preferences']).read_text())
-    provider = saved['uploads']['provider']
-    upload_stops = 2 + (2 if provider in ('crafterbin', 'custom') else 0)
-    upload_stops += (1 if provider == 'litterbox' else 0) + (3 if provider == 'custom' else 0)
+def _policy_chat(ctx, *, friends=None, fool=None, fool_server='', receive=None, treatment=None,
+                 unread=None):
+    """Edit one fool rule (nickname, display or None to remove) without replacing the list."""
+    prefs = Path(ctx['preferences'])
+    before = tomllib.loads(prefs.read_text())
+    rules = list(before['fools']['rules'])
+    provider = before['uploads']['provider']
+    upload_stops = 2 + {'crafterbin': 2, 'custom': 5, 'litterbox': 1,
+                        'zipline': 2, 'chibisafe': 2}.get(provider, 0)
+    if provider in ('custom', 'zipline', 'chibisafe') and before['uploads'].get('password_ref'):
+        upload_stops += 1
+    nick_stop = upload_stops + 6
+    # Nickname, network, treatment, Add and one edit button per rule precede the defaults.
+    default_stop = nick_stop + 4 + len(rules)
+    treatments = ('minimized', 'blurred', 'dimmed', 'hidden')
     edits = []
     if receive is not None:
         edits.append((upload_stops + 3, 'toggle', receive, 'typing', 'receive'))
     if friends is not None:
-        edits.append((upload_stops + 4, 'text', ' '.join(friends), '', 'friends'))
-    if fools is not None:
-        edits.append((upload_stops + 5, 'text', ' '.join(fools), '', 'fools'))
+        edits.append((nick_stop - 1, 'text', ' '.join(friends), '', 'friends'))
     if treatment is not None:
-        edits.append((upload_stops + 6, 'select',
-                      ('minimized', 'blurred', 'dimmed', 'hidden').index(treatment),
+        edits.append((default_stop, 'select-row', (treatments.index(treatment), len(treatments)),
                       'appearance', 'fool_display'))
     if unread is not None:
-        edits.append((upload_stops + 7, 'toggle', unread, 'appearance', 'fool_unread'))
-    saved = _policy_settings(ctx, 2, edits)
+        edits.append((default_stop + 1, 'toggle', unread, 'appearance', 'fool_unread'))
+
+    def edit_rule():
+        nick, display = fool
+        w = ctx['window']
+        index = next((i for i, rule in enumerate(rules)
+                      if rule['nick'] == nick and rule.get('server', '') == fool_server), None)
+        if index is None:
+            assert display is not None, (nick, fool_server, rules)
+            gui.framed_keys(w, *(['Tab'] * nick_stop))
+            gui.settings_field(w, nick, ctx['destination'], 'policy-fool-nick')
+            # Scoped additions use the current network; otherwise choose All networks.
+            gui.framed_keys(w, 'Tab')
+            if not fool_server:
+                profiles = tomllib.loads(prefs.with_name('config.toml').read_text())['server']
+                scopes = {profile['name'] for profile in profiles} | {rule['server'] for rule in rules}
+                _policy_select_row(ctx, 0, len(scopes - {''}) + 1)
+            gui.framed_keys(w, 'Tab')
+        else:
+            gui.framed_keys(w, *(['Tab'] * (nick_stop + 4 + index)), 'Return')
+            gui.framed_keys(w, 'End')
+            end = len(nick.encode('utf-8'))
+            gui._composer_native(w, nick, end, end)
+            if display is None:
+                gui.framed_keys(w, *(['Tab'] * 4), 'Return')
+                rules.pop(index)
+            else:
+                gui.framed_keys(w, 'Tab', 'Tab')
+        if display is not None:
+            _policy_select_row(ctx, ('default', *treatments).index(display), len(treatments) + 1)
+            gui.framed_keys(w, 'Tab', 'Return')
+            rule = {'nick': nick, 'server': fool_server, 'display': display}
+            if index is None:
+                rules.append(rule)
+            else:
+                rules[index] = rule
+        gui.framed_keys(w, 'ctrl+f')
+
+    saved = _policy_settings(ctx, 2, edits, before_save=edit_rule if fool is not None else None)
+    assert saved['fools'] == dict(before['fools'], rules=rules), saved['fools']
     if treatment is not None:
         assert saved['appearance']['fool_display'] == treatment, saved['appearance']
     return saved
+
+
+def _policy_fool_menu(ctx, identity, shown):
+    w, prefs = ctx['window'], ctx['preferences']
+    expected = tomllib.loads(Path(prefs).read_text())['fools']['buffers']
+    if shown is None:
+        del expected[identity]
+    else:
+        expected[identity] = shown
+    channel = identity in (ctx['channel_id'], ctx['other_channel_id'])
+    root = gui.open_title_menu(w, gui.title_actions(gui.read_layout(prefs),
+                                                   ctx['args'].zoom, channel=channel))
+    gui.open_native_submenu(w, root, 9 + int(channel), from_end=True)
+    choice = (None, True, False).index(shown)
+    gui.popup_keys(w, root, 'Home', *(['Down'] * choice), 'Return')
+    gui.wait_preference(ctx['proc'], prefs, 'fools', 'buffers', expected)
 
 
 def _policy_effects(ctx, *, motion='none', reveal='none', fx='full', reduced=False):
@@ -2064,12 +2137,8 @@ def _policy_search_privacy(ctx, secret, mode, *, evidence=None):
     workspace, active, _ = gui.save_state(ctx['proc'], ctx['preferences'], ctx['database_path'])
     selected = workspace['visible_buffers']
     assert active == (selected,), ('Search pane and Core selection disagree', workspace, active)
-    with sqlite3.connect(f'file:{ctx["database_path"]}?mode=ro', uri=True) as database:
-        metadata = database.execute(
-            'SELECT result.kind,result.target,result.server=source.server FROM buffers AS result '
-            'JOIN buffers AS source ON source.id=? WHERE result.id=?',
-            (ctx['query_id'], selected)).fetchone()
-    assert metadata == ('search', '*search*', 1), ('Search did not select native results', selected, metadata)
+    expected = ctx['query_id'].split('/', 1)[0] + '/*search*'
+    assert selected == expected, ('Search did not select the conversation results', selected)
     layout = gui.read_layout(ctx['preferences'])
     x, y, width, height = layout['conversation']['rect']
     metrics = gui.pane_metrics(layout, layout['scale'])
@@ -2124,8 +2193,7 @@ def _policy_search_privacy(ctx, secret, mode, *, evidence=None):
                 'SELECT nick,text FROM messages WHERE buffer=? AND text=?',
                 (ctx['query_id'], raw)).fetchall()
         assert retained == [(ctx['query_target'], raw)], ('Original search fixture identity lost', retained)
-        expected = ('[' + ctx['query_target'] + '] ' + retained[0][0] +
-                    ': LEFTLEFT ' + secret + ' café e\u0301 中 RGHTRGHT second')
+        expected = 'LEFTLEFT ' + secret + ' café e\u0301 中 RGHTRGHT second'
         sentinel = 'private-policy-search-copy-sentinel'
         gui.seed_clipboard(sentinel, ctx['cleanup'])
         popup = gui.open_native_popup(w, lambda: (
@@ -2156,11 +2224,11 @@ def run_activity_blur(ctx):
     channel, identity = ctx['channel'], ctx['channel_id']
     _policy_focus(ctx, identity)
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[], treatment='dimmed')
+    _policy_chat(ctx, treatment='dimmed')
     gui.set_message_style(p, w, prefs, db, ctx['args'], ctx['destination'],
                           identity, 'irc', label='activity-blur-irc')
     root = gui.open_title_menu(w, gui.title_actions(gui.read_layout(prefs), ctx['args'].zoom))
-    gui.open_native_submenu(w, root, 3, from_end=True)
+    gui.open_native_submenu(w, root, 5, from_end=True)
     gui.popup_keys(w, root, 'Home', 'Down', 'Down', 'Return')
     gui.wait_preference(p, prefs, 'presence', 'channels',
         dict(tomllib.loads(Path(prefs).read_text())['presence']['channels'], **{identity: 'smart'}))
@@ -2231,7 +2299,7 @@ def run_activity_blur(ctx):
         # A genuinely painted summary, not an empty/offscreen gap, must contain ink.
         assert len(set(tuple(original[i:i + 3]) for i in range(0, len(original), 3))) > 12
         reference_path = _policy_capture(ctx, 'ordinary-activity-reference')
-        _policy_chat(ctx, fools=[fool], treatment='blurred')
+        _policy_chat(ctx, fool=(fool, 'blurred'), fool_server=identity.split('/', 1)[0])
         current_flanks = gui.SESSION.until('visible flanks after concealment policy', anchors)
         dx, dy = current_flanks[0][0] - before[0], current_flanks[0][1] - before[1]
         translated = [tuple(value + (dx if index % 2 == 0 else dy)
@@ -2322,14 +2390,14 @@ def run_fools(ctx):
     raw = '\x042AB971,2AB971LEFTLEFT\x0f ' + secret + ' café e\u0301 中 \x04B34FD5,B34FD5RGHTRGHT\x0f'
     _policy_send(ctx, raw)
     _policy_send(ctx, raw + ' second')
-    _policy_chat(ctx, fools=[ctx['query_target'].swapcase()], receive=True)
+    nick, identity = ctx['query_target'].swapcase(), ctx['query_id']
+    other_rule = 'AbsentFoolSmoke'
+    _policy_chat(ctx, fool=(other_rule, 'hidden'), receive=True)
     modes = {}
     for mode in ('minimized', 'blurred', 'dimmed', 'hidden'):
         # Readable reference gives real native hit geometry, not guessed font metrics.
-        _policy_chat(ctx, treatment='dimmed', unread=False)
-        # Dim opacity deliberately changes swatch RGB, so obtain the reference
-        # without a fool list, then restore the same list before applying policy.
-        _policy_chat(ctx, fools=[])
+        if modes:
+            _policy_chat(ctx, fool=(nick, None))
         # Two matching swatches exist; use their lowest actual complete component.
         components = gui.native_marker_components(gui.native_rgb_capture(ctx['window']),
             gui.read_layout(ctx['preferences'])['conversation']['rect'], rgb)
@@ -2337,7 +2405,7 @@ def run_fools(ctx):
         left = max((item['bbox'] for item in components), key=lambda box: box[1])
         reference = gui.native_rgb_capture(ctx['window'])
         text_box = (left[2] + 6, left[1], left[2] + 140, left[3])
-        _policy_chat(ctx, fools=[ctx['query_target'].swapcase()], treatment=mode, unread=False)
+        _policy_chat(ctx, fool=(nick, 'default'), treatment=mode)
         words = _policy_words(ctx, 'fools-' + mode)
         rendered = ' '.join(word for word, _ in words)
         modes[mode] = {'rendered_words': words, 'reference_body_marker': left}
@@ -2360,21 +2428,45 @@ def run_fools(ctx):
             modes[mode]['unrevealed_clipboard'] = copied
         modes[mode]['search_words'] = _policy_search_privacy(ctx, secret, mode, evidence=modes[mode])
         if mode == 'minimized':
-            summaries = [(text, box) for text, box in words if 'minimized' in text.casefold()]
-            assert len(summaries) == 1, ('Missing actual minimized group', words)
-            group_size = sum(row[0] == ctx['query_id'] and row[1] == ctx['query_target']
+            group_size = sum(row[0] == identity and row[1] == ctx['query_target']
                              for row in ctx['expected_messages'])
-            assert any(text == str(group_size) for text, other in words
-                       if abs(other[1] - summaries[0][1][1]) < 8), (
-                'Retained fool messages were not grouped into one native summary', words)
+            summaries = []
+            for text, count_box in words:
+                if text.casefold() != 'messages':
+                    continue
+                row = [text.casefold() for text, box in words
+                       if abs(box[1] - count_box[1]) < 8 and box[0] <= count_box[0]]
+                if nick.casefold() in row and row[-2:] == [str(group_size), 'messages']:
+                    summaries.append((count_box, row))
+            assert len(summaries) == 1, ('Expected a single nickname and count on the fold', words)
+            count_box, row = summaries[0]
+            assert 'minimized' not in row, words
             modes[mode]['group_size'] = group_size
-            box = summaries[0][1]
+            box = count_box
             gui.click(ctx['window'], (box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
         elif mode == 'blurred':
             gui.click(ctx['window'], left[2] + 10, (left[1] + left[3]) / 2)
         elif mode == 'hidden':
             assert not gui.native_marker_components(gui.native_rgb_capture(ctx['window']),
                 gui.read_layout(ctx['preferences'])['conversation']['rect'], rgb), 'Hidden row still rendered'
+            _policy_fool_menu(ctx, identity, True)
+            gui.SESSION.until(
+                'conversation Show restores inherited-hidden bodies', lambda:
+                len(gui.native_marker_components(gui.native_rgb_capture(ctx['window']),
+                    gui.read_layout(ctx['preferences'])['conversation']['rect'], rgb)) == 2)
+            _policy_chat(ctx, fool=(nick, 'hidden'))
+            assert not gui.native_marker_components(gui.native_rgb_capture(ctx['window']),
+                gui.read_layout(ctx['preferences'])['conversation']['rect'], rgb), (
+                    'Always hidden rule was revealed by conversation Show')
+            _policy_chat(ctx, fool=(nick, 'default'), treatment='dimmed')
+            _policy_fool_menu(ctx, identity, False)
+            hidden_words = _policy_words(ctx, 'fools-conversation-hide')
+            assert secret.casefold() not in ' '.join(text for text, _ in hidden_words).casefold()
+            _policy_fool_menu(ctx, identity, None)
+            individual_words = _policy_words(ctx, 'fools-conversation-individual')
+            assert secret.casefold() in ' '.join(text for text, _ in individual_words).casefold()
+            modes[mode]['conversation_hide_words'] = hidden_words
+            modes[mode]['individual_treatment_words'] = individual_words
             continue
         # Reveal/dim is not accepted on a screenshot alone: select the original
         # decoded bytes between the two real marker rectangles.
@@ -2396,13 +2488,17 @@ def run_fools(ctx):
             decoded = 'LEFTLEFT ' + secret + ' café e\u0301 中 RGHTRGHT second'
             gui.SESSION.until('readable dim row copies original body', lambda: gui.clipboard_text() == decoded)
             modes[mode]['copied_text'] = gui.clipboard_text()
-            popup = gui.open_native_popup(ctx['window'], lambda: (
+            gui.open_native_popup(ctx['window'], lambda: (
                 gui.move_pointer(ctx['window'], left[2] + 15, (left[1] + left[3]) / 2),
                 gui.POINTER.button(True, code=273), gui.POINTER.button(False, code=273)))
             menu = _policy_words(ctx, 'fool-reply-menu')
-            assert any(word.casefold() == 'reply' for word, _ in menu), (
-                'Fixture lacks real referenceable Reply action needed for preview privacy', menu)
-            gui.popup_keys(ctx['window'], popup, 'Home', 'Down', 'Return')
+            replies = [box for word, box in menu if word.casefold() == 'reply']
+            assert len(replies) == 1, ('Expected one native Reply action', menu)
+            x1, y1, x2, y2 = replies[0]
+            marker = gui.GUI_DEBUG[ctx['window']][1].stat().st_size
+            gui.click(ctx['window'], (x1 + x2) / 2, (y1 + y2) / 2)
+            gui.await_native_frame(ctx['window'], marker,
+                re.compile(r'wl_pointer[@#]\d+\.button\(\d+,\s*\d+,\s*272,\s*1\)'))
             gui._composer_native(ctx['window'], '', 0, 0)
             reply_region = _policy_reply_region(ctx, 'fool-reply-readable')
             preview = _policy_words(ctx, 'fool-reply-readable', reply_region)
@@ -2426,12 +2522,12 @@ def run_fools(ctx):
         _policy_capture(ctx, 'fools-' + mode + '-readable')
     # Leave query unread in background. Same read marker must survive changing
     # count policy; recount must recover the real retained message, not drop it.
-    _policy_chat(ctx, treatment='hidden', unread=False)
+    _policy_chat(ctx, fool=(nick, 'hidden'), unread=False)
     gui.wait_read_marker(ctx['proc'], ctx['database_path'], ctx['query_id'])
     _policy_focus(ctx, ctx['channel_id'])
     before = gui.save_state(ctx['proc'], ctx['preferences'], ctx['database_path'])
     row_before = next(row for row in before[2] if row[0] == ctx['query_id'])
-    new = 'MutedFoolUnread ' + str(time.monotonic_ns())
+    new = ctx['own_nick'] + ': MutedFoolUnread ' + str(time.monotonic_ns())
     _policy_send(ctx, new)
     _policy_typing(ctx, 'active')
     after = gui.save_state(ctx['proc'], ctx['preferences'], ctx['database_path'])
@@ -2439,11 +2535,19 @@ def run_fools(ctx):
     assert row_after[1:3] == row_before[1:3], (row_before, row_after)
     _policy_chat(ctx, unread=True)
     gui.wait_rows(ctx['proc'], ctx['database_path'], 'SELECT unread,read_marker FROM buffers WHERE id=?',
+                  (identity,), [(row_before[1], row_before[2])])
+    _policy_chat(ctx, fool=(nick, 'dimmed'))
+    gui.wait_rows(ctx['proc'], ctx['database_path'], 'SELECT unread,read_marker FROM buffers WHERE id=?',
                   (ctx['query_id'],), [(row_before[1] + 1, row_before[2])])
+    _policy_send(ctx, ctx['own_nick'] + ': CountedFoolUnread ' + str(time.monotonic_ns()))
+    counted = gui.save_state(ctx['proc'], ctx['preferences'], ctx['database_path'])
+    row_counted = next(row for row in counted[2] if row[0] == identity)
+    assert row_counted[1:3] == (row_before[1] + 2, row_before[2]), row_counted
     _policy_chat(ctx, unread=False)
     gui.wait_rows(ctx['proc'], ctx['database_path'], 'SELECT unread,read_marker FROM buffers WHERE id=?',
                   (ctx['query_id'],), [(row_before[1], row_before[2])])
     _policy_focus(ctx, ctx['query_id'])
+    _policy_chat(ctx, unread=True)
     w = ctx['window']
     layout = gui.read_layout(ctx['preferences'])
     scale = layout['scale']
@@ -2454,11 +2558,9 @@ def run_fools(ctx):
     for phase in ('before', 'after'):
         if phase == 'after':
             _policy_typing(ctx, 'active')
-            # Muted TAGMSG need not invalidate the UI. Observe the next real
-            # root paint after its genuine echo, without changing the Input.
             marker = debug.stat().st_size
-            gui.await_native_frame(w, marker,
-                re.compile(rf'wl_surface[@#]{root}\.attach\(wl_buffer[@#]\d+,'))
+            gui.move_pointer(w, *gui.shell_actions(layout)['settings'])
+            gui.await_native_frame(w, marker, re.compile(r'wl_pointer[@#]\d+\.(?:motion|enter)\('))
         frame = gui.native_rgb_capture(w)
         native = Image.frombytes('RGB', (frame['width'], frame['height']), frame['pixels'])
         caret = gui.native_input_rectangle(w)
@@ -2500,8 +2602,11 @@ def run_fools(ctx):
             footer_images['before'].tobytes() == footer_images['after'].tobytes()), (
                 'Muted TAGMSG changed the actual scrolling history footer', typing_evidence)
     gui.wait_messages(ctx['proc'], ctx['database_path'], ctx['expected_messages'])
+    _policy_chat(ctx, fool=(nick, None), treatment='minimized', unread=False)
+    _policy_chat(ctx, fool=(other_rule, None))
     return {'modes': modes, 'unread_before': row_before, 'unread_muted': row_after,
-            'unread_opt_in_expected': row_before[1] + 1, 'muted_typing_words': words,
+            'recounted_unread_expected': row_before[1] + 1,
+            'live_opt_in_unread_expected': row_before[1] + 2, 'muted_typing_words': words,
             'muted_typing_footer': typing_evidence, 'muted_typing_evidence': str(evidence_path),
             'retained_expected_messages': list(ctx['expected_messages'])}
 
@@ -2513,7 +2618,6 @@ def run_transcript(ctx):
                        'hidden', 'policy-wrap-wide')
     gui.set_people(ctx['proc'], ctx['window'], ctx['preferences'], ctx['database_path'], 'hidden')
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[])
     _policy_appearance(ctx, wrap=80)
     left_color, right_color = (42, 185, 113), (179, 79, 213)
     middle = 'e\u0301' * 72
@@ -2574,7 +2678,7 @@ def run_typing(ctx):
     gui.set_message_style(ctx['proc'], ctx['window'], ctx['preferences'], ctx['database_path'],
                           ctx['args'], ctx['destination'], ctx['query_id'], 'irc',
                           label='typing-native-nick-color')
-    _policy_chat(ctx, fools=[], receive=True)
+    _policy_chat(ctx, receive=True)
     _policy_typing_cap(ctx)
     _policy_effects(ctx)
     color = (42, 185, 113)
@@ -2692,7 +2796,7 @@ def run_typing_bubble(ctx):
     p, w, prefs, db = ctx['proc'], ctx['window'], ctx['preferences'], ctx['database_path']
     identity, channel = ctx['channel_id'], ctx['channel']
     _policy_focus(ctx, identity)
-    _policy_chat(ctx, fools=[], receive=True)
+    _policy_chat(ctx, receive=True)
     _policy_effects(ctx, fx='off')
     _policy_typing_cap(ctx)
     # Keep names and the popup in the conversation, not duplicated in People.
@@ -3284,7 +3388,6 @@ def run_incoming(ctx):
     assert (defaults['incoming_motion'], defaults['incoming_reveal'],
             defaults['incoming_duration_ms']) == ('pop', 'none', 280), defaults
     _policy_focus(ctx, ctx['query_id'])
-    _policy_chat(ctx, fools=[])
     # Each independent movement and reveal is exercised; capture begins before
     # durable storage waits so a fast machine cannot miss the whole timeline.
     cases = [('none', 'none', 'full', False)]
@@ -3338,7 +3441,7 @@ def run_incoming(ctx):
         _policy_capture(ctx, f'incoming-{index}-{motion}-{reveal}-{fx}-{reduced}')
     # Dim is explicitly readable, so it gives an observable body on which to
     # prove fool suppression rather than trivially testing an invisible row.
-    _policy_chat(ctx, fools=[ctx['query_target']], treatment='dimmed')
+    _policy_chat(ctx, fool=(ctx['query_target'], 'dimmed'), unread=True)
     _policy_effects(ctx, motion='slide', reveal='fade')
     gui.move_pointer(ctx['window'], 5, 5)
     started = time.monotonic()
@@ -3371,7 +3474,7 @@ def run_mention_highlight(ctx):
     prefs, db = ctx['preferences'], ctx['database_path']
     identity, channel = ctx['channel_id'], ctx['channel']
     _policy_focus(ctx, identity)
-    _policy_chat(ctx, fools=[], receive=False)
+    _policy_chat(ctx, receive=False)
     gui.set_navigation(p, w, prefs, db, 'hidden', 'mention-highlight')
     gui.set_people(p, w, prefs, db, 'hidden')
     _policy_appearance(ctx, wrap=80)
@@ -3546,14 +3649,14 @@ def run_mention_highlight(ctx):
         assert adaptive['mention'][0][0] > stacked['mention'][0][0] + 30, (adaptive, stacked)
         assert stacked['line_above_ink'] >= adaptive['line_above_ink'] + 8, (adaptive, stacked)
 
-        _policy_chat(ctx, fools=[ctx['query_target']])
-        gui.command('show-fools', window=w)
-        gui.save_state(p, prefs, db)
+        _policy_chat(ctx, fool=(ctx['query_target'], 'default'), unread=True)
+        _policy_fool_menu(ctx, identity, True)
         parking()
         retained('shown-fool', marked=False)
 
     # Keep the comparison captures free of raster test swatches.
-    _policy_chat(ctx, fools=[])
+    _policy_chat(ctx, fool=(ctx['query_target'], None), unread=False)
+    _policy_fool_menu(ctx, identity, None)
     query = ctx['query_id']
     _policy_send(ctx, f'{ctx["own_nick"]}, could you move the desk lamp a little? '
                       'The reflection in the window makes it hard to read from across the room.')
@@ -3576,7 +3679,7 @@ def run_avatar_alignment(ctx):
 
     _policy_focus(ctx, ctx['channel_id'])
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[], receive=False)
+    _policy_chat(ctx, receive=False)
     gui.set_navigation(ctx['proc'], ctx['window'], ctx['preferences'], ctx['database_path'],
                        'hidden', 'avatar-alignment')
     gui.set_people(ctx['proc'], ctx['window'], ctx['preferences'], ctx['database_path'], 'hidden')
@@ -4966,7 +5069,6 @@ def run_irc_polish(ctx):
     gui.set_people(ctx['proc'], ctx['window'], ctx['preferences'], ctx['database_path'], 'hidden')
     _policy_typing_cap(ctx)  # Real echo-message makes observer-origin PRIVMSG observable too.
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[])
     gui.set_message_style(ctx['proc'], ctx['window'], ctx['preferences'], ctx['database_path'],
         ctx['args'], ctx['destination'], ctx['channel_id'], 'irc', label='irc-polish-style')
     assert tomllib.loads(Path(ctx['preferences']).read_text())['appearance']['message_wrap_columns'] == 80
@@ -6248,7 +6350,6 @@ def run_transcript_refinements(ctx):
     original = tomllib.loads(Path(prefs).read_text())
     _policy_focus(ctx, identity)
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[])
     _policy_appearance(ctx, wrap=80)
     gui.set_navigation(p, w, prefs, db, 'hidden', 'refinement-transcript')
     gui.set_people(p, w, prefs, db, 'hidden')
@@ -6442,7 +6543,7 @@ def run_transcript_refinements(ctx):
         gui.set_people(p, w, prefs, db, 'hidden')
         send(5, 2, ' concealed private body ')
         send(6, 1, ' after summary ')
-        _policy_chat(ctx, fools=[clients[2][0]], treatment='minimized')
+        _policy_chat(ctx, fool=(clients[2][0], 'minimized'))
         raster, mask, flanks, rect, frame = observe('minimized-flanked', (4, 6))
         before, after = flanks
         x, y, width, height = rect
@@ -6468,7 +6569,7 @@ def run_transcript_refinements(ctx):
         gui.wait_messages(p, db, ctx['expected_messages'])
         # The chosen quote style and selection outline are native raster review;
         # exact document/selection and actual reply routing are executable checks.
-        _policy_chat(ctx, fools=[])
+        _policy_chat(ctx, fool=(clients[2][0], None))
         observer = ctx['observer']
         if 'message-tags' not in observer.capabilities:
             observer.send('CAP REQ :message-tags')
@@ -6593,8 +6694,7 @@ def run_transcript_refinements(ctx):
             'peer nick remains left-aligned, and IRC author placement is unchanged. '
             'No source, font, hierarchy or fixed-pixel border geometry is pinned.')
 
-    original_fools = original['fools']
-    _policy_chat(ctx, fools=original_fools['names'] if isinstance(original_fools, dict) else original_fools)
+    assert tomllib.loads(Path(prefs).read_text())['fools'] == original['fools']
     gui.set_navigation(p, w, prefs, db, original['workspace']['native_navigation_mode'],
                        'refinement-transcript-restore')
     gui.set_people(p, w, prefs, db, original['workspace']['people_mode'])
@@ -7016,7 +7116,7 @@ def run_messaging_refinements(ctx):
     channel, query = ctx['channel_id'], ctx['query_id']
     _policy_focus(ctx, query)
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[], receive=False)
+    _policy_chat(ctx, receive=False)
     gui.set_message_style(p, w, prefs, db, ctx['args'], ctx['destination'],
                           query, 'irc', label='messaging-query-irc')
     _policy_focus(ctx, channel)
@@ -7059,12 +7159,12 @@ def run_messaging_refinements(ctx):
             'Global Mentions did not open its own read-only buffer', state)
         return state[1][0]
 
-    def policy(command, identity):
+    def policy(shown, identity):
         expected = channel_edit if identity == channel else ('', 0, 0)
         _policy_focus(ctx, identity, expected=expected)
-        gui.command(command, window=w)
+        _policy_fool_menu(ctx, identity, shown)
+        upload.focus_composer(w)
         gui._composer_native(w, *expected)
-        gui.save_state(p, prefs, db)
 
     # A real nonmention body anchors the viewport before the floating control
     # first exists. No preloaded UI/model state is injected.
@@ -7152,22 +7252,30 @@ def run_messaging_refinements(ctx):
     # One author is a fool in both sources. Opposite explicit policies must
     # resolve per original source, never from the currently active aggregate.
     _policy_focus(ctx, channel, expected=channel_edit)
-    _policy_chat(ctx, fools=[ctx['query_target']], treatment='hidden')
-    policy('show-fools', channel)
+    _policy_chat(ctx, fool=(ctx['query_target'], 'default'), treatment='hidden', unread=True)
+    policy(True, channel)
     marker(0)
     marker(2)
-    policy('hide-fools', query)
+    policy(False, query)
     marker(1, False)
     activate_feed()
+    for index in range(4):
+        marker(index, False)
+    # Global search, unlike Mentions, may show a fool's readable source messages.
+    gui.command('global-search', window=w)
+    gui.settings_field(w, 'SourceMention', ctx['destination'], 'messaging-global-search')
+    gui.framed_keys(w, 'Return')
+    collection = gui.save_state(p, prefs, db)[1]
+    assert collection == ('!global-search',), collection
     marker(0)
     marker(2)
     marker(1, False)
     evidence.append({'phase': 'opposite-source-policies', 'shown': channel, 'hidden': query,
-                     'feed': feed, 'source_rows': source_rows})
+                     'search': collection[0], 'feed_excludes_fools': feed, 'source_rows': source_rows})
     captures.append(str(_policy_capture(ctx, 'messaging-feed-source-policy')))
 
     # Explicit Show is sharp/readable even while global Hidden remains in force.
-    policy('show-fools', query)
+    policy(True, query)
     query_box = marker(1)
     popup = gui.open_native_popup(w, lambda: (
         gui.move_pointer(w, query_box[2] + 12, (query_box[1] + query_box[3]) / 2),
@@ -7184,7 +7292,7 @@ def run_messaging_refinements(ctx):
     preview_region = _policy_reply_region(ctx, 'messaging-reply-shown')
     shown_preview = _policy_words(ctx, 'messaging-reply-shown', preview_region)
     assert any('secondsourcemention' in word.casefold() for word, _ in shown_preview), shown_preview
-    gui.command('hide-fools', window=w)
+    _policy_fool_menu(ctx, query, False)
     marker(1, False)
     hidden_preview = _policy_words(ctx, 'messaging-reply-hidden',
                                    _policy_reply_region(ctx, 'messaging-reply-hidden'))
@@ -7197,6 +7305,11 @@ def run_messaging_refinements(ctx):
     gui.save_state(p, prefs, db)
     saved = tomllib.loads(Path(prefs).read_text())
     assert saved['appearance']['fool_display'] == 'hidden', saved['appearance']
+    activate_feed()
+    for index in range(3):
+        marker(index, False)
+    _policy_focus(ctx, query)
+    _policy_chat(ctx, fool=(ctx['query_target'], None), unread=False)
     activate_feed()
     for index in range(3):
         marker(index)
@@ -7218,7 +7331,7 @@ def run_messaging_refinements(ctx):
     # Both configured private network connections receive this exact wire
     # message. If Ergo preserves its msgid across them, this exercises a real
     # composite-ID collision in the global feed without forged server tags.
-    policy('show-fools', ctx['other_channel_id'])
+    policy(True, ctx['other_channel_id'])
     shared_body = '\x04A078DC,A078DCSHAREDSOURCE\x0f ' + ctx['own_nick'] + ' ' + ctx['other_nick']
     _policy_send(ctx, shared_body, target=ctx['channel'])
     with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as connection:
@@ -7297,7 +7410,6 @@ def run_cursor_affordances(ctx):
     p, w, prefs, db = ctx['proc'], ctx['window'], ctx['preferences'], ctx['database_path']
     _policy_focus(ctx, ctx['query_id'])
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[])
     gui.set_message_style(p, w, prefs, db, ctx['args'], ctx['destination'],
                           ctx['query_id'], 'irc', label='cursor-native-irc')
     origin = ctx['cleanup'].enter_context(_RefreshMediaOrigin(ctx['lab'], {
@@ -7376,7 +7488,6 @@ def run_composer_affordances(ctx):
     identity, channel = ctx['channel_id'], ctx['channel']
     _policy_focus(ctx, identity)
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[])
     gui.set_message_style(p, w, prefs, db, ctx['args'], ctx['destination'],
                           identity, 'irc', label='composer-affordances-author-reference')
     captures, evidence = [], []
@@ -7611,7 +7722,7 @@ def run_overlay_refinements(ctx):
     identity = ctx['query_id']
     _policy_focus(ctx, identity)
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[], receive=True)
+    _policy_chat(ctx, receive=True)
     _policy_typing_cap(ctx)
     gui.set_message_style(p, w, prefs, db, ctx['args'], ctx['destination'],
                           identity, 'irc', label='overlay-history-style')
@@ -7854,7 +7965,6 @@ def run_input_routing(ctx):
     """Focused native C-e EOL plus unchanged transcript-focus reaction wire proof."""
     _policy_focus(ctx, ctx['query_id'])
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[])
     _policy_typing_cap(ctx)
     rows = gui.probe_reaction_picker(
         ctx['proc'], ctx['window'], ctx['preferences'], ctx['database_path'], ctx['args'],
@@ -7882,7 +7992,7 @@ def run_activity_pins(ctx):
     evidence, clients = [], {}
     _policy_focus(ctx, channel_id)
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[], receive=True)
+    _policy_chat(ctx, receive=True)
     gui.set_navigation(p, w, prefs, db, 'expanded', 'activity-pins-expanded')
     original_pins = list(tomllib.loads(Path(prefs).read_text()).get('presentation', {}).get('pinned_buffers', []))
     for name in names:
@@ -8173,7 +8283,7 @@ def run_minimum_height(ctx):
     gui.set_message_style(p, w, prefs, db, ctx['args'], ctx['destination'],
                           ctx['query_id'], 'irc', label='scale-known-dense-style')
     _policy_effects(ctx, fx='off')
-    _policy_chat(ctx, fools=[], receive=False)
+    _policy_chat(ctx, receive=False)
     word = 'ScaleGlyph'
     color = (42, 185, 113)
     _policy_send(ctx, '\x042AB971,2AB971LEFTLEFT\x0f ' + word +
@@ -9121,7 +9231,7 @@ def run_scrollbar(ctx):
     p, w, prefs, db = ctx['proc'], ctx['window'], ctx['preferences'], ctx['database_path']
     assert ctx['args'].zoom == 1 and ctx['args'].size == (1440, 940), ctx['args']
     _policy_focus(ctx, ctx['query_id'])
-    _policy_chat(ctx, fools=[], receive=True)
+    _policy_chat(ctx, receive=True)
     _policy_effects(ctx, motion='none', fx='full')
     _policy_typing_cap(ctx)
     gui.set_message_style(p, w, prefs, db, ctx['args'], ctx['destination'],

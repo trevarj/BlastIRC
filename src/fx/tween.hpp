@@ -2,7 +2,6 @@
 #include "../model.hpp"
 #include <algorithm>
 #include <cmath>
-#include <limits>
 namespace blast::fx {
 inline float cubicOut(float t) {
     t = 1 - std::clamp(t, 0.f, 1.f);
@@ -31,22 +30,33 @@ inline float smooth(float t) {
     t = std::clamp(t, 0.f, 1.f);
     return t * t * (3 - 2 * t);
 }
+inline constexpr double outgoingArrivalWindow = .44;
+inline constexpr double handoffDuration = .23;
+struct ComposerHandoff {
+    float progress = 1, opacity = 0;
+    bool active = false;
+};
+inline ComposerHandoff composerHandoff(double age) {
+    if (!std::isfinite(age) || age < 0 || age >= handoffDuration)
+        return {};
+    return {cubicOut(float(age / handoffDuration)),
+            float(std::min(1., (handoffDuration - age) / .06)), true};
+}
 struct MessageEntrance {
     float x = 0, y = 0, reveal = 1, scale = 1;
     bool active = false;
 };
 // Independent native transforms and reveal clocks; a row stays live until both settle.
-inline constexpr double outgoingDuration = .44, incomingDuration = .28, sendRevealDuration = .45;
+inline constexpr double incomingDuration = .28, sendRevealDuration = .45;
 inline double messageMotionDuration(SendMotion motion) {
     switch (motion) {
-    case SendMotion::Flight:
-        return outgoingDuration;
     case SendMotion::Rise:
         return .38;
     case SendMotion::Pop:
         return .32;
     case SendMotion::Slide:
         return .55;
+    case SendMotion::Flight:
     case SendMotion::None:
         return 0;
     }
@@ -56,8 +66,7 @@ inline double messageIncomingDuration(float milliseconds) {
     return std::isfinite(milliseconds) ? std::clamp(double(milliseconds), 100., 2000.) / 1000.
                                        : incomingDuration;
 }
-inline MessageEntrance messageEntrance(double age, bool own, float originX, float originY,
-                                       float destinationX, float destinationY, bool enabled,
+inline MessageEntrance messageEntrance(double age, bool own, bool enabled,
                                        SendMotion motion = SendMotion::Flight,
                                        SendReveal reveal = SendReveal::None,
                                        SendMotion incomingMotion = SendMotion::Pop,
@@ -81,20 +90,6 @@ inline MessageEntrance messageEntrance(double age, bool own, float originX, floa
     if (age < motionDuration) {
         const float t = static_cast<float>(age / motionDuration);
         switch (motion) {
-        case SendMotion::Flight:
-            // Bad composer geometry must not poison native transform matrices.
-            if (std::isfinite(originX) && std::isfinite(originY) && std::isfinite(destinationX) &&
-                std::isfinite(destinationY)) {
-                const double progress = 1 - smooth(t);
-                const double x = (double(originX) - destinationX) * progress;
-                const double y = (double(originY) - destinationY) * progress;
-                if (std::abs(x) <= double(std::numeric_limits<float>::max()) &&
-                    std::abs(y) <= double(std::numeric_limits<float>::max())) {
-                    result.x = static_cast<float>(x);
-                    result.y = static_cast<float>(y);
-                }
-            }
-            break;
         case SendMotion::Rise:
             result.y = 18 * (1 - cubicOut(t));
             break;
@@ -104,6 +99,7 @@ inline MessageEntrance messageEntrance(double age, bool own, float originX, floa
         case SendMotion::Slide:
             result.x = 24 * (1 - smooth(t));
             break;
+        case SendMotion::Flight:
         case SendMotion::None:
             break;
         }

@@ -1,5 +1,5 @@
 // Original procedural BlastIRC sounds, dedicated to CC0 1.0 Universal.
-// Regenerate: node assets/generate-sfx.mjs /path/to/ffmpeg
+// Regenerate: node assets/generate-sfx.mjs /path/to/ffmpeg [cue ...]
 // All imported cues are documented in sfx/LICENSE and left untouched.
 import {mkdirSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
@@ -12,7 +12,7 @@ function smooth(t){t=Math.max(0,Math.min(1,t));return t*t*(3-2*t);}
 const output=path.join(path.dirname(fileURLToPath(import.meta.url)),'sfx');
 mkdirSync(output,{recursive:true});
 const ffmpeg=process.argv[2]||process.env.FFMPEG_BIN||'ffmpeg';
-const definitions={boom:1.45,rumble:2.4,ding:1.3,blip:.25,tick:.12,whoosh:.65,click:.13,pop:.3,hush:.7,power_down:1.4,keytap:.032,keytap_space:.036,keytap_delete:.026,keytap_delete_word:.032};
+const definitions={boom:1.45,rumble:2.4,ding:1.3,blip:.25,tick:.12,whoosh:.65,click:.13,pop:.3,hush:.7,power_down:1.4,keytap:.032,keytap_space:.036,keytap_delete:.026,keytap_delete_word:.032,felt_send:.084,felt_receive:.114,felt_mention:.210};
 const importedCues=new Set(['ding','tick','click']);
 const typing={
     keytap:             {pitch:320,sweep:240,body:.42,damping:410,contact:.32,reverse:0},
@@ -20,18 +20,49 @@ const typing={
     keytap_delete:      {pitch:295,sweep:195,body:.46,damping:560,contact:.30,reverse:.010},
     keytap_delete_word: {pitch:240,sweep:160,body:.45,damping:430,contact:.27,reverse:.013},
 };
+const feltCues={
+    felt_send:    {pitch:659.255,attack:.011,damping:58,peak:-11},
+    felt_receive: {pitch:523.251,attack:.015,damping:44,peak:-9},
+    felt_mention: {pitch:391.995,attack:.018,damping:42,peak:-11},
+};
+function renderFelt(samples,note,duration){
+    let peak=0;
+    for(let i=0;i<samples.length;i++){
+        const t=i/rate,u=t/duration;
+        const envelope=smooth(t/note.attack)*Math.exp(-t*note.damping)*(1-smooth((u-.82)/.18));
+        const value=Math.sin(tau*note.pitch*t)*envelope;
+        samples[i]=value;
+        peak=Math.max(peak,Math.abs(value));
+    }
+    const gain=10**(note.peak/20)/peak;
+    for(let i=0;i<samples.length;i++)samples[i]*=gain;
+}
+const selected=new Set(process.argv.slice(3));
+for(const name of selected){
+    if(!Object.hasOwn(definitions,name)||importedCues.has(name))throw new Error(`Not an original cue: ${name}`);
+}
 for(const [name,duration] of Object.entries(definitions)){
     const samples=Math.ceil(duration*rate);
-    if(importedCues.has(name)){
+    if(importedCues.has(name)||(selected.size&&!selected.has(name))){
         // Preserve the deterministic noise stream for the remaining original cues.
         for(let i=0;i<samples;i++)noise();
         continue;
     }
     const tap=typing[name];
+    const felt=feltCues[name];
     const mono=new Float64Array(samples);
+    if(name==='felt_mention'){
+        const lead=definitions.felt_receive;
+        const split=Math.ceil(lead*rate);
+        renderFelt(mono.subarray(0,split),feltCues.felt_receive,lead);
+        renderFelt(mono.subarray(split),felt,duration-lead);
+    }else if(felt){
+        renderFelt(mono,felt,duration);
+    }
     let phase=0,filtered=0,slow=0,fast=0;
-    for(let i=0;i<samples;i++){
-        const t=i/rate,u=t/duration,n=noise();
+    for(let i=0;!felt&&i<samples;i++){
+        const t=i/rate,u=t/duration;
+        const n=noise();
         filtered+=(n-filtered)*.11;slow+=(n-slow)*.008;
         const edge=smooth(t/(tap ? .00045 : .008))*(1-smooth((u-.82)/.18));
         let value=0;
@@ -82,10 +113,16 @@ for(const [name,duration] of Object.entries(definitions)){
         mono.subarray(0,end).reverse();
         mono.fill(0,end);
     }
-    // A small stereo room adds space to event cues; typing taps stay dry.
+    // A small stereo room adds space to event cues; typing taps and felt notes stay dry.
     const stereo=Buffer.alloc(samples*8);
-    const taps=tap?[]:[[.057,.16],[.113,.10],[.193,.055],[.317,.025]];
+    const taps=tap||felt?[]:[[.057,.16],[.113,.10],[.193,.055],[.317,.025]];
     for(let i=0;i<samples;i++){
+        if(felt){
+            const sample=mono[i];
+            stereo.writeFloatLE(sample,i*8);
+            stereo.writeFloatLE(sample,i*8+4);
+            continue;
+        }
         let left=mono[i],right=mono[i]*.96;
         for(const [delay,gain] of taps){
             const l=i-Math.round(delay*rate),r=i-Math.round((delay+.007)*rate);
@@ -97,7 +134,7 @@ for(const [name,duration] of Object.entries(definitions)){
         stereo.writeFloatLE(Math.tanh(right)*.72*tail,i*8+4);
     }
     const destination=path.join(output,`${name}.ogg`);
-    const result=spawnSync(ffmpeg,['-hide_banner','-loglevel','error','-y','-f','f32le','-ar',String(rate),'-ac','2','-i','pipe:0','-c:a','libvorbis','-q:a','5','-metadata','artist=BlastIRC original synthesis','-metadata','license=CC0-1.0','-metadata',`title=BlastIRC ${name}`,destination],{input:stereo,encoding:'utf8',maxBuffer:1024*1024});
+    const result=spawnSync(ffmpeg,['-hide_banner','-loglevel','error','-y','-f','f32le','-ar',String(rate),'-ac','2','-i','pipe:0','-c:a','libvorbis','-q:a','5',...(felt ? ['-fflags','+bitexact'] : []),'-metadata','artist=BlastIRC original synthesis','-metadata','license=CC0-1.0','-metadata',`title=BlastIRC ${name}`,destination],{input:stereo,encoding:'utf8',maxBuffer:1024*1024});
     if(result.error)throw result.error;
     if(result.status!==0)throw new Error(`${name}: ${result.stderr}`);
     console.log(destination);

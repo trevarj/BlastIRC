@@ -53,11 +53,11 @@ class EffectsTestAccess {
             fxViewport(0, 0, 128, 80);
             fxAnchor(mention.server, mention.target, mention.id, 12, 30, 60, 12);
             model.effects = {mention};
-            ++model.now;
+            model.now += 2.1;
             effects.draw(model);
             assert(p.count == 0);
             if (ding)
-                expectClip("ding");
+                expectClip("felt_mention");
             else
                 assert(playing() == 0);
         };
@@ -141,14 +141,14 @@ class EffectsTestAccess {
             p.stop();
             model.effects.assign(1, Event{});
             model.effects.front().type = type;
-            ++model.now;
+            model.now += 2.1;
             effects.draw(model);
             expectClip(clip, gain);
         };
         for (const auto &[event, soft, clear] :
-             {std::array{"message", "tick", "tick_clear"},
-              std::array{"send", "click", "click_clear"},
-              std::array{"mention", "ding", "ding_clear"}}) {
+             {std::array{"message", "felt_receive", "tick_clear"},
+              std::array{"send", "felt_send", "click_clear"},
+              std::array{"mention", "felt_mention", "ding_clear"}}) {
             checkLive(event, soft);
             model.settings.cues[event].sound = CueSound::Clear;
             checkLive(event, clear);
@@ -160,12 +160,50 @@ class EffectsTestAccess {
         checkLive("message", "tick_clear", .3125f);
         checkLive("notice", "tick", .3125f);
         model.settings.cues["tick"].sound = CueSound::Bubble;
-        checkLive("message", "tick", .3125f);
+        checkLive("message", "felt_receive", .3125f);
         checkLive("notice", "tick", .3125f);
         model.settings.cues["tick"].sound = CueSound::Soft;
-        checkLive("message", "tick", .3125f);
+        checkLive("message", "felt_receive", .3125f);
         model.settings.cues["notice"].sound = CueSound::Clear;
         checkLive("notice", "tick");
+
+        model.settings.cues["send"] = {.pitch = 1.125f};
+        model.settings.cues["message"] = {};
+        model.settings.cues["action"] = {};
+        model.settings.cues["mention"] = {};
+        model.settings.pitchVariation = "natural";
+        const auto checkCueAt = [&, start = model.now + 3](double delay, std::string_view type,
+                                                           std::string_view expected = {}) {
+            p.stop();
+            model.now = start + delay;
+            model.effects.clear();
+            if (!type.empty()) {
+                Event event;
+                event.type = type;
+                model.effects.push_back(std::move(event));
+            }
+            effects.draw(model);
+            if (expected.empty())
+                assert(playing() == 0);
+            else
+                expectClip(expected);
+        };
+        checkCueAt(0, "send", "felt_send");
+        for (const auto &voice : p.voices)
+            if (MIX_TrackPlaying(voice.track))
+                assert(MIX_GetTrackFrequencyRatio(voice.track) == 1.125f);
+        checkCueAt(.03, "message", "felt_receive");
+        checkCueAt(.08, "echo");
+        checkCueAt(.3, "action");
+        checkCueAt(.65, "message");
+        checkCueAt(.68, "mention", "felt_mention");
+        checkCueAt(.93, "action");
+        checkCueAt(1.40, "");
+        checkCueAt(1.45, "action", "felt_receive");
+        checkCueAt(1.70, "mention");
+        checkCueAt(2.72, "mention", "felt_mention");
+        model.settings.cues["send"] = {.sound = CueSound::Clear};
+        model.settings.pitchVariation = "off";
 
         // Master mute stops in-flight cues and does not spend the cadence budget.
         checkLive("send", "click_clear");
@@ -213,7 +251,7 @@ class EffectsTestAccess {
         assert(MIX_SetTrackPlaybackPosition(preview, 100));
         drawPreview("mention");
         assert(p.previewTrack == preview && MIX_TrackPlaying(preview));
-        assert(MIX_GetTrackAudio(preview) == findClip("ding"));
+        assert(MIX_GetTrackAudio(preview) == findClip("felt_mention"));
         assert(MIX_GetTrackPlaybackPosition(preview) == 0);
         const auto checkPreviewMute = [&](auto &setting, auto muted) {
             drawPreview("mention");
@@ -344,25 +382,34 @@ int main() {
         previous = cubicOut(t);
         assert(bounceOut(t) >= 0 && bounceOut(t) <= 1.00001f);
     }
-    // Flight is opaque from the composer to the destination; cancellation settles immediately.
-    const auto start = messageEntrance(0, true, 100, 500, 300, 100, true);
-    const auto middle = messageEntrance(outgoingDuration / 2, true, 100, 500, 300, 100, true);
-    assert(start.active && start.x == -200 && start.y == 400 && start.reveal == 1);
-    assert(middle.active && std::abs(middle.x + 100) < .001f && std::abs(middle.y - 200) < .001f);
-    for (bool own : {false, true}) {
-        const double duration = own ? outgoingDuration : incomingDuration;
-        assert(messageEntrance(duration * .8, own, 100, 500, 300, 100, true).active);
-        for (double age : {-1., duration, duration + 10.}) {
-            const auto settled = messageEntrance(age, own, 100, 500, 300, 100, true);
-            assert(!settled.active && settled.x == 0 && settled.y == 0 && settled.reveal == 1);
-        }
-        const auto disabled = messageEntrance(.1, own, 100, 500, 300, 100, false);
-        assert(!disabled.active && disabled.reveal == 1 && disabled.x == 0 && disabled.y == 0);
+    const auto handoffStart = composerHandoff(0);
+    const auto handoffMiddle = composerHandoff(handoffDuration / 2);
+    assert(handoffStart.active && handoffStart.progress == 0 && handoffStart.opacity == 1);
+    assert(handoffMiddle.active && handoffMiddle.progress == .875f && handoffMiddle.opacity == 1);
+    assert(composerHandoff(handoffDuration - .06).opacity == 1);
+    assert(std::abs(composerHandoff(handoffDuration - .03).opacity - .5f) < .00001f);
+    auto previousHandoff = handoffStart;
+    for (int step = 1; step <= 100; ++step) {
+        const auto handoff = composerHandoff(handoffDuration * (step / 100.));
+        assert(handoff.active == (step < 100));
+        assert(handoff.progress >= previousHandoff.progress && handoff.progress <= 1);
+        assert(handoff.opacity <= previousHandoff.opacity && handoff.opacity >= 0);
+        previousHandoff = handoff;
     }
+    assert(previousHandoff.progress == 1 && previousHandoff.opacity == 0);
+    assert(!composerHandoff(handoffDuration + .1).active);
+    const auto assertSettled = [](const MessageEntrance &value) {
+        assert(!value.active && value.x == 0 && value.y == 0 && value.scale == 1 &&
+               value.reveal == 1);
+    };
+    assertSettled(messageEntrance(0, true, true));
+    const auto handoffFade =
+        messageEntrance(handoffDuration, true, true, SendMotion::Flight, SendReveal::Fade);
+    assert(handoffFade.active && handoffFade.x == 0 && handoffFade.y == 0 &&
+           handoffFade.scale == 1 && handoffFade.reveal > 0 && handoffFade.reveal < 1);
     float previousScale = .94f;
     for (int step = 0; step <= 20; ++step) {
-        const auto pop =
-            messageEntrance(incomingDuration * (step / 20.), false, 100, 500, 300, 100, true);
+        const auto pop = messageEntrance(incomingDuration * (step / 20.), false, true);
         assert(pop.x == 0 && pop.y == 0 && pop.reveal == 1);
         assert(pop.active == (step < 20) && pop.scale >= previousScale && pop.scale <= 1);
         if (step == 0)
@@ -372,19 +419,19 @@ int main() {
         previousScale = pop.scale;
     }
     assert(previousScale == 1);
-    const auto revealing =
-        messageEntrance(.4, true, 100, 500, 300, 100, true, SendMotion::Pop, SendReveal::Fade);
+    const auto revealing = messageEntrance(.4, true, true, SendMotion::Pop, SendReveal::Fade);
     assert(revealing.active && revealing.scale == 1 && revealing.reveal < 1);
     for (auto motion : {SendMotion::None, SendMotion::Flight, SendMotion::Rise, SendMotion::Pop,
                         SendMotion::Slide})
         for (auto reveal : {SendReveal::None, SendReveal::Fade}) {
             const double lifetime = std::max(messageMotionDuration(motion),
                                              reveal == SendReveal::None ? 0 : sendRevealDuration);
-            const auto sample = messageEntrance(.1, true, 100, 500, 300, 100, true, motion, reveal);
-            assert(sample.active == (lifetime > .1));
+            const auto sample = messageEntrance(.1, true, true, motion, reveal);
+            const bool moves = motion != SendMotion::None && motion != SendMotion::Flight;
+            assert(sample.active == (moves || reveal == SendReveal::Fade));
             assert(sample.reveal ==
                    (reveal == SendReveal::None ? 1.f : float(.1 / sendRevealDuration)));
-            if (motion == SendMotion::None)
+            if (!moves)
                 assert(sample.x == 0 && sample.y == 0 && sample.scale == 1);
             if (motion == SendMotion::Rise)
                 assert(sample.x == 0 && sample.y > 0 && sample.y < 18 && sample.scale == 1);
@@ -392,38 +439,28 @@ int main() {
                 assert(sample.x == 0 && sample.y == 0 && sample.scale > .92f);
             if (motion == SendMotion::Slide)
                 assert(sample.x > 0 && sample.x < 24 && sample.y == 0 && sample.scale == 1);
-            const auto settled =
-                messageEntrance(lifetime, true, 100, 500, 300, 100, true, motion, reveal);
-            assert(!settled.active && settled.x == 0 && settled.y == 0 && settled.scale == 1 &&
-                   settled.reveal == 1);
-            const auto disabled =
-                messageEntrance(.1, true, 100, 500, 300, 100, false, motion, reveal);
-            assert(!disabled.active && disabled.scale == 1 && disabled.reveal == 1);
-            const auto received =
-                messageEntrance(.1, false, 100, 500, 300, 100, true, motion, reveal);
+            assertSettled(messageEntrance(lifetime, true, true, motion, reveal));
+            assertSettled(messageEntrance(.1, true, false, motion, reveal));
+            const auto received = messageEntrance(.1, false, true, motion, reveal);
             assert(received.active && received.x == 0 && received.y == 0 && received.scale < 1 &&
                    received.reveal == 1);
         }
-    for (double age :
-         {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
-        const auto invalid = messageEntrance(age, true, 100, 500, 300, 100, true);
-        assert(!invalid.active && invalid.x == 0 && invalid.y == 0 && invalid.scale == 1 &&
-               invalid.reveal == 1);
+    for (double age : {-1., std::numeric_limits<double>::infinity(),
+                       std::numeric_limits<double>::quiet_NaN()}) {
+        const auto invalid = composerHandoff(age);
+        assert(!invalid.active && invalid.opacity == 0);
+        assertSettled(messageEntrance(age, true, true, SendMotion::Pop, SendReveal::Fade));
     }
-    const auto assertSettled = [](const MessageEntrance &value) {
-        assert(!value.active && value.x == 0 && value.y == 0 && value.scale == 1 &&
-               value.reveal == 1);
-    };
     // Incoming choices are independent of the composer choices and of each other.
     for (auto motion : {SendMotion::None, SendMotion::Rise, SendMotion::Pop, SendMotion::Slide})
         for (auto reveal : {SendReveal::None, SendReveal::Fade}) {
             for (float milliseconds : {100.f, 550.f, 2000.f}) {
                 const double duration = messageIncomingDuration(milliseconds);
                 const auto sample =
-                    messageEntrance(duration / 2, false, 0, 0, 0, 0, true, SendMotion::Flight,
+                    messageEntrance(duration / 2, false, true, SendMotion::Flight,
                                     SendReveal::Fade, motion, reveal, milliseconds);
                 const auto alternate =
-                    messageEntrance(duration / 2, false, 999, -999, 42, 24, true, SendMotion::None,
+                    messageEntrance(duration / 2, false, true, SendMotion::None,
                                     SendReveal::None, motion, reveal, milliseconds);
                 assert(sample.x == alternate.x && sample.y == alternate.y &&
                        sample.scale == alternate.scale && sample.reveal == alternate.reveal &&
@@ -440,31 +477,30 @@ int main() {
                 if (motion == SendMotion::Slide)
                     assert(sample.x == 12 && sample.y == 0 && sample.scale == 1);
                 const auto opaque =
-                    messageEntrance(duration / 2, false, 0, 0, 0, 0, true, SendMotion::None,
+                    messageEntrance(duration / 2, false, true, SendMotion::None,
                                     SendReveal::None, motion, SendReveal::None, milliseconds);
                 assert(sample.x == opaque.x && sample.y == opaque.y &&
                        sample.scale == opaque.scale);
                 for (double age :
                      {-1., duration, duration + 1., std::numeric_limits<double>::quiet_NaN(),
                       std::numeric_limits<double>::infinity()})
-                    assertSettled(messageEntrance(age, false, 0, 0, 0, 0, true, SendMotion::None,
+                    assertSettled(messageEntrance(age, false, true, SendMotion::None,
                                                   SendReveal::None, motion, reveal, milliseconds));
-                assertSettled(messageEntrance(duration / 2, false, 0, 0, 0, 0, false,
-                                              SendMotion::None, SendReveal::None, motion, reveal,
-                                              milliseconds));
+                assertSettled(messageEntrance(duration / 2, false, false, SendMotion::None,
+                                              SendReveal::None, motion, reveal, milliseconds));
                 // Incoming preferences never change outgoing motion or reveal.
                 const auto outgoing =
-                    messageEntrance(.2, true, 100, 500, 300, 100, true, SendMotion::Flight,
+                    messageEntrance(.2, true, true, SendMotion::Rise,
                                     SendReveal::Fade, motion, reveal, milliseconds);
-                const auto legacy = messageEntrance(.2, true, 100, 500, 300, 100, true,
-                                                    SendMotion::Flight, SendReveal::Fade);
+                const auto legacy =
+                    messageEntrance(.2, true, true, SendMotion::Rise, SendReveal::Fade);
                 assert(outgoing.x == legacy.x && outgoing.y == legacy.y &&
                        outgoing.scale == legacy.scale && outgoing.reveal == legacy.reveal &&
                        outgoing.active == legacy.active);
             }
         }
-    // Incoming Flight is never a composer flight, even for a malformed stored enum.
-    assertSettled(messageEntrance(0, false, 100, 500, 300, 100, true, SendMotion::Flight,
+    // A malformed incoming Flight preference still leaves the row in place.
+    assertSettled(messageEntrance(0, false, true, SendMotion::Flight,
                                   SendReveal::Fade, SendMotion::Flight, SendReveal::None));
     assert(messageIncomingDuration(-100) == .1 && messageIncomingDuration(0) == .1);
     assert(messageIncomingDuration(10000) == 2);
@@ -473,16 +509,10 @@ int main() {
           -std::numeric_limits<float>::infinity()}) {
         assert(messageIncomingDuration(invalid) == incomingDuration);
         const auto received =
-            messageEntrance(incomingDuration / 2, false, 0, 0, 0, 0, true, SendMotion::None,
+            messageEntrance(incomingDuration / 2, false, true, SendMotion::None,
                             SendReveal::None, SendMotion::Slide, SendReveal::Fade, invalid);
         assert(received.active && received.x == 12 && received.reveal == .5f);
-        const auto flight = messageEntrance(.1, true, invalid, 0, 0, 0, true);
-        assert(std::isfinite(flight.x) && std::isfinite(flight.y) && flight.x == 0 &&
-               flight.y == 0);
     }
-    const auto extreme = messageEntrance(0, true, std::numeric_limits<float>::max(), 0,
-                                         -std::numeric_limits<float>::max(), 0, true);
-    assert(std::isfinite(extreme.x) && std::isfinite(extreme.y));
 #ifdef BLASTIRC_FX_INTEGRATION
     effectsIntegrationCheck();
 #endif

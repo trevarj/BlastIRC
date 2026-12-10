@@ -422,6 +422,7 @@ struct EditorStore::Impl {
         bool pasteTargetValid();
         void insertPaste();
         void sendPaste();
+        std::optional<SendHandoff> sendHandoff() const;
         void cancelPaste(bool restoreFocus = true);
         void toggleFormatting();
         void resetFormattingMotion();
@@ -513,7 +514,7 @@ struct EditorStore::Impl {
     bool valid(std::string_view, std::string_view);
     bool insert(PaneState &, std::string_view);
     bool execute(std::string_view, PaneState &);
-    void send(PaneState &, Draft &);
+    void send(PaneState &, Draft &, const Composer *);
     void paste(Composer &);
     bool permitted(const Buffer &, std::string_view) const;
 };
@@ -888,7 +889,7 @@ bool EditorStore::Impl::permitted(const Buffer &b, std::string_view tag) const {
     return n != model.networks.end() && n->second.caps.contains("message-tags") &&
            irc::clientTagAllowed(n->second.clientTagDeny, tag);
 }
-void EditorStore::Impl::send(PaneState &pane, Draft &d) {
+void EditorStore::Impl::send(PaneState &pane, Draft &d, const Composer *composer) {
     if (!composerWritable(model, pane.buffer))
         return;
     if (d.state.preeditBase || d.state.preeditLength || d.state.preeditCaretHidden) {
@@ -927,6 +928,8 @@ void EditorStore::Impl::send(PaneState &pane, Draft &d) {
             outgoing.extra = source->id;
         outgoing.attributes.emplace("reply-nick", source->nick);
     }
+    if (composer)
+        outgoing.handoff = composer->sendHandoff();
     // Dispatch re-evaluates capabilities and builds any fallback prefix from this raw body.
     model.actions.push_back(std::move(outgoing));
     d.history.push_back(text);
@@ -1171,7 +1174,7 @@ bool EditorStore::Impl::execute(std::string_view op, PaneState &pane) {
     auto &d = draft(pane.buffer);
     recover(pane.buffer, d);
     if (op == "send") {
-        send(pane, d);
+        send(pane, d, view == views.end() ? nullptr : *view);
         return true;
     }
     if (op == "undo" || op == "redo") {
@@ -2243,6 +2246,17 @@ void EditorStore::Impl::Composer::insertPaste() {
     else
         pasteError = owner.model.status;
 }
+std::optional<SendHandoff> EditorStore::Impl::Composer::sendHandoff() const {
+    const auto &settings = owner.model.settings;
+    if (settings.sendMotion != SendMotion::Flight || settings.fx == FxLevel::Off ||
+        settings.reducedMotion || buffer != pane.buffer || !parent() || !visibleInScene(*this) ||
+        width() <= 0 || height() <= 0)
+        return {};
+    SendHandoff handoff{pane.id};
+    float bottom;
+    Node::transformedBounds(this, handoff.left, handoff.top, handoff.right, bottom);
+    return handoff;
+}
 void EditorStore::Impl::Composer::sendPaste() {
     if (!pasteTargetValid())
         return;
@@ -2250,12 +2264,15 @@ void EditorStore::Impl::Composer::sendPaste() {
         pasteError = "Invalid clipboard text; nothing was sent.";
         return;
     }
+    const auto handoff = sendHandoff();
     std::string_view remaining = paste;
     while (!remaining.empty()) {
         const auto end = remaining.find('\n');
         const auto line = remaining.substr(0, end);
         if (!line.empty())
-            owner.model.actions.push_back({"send", buffer, std::string(line), {}});
+            owner.model.actions.push_back(
+                {.type = "send", .buffer = buffer, .text = std::string(line), .extra = {},
+                 .handoff = handoff});
         if (end == std::string_view::npos)
             break;
         remaining.remove_prefix(end + 1);

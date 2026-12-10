@@ -1574,15 +1574,18 @@ struct ApplicationRegression {
         app.model.settings.typingSend = false;
         app.savingAllowed_ = true;
         app.model.settings.foolRules.push_back({"ParentNick", server.name, FoolDisplay::Minimized});
+        const SendHandoff composer{2, 100, 420, 655};
         Action localReply{"send", origin, "raw reply body", {}};
         localReply.attributes["reply-nick"] = "ParentNick";
+        localReply.handoff = composer;
         app.action(localReply);
         const auto replyFrame = peer.read();
         assert(replyFrame.command == "PRIVMSG" &&
                replyFrame.params == vector<string>({"#origin", "ParentNick: raw reply body"}) &&
                !replyFrame.tags.contains("+reply"));
         drain();
-        assert(app.model.buffers.at(origin).messages.back().text == "ParentNick: raw reply body");
+        assert(app.model.buffers.at(origin).messages.back().text == "ParentNick: raw reply body" &&
+               app.model.buffers.at(origin).messages.back().handoff == composer);
         setFoolRule(app.model, {"ParentNick", server.name, FoolDisplay::Hidden});
         app.model.settings.bufferFools[origin] = true;
         localReply.text = "stale hidden reply";
@@ -1598,7 +1601,8 @@ struct ApplicationRegression {
         }
         app.action({"send", origin, "**literal by default**", {}});
         peer.expect("PRIVMSG", {"#origin", "**literal by default**"});
-        app.command(app.model.buffers.at(origin), "/format **first**\n$isecond$i");
+        app.action({.type = "command", .buffer = origin, .text = "/format **first**\n$isecond$i",
+                    .extra = {}, .handoff = composer});
         peer.expect("PRIVMSG", {"#origin", "\x02" "first\x02"});
         peer.expect("PRIVMSG", {"#origin", "\x1dsecond\x1d"});
         app.model.settings.typedFormatting = TypedFormatting::All;
@@ -1606,7 +1610,8 @@ struct ApplicationRegression {
         peer.expect("PRIVMSG", {"#origin", "\x02" "automatic\x02"});
         app.command(app.model.buffers.at(origin), "/plain  **untouched**");
         peer.expect("PRIVMSG", {"#origin", " **untouched**"});
-        app.command(app.model.buffers.at(origin), "/msg NickServ IDENTIFY **secret** $b");
+        app.action({.type = "command", .buffer = origin, .text = "/msg NickServ IDENTIFY **secret** $b",
+                    .extra = {}, .handoff = composer});
         peer.expect("PRIVMSG", {"NickServ", "IDENTIFY **secret** $b"});
         app.command(app.model.buffers.at(app.model.activeBuffer), "/format IDENTIFY **secret** $b");
         peer.expect("PRIVMSG", {"NickServ", "IDENTIFY **secret** $b"});
@@ -1614,6 +1619,16 @@ struct ApplicationRegression {
         peer.expect("PRIVMSG", {"#origin", "**raw command**"});
         app.model.settings.typedFormatting = TypedFormatting::Off;
         drain();
+        const auto handoffFor = [&](const string &id, std::string_view text) {
+            const auto &rows = app.model.buffers.at(id).messages;
+            const auto row = std::ranges::find(rows, text, &Message::text);
+            assert(row != rows.end());
+            return row->handoff;
+        };
+        assert(handoffFor(origin, "\x02" "first\x02") == composer &&
+               !handoffFor(origin, "\x1dsecond\x1d"));
+        assert(!handoffFor(app.model.activeBuffer, "IDENTIFY **secret** $b") &&
+               !handoffFor(origin, "**literal by default**"));
         app.savingAllowed_ = true;
         auto &originChat = app.model.buffers.at(origin);
         originChat.joined = true;
@@ -1630,7 +1645,7 @@ struct ApplicationRegression {
                std::any_of(restart.buffers.at(origin).messages.begin(),
                            restart.buffers.at(origin).messages.end(), [](const auto &m) {
                                return m.text == "ParentNick: raw reply body" && !m.pending &&
-                                      m.sendStatus == SendStatus::Sent;
+                                      m.sendStatus == SendStatus::Sent && !m.handoff;
                            }));
         Event rejected;
         rejected.type = "error";
@@ -2786,6 +2801,39 @@ struct ApplicationRegression {
                other.messages.front().sendStatus == SendStatus::None &&
                other.messages.front().activity == ActivityKind::None &&
                other.draft == otherAdmission.text + "\nnewer disconnected draft");
+
+        app.model.activeBuffer = room.id;
+        app.model.effects.clear();
+        Event first = admission;
+        first.text = "first part";
+        first.label = "multipart-cue";
+        first.tags = {{"pending", "1"}, {"submission", first.label}};
+        Event second = first;
+        second.text = "second part";
+        second.label += ".part1";
+        second.tags["submission-complete"] = "1";
+        second.tags["submission-parts"] = "2";
+        app.reduce(first);
+        app.reduce(second);
+        assert(room.messages.size() == 2 && app.model.effects.size() == 1 &&
+               app.model.effects.front().type == "send" && !app.model.effects.front().silent &&
+               app.model.effects.front().id == room.messages.front().id);
+        first.tags.clear();
+        first.id = "multipart-cue-first";
+        second.tags.clear();
+        second.id = "multipart-cue-second";
+        app.reduce(first);
+        app.reduce(second);
+        assert(room.messages.size() == 2 && room.messages.front().id == first.id &&
+               room.messages.back().id == second.id &&
+               room.messages.back().sendStatus == SendStatus::Confirmed &&
+               app.model.effects.size() == 1);
+        Event fromOtherClient = first;
+        fromOtherClient.label.clear();
+        fromOtherClient.id = "other-client-cue";
+        fromOtherClient.text = "sent from another client";
+        app.reduce(fromOtherClient);
+        assert(app.model.effects.size() == 2 && app.model.effects.back().type == "message");
     }
     static void metadataStartup() {
         RenameDrainPeer peer;
@@ -6775,12 +6823,132 @@ struct ApplicationRegression {
         app.reduce(end);
         assert(!app.historyPages_.contains(owner));
     }
+    static void startupHistoryEcho() {
+        const string config = std::getenv("XDG_CONFIG_HOME");
+        const string data = std::getenv("XDG_DATA_HOME");
+        const auto home = std::filesystem::path(data) / "startup-history-echo";
+        assert(setenv("XDG_CONFIG_HOME", home.c_str(), 1) == 0);
+        assert(setenv("XDG_DATA_HOME", home.c_str(), 1) == 0);
+
+        const auto ownRow = [](const Buffer &room) {
+            auto row = tiedHistoryRow(room, "");
+            row.tags.clear();
+            row.nick = "Me";
+            row.own = true;
+            return row;
+        };
+        const string roomId = "startup-echo/#room";
+        Event cached;
+        string cachedId, newId;
+        int64_t cachedSequence = 0, newSequence = 0;
+        {
+            Application app;
+            app.model.settings.retentionDays = 0;
+            app.storage_.saveSettings(app.model.settings);
+            auto &room = app.buffer("startup-echo", "#room");
+            cached = ownRow(room);
+            cached.text = "already in the cache";
+            cached.time = "2026-11-01T00:00:00.923456789Z";
+            cached.label = "original-submission";
+            completeOwnedHistory(app, room, cached, "initial-history");
+            assert(room.messages.size() == 1);
+            cachedId = room.messages.front().id;
+            cachedSequence = room.messages.front().storageSequence;
+            assert(cachedId.starts_with("local:") && cachedSequence > 0);
+        }
+
+        for (const string owner : {"startup-history-1", "startup-history-2"}) {
+            Application app;
+            auto &room = app.model.buffers.at(roomId);
+            if (newId.empty())
+                assertHistoryIds(room.messages, {cachedId});
+            else
+                assertHistoryIds(room.messages, {newId, cachedId});
+            auto unseen = ownRow(room);
+            unseen.text = "previously missing from the cache";
+            auto replay = cached;
+            // Neither wire message had a label of its own; both inherit the request label.
+            unseen.label = replay.label = owner;
+            completeTiedHistory(app, room, {unseen, replay}, HistoryDirection::Latest, owner);
+            assert(room.messages.size() == 2);
+            if (newId.empty()) {
+                newId = room.messages.front().id;
+                newSequence = room.messages.front().storageSequence;
+                assert(newId.starts_with("local:") && newId != cachedId && newSequence > 0 &&
+                       newSequence != cachedSequence);
+            }
+            const auto checkRows = [&](const auto &rows) {
+                assertHistoryIds(rows, {newId, cachedId});
+                assert(rows[0].text == unseen.text && rows[0].time == unseen.time &&
+                       rows[0].label.empty() && rows[0].storageSequence == newSequence);
+                assert(rows[1].text == cached.text && rows[1].time == cached.time &&
+                       rows[1].label == cached.label && rows[1].storageSequence == cachedSequence);
+                for (const auto &row : rows)
+                    assert(row.own && !row.pending && row.sendStatus == SendStatus::Confirmed);
+            };
+            checkRows(room.messages);
+            Storage reopened;
+            checkRows(reopened.history(room.id, -1));
+        }
+
+        {
+            Application app;
+            auto &room = app.buffer("startup-echo", "#replies");
+            auto replay = ownRow(room);
+            replay.text = "same anonymous reply text";
+            replay.reply = "retained-parent";
+            Message retained;
+            retained.id = "local:unloaded-own";
+            retained.nick = replay.nick;
+            retained.text = replay.text;
+            retained.time = replay.time;
+            retained.timestamp = replay.timestamp;
+            retained.reply = replay.reply;
+            retained.own = true;
+            app.storage_.append(room.id, retained, {}, 0, true, &room);
+            const auto identity = app.storage_.messagePosition(room.id, retained.id);
+            assert(identity && room.messages.empty());
+
+            const string owner = "own-replies-history";
+            replay.label = owner;
+            auto otherReply = replay;
+            otherReply.reply = "different-parent";
+            auto firstWire = replay;
+            firstWire.text = "same authoritative reply text";
+            firstWire.id = firstWire.tags["msgid"] = "wire-first";
+            auto secondWire = firstWire;
+            secondWire.id = secondWire.tags["msgid"] = "wire-second";
+            completeTiedHistory(app, room, {replay, otherReply, firstWire, secondWire},
+                                HistoryDirection::Around, owner);
+            assert(room.messages.size() == 4 && room.messages[1].id.starts_with("local:") &&
+                   room.messages[1].id != retained.id);
+            const vector<string> expected{retained.id, room.messages[1].id, firstWire.id,
+                                          secondWire.id};
+            const auto checkRows = [&](const auto &rows) {
+                assertHistoryIds(rows, expected);
+                assert(rows[0].storageSequence == identity->first &&
+                       rows[0].reply == replay.reply && rows[0].text == replay.text &&
+                       rows[0].own && rows[0].sendStatus == SendStatus::Confirmed);
+                assert(rows[1].reply == otherReply.reply && rows[1].text == replay.text);
+                for (const auto i : {2, 3})
+                    assert(rows[i].text == firstWire.text && rows[i].reply == firstWire.reply &&
+                           rows[i].time == firstWire.time);
+            };
+            checkRows(room.messages);
+            Storage reopened;
+            checkRows(reopened.history(room.id, -1));
+        }
+        assert(setenv("XDG_CONFIG_HOME", config.c_str(), 1) == 0);
+        assert(setenv("XDG_DATA_HOME", data.c_str(), 1) == 0);
+    }
+
     static void idlessReplayReusesUnloadedServerRow() {
         Application app;
         app.model = Model{};
         app.messageCount_ = 0;
         app.activity_.clear();
         app.model.settings.retentionDays = 0;
+        app.storage_.prune(app.model.settings);
         auto &room = app.buffer("idless-retained-replay", "#room");
         auto replay = tiedHistoryRow(room, "canonical-wire-id");
         replay.reply = "retained-parent";
@@ -8955,6 +9123,7 @@ struct ApplicationRegression {
         sameTimestampLatestThenOwnedBefore();
         textReactionAnnotations();
         idlessReplayReusesUnloadedServerRow();
+        startupHistoryEcho();
         sameTimestampCanonicalContextAndConfirmedOverlap();
         sameTimestampRankReconciliationRollback();
         unknownTimeAroundPreservesNativeOrder();
@@ -9639,6 +9808,10 @@ int main() {
         blast::ApplicationRegression::unlabeledChannelToolsLifecycle("reopen-before-324");
         blast::ApplicationRegression::unlabeledChannelToolsLifecycle("closed-324-before-329");
         blast::ApplicationRegression::unlabeledChannelToolsLifecycle("closed-mid-ban-with-mode-reopen");
+    } else if (std::getenv("BLAST_TEST_HISTORY_ECHO")) {
+        blast::ApplicationRegression::startupHistoryEcho();
+        blast::ApplicationRegression::idlessReplayReusesUnloadedServerRow();
+        blast::ApplicationRegression::sendStatuses();
     } else if (std::getenv("BLAST_TEST_COLLECTIONS"))
         blast::ApplicationRegression::collections();
     else {

@@ -1346,6 +1346,8 @@ void parseSettings(const toml::table &document, Settings &settings, bool &migrat
         exactField(*row, "typing_sounds", settings.typingSounds);
         if (const auto *cues = table(*row, "cues")) {
             for (const auto &[name, value] : *cues) {
+                if (name.str() == "echo")
+                    continue;
                 const auto *cue = value.as_table();
                 if (!cue)
                     invalid("audio.cues." + string(name.str()), "a table");
@@ -1742,10 +1744,10 @@ void serverNanoseconds(sqlite3_context *context, int, sqlite3_value **values) {
 Settings defaultSettings() {
     Settings settings;
     for (const char *cue :
-         {"kick",   "ban",    "netsplit", "mention",    "reaction",  "redact", "join",
-          "part",   "quit",   "unread",   "disconnect", "send",      "echo",   "message",
-          "action", "notice", "boom",     "rumble",     "ding",      "blip",   "tick",
-          "whoosh", "click",  "pop",      "hush",       "power_down"})
+         {"kick",   "ban",  "netsplit", "mention",    "reaction", "redact",  "join",
+          "part",   "quit", "unread",   "disconnect", "send",     "message", "action",
+          "notice", "boom", "rumble",   "ding",       "blip",     "tick",    "whoosh",
+          "click",  "pop",  "hush",     "power_down"})
         settings.cues.emplace(cue, Cue{});
     settings.bindings = defaultBindings();
     return settings;
@@ -3350,8 +3352,8 @@ std::optional<Message> Storage::historyReplay(const string &buffer, const Messag
                   "MIN(seq) END FROM (SELECT seq FROM messages WHERE buffer=? AND sort_time=? "
                   "AND time=? AND nick=? AND text=? AND reply=? AND own=? AND action=? "
                   "AND timestamp=sort_time AND pending=0 AND deleted=0 AND presence=0 AND "
-                  "local_echo=0 AND activity=0 AND id<>'' AND substr(id,1,6) NOT IN "
-                  "('local:','local-') LIMIT 2))");
+                  "local_echo=0 AND activity=0 AND id<>'' AND "
+                  "(own=1 OR substr(id,1,6) NOT IN ('local:','local-')) LIMIT 2))");
     query.bind(1, buffer);
     query.bind(2, time->seconds);
     query.bind(3, message.time);

@@ -92,8 +92,6 @@ class TranscriptView final : public Node {
     void setReadEligible(bool eligible);
     // Focus suppresses the visit separator, independently of whether history is read.
     void setWindowActive(bool active);
-    // Actual native composer top-center, in scene-logical coordinates.
-    void setComposerOrigin(float sceneX, float sceneY);
     void setContextInset(float replyInset = 0);
     // Pane-owned overlay, detached before its native subtree is retired.
     void setMotionHost(Node *host);

@@ -2036,6 +2036,7 @@ struct Ui::Impl::PaneView final : Node {
                 : 0;
         const float historyHeight = std::max(0.f, available - composerCardHeight - composerGap);
         const float composerY = top + historyHeight + composerGap;
+        place(*motionHost, 0, 0, width(), height());
         place(*transcript, left, top, innerWidth, historyHeight);
         transcript->setContextInset(std::max(0.f, replySpace - composerGap - composerPadding));
         place(*replyHost, left,
@@ -2047,12 +2048,8 @@ struct Ui::Impl::PaneView final : Node {
         // setSize would pin this content-sized Flex to its previous measured height.
         composer->arrange(renderer,
                           {left, composerY + composerPadding, innerWidth, composerHeight});
-        float composerLeft = 0, composerTop = 0, composerRight = 0, composerBottom = 0;
-        Node::transformedBounds(composer, composerLeft, composerTop, composerRight, composerBottom);
-        transcript->setComposerOrigin((composerLeft + composerRight) * .5f, composerTop);
         welcomeScroll->setContentScale(s);
         place(*welcomeScroll, left, top, std::min(innerWidth, 600 * s), available);
-        place(*motionHost, 0, 0, width(), height());
         Node::doLayout(renderer);
     }
 };

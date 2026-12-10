@@ -4601,7 +4601,6 @@ void messageIdentityRevision(TranscriptTestRenderer &renderer) {
            dispatcher.focusedArea() == reaction->inputArea());
     model.actions.clear();
     for (const bool relabel : {true, false}) {
-        const std::string oldID = echo.id;
         assert(view.handleKey({.sym = XKB_KEY_Home, .pressed = true}));
         auto *scroll = find<ScrollView>(view);
         assert(scroll);
@@ -4613,13 +4612,6 @@ void messageIdentityRevision(TranscriptTestRenderer &renderer) {
             echo.id += ":next";
         ++buffer.messagesRevision;
         ++model.now;
-        blast::Event echoed{};
-        echoed.type = "echo";
-        echoed.server = buffer.server;
-        echoed.target = buffer.target;
-        echoed.id = oldID;
-        model.effects.clear();
-        model.effects.push_back(std::move(echoed));
         arrange();
         reaction = find<Button>(body(view, echo.text).content);
         assert(reaction && dispatcher.focusedArea() == reaction->inputArea());
@@ -4630,7 +4622,6 @@ void messageIdentityRevision(TranscriptTestRenderer &renderer) {
                model.actions.back().text == "👍" && model.actions.back().extra == echo.id);
         model.actions.clear();
     }
-    model.effects.clear();
     dispatcher.setFocus(input->inputArea());
     echo.reactions["👍"].push_back("NewPeer");
     arrange();
@@ -7759,13 +7750,9 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
         blast::PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
         Clipboard clipboard;
         MenuHost host;
-        Node motionHost;
-        motionHost.setSize(800, 700);
         blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
         view.setPopupContext(&host);
         const LayoutRect viewport{17, 23, 700, 300};
-        view.setComposerOrigin(367, 340);
-        view.setMotionHost(&motionHost);
         const auto arrange = [&] {
             view.sync();
             view.arrange(renderer, viewport);
@@ -7785,7 +7772,7 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
         const float rowHeight = rendered.row.height();
         const float textX = rendered.text.x(), textY = rendered.text.y();
         if (traditional) {
-            assert(!rendered.row.clipChildren() && !rendered.row.hitTestVisible());
+            assert(!rendered.row.clipChildren() && rendered.row.hitTestVisible() == own);
             assert(rendered.content.parent()->clipChildren());
             assert(!find<blast::MaterialNode>(rendered.content)->visible());
         }
@@ -7793,15 +7780,10 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
         assert(date);
         float dateX, dateY;
         Node::absolutePosition(date, dateX, dateY);
-        if (own && !traditional) {
-            float x, y;
-            const auto *surface = bubbleSurface(rendered);
-            Node::mapToScene(surface, surface->width() * .5f, surface->height() * .5f, x, y);
-            near(x, 367);
-            near(y, 340);
-        } else if (own) {
+        if (own) {
             near(rendered.content.x(), 0);
-            assert(rendered.content.y() > 0); // Flight becomes a row-clipped rise.
+            near(rendered.content.y(), 0);
+            assert(rendered.row.hitTestVisible());
         } else {
             assert(rendered.content.x() > 0);
             near(rendered.content.y(), 0);
@@ -7815,8 +7797,7 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
         Node::absolutePosition(date, stillX, stillY);
         near(stillX, dateX);
         near(stillY, dateY);
-        const float inFlightDistance =
-            std::hypot(body(view, message.text).content.x(), body(view, message.text).content.y());
+        const float inFlightOpacity = body(view, message.text).content.opacity();
         if (!own && !traditional) {
             const auto moving = body(view, message.text);
             auto *surface = bubbleSurface(moving);
@@ -7846,7 +7827,9 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
             model.now += .1;
             arrange();
             const auto echo = body(view, message.text);
-            assert(std::hypot(echo.content.x(), echo.content.y()) < inFlightDistance);
+            near(echo.content.x(), 0);
+            near(echo.content.y(), 0);
+            assert(echo.content.opacity() > inFlightOpacity);
         }
         model.now = 11;
         arrange();
@@ -7890,9 +7873,7 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
             near(body(view, message.text).content.opacity(), settledOpacity);
         }
         assert(model.actions.empty());
-        view.setMotionHost(nullptr);
-        if (traditional || !own) {
-            // Pop uses the native content transform and does not need a composer host.
+        {
             model.settings.sendMotion = model.settings.incomingMotion = blast::SendMotion::Pop;
             model.settings.sendReveal = model.settings.incomingReveal = blast::SendReveal::None;
             model.settings.incomingDurationMs = 280;
@@ -7910,7 +7891,7 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
             near(pop.content.scaleX(), initialScale);
             near(pop.content.scaleY(), initialScale);
             near(pop.content.opacity(), 1);
-            assert(pop.row.hitTestVisible() == !traditional && motionHost.children().empty());
+            assert(pop.row.hitTestVisible() == (!traditional && !own));
             const auto *material = find<blast::MaterialNode>(pop.content);
             assert(material);
             float originX = material->x() + material->width() * .5f;
@@ -7957,12 +7938,11 @@ void independentSendEffects(TranscriptTestRenderer &renderer) {
     for (const auto &[motion, reveal] : {std::pair{SendMotion::Flight, SendReveal::None},
                                          std::pair{SendMotion::Flight, SendReveal::Fade},
                                          std::pair{SendMotion::Pop, SendReveal::Fade},
+                                         std::pair{SendMotion::None, SendReveal::Fade},
                                          std::pair{SendMotion::None, SendReveal::None}}) {
         blast::Model model;
         model.now = 20;
-        model.settings.avatars = false;
         model.settings.fx = blast::FxLevel::Full;
-        model.settings.reducedMotion = false;
         model.settings.sendMotion = motion;
         model.settings.sendReveal = reveal;
         blast::Theme theme;
@@ -7972,17 +7952,7 @@ void independentSendEffects(TranscriptTestRenderer &renderer) {
         buffer.kind = "query";
         blast::PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
         Clipboard clipboard;
-        Node motionHost;
-        motionHost.setPosition(7, 11);
-        motionHost.setSize(800, 700);
-        motionHost.setClipChildren(true);
         blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
-        view.setMotionHost(&motionHost);
-        Input composer;
-        composer.arrange(renderer, {17, 340, 700, 40});
-        const auto input = sceneBounds(composer);
-        const float originX = input.x + input.width * .5f, originY = input.y;
-        view.setComposerOrigin(originX, originY);
         const auto arrange = [&] {
             view.sync();
             view.arrange(renderer, {17, 23, 700, 300});
@@ -7995,68 +7965,189 @@ void independentSendEffects(TranscriptTestRenderer &renderer) {
         message.own = message.pending = true;
         message.arrival = model.now;
         buffer.messages.push_back(message);
-        arrange();
-        if (motion != SendMotion::None) {
-            struct Sample {
-                float x, y, scaleX, scaleY;
-            };
-            const auto inspect = [&](float opacity) -> Sample {
-                const auto rendered = body(view, message.text);
-                assert(motionHost.children().size() == 1);
-                auto *proxy = find<RenderProxyNode>(motionHost);
-                assert(proxy && proxy->source() == &rendered.content && !proxy->hitTestVisible());
-                assert(proxy->children().empty() && !proxy->pixelPartitionClip());
-                const auto noPartitions = [](auto &&self, const Node &node) -> void {
-                    assert(!node.pixelPartitionClip());
-                    for (const auto &child : node.children())
-                        self(self, *child);
-                };
-                noPartitions(noPartitions, rendered.content);
-                near(rendered.content.opacity(), 0);
-                assert(!rendered.row.hitTestVisible());
-                near(proxy->opacity(), opacity);
-                const auto *surface = bubbleSurface(rendered);
-                assert(surface);
-                near(proxy->transformOriginX(), surface->x() + surface->width() * .5f);
-                near(proxy->transformOriginY(), surface->y() + surface->height() * .5f);
-                float centerX, centerY;
-                Node::mapToScene(&motionHost, proxy->x() + proxy->transformOriginX(),
-                                 proxy->y() + proxy->transformOriginY(), centerX, centerY);
-                return {centerX, centerY, proxy->scaleX(), proxy->scaleY()};
-            };
-            const auto start = inspect(reveal == SendReveal::Fade ? 0.f : 1.f);
-            if (motion == SendMotion::Flight) {
-                near(start.x, originX);
-                near(start.y, originY);
-                near(start.scaleX, 1);
-                near(start.scaleY, 1);
-            } else {
-                near(start.scaleX, .92f);
-                near(start.scaleY, .92f);
-            }
-            model.now += .15;
+        const auto inspect = [&](float opacity, float scale, bool interactive) {
             arrange();
-            const auto moving = inspect(reveal == SendReveal::Fade ? 1.f / 3.f : 1.f);
-            if (motion == SendMotion::Flight) {
-                assert(moving.y < start.y);
-            } else {
-                near(moving.x, start.x);
-                near(moving.y, start.y);
-                model.now += .25;
-                arrange();
-                near(inspect(.4f / .45f).scaleX, 1); // Fade outlasts Pop.
-            }
-            model.now = 20.46;
-            arrange();
+            const auto rendered = body(view, message.text);
+            near(rendered.content.x(), 0);
+            near(rendered.content.y(), 0);
+            near(rendered.content.opacity(), opacity);
+            near(rendered.content.scaleX(), scale);
+            assert(rendered.row.hitTestVisible() == interactive);
+        };
+        const bool pop = motion == SendMotion::Pop;
+        inspect(reveal == SendReveal::Fade ? 0.f : 1.f, pop ? .92f : 1.f, !pop);
+        model.now += .40;
+        inspect(reveal == SendReveal::Fade ? .4f / .45f : 1.f, 1, !pop);
+        model.now += .06;
+        inspect(1, 1, true);
+    }
+}
+
+void composerSendHandoff(TranscriptTestRenderer &renderer) {
+    using blast::MessageLayout;
+    struct Case {
+        MessageLayout layout;
+        float width, zoom;
+    };
+    for (const auto [layout, width, zoom] :
+         {Case{MessageLayout::Bubbles, 700, 1}, Case{MessageLayout::Irc, 700, 1},
+          Case{MessageLayout::Irc, 260, 1.35f}, Case{MessageLayout::Stacked, 700, 1},
+          Case{MessageLayout::Stacked, 260, 1.35f}}) {
+        blast::Model model;
+        model.now = 30;
+        model.settings.fx = blast::FxLevel::Full;
+        model.settings.scale = zoom;
+        blast::Theme theme;
+        theme.update(model);
+        auto &buffer = model.buffers["handoff"];
+        buffer.id = buffer.target = "handoff";
+        buffer.kind = "channel";
+        model.settings.messageLayouts[buffer.id] = layout;
+        for (int i = 0; i < 22; ++i) {
+            blast::Message history;
+            history.id = std::to_string(i);
+            history.nick = "Peer";
+            history.text = "Earlier message " + history.id;
+            history.history = true;
+            buffer.messages.push_back(std::move(history));
         }
-        assert(motionHost.children().empty());
-        const auto restored = body(view, message.text);
-        near(restored.content.x(), 0);
-        near(restored.content.y(), 0);
-        near(restored.content.opacity(), 1);
-        assert(restored.row.hitTestVisible());
-        assert(model.actions.empty());
+        blast::PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
+        blast::PaneState otherPane{.id = 2, .buffer = buffer.id, .reply = {}};
+        Clipboard clipboard;
+        Node host, otherHost;
+        host.setPosition(7, 11);
+        host.setSize(width + 20, 410);
+        otherHost.setSize(width + 40, 410);
+        blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+        blast::TranscriptView other(model, otherPane, clipboard, [](auto) {}, [](auto) {});
+        view.setMotionHost(&host);
+        other.setMotionHost(&otherHost);
+        const LayoutRect viewport{17, 23, width, 300};
+        const blast::SendHandoff origin{pane.id, 17, 17 + width, 340};
+        const auto arrange = [&] {
+            view.sync();
+            view.arrange(renderer, viewport);
+            other.sync();
+            other.arrange(renderer, viewport);
+        };
+        const auto marker = [](Node &overlay) {
+            auto *rect = find<RectNode>(overlay);
+            return rect && rect->visible() ? rect : nullptr;
+        };
+        const auto append = [&](const char *id, std::optional<blast::SendHandoff> source,
+                                bool history = false) {
+            blast::Message message;
+            message.id = message.label = id;
+            message.nick = "HandoffSender";
+            message.text = id;
+            message.own = true;
+            message.history = history;
+            message.sendStatus = history ? blast::SendStatus::Confirmed : blast::SendStatus::Queued;
+            message.timestamp = 1'700'000'000;
+            message.pending = !history;
+            message.arrival = model.now;
+            message.handoff = source;
+            buffer.messages.push_back(std::move(message));
+            ++buffer.messagesRevision;
+        };
+        arrange();
+        append("HandoffPayload", origin);
+        auto &local = buffer.messages.back();
+        local.reply = "21";
+        local.text += "\nA second line in this reply.";
+        arrange();
+        const bool bubbles = layout == MessageLayout::Bubbles;
+        const bool stacked = layout == MessageLayout::Stacked;
+        const auto *launch = marker(host);
+        assert(launch && !launch->hitTestVisible() && !marker(otherHost));
+        const auto start = sceneBounds(*launch);
+        const auto first = body(view, "HandoffPayload");
+        const auto initialBody = sceneBounds(first.body);
+        if (stacked) {
+            assert(start.height > 3 * start.width);
+            assert(start.y > initialBody.y && start.y < initialBody.y + 42 * zoom);
+        } else {
+            const auto clip = nativeHistoryClip(view);
+            near(start.y + start.height * .5f,
+                 bubbles ? origin.top : clip.y + clip.height - start.height * .5f);
+        }
+        const auto initialRow = sceneBounds(first.row);
+        near(first.content.opacity(), bubbles ? 1.f : .52f);
+        assert(first.row.hitTestVisible());
+        model.now += .08;
+        local.id = "server-echo";
+        local.pending = false;
+        local.sendStatus = blast::SendStatus::Confirmed;
+        local.handoff.reset();
+        ++buffer.messagesRevision;
+        arrange();
+        assert(marker(host) && !marker(otherHost));
+        const auto middle = sceneBounds(*marker(host));
+        assert(middle.y < start.y);
+        assert(stacked ? middle.width > start.width : middle.width < start.width);
+        const auto confirmed = body(view, "HandoffPayload");
+        const auto confirmedBody = sceneBounds(confirmed.body);
+        near(confirmedBody.x, initialBody.x);
+        near(confirmedBody.y, initialBody.y);
+        near(sceneBounds(confirmed.row).height, initialRow.height);
+        assert(confirmed.row.hitTestVisible());
+        model.now += .13;
+        arrange();
+        assert(marker(host));
+        const auto landing = sceneBounds(*marker(host));
+        if (bubbles) {
+            const auto edge = sceneBounds(*bubbleSurface(body(view, "HandoffPayload")));
+            assert(std::abs(landing.y + landing.height - edge.y - edge.height) < .6f);
+        } else {
+            assert(landing.x + landing.width <= confirmedBody.x && landing.y >= confirmedBody.y &&
+                   landing.y < confirmedBody.y + 24 * zoom);
+            if (stacked)
+                assert(landing.width > 2 * landing.height);
+        }
+
+        model.now += .01;
+        append("NewestHandoff", origin);
+        arrange();
+        assert(marker(host) && sceneBounds(*marker(host)).y > landing.y && !marker(otherHost));
+        assert(view.scrollToBoundary(false));
+        arrange();
+        assert(!marker(host));
+        assert(view.scrollToBoundary(true));
+        arrange();
+        assert(!marker(host));
+
+        for (const bool reduced : {false, true}) {
+            model.now += .3;
+            append(reduced ? "ReducedHandoff" : "OffHandoff", origin);
+            arrange();
+            assert(marker(host));
+            if (reduced)
+                model.settings.reducedMotion = true;
+            else
+                model.settings.fx = blast::FxLevel::Off;
+            arrange();
+            assert(!marker(host));
+            model.settings.reducedMotion = false;
+            model.settings.fx = blast::FxLevel::Full;
+            arrange();
+            assert(!marker(host));
+        }
+        append("OwnFromAnotherClient", std::nullopt);
+        arrange();
+        assert(!marker(host) && body(view, "OwnFromAnotherClient").row.hitTestVisible());
+        append("ReplayedHandoff", origin, true);
+        arrange();
+        assert(!marker(host));
+        append("BeforeSwitch", origin);
+        arrange();
+        assert(marker(host));
+        pane.buffer.clear();
+        arrange();
+        pane.buffer = buffer.id;
+        arrange();
+        assert(!marker(host));
         view.setMotionHost(nullptr);
+        other.setMotionHost(nullptr);
     }
 }
 
@@ -11926,6 +12017,7 @@ void runTranscriptCheck() {
     messageEntranceLifecycle(renderer);
     persistentMentions(renderer);
     independentSendEffects(renderer);
+    composerSendHandoff(renderer);
     cappedTranscriptBodies(renderer);
     typingFooterGeometry(renderer);
     transcriptPointerCursors(renderer);

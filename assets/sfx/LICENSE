@@ -1,9 +1,10 @@
 BlastIRC original sound set
 
 boom.ogg, rumble.ogg, blip.ogg, whoosh.ogg, pop.ogg, hush.ogg,
-power_down.ogg, keytap.ogg, keytap_space.ogg, keytap_delete.ogg, and
-keytap_delete_word.ogg were synthesized for BlastIRC by assets/generate-sfx.mjs.
-They contain no samples, recordings, melodies, or other third-party material.
+power_down.ogg, keytap.ogg, keytap_space.ogg, keytap_delete.ogg,
+keytap_delete_word.ogg, felt_send.ogg, felt_receive.ogg, and felt_mention.ogg
+were synthesized for BlastIRC by assets/generate-sfx.mjs. They contain no
+third-party material; the felt cues use original melodies.
 
 To the extent possible under law, the creators have waived all copyright
 and related or neighboring rights to these sound assets and their synthesis

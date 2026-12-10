@@ -743,6 +743,8 @@ void Application::renameBuffer(string oldId, string target) {
     if (savingAllowed_)
         storedMarker = storage_.renameBuffer(oldId, id);
     auto source = std::move(old->second);
+    for (auto &row : source.messages)
+        row.handoff.reset();
     model.buffers.erase(old);
     for (auto &[bufferId, retained] : model.buffers)
         if (retained.searchSource == oldId)
@@ -940,8 +942,10 @@ void Application::renameBuffer(string oldId, string target) {
         pending_.insert(std::move(node));
     }
     for (auto &[label, queued] : queuedSends_)
-        if (queued.buffer == oldId)
+        if (queued.buffer == oldId) {
             queued.buffer = id;
+            queued.handoff.reset();
+        }
     for (auto i = activity_.begin(); i != activity_.end();) {
         if (!i->first.starts_with(oldId + "\n")) {
             ++i;
@@ -975,8 +979,10 @@ void Application::renameBuffer(string oldId, string target) {
             value = id;
     }
     const auto remapAction = [&](Action &action) {
-        if (action.buffer == oldId)
+        if (action.buffer == oldId) {
             action.buffer = id;
+            action.handoff.reset();
+        }
         if (action.type == "sidebar-move-chat" && action.text == oldId)
             action.text = id;
     };
@@ -1740,8 +1746,8 @@ bool Application::insert(Buffer &b, Message m, bool persist, const string &compl
             std::find_if(b.messages.begin(), b.messages.end(), [&](const auto &old) {
                 return !old.pending && old.timestamp == m.timestamp && old.time == m.time &&
                        fold(b.server, old.nick) == fold(b.server, m.nick) && old.text == m.text &&
-                       old.action == m.action && old.presence == m.presence &&
-                       old.activity == m.activity &&
+                       (!m.own || (old.own && old.reply == m.reply)) && old.action == m.action &&
+                       old.presence == m.presence && old.activity == m.activity &&
                        (old.id.starts_with("local:") || m.id.empty() || m.id.starts_with("local:"));
             });
         if (duplicate != b.messages.end()) {
@@ -1927,6 +1933,10 @@ void Application::receive(Event e) {
         insert(results, std::move(m), false);
         return;
     }
+    if (e.history)
+        if (const auto owner = e.tags.find("history-owner");
+            owner != e.tags.end() && e.label == owner->second)
+            e.label.clear();
     auto routedQueue =
         flag(e, "pending") ? queuedSends_.find(tag(e, "submission")) : queuedSends_.end();
     if (routedQueue == queuedSends_.end() && e.own && !e.history && !e.label.empty())
@@ -2120,8 +2130,6 @@ void Application::receive(Event e) {
                 old->time = e.time;
             old->text = e.text;
             old->reply = e.reply.empty() ? old->reply : e.reply;
-            e.id = old->id;
-            e.type = "echo";
             if (wasRead)
                 b.readMarker = old->time.empty() ? "local:" + old->id : old->time;
             const string completed = confirmQueuedSend(b, old->label);
@@ -2193,7 +2201,6 @@ void Application::receive(Event e) {
                 }
                 reviseMessages(b);
             }
-            effect(e, b);
             recount(b);
             if (firstAdmission)
                 applyAnnotation();
@@ -2236,6 +2243,9 @@ void Application::receive(Event e) {
     m.pending = pending;
     m.sendStatus = !m.own ? SendStatus::None : pending ? SendStatus::Queued : SendStatus::Confirmed;
     m.action = e.type == "action";
+    if (pending && m.own && !m.history && queued != queuedSends_.end() &&
+        queued->second.buffer == b.id && !queued->second.recovered)
+        m.handoff = std::exchange(queued->second.handoff, std::nullopt);
     if (!m.own && b.kind != "server") {
         m.mention = actualNickMention(m.text, network.nick, network.caseMapping);
         if (m.mention)
@@ -2315,7 +2325,8 @@ void Application::receive(Event e) {
         e.type = "send";
     else if (mention && !foolish)
         e.type = "mention";
-    effect(e, b);
+    if (!pending || submission.empty() || e.label == submission)
+        effect(e, b);
     const bool chat = (b.kind == "channel" || b.kind == "query") &&
                       (e.type == "message" || e.type == "action" || mention);
     if (chat && !foolish && !e.history && !e.own &&
@@ -3757,7 +3768,8 @@ void Application::clear(Buffer *b) {
 }
 void Application::send(Buffer &b, const string &text, const string &reply, bool isAction,
                        const string &origin, const string &fallbackNick,
-                       std::optional<TypedFormatting> formatting, const string &commandText) {
+                       std::optional<TypedFormatting> formatting, const string &commandText,
+                       std::optional<SendHandoff> handoff) {
     if (text.empty())
         return;
     const string actionText = isAction ? "/me " + text : string{};
@@ -3802,9 +3814,10 @@ void Application::send(Buffer &b, const string &text, const string &reply, bool 
         formatted = formatTypedBody(text, mode);
     const string &body = formatted ? *formatted : text;
     const string label = localId();
-    queuedSends_.emplace(label, QueuedSend{b.id, recovered, sequence_});
+    auto &queued = queuedSends_.emplace(label, QueuedSend{b.id, recovered, sequence_}).first->second;
+    queued.handoff = handoff;
     try {
-        queuedSends_.at(label).preserveRaw =
+        queued.preserveRaw =
             !fallbackNick.empty() || !commandText.empty() || (formatted && *formatted != text);
         if (savingAllowed_)
             storage_.queueSend(b, label, recovered);
@@ -4254,7 +4267,7 @@ void Application::updateWhois(const Event &e, const CommandOrigin &origin) {
     if (flag(e, "command-complete"))
         finishWhois({});
 }
-void Application::command(Buffer &b, const string &input) {
+void Application::command(Buffer &b, const string &input, std::optional<SendHandoff> handoff) {
     std::string_view formattedBody = input;
     if (formattedBody.starts_with('/'))
         formattedBody.remove_prefix(1);
@@ -4270,7 +4283,7 @@ void Application::command(Buffer &b, const string &input) {
             return;
         }
         send(b, string(formattedBody), {}, false, b.id, {},
-             format ? TypedFormatting::All : TypedFormatting::Off, input);
+             format ? TypedFormatting::All : TypedFormatting::Off, input, handoff);
         return;
     }
     if (unsafeLine(input)) {
@@ -4349,7 +4362,7 @@ void Application::command(Buffer &b, const string &input) {
             report("Usage: /me action (in a conversation)", b.server, b.id);
             return;
         }
-        send(b, args, {}, true, b.id);
+        send(b, args, {}, true, b.id, {}, {}, {}, handoff);
         return;
     }
     if (name == "MSG" || name == "QUERY") {
@@ -4362,7 +4375,7 @@ void Application::command(Buffer &b, const string &input) {
         model.activeBuffer = query.id;
         requestHistory(query, "", true);
         if (!text.empty())
-            send(query, text, {}, false, b.id);
+            send(query, text, {}, false, b.id, {}, {}, {}, query.id == b.id ? handoff : std::nullopt);
         return;
     }
     if (!c) {
@@ -5541,7 +5554,7 @@ void Application::action(const Action &a) {
         return;
     }
     if (a.type == "command") {
-        command(*b, a.text);
+        command(*b, a.text, a.handoff);
         return;
     }
     if (a.type == "read") {
@@ -5551,7 +5564,7 @@ void Application::action(const Action &a) {
     if (a.type == "send") {
         const auto fallback = a.attributes.find("reply-nick");
         send(*b, a.text, a.extra, false, "",
-             fallback == a.attributes.end() ? string{} : fallback->second);
+             fallback == a.attributes.end() ? string{} : fallback->second, {}, {}, a.handoff);
         return;
     }
     if (a.type == "typing") {

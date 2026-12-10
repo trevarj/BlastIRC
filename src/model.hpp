@@ -97,14 +97,14 @@ struct ConnectionSetup {
 enum class LocalData { ChatHistory, ServerLogs, Drafts, Connections, Preferences, Cache, All };
 enum class CueSound { Soft, Clear, Bubble, WoodTap, Marimba, Chime };
 inline constexpr std::pair<const char *, const char *> cueSoundOptions[] = {
-    {"soft", "Soft"},         {"clear", "Clear"},     {"bubble", "Bubble"},
+    {"soft", "Felt Relay"},   {"clear", "Clear"},     {"bubble", "Bubble"},
     {"wood-tap", "Wood Tap"}, {"marimba", "Marimba"}, {"chime", "Chime"},
 };
 static_assert(std::size(cueSoundOptions) == std::size_t(CueSound::Chime) + 1);
 inline constexpr std::array<std::string_view, 3> chatSoundEvents{"message", "send", "mention"};
-inline constexpr std::array<std::string_view, 16> soundEvents{
-    "action",     "ban",   "disconnect", "echo",   "join", "kick", "mention", "message",
-    "netsplit",   "notice", "part",      "quit",   "reaction", "redact", "send", "unread",
+inline constexpr std::array<std::string_view, 15> soundEvents{
+    "action", "ban",  "disconnect", "join",     "kick",   "mention", "message", "netsplit",
+    "notice", "part", "quit",       "reaction", "redact", "send",    "unread",
 };
 inline bool hasCueSoundChoice(std::string_view event) {
     return std::ranges::find(soundEvents, event) != soundEvents.end();
@@ -257,6 +257,11 @@ enum class Collection { Search, Bookmarks, Reactions };
 // Sent means the full IRC frame was written, not delivered or read by a recipient.
 enum class SendStatus { None, Queued, Sent, Confirmed, Unknown };
 enum class ActivityKind { None, Join, Part, Quit, Nick };
+struct SendHandoff {
+    uint64_t pane = 0;
+    float left = 0, right = 0, top = 0;
+    bool operator==(const SendHandoff &) const = default;
+};
 struct Message {
     string id, nick, text, time, reply, label, activityTarget;
     string sourceBuffer, sourceId, sourceServer, sourceTarget;
@@ -273,6 +278,7 @@ struct Message {
     bool own = false, history = false, pending = false, deleted = false, mention = false,
          action = false, presence = false, timestampFromHistory = false;
     map<string, vector<string>> reactions;
+    std::optional<SendHandoff> handoff{};
     bool operator==(const Message &) const = default;
 };
 using MessageReadKey = std::tuple<int64_t, int64_t, int64_t, int64_t>;
@@ -548,6 +554,7 @@ struct Action {
     uint64_t requestId = 0;
     map<string, string> attributes{};
     std::optional<UploadFileIdentity> dccFile{};
+    std::optional<SendHandoff> handoff{};
 };
 struct SettingsSaveResult {
     uint64_t requestId = 0;

@@ -381,6 +381,7 @@ if get_option('tests')
   test('presence-reducer', application_check, env: ['BLAST_TEST_PRESENCE=1'])
   test('chat_collections', application_check, env: ['BLAST_TEST_COLLECTIONS=1'])
   test('composer_wire', application_check, env: ['BLAST_TEST_COMPOSER_WIRE=1'])
+  test('history_echo', application_check, env: ['BLAST_TEST_HISTORY_ECHO=1'])
   test('channel_reducer', application_check, env: ['BLAST_TEST_CHANNELS=1'])
   test('dcc_application', application_check, env: ['BLAST_TEST_DCC=1'])
 

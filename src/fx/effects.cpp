@@ -134,9 +134,11 @@ float random01() {
 float random(float low, float high) { return low + (high - low) * random01(); }
 enum class Effect { None, Kick, Split, React, Redact, Join, Part, Disconnect };
 constexpr const char *baseClipNames[] = {
-    "boom", "rumble", "ding", "blip", "tick", "whoosh", "click", "pop", "hush", "power_down",
-    "keytap", "keytap_space", "keytap_delete", "keytap_delete_word", "tick_clear", "click_clear",
-    "ding_clear",
+    "boom",         "rumble",       "blip",          "tick",
+    "whoosh",       "pop",          "hush",          "power_down",
+    "keytap",       "keytap_space", "keytap_delete", "keytap_delete_word",
+    "tick_clear",   "click_clear",  "ding_clear",    "felt_send",
+    "felt_receive", "felt_mention",
 };
 constexpr auto firstSharedSound = std::size_t(CueSound::Bubble);
 constexpr auto sharedClipOffset = std::size(baseClipNames) - firstSharedSound;
@@ -159,25 +161,25 @@ struct Directive {
     std::string clipKey;
     std::size_t clip, clearClip;
 
-    Directive(const char *type, Effect motion, const char *soft, const char *clear = nullptr)
-        : event(type), effect(motion), clipKey(soft), clip(clipIndex(soft)),
+    Directive(const char *type, Effect motion, const char *soft, const char *clear = nullptr,
+              const char *legacyKey = nullptr)
+        : event(type), effect(motion), clipKey(legacyKey ? legacyKey : soft), clip(clipIndex(soft)),
           clearClip(clear ? clipIndex(clear) : clip) {}
 };
 const Directive director[] = {{"kick", Effect::Kick, "boom"},
                               {"ban", Effect::Kick, "boom"},
                               {"netsplit", Effect::Split, "rumble"},
-                              {"mention", Effect::None, "ding", "ding_clear"},
+                              {"mention", Effect::None, "felt_mention", "ding_clear", "ding"},
                               {"reaction", Effect::React, "pop"},
                               {"redact", Effect::Redact, "hush"},
                               {"join", Effect::Join, "blip"},
                               {"part", Effect::Part, "whoosh"},
                               {"quit", Effect::Part, "whoosh"},
-                              {"send", Effect::None, "click", "click_clear"},
-                              {"echo", Effect::None, "tick"},
+                              {"send", Effect::None, "felt_send", "click_clear", "click"},
                               {"unread", Effect::None, "tick"},
                               {"disconnect", Effect::Disconnect, "power_down"},
-                              {"message", Effect::None, "tick", "tick_clear"},
-                              {"action", Effect::None, "tick"},
+                              {"message", Effect::None, "felt_receive", "tick_clear", "tick"},
+                              {"action", Effect::None, "felt_receive", "tick", "tick"},
                               {"notice", Effect::None, "tick"}};
 struct NativeState {
     GLint framebuffer = 0;
@@ -402,6 +404,7 @@ struct Effects::Impl {
     };
     std::array<Voice, 24> voices;
     std::array<double, std::size(director)> lastCue;
+    double lastReceive = -100;
     std::size_t voiceCursor = 0;
     bool audioInitialized = false, mixerInitialized = false;
     std::string audioError;
@@ -578,10 +581,14 @@ struct Effects::Impl {
         const auto [config, choice] = cue(s, d);
         if (!config.enabled || config.volume <= 0)
             return;
-        // ponytail: the existing per-cue 45ms budget caps burst spam within 24 voices.
-        if (now - lastCue[index] < .045)
-            return;
-        lastCue[index] = now;
+        if (d.event == "message" || d.event == "action") {
+            if (now - std::exchange(lastReceive, now) < .45)
+                return;
+        } else {
+            if (now - lastCue[index] < (d.event == "mention" ? 2 : .045))
+                return;
+            lastCue[index] = now;
+        }
         auto *clip = cueAudio(d, choice);
         if (!clip)
             return;
@@ -597,12 +604,17 @@ struct Effects::Impl {
             return;
         MIX_StopTrack(voice->track, 0);
         MIX_SetTrackAudio(voice->track, clip);
+        const bool felt = choice == CueSound::Soft && (d.clip == clipIndex("felt_send") ||
+                                                       d.clip == clipIndex("felt_receive") ||
+                                                       d.clip == clipIndex("felt_mention"));
         float variation = 1;
-        if (s.pitchVariation == "natural")
-            variation = random(.96f, 1.04f);
-        else if (s.pitchVariation == "musical") {
-            constexpr float semitones[] = {-.12f, 0, .12f};
-            variation = std::pow(2.f, semitones[static_cast<unsigned>(random01() * 2.999f)]);
+        if (!felt) {
+            if (s.pitchVariation == "natural")
+                variation = random(.96f, 1.04f);
+            else if (s.pitchVariation == "musical") {
+                constexpr float semitones[] = {-.12f, 0, .12f};
+                variation = std::pow(2.f, semitones[static_cast<unsigned>(random01() * 2.999f)]);
+            }
         }
         MIX_SetTrackGain(voice->track, std::clamp(config.volume, 0.f, 1.f));
         MIX_SetTrackFrequencyRatio(voice->track, std::clamp(config.pitch * variation, .25f, 4.f));

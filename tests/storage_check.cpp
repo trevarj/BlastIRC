@@ -4198,13 +4198,22 @@ int main(int argc, char **argv) {
             }
             assert(failed && contents(file) == source);
         }
-        {
+        for (const char *choice : {"", "sound = 'marimba'\n"}) {
             const auto file = config / "settings.toml";
-            std::ofstream(file) << "[audio.cues.message]\nsound = 'soft'\n";
+            const string source = string("[audio.cues.echo]\nenabled = true\nvolume = 0.5\n"
+                                         "pitch = 1.0\n") +
+                                  choice + "[audio.cues.message]\nsound = 'soft'\nvolume = 0.75\n";
+            std::ofstream(file) << source;
             Storage storage;
             Model actual;
             storage.load(actual);
-            assert(actual.settings.cues.at("message").sound == CueSound::Soft);
+            assert(!actual.settings.cues.contains("echo") &&
+                   actual.settings.cues.at("message").sound == CueSound::Soft &&
+                   actual.settings.cues.at("message").volume == .75f && contents(file) == source);
+            storage.saveSettings(actual.settings);
+            const auto saved = toml::parse(contents(file));
+            assert(!saved["audio"]["cues"]["echo"] &&
+                   saved["audio"]["cues"]["message"]["volume"].value<double>() == .75);
         }
         for (const auto &[event, sound] :
              {std::pair{"message", "'Clear'"}, std::pair{"send", "1"},

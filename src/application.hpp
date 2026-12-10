@@ -66,6 +66,7 @@ class Application {
         set<string> confirmed{};  // Actual own echoes, never the visual pending timeout.
         bool preserveRaw = false; // Reply prefixes and typed formatting are wire-only.
         set<string> written{}; // Completed no-echo writes, distinct from server acknowledgements.
+        std::optional<SendHandoff> handoff{};
     };
     struct HistoryPage {
         HistoryRequest request;
@@ -257,7 +258,7 @@ class Application {
     void clearLoaded(Buffer &, bool preserveRecovery);
     void action(const Action &);
     void dispatchActions();
-    void command(Buffer &, const string &);
+    void command(Buffer &, const string &, std::optional<SendHandoff> handoff = {});
     void enqueueCommand(const Buffer &, const string &, const string &channelQuery = "",
                         const string &channelTarget = "", char listMode = '\0');
     void finishChannelQuery(const string &, const string &);
@@ -271,7 +272,8 @@ class Application {
     void finishWhois(const string &error);
     void send(Buffer &, const string &, const string &reply = "", bool action = false,
               const string &origin = "", const string &fallbackNick = "",
-              std::optional<TypedFormatting> formatting = {}, const string &commandText = "");
+              std::optional<TypedFormatting> formatting = {}, const string &commandText = "",
+              std::optional<SendHandoff> handoff = {});
     bool recoverQueuedSends(const Event &, const string &reason);
     string confirmQueuedSend(const Buffer &, const string &label);
     bool failedSubmission(const string &label) const;

@@ -1950,8 +1950,7 @@ void runSettingsCheck() {
     alpha.password = "alpha-server-secret";
     beta.password = "beta-server-secret";
     model.servers = {alpha, beta};
-    model.settings.bindings = defaultBindings();
-    model.settings.cues["mention"] = {true, .5f, 1.f};
+    model.settings = defaultSettings();
     model.networks[beta.name].state = "Ready";
     Theme theme;
     theme.update(model);
@@ -2557,7 +2556,7 @@ void runSettingsCheck() {
     auto *incomingMovement = named<Select>(dialogs, "Incoming movement");
     auto *incomingReveal = named<Select>(dialogs, "Incoming reveal");
     auto *incomingDuration = named<Slider>(dialogs, "Incoming duration (100–2000 ms)");
-    assert(movement->selectedText() == "Flight" && reveal->selectedText() == "None" &&
+    assert(movement->selectedText() == "Composer handoff" && reveal->selectedText() == "None" &&
            model.settings.sendMotion == SendMotion::Flight &&
            model.settings.sendReveal == SendReveal::None);
     assert(incomingMovement->selectedText() == "Pop · short zoom" &&
@@ -2626,6 +2625,19 @@ void runSettingsCheck() {
            model.settings.cursorShape == "box" && model.settings.cursorSmoothBlinkMs == 625);
 
     category("Sounds");
+    for (const char *name : {"Message sound", "Send sound", "Mention sound"})
+        assert(named<Select>(dialogs, name)->selectedText() == "Felt Relay");
+    assert(named<Select>(dialogs, "Join sound")->selectedText() == "Default");
+    auto *mentionSound = named<Select>(dialogs, "Mention sound");
+    mentionSound->setSelectedIndex(1);
+    assert(mentionSound->selectedText() == "Clear" &&
+           model.settings.cues.at("mention").sound == CueSound::Clear);
+    mentionSound->setSelectedIndex(2);
+    assert(mentionSound->selectedText() == "Bubble" &&
+           model.settings.cues.at("mention").sound == CueSound::Bubble);
+    mentionSound->setSelectedIndex(0);
+    assert(mentionSound->selectedText() == "Felt Relay" &&
+           model.settings.cues.at("mention").sound == CueSound::Soft);
     activate(dispatcher, *named<Toggle>(dialogs, "Sound enabled"));
     named<Slider>(dialogs, "Master volume")->setValue(.7);
     search("Mention volume");

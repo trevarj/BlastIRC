@@ -2835,7 +2835,8 @@ struct Dialogs::Impl {
         label(*motion, "Effects Off pauses motion and sound; Reduced motion pauses animations "
                        "only, and both keep your saved preferences.");
         auto *sending = section("effects.sending", "Sending");
-        static constexpr const char *movements[] = {"None", "Flight", "Rise", "Pop", "Slide"};
+        static constexpr const char *movements[] = {"None", "Composer handoff", "Rise", "Pop",
+                                                    "Slide"};
         select(
             *sending, "Sending movement", {std::begin(movements), std::end(movements)},
             movements[std::clamp(int(model.settings.sendMotion), 0, int(std::size(movements)) - 1)],
@@ -2850,8 +2851,9 @@ struct Dialogs::Impl {
                    if (index < std::size(reveals))
                        model.settings.sendReveal = SendReveal(index);
                });
-        label(*sending, "Movement changes how a sent message arrives. Fade is optional and "
-                        "can be used with or without movement.");
+        label(*sending, "Composer handoff moves a brief marker from the composer to the sent "
+                        "message without moving the row. Fade can reveal the row with or without "
+                        "movement.");
         auto *incoming = section("effects.receiving", "Receiving");
         static constexpr SendMotion incomingValues[] = {SendMotion::None, SendMotion::Rise,
                                                         SendMotion::Pop, SendMotion::Slide};

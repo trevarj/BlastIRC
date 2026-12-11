@@ -4,6 +4,7 @@
 #include "../render/graphics.hpp"
 #include "../theme/theme.hpp"
 #include "media_player.hpp"
+#include "presentation.hpp"
 #include <GLES2/gl2.h>
 #include <algorithm>
 #include <cctype>
@@ -62,8 +63,8 @@ class PreviewInfoText final : public Input {
     }
     void textInputApplyEdit(const TextInputEdit &) override {}
 };
-template <class T> T *child(Node &parent) {
-    auto node = std::make_unique<T>();
+template <class T, class... Args> T *child(Node &parent, Args &&...args) {
+    auto node = std::make_unique<T>(std::forward<Args>(args)...);
     auto *ptr = node.get();
     parent.addChild(std::move(node));
     return ptr;
@@ -284,6 +285,11 @@ std::string clockText(double seconds) {
     std::snprintf(text, sizeof text, "%u:%02u", n / 60, n % 60);
     return text;
 }
+bool isMedia(PreviewKind kind) { return kind == PreviewKind::Audio || kind == PreviewKind::Video; }
+const char *mediaName(PreviewKind kind) { return kind == PreviewKind::Audio ? "audio" : "video"; }
+std::string downloadPercent(const PreviewService::Progress &progress) {
+    return std::to_string(progress.received * 100 / progress.total) + "%";
+}
 } // namespace
 
 struct MediaPreviewController::Impl {
@@ -296,11 +302,13 @@ struct MediaPreviewController::Impl {
         std::shared_ptr<const PreviewAsset> asset;
         std::shared_ptr<const codecs::DecodedRasterAnimation> gif;
         std::uint64_t ticket = 0, assetRevision = 0;
+        std::optional<PreviewService::Progress> progress;
         std::optional<DecodedRasterImage> thumbnail;
         std::uint64_t decodedRevision = 0;
         bool confirmedLink = false;
         bool pending = false, fetched = false, automaticAllowed = true, needsConsent = false;
         bool proxyBlocked = false;
+        bool downloadCanceled = false;
         PreviewKind requestedKind = PreviewKind::Link;
         std::uint64_t lastUse = 0;
         unsigned attemptedKinds = 0, metadataImages = 0;
@@ -308,9 +316,10 @@ struct MediaPreviewController::Impl {
     struct Overlay final : Node {
         Impl &state;
         InputArea *blocker, *panel;
-        Box *background;
+        Box *background, *transferTrack, *transferFill;
         Image *image;
-        Label *title, *status;
+        LucideIcon *mediaIcon;
+        Label *title, *status, *transferDetail;
         Button *dismiss, *play, *consent;
         PreviewInfoText *info;
         Slider *seek, *volume;
@@ -321,6 +330,8 @@ struct MediaPreviewController::Impl {
         const PreviewAsset *shown = nullptr;
         float scale = 1;
         bool settingControls = false;
+        float transferFraction = -1;
+        bool transferFailed = false;
         explicit Overlay(Impl &s) : state(s) {
             setParticipatesInLayout(false);
             setZIndex(1100);
@@ -343,6 +354,16 @@ struct MediaPreviewController::Impl {
             image->setHitTestVisible(false);
             title = child<Label>(*panel);
             status = child<Label>(*panel);
+            transferDetail = child<Label>(*panel);
+            transferTrack = child<Box>(*panel);
+            transferFill = child<Box>(*transferTrack);
+            mediaIcon = child<LucideIcon>(*panel, "music");
+            for (auto *box : {transferTrack, transferFill})
+                box->setHitTestVisible(false);
+            transferDetail->setHitTestVisible(false);
+            mediaIcon->setHitTestVisible(false);
+            transferDetail->setVisible(false);
+            transferTrack->setVisible(false);
             info = child<PreviewInfoText>(*panel);
             info->inputArea()->setTabFocusKey("blastirc.media.info");
             info->setVisible(false);
@@ -388,6 +409,34 @@ struct MediaPreviewController::Impl {
             shown = nullptr;
             uploadedRevision = 0;
         }
+        void setTransferDetail(std::string text, float fraction = -1, bool failed = false) {
+            transferDetail->setVisible(!text.empty());
+            transferDetail->setText(std::move(text));
+            transferFraction = fraction;
+            transferTrack->setVisible(fraction >= 0);
+            transferFailed = failed;
+            markLayoutDirty();
+        }
+        void showTransfer(const Entry &entry) {
+            const auto *kind = mediaName(entry.kind);
+            dismiss->setText("Cancel");
+            if (!entry.progress) {
+                status->setText(entry.kind == PreviewKind::Audio ? "Audio queued" : "Video queued");
+                setTransferDetail("Waiting to download…");
+            } else if (const auto &p = *entry.progress; p.total && p.received >= p.total) {
+                status->setText(std::string("Preparing ") + kind + "…");
+                setTransferDetail({});
+            } else if (p.total) {
+                status->setText(std::string("Downloading ") + kind + " · " + downloadPercent(p));
+                setTransferDetail(transferByteCount(p.received) + " of " +
+                                      transferByteCount(p.total),
+                                  static_cast<float>(p.received) / static_cast<float>(p.total));
+            } else {
+                status->setText(std::string("Downloading ") + kind);
+                setTransferDetail(p.received ? transferByteCount(p.received) + " received"
+                                             : "Waiting for data…");
+            }
+        }
         void doInvalidateGpuResources(Renderer &) override {
             texture = {};
             shown = nullptr;
@@ -402,8 +451,15 @@ struct MediaPreviewController::Impl {
             renderer = &r;
             blocker->setSize(width(), height());
             const float margin = std::min({16 * scale, width() / 8, height() / 8});
-            const float w = std::max(0.f, std::min(1000 * scale, width() - 2 * margin));
-            const float h = std::max(0.f, std::min(740 * scale, height() - 2 * margin));
+            const bool media = isMedia(state.overlayKind) && !state.showingInfo;
+            const auto frame = state.player.frame();
+            const bool compact =
+                media && (state.overlayKind == PreviewKind::Audio || frame.empty());
+            const float w =
+                std::max(0.f, std::min((compact ? 480 : 1000) * scale, width() - 2 * margin));
+            const bool stacked = compact && w < 400 * scale;
+            const float h = std::max(0.f, std::min((compact ? (stacked ? 216 : 180) : 740) * scale,
+                                                   height() - 2 * margin));
             panel->setPosition((width() - w) / 2, (height() - h) / 2);
             panel->setSize(w, h);
             background->setSize(w, h);
@@ -411,24 +467,46 @@ struct MediaPreviewController::Impl {
             background->setFill(fill);
             const auto ink = themePairedForeground(fill, themeForegroundColor("on_surface"));
             background->setRadius(themeCornerRadius());
-            const float pad = std::min(12 * scale, w / 8), inner = std::max(0.f, w - 2 * pad);
-            for (auto *label : {title, status}) {
-                labelStyle(*label, Style::fontSizeCaption * scale, themeUiFont());
-                label->setColor(ink);
-                label->setMaxWidth(inner);
-            }
-            title->setPosition(pad, pad);
-            title->setMaxWidth(std::max(0.f, inner - 90 * scale));
-            dismiss->setPosition(std::max(pad, w - pad - 80 * scale), pad);
-            dismiss->setSize(80 * scale, 32 * scale);
-            const bool media =
-                state.overlayKind == PreviewKind::Audio || state.overlayKind == PreviewKind::Video;
+            const float pad = std::min((compact ? 16 : 12) * scale, w / 8);
+            const float inner = std::max(0.f, w - 2 * pad);
+            const float dismissWidth = std::min(80 * scale, inner);
+            const auto &font = themeUiFont();
+            labelStyle(*title, Style::fontSizeCaption * scale, font);
+            labelStyle(*status, (compact ? 18.f : Style::fontSizeCaption) * scale, font);
+            labelStyle(*transferDetail, Style::fontSizeCaption * scale, font, 3);
+            status->setColor(
+                transferFailed ? themePairedForeground(fill, themeForegroundColor("error")) : ink);
+            title->setColor(ink);
+            transferDetail->setColor(
+                themePairedForeground(fill, themeForegroundColor("on_surface_variant")));
+            mediaIcon->setVisible(media);
+            mediaIcon->setName(state.overlayKind == PreviewKind::Audio ? "music" : "video");
+            mediaIcon->setColor(themePairedForeground(fill, themeForegroundColor("primary")));
+            mediaIcon->setSize(20 * scale, 20 * scale);
+            mediaIcon->setPosition(pad, pad + 6 * scale);
+            const float titleInset = media ? 28 * scale : 0;
+            title->setPosition(pad + titleInset, pad + (media ? 7 * scale : 0));
+            title->setMaxWidth(std::max(0.f, inner - dismissWidth - titleInset - 10 * scale));
+            dismiss->setPosition(w - pad - dismissWidth, pad);
+            dismiss->setSize(dismissWidth, 32 * scale);
+            status->setMaxWidth(inner);
+            transferDetail->setMaxWidth(inner);
             const auto entry = state.entries.find(state.overlayId);
             const bool waiting = entry != state.entries.end() && entry->second.needsConsent;
             const float bottom = media || waiting ? 112 * scale : 40 * scale;
             image->setPosition(pad, 52 * scale);
             image->setSize(inner, std::max(0.f, h - 52 * scale - bottom));
-            status->setPosition(pad, std::max(0.f, h - bottom));
+            status->setPosition(pad, compact ? 58 * scale : std::max(0.f, h - bottom));
+            transferDetail->setPosition(pad, 86 * scale);
+            const float trackHeight = 4 * scale;
+            transferTrack->setPosition(pad, 112 * scale);
+            transferTrack->setSize(inner, trackHeight);
+            transferTrack->setRadius(trackHeight / 2);
+            transferTrack->setFill(themeForegroundColor("surface_variant"));
+            transferFill->setSize(inner * std::max(0.f, transferFraction), trackHeight);
+            transferFill->setRadius(trackHeight / 2);
+            transferFill->setFill(themePairedForeground(themeForegroundColor("surface_variant"),
+                                                        themeForegroundColor("primary")));
             info->setPosition(pad, 52 * scale);
             info->setSize(inner, std::max(0.f, h - 104 * scale));
             info->setFontSize(14 * scale);
@@ -442,11 +520,12 @@ struct MediaPreviewController::Impl {
                 Node::doLayout(r);
                 return;
             }
-            image->setVisible(true);
+            image->setVisible(!compact);
             status->setVisible(true);
-            play->setVisible(media && !waiting);
-            seek->setVisible(media && !waiting);
-            volume->setVisible(media && !waiting);
+            const bool playable = media && state.player.ready();
+            play->setVisible(playable);
+            seek->setVisible(playable);
+            volume->setVisible(playable);
             consent->setVisible(waiting && state.mode(entry->second.kind) != PreviewMode::Off);
             consent->setPosition(pad, std::max(0.f, h - 48 * scale));
             consent->setSize(std::min(inner, 240 * scale), 32 * scale);
@@ -457,11 +536,12 @@ struct MediaPreviewController::Impl {
                                                                             : "Load link preview");
             play->setPosition(pad, std::max(0.f, h - 48 * scale));
             play->setSize(80 * scale, 32 * scale);
-            seek->setPosition(pad + 92 * scale, std::max(0.f, h - 48 * scale));
-            seek->setSize(std::max(0.f, inner - 250 * scale), 32 * scale);
-            volume->setPosition(std::max(pad, w - pad - 140 * scale),
-                                std::max(0.f, h - 48 * scale));
-            volume->setSize(140 * scale, 32 * scale);
+            seek->setPosition(stacked ? pad : pad + 92 * scale,
+                              std::max(0.f, h - (stacked ? 88 : 48) * scale));
+            seek->setSize(stacked ? inner : std::max(0.f, inner - 250 * scale), 32 * scale);
+            const float volumeWidth = std::clamp(inner - 92 * scale, 0.f, 140 * scale);
+            volume->setPosition(w - pad - volumeWidth, std::max(0.f, h - 48 * scale));
+            volume->setSize(volumeWidth, 32 * scale);
             for (auto *button : {dismiss, play, consent})
                 button->setControlHeight(32 * scale);
             seek->setControlHeight(32 * scale);
@@ -477,8 +557,7 @@ struct MediaPreviewController::Impl {
                                        : "This image could not be decoded safely.");
                 shown = state.overlayAsset.get();
             }
-            const auto frame = state.player.frame();
-            if (media && !frame.empty() &&
+            if (!compact && media && !frame.empty() &&
                 (!texture.valid() || uploadedRevision != state.player.frameRevision())) {
                 // TextureManager mutates these GLES bindings; preserve the host renderer's state.
                 GLint binding = 0, unpack = 4;
@@ -574,6 +653,7 @@ struct MediaPreviewController::Impl {
             tickets.erase(entry.ticket);
         }
         entry.ticket = 0;
+        entry.progress.reset();
         entry.pending = false;
     }
     struct CardPin {
@@ -583,6 +663,11 @@ struct MediaPreviewController::Impl {
         GifPlayback *gif = nullptr;
     };
     std::vector<std::weak_ptr<CardPin>> cardPins;
+    void refreshCards(std::uint64_t id) {
+        for (const auto &weak : cardPins)
+            if (const auto pin = weak.lock(); pin && pin->id == id)
+                pin->node->markLayoutDirty();
+    }
     void releaseCardPins(std::uint64_t id) {
         for (const auto &weak : cardPins)
             if (auto pin = weak.lock(); pin && pin->id == id) {
@@ -685,6 +770,8 @@ struct MediaPreviewController::Impl {
         if (!prepareCapacity(entry))
             return;
         entry.needsConsent = false;
+        entry.downloadCanceled = false;
+        entry.progress.reset();
         entry.requestedKind = entry.kind;
         entry.lastUse = ++clock;
         entry.error.clear();
@@ -722,9 +809,14 @@ struct MediaPreviewController::Impl {
                 manager->cancelForOwner(overlay->panel);
             overlay->panel->setOpacity(1);
         }
-        if (restore && wasActive) {
-            if (auto it = entries.find(overlayId); it != entries.end())
-                cancel(it->second);
+        if (restore && wasActive && !showingInfo) {
+            if (auto it = entries.find(overlayId); it != entries.end()) {
+                auto &entry = it->second;
+                entry.downloadCanceled = entry.pending && isMedia(entry.requestedKind);
+                cancel(entry);
+                if (entry.downloadCanceled)
+                    refreshCards(overlayId);
+            }
         }
         player.close();
         overlayAsset.reset();
@@ -752,20 +844,32 @@ struct MediaPreviewController::Impl {
         overlayId = id;
         overlayKind = entry.kind;
         overlayAsset = entry.asset;
-        overlay->title->setText(entry.title.empty() ? entry.host : entry.title);
-        overlay->status->setText(entry.error.empty()
-                                     ? (entry.kind == PreviewKind::Image
-                                            ? "Loading image…"
-                                            : "Loading media… playback requires Play.")
-                                     : entry.error);
+        auto heading = entry.title.empty() ? entry.host : entry.title;
+        if (isMedia(entry.kind)) {
+            if (entry.title.empty()) {
+                const std::string_view origin(entry.origin);
+                const auto path = origin.substr(0, origin.find_first_of("?#"));
+                const auto slash = path.find_last_of('/');
+                if (slash != path.npos && slash > path.find("://") + 2 && slash + 1 < path.size())
+                    heading = path.substr(slash + 1);
+            }
+            heading.insert(0, entry.kind == PreviewKind::Audio ? "Audio · " : "Video · ");
+        }
+        overlay->title->setText(std::move(heading));
+        overlay->dismiss->setText("Close");
+        overlay->setTransferDetail({});
+        overlay->status->setText(entry.error.empty() ? "Loading preview…" : entry.error);
+        if (isMedia(entry.kind) && entry.pending)
+            overlay->showTransfer(entry);
         syncConsent(entry);
-        if (entry.asset && (entry.kind == PreviewKind::Audio || entry.kind == PreviewKind::Video))
+        if (entry.asset && isMedia(entry.kind))
             player.load(entry.asset, std::clamp(model.settings.previewMediaMaxSeconds, 1, 7200));
         overlay->setVisible(true);
         overlay->setHitTestVisible(true);
         overlay->markLayoutDirty();
         if (dispatcher)
-            dispatcher->setFocus(overlay->dismiss->inputArea());
+            dispatcher->setFocus(
+                (entry.needsConsent ? overlay->consent : overlay->dismiss)->inputArea());
         if (opening)
             beginOpening();
     }
@@ -782,6 +886,8 @@ struct MediaPreviewController::Impl {
         overlayId = id;
         showingInfo = true;
         overlay->title->setText("Info");
+        overlay->dismiss->setText("Close");
+        overlay->setTransferDetail({});
         std::string text = entry.original;
         if (!entry.title.empty())
             text += "\n\n" + entry.title;
@@ -1123,6 +1229,7 @@ void MediaPreviewController::update(float width, float height, float scale,
         auto &entry = it->second;
         entry.pending = false;
         entry.ticket = 0;
+        entry.progress.reset();
         entry.fetched = true;
         entry.error = std::move(result.error);
         if (result.kind == PreviewKind::Unsupported && entry.error.empty())
@@ -1169,7 +1276,8 @@ void MediaPreviewController::update(float width, float height, float scale,
             }
         }
         if (s.overlay->visible() && s.overlayId == it->first && !s.showingInfo) {
-            if (entry.asset || entry.needsConsent)
+            if (entry.asset || entry.needsConsent ||
+                (entry.pending && isMedia(entry.kind) && s.overlayKind != entry.kind))
                 s.show(it->first, entry);
             else if (!entry.error.empty())
                 s.overlay->status->setText(entry.error);
@@ -1177,6 +1285,21 @@ void MediaPreviewController::update(float width, float height, float scale,
                 s.info(it->first);
         }
         s.notify();
+    }
+    if (const auto progress = s.tickets.empty() ? std::nullopt : s.service.progress()) {
+        const auto ticket = s.tickets.find(progress->id);
+        const auto it =
+            ticket == s.tickets.end() ? s.entries.end() : s.entries.find(ticket->second);
+        if (it != s.entries.end()) {
+            auto &entry = it->second;
+            if (!entry.progress || entry.progress->received != progress->received ||
+                entry.progress->total != progress->total) {
+                entry.progress = progress;
+                if (s.overlay->visible() && s.overlayId == it->first && !s.showingInfo)
+                    s.overlay->showTransfer(entry);
+                s.refreshCards(it->first);
+            }
+        }
     }
     const bool overlayActive = active();
     if (s.windowActive) {
@@ -1195,19 +1318,32 @@ void MediaPreviewController::update(float width, float height, float scale,
     }
     if (overlayActive) {
         s.player.poll();
-        if (!s.showingInfo &&
-            (s.overlayKind == PreviewKind::Audio || s.overlayKind == PreviewKind::Video)) {
-            auto it = s.entries.find(s.overlayId);
+        const auto it = s.entries.find(s.overlayId);
+        if (!s.showingInfo && isMedia(s.overlayKind) && it != s.entries.end() &&
+            !it->second.pending && !it->second.needsConsent) {
+            auto &entry = it->second;
             const auto duration = s.player.duration();
-            if (it != s.entries.end() && duration > 0)
-                it->second.duration = duration;
-            const auto fetchError = it == s.entries.end() ? std::string{} : it->second.error;
-            s.overlay->status->setText(!fetchError.empty()         ? fetchError
-                                       : !s.player.error().empty() ? s.player.error()
-                                       : !s.player.loaded()
-                                           ? "Loading media… playback requires Play."
-                                           : clockText(s.player.position()) + " / " +
-                                                 clockText(s.player.duration()) + " · Volume");
+            if (duration > 0)
+                entry.duration = duration;
+            if (!entry.error.empty() || !s.player.error().empty()) {
+                if (!s.overlay->transferFailed) {
+                    const bool download = !entry.error.empty();
+                    const auto *kind = s.overlayKind == PreviewKind::Audio ? "Audio" : "Video";
+                    s.overlay->dismiss->setText("Close");
+                    const auto *reason = download ? " download failed" : " could not be played";
+                    s.overlay->status->setText(std::string(kind) + reason);
+                    s.overlay->setTransferDetail(download ? entry.error : s.player.error(), -1,
+                                                 true);
+                }
+            } else if (s.player.ready()) {
+                const double position = s.player.position();
+                s.overlay->status->setText(
+                    clockText(position) + " / " + clockText(duration) +
+                    (position < 1 && s.player.paused() ? " · Ready to play" : " · Volume"));
+            } else {
+                s.overlay->status->setText(std::string("Preparing ") + mediaName(s.overlayKind) +
+                                           "…");
+            }
             s.overlay->play->setText(s.player.paused() ? "Play" : "Pause");
             s.overlay->play->setEnabled(s.player.ready());
             s.overlay->settingControls = true;
@@ -1527,9 +1663,22 @@ void MediaPreviewCard::doLayout(Renderer &renderer) {
     if (contentTile)
         s.status->setPosition(8 * scale, 40 * scale);
     s.status->setVisible(!thumb);
-    s.status->setText(!entry.error.empty() ? entry.error
-                      : entry.pending      ? "Loading preview…"
-                      : entry.asset        ? (entry.kind == PreviewKind::Audio ? "Audio" : "Video")
+    std::string downloadStatus = "Loading preview…";
+    if (entry.pending && isMedia(entry.kind)) {
+        if (!entry.progress)
+            downloadStatus = "Queued for download…";
+        else if (const auto &p = *entry.progress; p.total)
+            downloadStatus = p.received >= p.total ? "Preparing preview…"
+                                                   : "Downloading · " + downloadPercent(p);
+        else
+            downloadStatus = p.received
+                                 ? "Downloading · " + transferByteCount(p.received) + " received"
+                                 : "Downloading…";
+    }
+    s.status->setText(!entry.error.empty()     ? entry.error
+                      : entry.pending          ? downloadStatus
+                      : entry.downloadCanceled ? "Download canceled · Click to load"
+                      : entry.asset ? (entry.kind == PreviewKind::Audio ? "Audio" : "Video")
                       : entry.fetched && entry.kind == PreviewKind::Link
                           ? (entry.imageUrl.empty() ? "No thumbnail available"
                              : controller.mode(PreviewKind::Image) == PreviewMode::Off

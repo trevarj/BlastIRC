@@ -47,4 +47,12 @@ float messageTextSize(const Settings &settings, const Buffer &buffer) {
                                : 16.f;
     return baseSize * scale;
 }
+std::string transferByteCount(std::uint64_t bytes) {
+    if (bytes < 1024)
+        return std::to_string(bytes) + " B";
+    const auto unit = bytes < 1024 * 1024 ? 1024 : 1024 * 1024;
+    const auto tenths = bytes / unit * 10 + (bytes % unit * 10 + unit / 2) / unit;
+    return std::to_string(tenths / 10) + (tenths % 10 ? "." + std::to_string(tenths % 10) : "") +
+           (unit == 1024 ? " KiB" : " MiB");
+}
 } // namespace blast

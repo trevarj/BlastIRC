@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -86,6 +87,7 @@ struct Reply {
     int status = 200;
     bool holdBody = false;
     bool omitLength = false;
+    std::size_t prefixBytes = 0;
 };
 
 // A private, ephemeral TLS listener: no real network, credentials, hosts or config files.
@@ -154,7 +156,7 @@ struct Server {
                             headers +=
                                 "Content-Length: " + std::to_string(response.body.size()) + "\r\n";
                         headers += "\r\n";
-                        auto send = [&](const std::string &bytes) {
+                        auto send = [&](std::string_view bytes) {
                             std::size_t offset = 0;
                             while (offset < bytes.size()) {
                                 int n =
@@ -166,10 +168,13 @@ struct Server {
                             }
                         };
                         send(headers);
+                        const std::string_view body(response.body);
+                        const auto prefix = std::min(response.prefixBytes, body.size());
+                        send(body.substr(0, prefix));
                         while (response.holdBody && !releaseBody && !stop)
                             std::this_thread::sleep_for(2ms);
                         if (!stop)
-                            send(response.body);
+                            send(body.substr(prefix));
                         // Send close_notify so close-delimited responses aren't truncated TLS
                         // streams.
                         SSL_shutdown(ssl);

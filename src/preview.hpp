@@ -53,6 +53,9 @@ class PreviewService {
         std::shared_ptr<const PreviewAsset> asset;
         std::shared_ptr<const codecs::DecodedRasterAnimation> gif;
     };
+    struct Progress {
+        std::uint64_t id, received, total;
+    };
     enum class Admission { Queued, Invalid, Full };
     static constexpr std::size_t maxAssets = 16;
     static constexpr std::uint64_t maxAssetBytes = 512ULL * 1024 * 1024;
@@ -72,6 +75,8 @@ class PreviewService {
     void cancel(std::uint64_t id);
     void cancelAll();
     std::vector<Result> poll();
+    // Active audio/video request only; zero total means unknown.
+    std::optional<Progress> progress() const;
     // Asset and pending counts are disjoint in one atomic budget snapshot. Assets include
     // writes/unpolled results/player pins; pendingAssets covers queued/downloading non-Link
     // requests until completion/cancellation or atomic conversion into an asset.

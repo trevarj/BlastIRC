@@ -583,15 +583,6 @@ class UploadPreview final : public Box {
     float aspectHeight_ = 1;
 };
 
-std::string uploadSize(std::uint64_t bytes) {
-    if (bytes < 1024)
-        return std::to_string(bytes) + " B";
-    const auto unit = bytes < 1024 * 1024 ? 1024 : 1024 * 1024;
-    const auto tenths = bytes / unit * 10 + (bytes % unit * 10 + unit / 2) / unit;
-    return std::to_string(tenths / 10) + (tenths % 10 ? "." + std::to_string(tenths % 10) : "") +
-           (unit == 1024 ? " KiB" : " MiB");
-}
-
 class UploadSheet final : public Box {
   public:
     ScrollView *scroll = nullptr;
@@ -2679,7 +2670,8 @@ void Ui::Impl::selectUploadHost(std::size_t value) {
             uploadStage = UploadStage::Review;
             if (uploadFile.size > uploadConfig.maxBytes) {
                 uploadStage = UploadStage::Error;
-                uploadMessage = "This host accepts up to " + uploadSize(uploadConfig.maxBytes) +
+                uploadMessage = "This host accepts up to " +
+                                transferByteCount(uploadConfig.maxBytes) +
                                 ". Choose a different host or a smaller file.";
             }
         }
@@ -2998,7 +2990,8 @@ void Ui::Impl::pollUpload() {
                 uploadStage = UploadStage::Error;
                 if (!uploadMessage.empty())
                     uploadMessage += "\n";
-                uploadMessage += "This host accepts up to " + uploadSize(uploadConfig.maxBytes) +
+                uploadMessage += "This host accepts up to " +
+                                 transferByteCount(uploadConfig.maxBytes) +
                                  ". Reduce image size if available, or choose another host.";
             }
         } else {
@@ -3147,8 +3140,8 @@ void Ui::Impl::syncUploadPanel() {
     if (sending && uploadProgress.total && uploadProgress.sent >= uploadProgress.total)
         progress = "Waiting for the host to confirm the upload…";
     else if (sending && uploadProgress.total && uploadProgress.sent)
-        progress = uploadSize(uploadProgress.sent) + " of " + uploadSize(uploadProgress.total) +
-                   " transferred";
+        progress = transferByteCount(uploadProgress.sent) + " of " +
+                   transferByteCount(uploadProgress.total) + " transferred";
     else if (sending)
         progress = "Preparing to send…";
     const std::string_view notice = !uploadMessage.empty() ? std::string_view(uploadMessage)
@@ -3169,7 +3162,7 @@ void Ui::Impl::syncUploadPanel() {
     std::string detail;
     if (showFile && !sending) {
         detail = uploadFile.mime.empty() ? "File" : uploadFile.mime;
-        detail += " · " + uploadSize(uploadFile.size);
+        detail += " · " + transferByteCount(uploadFile.size);
         if (!privateUpload.notice.empty())
             detail += "\n" + privateUpload.notice;
         if (uploadFile.mime.starts_with("image/") && uploadPreview->previewUnavailable())

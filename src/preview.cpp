@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -534,6 +535,9 @@ struct PreviewService::Impl {
         std::uint64_t bytes = 0;
         std::size_t pending = 0;
     };
+    static bool isMedia(PreviewKind kind) {
+        return kind == PreviewKind::Audio || kind == PreviewKind::Video;
+    }
     struct Transfer {
         Impl &owner;
         const Request &request;
@@ -543,6 +547,9 @@ struct PreviewService::Impl {
         long status = 0;
         PreviewKind kind = PreviewKind::Unsupported;
         bool classified = false, limited = false, blocked = false, youtube = false;
+        bool trackProgress = false;
+        Progress reported{};
+        std::chrono::steady_clock::time_point reportedAt{};
     };
     std::shared_ptr<Budget> budget = std::make_shared<Budget>();
     std::mutex mutex;
@@ -553,6 +560,7 @@ struct PreviewService::Impl {
     std::atomic<bool> abort{false};
     bool stopping = false, available = false;
     std::uint64_t active = 0, last = 0;
+    std::optional<Progress> activeProgress;
     bool local = false, blocked = false;
     const std::string caBundle;
 
@@ -623,8 +631,37 @@ struct PreviewService::Impl {
         }
         return CURL_PREREQFUNC_OK;
     }
-    static int progress(void *p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) noexcept {
-        return static_cast<Impl *>(p)->abort ? 1 : 0;
+    static int progress(void *p, curl_off_t total, curl_off_t received, curl_off_t,
+                        curl_off_t) noexcept {
+        auto &t = *static_cast<Transfer *>(p);
+        if (t.owner.abort)
+            return 1;
+        if (!t.trackProgress)
+            return 0;
+
+        const auto length = total > 0 && total <= static_cast<curl_off_t>(t.request.maxBytes)
+                                ? static_cast<std::uint64_t>(total)
+                                : 0;
+        auto bytes = static_cast<std::uint64_t>(
+            std::clamp(received, curl_off_t{0}, static_cast<curl_off_t>(t.bytes.size())));
+        if (length)
+            bytes = std::min(bytes, length);
+        if (bytes == t.reported.received && length == t.reported.total)
+            return 0;
+
+        const auto now = std::chrono::steady_clock::now();
+        const bool firstBytes = bytes && !t.reported.received;
+        const bool firstLength = length && !t.reported.total;
+        if (!firstBytes && !firstLength && now - t.reportedAt < std::chrono::milliseconds(250))
+            return 0;
+
+        std::lock_guard lock(t.owner.mutex);
+        if (t.owner.abort)
+            return 1;
+        t.reported = {t.request.id, bytes, length};
+        t.reportedAt = now;
+        t.owner.activeProgress = t.reported;
+        return 0;
     }
     static std::size_t header(char *p, std::size_t size, std::size_t count, void *data) noexcept {
         auto &t = *static_cast<Transfer *>(data);
@@ -639,6 +676,7 @@ struct PreviewService::Impl {
         try {
             std::string_view line(p, n);
             if (line.starts_with("HTTP/")) {
+                t.trackProgress = false;
                 t.contentType.clear();
                 t.location.clear();
                 const auto space = line.find(' ');
@@ -664,6 +702,7 @@ struct PreviewService::Impl {
                         t.classified = true;
                         return 0;
                     }
+                    t.trackProgress = isMedia(t.kind);
                 }
             } else {
                 const auto colon = line.find(':');
@@ -744,6 +783,7 @@ struct PreviewService::Impl {
             auto set = [&](CURLoption o, auto v) {
                 return curl_easy_setopt(handle.get(), o, v) == CURLE_OK;
             };
+            const long timeoutMs = isMedia(r.kind) ? 120000L : 30000L;
             if (!set(CURLOPT_URL, transportUrl.c_str()) || !set(CURLOPT_PROTOCOLS_STR, "https") ||
                 !set(CURLOPT_PROXY, "") || !set(CURLOPT_PRE_PROXY, "") ||
                 !set(CURLOPT_FOLLOWLOCATION, 0L) || !set(CURLOPT_FRESH_CONNECT, 1L) ||
@@ -755,14 +795,14 @@ struct PreviewService::Impl {
                 !set(CURLOPT_HTTPAUTH, long(CURLAUTH_NONE)) ||
                 !set(CURLOPT_HTTP_VERSION, long(CURL_HTTP_VERSION_1_1)) ||
                 !set(CURLOPT_NOSIGNAL, 1L) || !set(CURLOPT_CONNECTTIMEOUT_MS, 3000L) ||
-                !set(CURLOPT_TIMEOUT_MS, 30000L) || !set(CURLOPT_LOW_SPEED_LIMIT, 128L) ||
+                !set(CURLOPT_TIMEOUT_MS, timeoutMs) || !set(CURLOPT_LOW_SPEED_LIMIT, 128L) ||
                 !set(CURLOPT_LOW_SPEED_TIME, 5L) ||
                 !set(CURLOPT_MAXFILESIZE_LARGE, curl_off_t(r.maxBytes)) ||
                 !set(CURLOPT_HTTP_CONTENT_DECODING, 0L) ||
                 !set(CURLOPT_OPENSOCKETFUNCTION, &openSocket) ||
                 !set(CURLOPT_OPENSOCKETDATA, this) || !set(CURLOPT_PREREQFUNCTION, &prerequisite) ||
                 !set(CURLOPT_PREREQDATA, this) || !set(CURLOPT_NOPROGRESS, 0L) ||
-                !set(CURLOPT_XFERINFOFUNCTION, &progress) || !set(CURLOPT_XFERINFODATA, this) ||
+                !set(CURLOPT_XFERINFOFUNCTION, &progress) || !set(CURLOPT_XFERINFODATA, &t) ||
                 !set(CURLOPT_WRITEFUNCTION, &receive) || !set(CURLOPT_WRITEDATA, &t) ||
                 !set(CURLOPT_HEADERFUNCTION, &header) || !set(CURLOPT_HEADERDATA, &t)) {
                 result.error = "transport setup";
@@ -810,7 +850,8 @@ struct PreviewService::Impl {
                     : t.limited || code == CURLE_FILESIZE_EXCEEDED ? "response size limit"
                     : code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE
                         ? "TLS verification"
-                        : "HTTPS transfer failed";
+                    : code == CURLE_OPERATION_TIMEDOUT ? "HTTPS transfer timed out"
+                                                       : "HTTPS transfer failed";
                 return result;
             }
             if (t.status != 200) {
@@ -960,6 +1001,8 @@ struct PreviewService::Impl {
                 queue.pop_front();
                 active = r.id;
                 abort = false;
+                if (isMedia(r.kind))
+                    activeProgress = Progress{r.id, 0, 0};
             }
             Result result;
             bool pending = r.kind != PreviewKind::Link;
@@ -981,6 +1024,7 @@ struct PreviewService::Impl {
                     }
                 }
                 active = 0;
+                activeProgress.reset();
             }
         }
     }
@@ -1039,6 +1083,12 @@ std::vector<PreviewService::Result> PreviewService::poll() {
     std::vector<Result> result;
     result.swap(impl_->results);
     return result;
+}
+std::optional<PreviewService::Progress> PreviewService::progress() const {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->abort)
+        return std::nullopt;
+    return impl_->activeProgress;
 }
 PreviewService::Usage PreviewService::usage() const {
     const auto &budget = *impl_->budget;

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 
 class Renderer;
 
@@ -19,4 +20,5 @@ float typingIndicatorHeight(Renderer &, float scale, float messageSize);
 MessageLayout messageLayout(const Settings &settings, const Buffer &buffer);
 bool messageBubbles(const Settings &settings, const Buffer &buffer);
 float messageTextSize(const Settings &settings, const Buffer &buffer);
+std::string transferByteCount(std::uint64_t bytes);
 } // namespace blast

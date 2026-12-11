@@ -477,6 +477,8 @@ void unreadableRetirement(Certificate &certificate, const std::string &body) {
     assert(controller.measure(renderer, 99, 400, 1) == 0);
 }
 Button *buttonWithText(Node &node, std::string_view text) {
+    if (!node.visible())
+        return nullptr;
     if (auto *button = dynamic_cast<Button *>(&node);
         button && button->label() && button->label()->text() == text)
         return button;
@@ -494,8 +496,9 @@ InputArea *firstArea(Node &node) {
     return nullptr;
 }
 Label *visibleLabelWithText(Node &node, std::string_view text) {
-    if (auto *label = dynamic_cast<Label *>(&node);
-        label && label->visible() && label->text() == text)
+    if (!node.visible())
+        return nullptr;
+    if (auto *label = dynamic_cast<Label *>(&node); label && label->text() == text)
         return label;
     for (const auto &child : node.children())
         if (auto *label = visibleLabelWithText(*child, text))
@@ -531,6 +534,8 @@ void checkCaption(Renderer &renderer, MediaPreviewCard &card, std::string_view t
     assert(captionY + caption->height() <= actionY + action->height());
 }
 void collectSliders(Node &node, std::vector<Slider *> &sliders) {
+    if (!node.visible())
+        return;
     if (auto *slider = dynamic_cast<Slider *>(&node)) {
         auto *area = firstArea(*slider);
         assert(area && area->width() > 0 && area->height() > 0);
@@ -541,15 +546,23 @@ void collectSliders(Node &node, std::vector<Slider *> &sliders) {
         collectSliders(*child, sliders);
 }
 void pointerControls(Certificate &certificate) {
-    Server server(certificate, [](std::string_view path) {
+    const auto body = audioBody(1920);
+    Server server(certificate, [&](std::string_view path) {
         assert(path == "/pointer.wav");
-        return Reply{audioBody(1920), "Content-Type: audio/wav\r\n", 200, true};
+        const bool reopened = server.requests != 0;
+        if (reopened)
+            server.releaseBody = false;
+        return Reply{.body = body,
+                     .headers = "Content-Type: audio/wav\r\n",
+                     .holdBody = true,
+                     .omitLength = reopened,
+                     .prefixBytes = body.size() / 2};
     });
     Model model;
     model.settings.previewAllowLocal = true;
     model.settings.mediaPreviews = PreviewMode::Click;
     RenderContext context;
-    ScaledRenderer renderer(context, 1.f);
+    PreviewImageRenderer renderer(context);
     Node root;
     root.setSize(800, 600);
     InputDispatcher dispatcher;
@@ -567,48 +580,84 @@ void pointerControls(Certificate &certificate) {
     auto *cardNode = card.get();
     row->addChild(std::move(card));
     auto *rowNode = root.addChild(std::move(row));
-    controller.update(800, 600, 1);
-    root.layout(renderer);
+    auto update = [&] {
+        controller.update(800, 600, 1);
+        root.layout(renderer);
+    };
+    update();
     auto *load = firstArea(*cardNode);
-    assert(load && load->width() > 0 && load->height() > 0);
-    auto click = [&](Button &button) {
+    assert(load);
+    auto click = [&](InputArea &area) {
+        assert(area.width() > 0 && area.height() > 0);
         float x = 0, y = 0;
-        Node::mapToScene(button.inputArea(), button.inputArea()->width() / 2,
-                         button.inputArea()->height() / 2, x, y);
-        assert(dispatcher.inputAreaAt(x, y) == button.inputArea());
+        Node::mapToScene(&area, area.width() / 2, area.height() / 2, x, y);
+        assert(dispatcher.inputAreaAt(x, y) == &area);
         assert(dispatcher.pointerButton(x, y, BTN_LEFT, true, 1, 1, false));
         assert(dispatcher.pointerButton(x, y, BTN_LEFT, false, 2, 2, false));
     };
-    float loadX = 0, loadY = 0;
-    Node::mapToScene(load, load->width() / 2, load->height() / 2, loadX, loadY);
-    assert(cardNode->containsScenePoint(loadX, loadY));
+    auto pendingDismiss = [&] {
+        assert(controller.active() && !controller.ready(1) && controller.error(1).empty());
+        assert(!buttonWithText(root, "Play") && !buttonWithText(root, "Pause"));
+        assert(!buttonWithText(root, "Close"));
+        std::vector<Slider *> sliders;
+        collectSliders(root, sliders);
+        assert(sliders.empty());
+        auto *cancel = buttonWithText(root, "Cancel");
+        assert(cancel);
+        return cancel->inputArea();
+    };
+    constexpr auto knownHeading = "Downloading audio · 50%";
+    constexpr auto knownDetail = "1.9 KiB of 3.8 KiB";
     assert(server.requests == 0);
-    assert(dispatcher.pointerButton(loadX, loadY, BTN_LEFT, true, 1, 1, false));
-    assert(dispatcher.pointerButton(loadX, loadY, BTN_LEFT, false, 2, 2, false));
-    assert(controller.active() && backgroundClicks == 0);
-    until([&] { return server.requests == 1; });
-    controller.update(800, 600, 1);
-    root.layout(renderer);
+    click(*load);
+    until([&] {
+        update();
+        return visibleLabelWithText(root, knownHeading) && visibleLabelWithText(root, knownDetail);
+    });
+    assert(server.requests == 1 && !server.releaseBody);
+    assert(visibleLabelWithText(*cardNode, "Downloading · 50%"));
+    auto *cancel = pendingDismiss();
+    dispatcher.setFocus(cancel);
+    assert(controller.handleKey({.sym = XKB_KEY_Tab, .pressed = true}));
+    assert(dispatcher.focusedArea() == cancel);
+    click(*cancel);
+    assert(!controller.active() && !controller.ready(1) && backgroundClicks == 0);
+    update();
+    assert(visibleLabelWithText(*cardNode, "Download canceled · Click to load"));
+
+    // Reopen the same card. The next response gates again, but omits Content-Length.
+    server.releaseBody = true;
+    click(*load);
+    update();
+    pendingDismiss();
+    assert(!visibleLabelWithText(root, knownHeading) && !visibleLabelWithText(root, knownDetail));
+    until([&] {
+        update();
+        return visibleLabelWithText(root, "Downloading audio") &&
+               visibleLabelWithText(root, "1.9 KiB received");
+    });
+    assert(server.requests == 2 && !server.releaseBody && backgroundClicks == 0);
+    pendingDismiss();
+    server.releaseBody = true;
+
+    // Loading finishes paused; the 240 ms clip must use the whole seek track.
+    until([&] {
+        update();
+        auto *play = buttonWithText(root, "Play");
+        return play && play->enabled();
+    });
     auto *close = buttonWithText(root, "Close");
     auto *play = buttonWithText(root, "Play");
-    assert(close && play && close->visible() && play->visible());
-    for (auto *button : {close, play})
-        assert(button->inputArea()->width() > 0 && button->inputArea()->height() > 0);
+    assert(controller.ready(1) && close && !buttonWithText(root, "Cancel"));
+    assert(visibleLabelWithText(root, "0:00 / 0:00 · Ready to play"));
+    dispatcher.setFocus(close->inputArea());
+    assert(controller.handleKey({.sym = XKB_KEY_Tab, .pressed = true}));
+    assert(dispatcher.focusedArea() == play->inputArea());
     std::vector<Slider *> sliders;
     collectSliders(root, sliders);
     assert(sliders.size() == 2);
-    click(*close);
-    assert(!controller.active() && backgroundClicks == 0);
-    server.releaseBody = true;
-
-    // Reopen once the body can finish; the 240 ms clip must use the whole seek track.
-    assert(controller.openUrl(server.endpoint + "/pointer.wav"));
     auto *seek = sliders.front();
-    until([&] {
-        controller.update(800, 600, 1);
-        return controller.ready() && seek->enabled();
-    });
-    root.layout(renderer);
+    assert(seek->enabled() && seek->value() == seek->minValue());
     const double end = seek->maxValue();
     assert(end >= 20);
     auto *seekArea = firstArea(*seek);

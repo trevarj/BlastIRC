@@ -859,12 +859,13 @@ class _RefreshMediaOrigin:
             return list(self.requests)
 
 
-def _refresh_overlay(ctx):
+def _refresh_overlay(ctx, *, audio=False):
     geometry = gui.window_geometry(ctx['window'])
     scale = ctx['args'].zoom
     width, height = geometry['WIDTH'], geometry['HEIGHT']
     margin = min(16 * scale, width / 8, height / 8)
-    w, h = min(1000 * scale, width - 2 * margin), min(740 * scale, height - 2 * margin)
+    max_w, max_h = (480, 180) if audio else (1000, 740)
+    w, h = min(max_w * scale, width - 2 * margin), min(max_h * scale, height - 2 * margin)
     return (width - w) / 2, (height - h) / 2, w, h, scale
 
 
@@ -903,16 +904,18 @@ def _refresh_decoded_video(ctx, name):
     return image if colorful > image.width * image.height * .2 else None
 
 
-def _refresh_volume_pixels(ctx, name):
-    x, y, w, h, scale = _refresh_overlay(ctx)
+def _refresh_volume_pixels(ctx, name, *, audio):
+    x, y, w, h, scale = _refresh_overlay(ctx, audio=audio)
     geometry = gui.window_geometry(ctx['window'])
-    left, top = geometry['X'] + x + w - 152 * scale, geometry['Y'] + y + h - 48 * scale
+    pad = 16 if audio else 12
+    left, top = geometry['X'] + x + w - (pad + 140) * scale, geometry['Y'] + y + h - 48 * scale
+    width, height = round(140 * scale), round(38 * scale)
     path = Path(ctx['destination']).with_name('refresh-volume-' + name + '.png')
     gui.move_pointer(ctx['window'], 8, 8)
-    gui.capture_png(gui.SESSION.env, path, scale=1, expected_pixels=(140, 38),
-                    region=f'{round(left)},{round(top)} 140x38')
+    gui.capture_png(gui.SESSION.env, path, scale=1, expected_pixels=(width, height),
+                    region=f'{round(left)},{round(top)} {width}x{height}')
     with Image.open(path) as captured:
-        return captured.convert('RGB').copy(), str(path)
+        return captured.convert('RGB').resize((140, 38), Image.Resampling.NEAREST), str(path)
 
 
 def _refresh_volume_thumb(image, color):
@@ -925,12 +928,12 @@ def _refresh_volume_thumb(image, color):
     return sum(matches) / len(matches)
 
 
-def _refresh_clock(ctx):
-    x, y, w, h, scale = _refresh_overlay(ctx)
-    # The status is one native text line below the video, not a page/block.
+def _refresh_clock(ctx, *, audio):
+    x, y, w, h, scale = _refresh_overlay(ctx, audio=audio)
+    left, top = (12 * scale, y + 54 * scale) if audio else (8 * scale, y + h - 116 * scale)
+    # Isolate the native status line in the compact audio panel or below the video.
     words = upload.visible_words(ctx['window'], ctx['destination'], 'media-clock',
-        region=(x + 8 * scale, y + h - 116 * scale,
-                min(w - 16 * scale, 300 * scale), 28 * scale), psm=7)
+        region=(x + left, top, min(w - 2 * left, 300 * scale), 28 * scale), psm=7)
     text = ' '.join(word['text'] for word in words)
     match = re.search(r'(\d+):([0-5]\d)\s*/\s*(\d+):([0-5]\d)', text)
     if not match:
@@ -1038,8 +1041,6 @@ def run_media(ctx):
         time.sleep(.6)
         assert origin.snapshot() == before, 'click privacy fetched private media before explicit load'
         upload.click_label(window, ctx['destination'], 'Load preview')
-        gui.SESSION.until('native in-app preview Close action for ' + name,
-            lambda: _refresh_media_close(ctx))
         requested = gui.SESSION.until('actual private preview origin receives request',
             lambda: origin.snapshot()[len(before):])
         assert requested and all(path == '/' + name for path, headers in requested), requested
@@ -1048,6 +1049,7 @@ def run_media(ctx):
         observed = {'asset': name, 'request_paths': [path for path, headers in requested],
                     'requests_before_click': 0, 'anonymous_headers_verified': True}
         if name in ('image.png', 'animation.gif'):
+            gui.SESSION.until('native image viewer Close action', lambda: _refresh_media_close(ctx))
             animated = name == 'animation.gif'
             first_rgb = gif_colors[0] if animated else (231, 17, 193)
             def decoded_image(rgb=first_rgb):
@@ -1087,13 +1089,14 @@ def run_media(ctx):
                     'cached GIF viewer still animates', lambda: decoded_image(gif_colors[1]))
             gui.framed_keys(window, 'Escape')
         else:
+            video = name == 'video.mp4'
+            # Wait for the actual duration; video has not expanded while downloading.
             clock = gui.SESSION.until('decoded ' + name + ' duration in native player', lambda:
                 (value if value and 11 <= value[1] <= 13 else None)
-                if (value := _refresh_clock(ctx)) else None)
+                if (value := _refresh_clock(ctx, audio=not video)) else None)
             assert clock[0] <= 1, 'player autoplayed before Play'
             observed['decoded_duration_seconds'] = clock[1]
             observed['initial_clock'] = clock
-            video = name == 'video.mp4'
             if video:
                 initial_frame = gui.SESSION.until('first decoded native video frame', lambda:
                     _refresh_decoded_video(ctx, 'video-initial'))
@@ -1120,7 +1123,7 @@ def run_media(ctx):
             else:
                 advanced = gui.SESSION.until('real decoded playback time advances', lambda:
                     (value if value and value[0] >= 2 else None)
-                    if (value := _refresh_clock(ctx)) else None)
+                    if (value := _refresh_clock(ctx, audio=True)) else None)
                 observed['advanced_clock'] = advanced
             marker = gui.GUI_DEBUG[window][1].stat().st_size
             upload.click_label(window, ctx['destination'], 'Pause')
@@ -1134,14 +1137,15 @@ def run_media(ctx):
                 observed['paused_video_frame_hash'] = paused_hash
                 observed['paused_after_wait_frame_hash'] = _refresh_frame_hash(paused_after)
             else:
-                paused = gui.SESSION.until('paused native player clock', lambda: _refresh_clock(ctx))
+                paused = gui.SESSION.until('paused native player clock', lambda: _refresh_clock(ctx, audio=True))
                 time.sleep(1.2)
-                paused_after = _refresh_clock(ctx)
+                paused_after = _refresh_clock(ctx, audio=True)
                 assert paused_after[0] == paused[0], 'pause did not stop actual playback position'
                 observed['paused_clock'] = paused
                 observed['paused_after_wait_clock'] = paused_after
-            x, y, w, h, scale = _refresh_overlay(ctx)
-            pad, inner = 12 * scale, w - 24 * scale
+            x, y, w, h, scale = _refresh_overlay(ctx, audio=not video)
+            pad = (12 if video else 16) * scale
+            inner = w - 2 * pad
             marker = gui.GUI_DEBUG[window][1].stat().st_size
             gui.click(window, x + pad + 92 * scale + (inner - 250 * scale) * .7,
                       y + h - 32 * scale)
@@ -1158,7 +1162,7 @@ def run_media(ctx):
             else:
                 sought = gui.SESSION.until('native seek changes decoded player position', lambda:
                     (value if value and 6 <= value[0] <= 10 else None)
-                    if (value := _refresh_clock(ctx)) else None)
+                    if (value := _refresh_clock(ctx, audio=True)) else None)
                 observed['sought_clock'] = sought
             # Each media asset may retain the prior player's volume. Establish
             # maximum through the real slider before checking the quarter click.
@@ -1166,7 +1170,7 @@ def run_media(ctx):
             gui.click(window, x + w - pad - 2 * scale, y + h - 32 * scale)
             gui.await_native_frame(window, marker, re.compile(r"wl_pointer[@#]\d+\.button\("))
             def volume_maximum():
-                image, path = _refresh_volume_pixels(ctx, name + '-before')
+                image, path = _refresh_volume_pixels(ctx, name + '-before', audio=not video)
                 color = image.getpixel((129, 13))
                 position = _refresh_volume_thumb(image, color)
                 return (position, path, color) if position is not None and 122 <= position <= 134 else None
@@ -1174,7 +1178,7 @@ def run_media(ctx):
                 'native volume thumb visibly reaches the maximum endpoint', volume_maximum)
             gui.click(window, x + w - pad - 140 * scale + 35 * scale, y + h - 32 * scale)
             def volume_moved():
-                image, path = _refresh_volume_pixels(ctx, name + '-quarter')
+                image, path = _refresh_volume_pixels(ctx, name + '-quarter', audio=not video)
                 position = _refresh_volume_thumb(image, thumb_color)
                 return (position, path) if position is not None and 29 <= position <= 41 else None
             volume_thumb, volume_after_path = gui.SESSION.until(
@@ -1202,9 +1206,9 @@ def run_media(ctx):
             else:
                 reopened = gui.SESSION.until('closed player reopened stopped at start', lambda:
                     (value if value and value[0] <= 1 and value[1] >= 11 else None)
-                    if (value := _refresh_clock(ctx)) else None)
+                    if (value := _refresh_clock(ctx, audio=True)) else None)
                 time.sleep(1.1)
-                reopened_after = _refresh_clock(ctx)
+                reopened_after = _refresh_clock(ctx, audio=True)
                 assert reopened_after[0] <= 1, 'closed player resumed stale playback'
                 observed['reopened_clock'] = reopened
                 observed['reopened_after_wait_clock'] = reopened_after

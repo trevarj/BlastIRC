@@ -23,12 +23,15 @@ class MediaPreviewController {
     MediaPreviewController &operator=(const MediaPreviewController &) = delete;
     void setInputDispatcher(InputDispatcher &);
     void setChanged(std::function<void()>);
+    void setAudioDock(Node *pane);
+    float layoutAudioDock(Node &pane, float x, float y, float width, float maxHeight, float scale);
     void setWindowActive(bool active);
     void update(float width, float height, float scale,
                 const std::function<bool()> &makeCurrent = {});
     bool openUrl(std::string_view, std::uint64_t messageId = 0, const std::string &server = {});
     bool handleKey(const InputArea::KeyData &);
     bool active() const;
+    bool modalActive() const;
     bool ready(std::uint64_t messageId = 0) const;
     std::string_view error(std::uint64_t messageId = 0) const;
     bool replacesUrl(std::uint64_t messageId) const;

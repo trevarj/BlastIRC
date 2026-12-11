@@ -919,13 +919,28 @@ class _RefreshMediaOrigin:
 
 
 def _refresh_overlay(ctx, *, audio=False):
+    if audio:
+        layout = gui.read_layout(ctx['preferences'])
+        scale = layout['scale']
+        pane = gui.pane_metrics(layout, scale)
+        height = layout['conversation']['rect'][3]
+        # With the pinned smoke fonts the 14px title row is at most 24px,
+        # so BufferTitleLine::desiredHeight is governed by hitExtent.
+        top = pane['header_minimum'] + pane['gap']
+        width = pane['inner_width']
+        preferred = (148 if width < 400 * scale else 112) * scale
+        return (pane['x'] + pane['left'], pane['y'] + top, width,
+                min(preferred, max(0, height - top - 96 * scale)), scale)
     geometry = gui.window_geometry(ctx['window'])
     scale = ctx['args'].zoom
     width, height = geometry['WIDTH'], geometry['HEIGHT']
     margin = min(16 * scale, width / 8, height / 8)
-    max_w, max_h = (480, 180) if audio else (1000, 740)
-    w, h = min(max_w * scale, width - 2 * margin), min(max_h * scale, height - 2 * margin)
+    w, h = min(1000 * scale, width - 2 * margin), min(740 * scale, height - 2 * margin)
     return (width - w) / 2, (height - h) / 2, w, h, scale
+
+
+def _refresh_audio_dismiss(x, y, w, scale):
+    return x + w - 92 * scale, y + 6 * scale, 80 * scale, 32 * scale
 
 
 def _refresh_pixels(ctx, name):
@@ -966,8 +981,8 @@ def _refresh_decoded_video(ctx, name):
 def _refresh_volume_pixels(ctx, name, *, audio):
     x, y, w, h, scale = _refresh_overlay(ctx, audio=audio)
     geometry = gui.window_geometry(ctx['window'])
-    pad = 16 if audio else 12
-    left, top = geometry['X'] + x + w - (pad + 140) * scale, geometry['Y'] + y + h - 48 * scale
+    left = geometry['X'] + x + w - (12 + 140) * scale
+    top = geometry['Y'] + y + h - (36 if audio else 48) * scale
     width, height = round(140 * scale), round(38 * scale)
     path = Path(ctx['destination']).with_name('refresh-volume-' + name + '.png')
     gui.move_pointer(ctx['window'], 8, 8)
@@ -989,10 +1004,11 @@ def _refresh_volume_thumb(image, color):
 
 def _refresh_clock(ctx, *, audio, allow_unknown=False):
     x, y, w, h, scale = _refresh_overlay(ctx, audio=audio)
-    left, top = (12 * scale, y + 54 * scale) if audio else (8 * scale, y + h - 116 * scale)
+    left, top, height = (12 * scale, y + 30 * scale, 20 * scale) if audio else (
+        8 * scale, y + h - 116 * scale, 28 * scale)
     # Isolate the native status line in the compact audio panel or below the video.
     words = upload.visible_words(ctx['window'], ctx['destination'], 'media-clock',
-        region=(x + left, top, min(w - 2 * left, 300 * scale), 28 * scale), psm=7)
+        region=(x + left, top, min(w - 2 * left, 300 * scale), height), psm=7)
     text = ' '.join(word['text'] for word in words)
     match = re.search(r'(\d+):([0-5]\d)\s*/\s*(\d+):([0-5]\d)', text)
     if not match:
@@ -1007,7 +1023,7 @@ def _refresh_clock(ctx, *, audio, allow_unknown=False):
 def _refresh_media_close(ctx):
     x, y, w, h, scale = _refresh_overlay(ctx)
     return upload.label_rect(ctx['window'], ctx['destination'], 'Close',
-        region=(x + w - 100 * scale, y, 100 * scale, 64 * scale))
+        region=(x + w - 92 * scale, y + 12 * scale, 80 * scale, 32 * scale), psm=7)
 
 
 def run_progressive_audio(ctx):
@@ -1034,11 +1050,18 @@ def run_progressive_audio(ctx):
     gates = {name: _RefreshMediaGate(len(data) // (5 if name.endswith('.wav') else 2),
                                     chunked=name.endswith('.flac'))
              for name, (data, _) in assets.items()}
+    # Leave enough for container probing while still withholding a quarter of the file.
+    for name in ('/progressive.ogg', '/progressive.opus', '/progressive.flac'):
+        gates[name].prefix = len(assets[name][0]) * 3 // 4
     origin = ctx['cleanup'].enter_context(_RefreshMediaOrigin(ctx['lab'], assets, gates=gates))
     x, y, w, h, scale = _refresh_overlay(ctx, audio=True)
-    dismiss = (x + w - 88 * scale, y + 22 * scale, 64 * scale, 20 * scale)
-    play_control = (x + 12 * scale, y + h - 52 * scale, 88 * scale, 40 * scale)
-    seek_point = (x + (16 + 92) * scale + (w - 282 * scale) * .85, y + h - 32 * scale)
+    dismiss = _refresh_audio_dismiss(x, y, w, scale)
+    controls_y = y + h - 36 * scale
+    play_control = (x + 12 * scale, controls_y, 80 * scale, 32 * scale)
+    if w < 400 * scale:
+        seek_point = (x + 12 * scale + (w - 24 * scale) * .85, controls_y - 24 * scale)
+    else:
+        seek_point = (x + 104 * scale + (w - 274 * scale) * .85, controls_y + 16 * scale)
 
     def label(text, region):
         return upload.label_rect(window, destination, text, region=region, psm=7)
@@ -1052,8 +1075,8 @@ def run_progressive_audio(ctx):
 
     def progress_matches(fraction):
         frame = gui.native_rgb_capture(window)
-        row = round(y + 114 * scale) * frame['width']
-        left, right = round(x + 21 * scale), round(x + w - 21 * scale)
+        row = round(y + 68 * scale) * frame['width']
+        left, right = round(x + 17 * scale), round(x + w - 17 * scale)
         pixels = frame['pixels']
         first, last = (pixels[3 * (row + column):3 * (row + column + 1)]
                        for column in (left, right - 1))
@@ -1061,7 +1084,7 @@ def run_progressive_audio(ctx):
             return None
         boundary = next(column for column in range(left, right)
                         if pixels[3 * (row + column):3 * (row + column + 1)] != first)
-        actual = (boundary - x - 16 * scale) / (w - 32 * scale)
+        actual = (boundary - x - 12 * scale) / (w - 24 * scale)
         return actual if abs(actual - fraction) < .03 else None
 
     def quarter_volume(name):
@@ -1093,7 +1116,8 @@ def run_progressive_audio(ctx):
         if gate.chunked:
             def received_bytes():
                 return upload.label_rect(window, destination, 'received',
-                    region=(x + 12 * scale, y + 84 * scale, w - 24 * scale, 25 * scale), psm=7)
+                    region=(x + 12 * scale, y + 49 * scale, min(w - 24 * scale, 300 * scale),
+                            17 * scale), psm=7)
             gui.SESSION.until('unknown-length transfer shows bytes received', received_bytes)
         else:
             fraction = gate.prefix / len(assets[name][0])
@@ -1115,11 +1139,18 @@ def run_progressive_audio(ctx):
         assert initial[0] == 0, ('Audio autoplayed before Play', name, initial)
         if check_controls:
             gui.click(window, *seek_point)
-            gui.click(window, x + w - (16 + 140 - 35) * scale, y + h - 32 * scale)
+            gui.click(window, x + w - (12 + 140 - 35) * scale, controls_y + 16 * scale)
             gui.SESSION.until('volume thumb moves during transfer', lambda: quarter_volume(name))
             zero = clock()
             assert zero and zero[0] == 0, ('Paused playback moved before Play or sought early', zero)
+            upload.focus_composer(window)
+            gui._composer_native(window, '', 0, 0)
+            play_marker = gui.GUI_DEBUG[window][1].stat().st_size
         click(play)
+        if check_controls:
+            gui.await_native_frame(window, play_marker, re.compile(r'wl_pointer[@#]\d+\.button\('))
+            gui._composer_native(window, '', 0, 0)
+            observed['play_preserved_composer_focus'] = True
         advanced = gui.SESSION.until('Play advances actual audio clock for ' + name, lambda:
             value if (value := clock()) and (2 if check_controls else 1) <= value[0] <= 4 else None)
         assert gate.disconnected_at is None and gate.release.is_set() == fallback
@@ -1137,7 +1168,7 @@ def run_progressive_audio(ctx):
                                               lambda: gate.disconnected_at)
             assert disconnected - cancel_at < 2, 'Cancel did not promptly disconnect the response'
             assert not gate.release.is_set(), 'Cancel must not unblock the origin by releasing the suffix'
-            gui.SESSION.until('Cancel removes the audio overlay', lambda:
+            gui.SESSION.until('Cancel removes the audio dock', lambda:
                 not label('Cancel', dismiss) and not label('Pause', play_control))
             observed['peer_closed_before_suffix_release'] = True
         elif fallback:
@@ -1152,16 +1183,45 @@ def run_progressive_audio(ctx):
                 'Completing download reset playback', name, advanced, complete)
             if check_controls or name.endswith('.mp3'):
                 assert complete[1] is not None and 15 <= complete[1] <= 17, complete
+            after = complete[0]
+            if check_controls:
+                # A real outside click must focus the composer, not dismiss playback.
+                _, pane_top, _, pane_height = gui.read_layout(ctx['preferences'])['conversation']['rect']
+                assert close[1] + close[3] < pane_top + pane_height / 2, (
+                    'Audio Close is not in the top of the source pane', close)
+                observed['native_dock_close_rect'] = close
+                upload.focus_composer(window)
+                draft = 'Draft while audio plays'
+                gui.type_text(draft)
+                gui._composer_native(window, draft, len(draft), len(draft))
+                typed = gui.SESSION.until('audio dock clock survives native typing', clock)
+                assert typed[0] >= after, ('Typing reset playback', complete, typed)
+                after = typed[0]
+                observed.update(native_draft=draft, clock_after_typing=typed)
+                observed['playing_with_draft_capture'] = str(
+                    gui.capture_window(window, destination, 'pinned-audio-playing'))
             continued = gui.SESSION.until('playback keeps advancing with no second Play', lambda:
-                value if (value := clock()) and value[0] > complete[0] else None)
+                value if (value := clock()) and value[0] > after else None)
             assert label('Pause', play_control), 'Download completion changed play state'
             if check_controls:
+                gui.framed_keys(window, 'ctrl+Home', 'ctrl+shift+End', 'BackSpace')
+                gui._composer_native(window, '', 0, 0)
                 upload.click_label(window, destination, 'Pause', region=play_control, psm=7)
                 gui.click(window, *seek_point)
                 sought = gui.SESSION.until('completed audio can seek beyond the gated prefix', lambda:
                     value if (value := clock()) and 12 <= value[0] <= 15 else None)
                 observed['post_completion_seek_clock'] = sought
             click(close)
+            if check_controls:
+                gui.SESSION.until('Close removes the audio dock', lambda: not label('Close', dismiss))
+                click(load)
+                gui.SESSION.until('cached WAV reopens in its source pane', lambda: label('Close', dismiss))
+                for buffer in (ctx['other_channel_id'], ctx['channel_id']):
+                    gui.select_native_buffer(ctx['proc'], window, ctx['preferences'],
+                                             ctx['database_path'], ctx['args'], buffer)
+                    gui.SESSION.until('switched buffer has no audio dock', lambda:
+                                      not label('Close', dismiss) and not label('Play', play_control))
+                observed['buffer_switch_removed_dock'] = True
             observed.update(first_completed_clock=complete, continued_clock=continued)
         requests = origin.snapshot()[before:]
         assert [path for path, _ in requests] == [name], ('Playback refetched the private origin', requests)
@@ -1313,6 +1373,10 @@ def run_media(ctx):
             gui.framed_keys(window, 'Escape')
         else:
             video = name == 'video.mp4'
+            x, y, w, h, scale = _refresh_overlay(ctx, audio=not video)
+            play_region = None if video else (x + 12 * scale, y + h - 36 * scale,
+                                             80 * scale, 32 * scale)
+            close_region = None if video else _refresh_audio_dismiss(x, y, w, scale)
             # Wait for the actual duration; video has not expanded while downloading.
             clock = gui.SESSION.until('decoded ' + name + ' duration in native player', lambda:
                 (value if value and 11 <= value[1] <= 13 else None)
@@ -1330,7 +1394,8 @@ def run_media(ctx):
                 assert _refresh_frame_hash(initial_after) == initial_hash, 'video autoplayed before Play'
                 observed['initial_video_frame_hash'] = initial_hash
                 observed['no_autoplay_frame_hash'] = _refresh_frame_hash(initial_after)
-            upload.click_label(window, ctx['destination'], 'Play')
+            upload.click_label(window, ctx['destination'], 'Play', region=play_region,
+                               psm=None if video else 7)
             if video:
                 def moving_video():
                     image = _refresh_pixels(ctx, 'decoded-video-first')
@@ -1349,7 +1414,8 @@ def run_media(ctx):
                     if (value := _refresh_clock(ctx, audio=True)) else None)
                 observed['advanced_clock'] = advanced
             marker = gui.GUI_DEBUG[window][1].stat().st_size
-            upload.click_label(window, ctx['destination'], 'Pause')
+            upload.click_label(window, ctx['destination'], 'Pause', region=play_region,
+                               psm=None if video else 7)
             gui.await_native_frame(window, marker, re.compile(r"wl_pointer[@#]\d+\.button\("))
             if video:
                 paused_frame = _refresh_pixels(ctx, 'video-paused')
@@ -1366,12 +1432,14 @@ def run_media(ctx):
                 assert paused_after[0] == paused[0], 'pause did not stop actual playback position'
                 observed['paused_clock'] = paused
                 observed['paused_after_wait_clock'] = paused_after
-            x, y, w, h, scale = _refresh_overlay(ctx, audio=not video)
-            pad = (12 if video else 16) * scale
+            pad = 12 * scale
             inner = w - 2 * pad
+            control_center = y + h - (32 if video else 20) * scale
+            stacked = not video and w < 400 * scale
             marker = gui.GUI_DEBUG[window][1].stat().st_size
-            gui.click(window, x + pad + 92 * scale + (inner - 250 * scale) * .7,
-                      y + h - 32 * scale)
+            gui.click(window, x + pad + (inner * .7 if stacked else
+                                         92 * scale + (inner - 250 * scale) * .7),
+                      control_center - (40 * scale if stacked else 0))
             gui.await_native_frame(window, marker, re.compile(r"wl_pointer[@#]\d+\.button\("))
             if video:
                 def sought_video():
@@ -1390,7 +1458,7 @@ def run_media(ctx):
             # Each media asset may retain the prior player's volume. Establish
             # maximum through the real slider before checking the quarter click.
             marker = gui.GUI_DEBUG[window][1].stat().st_size
-            gui.click(window, x + w - pad - 2 * scale, y + h - 32 * scale)
+            gui.click(window, x + w - pad - 2 * scale, control_center)
             gui.await_native_frame(window, marker, re.compile(r"wl_pointer[@#]\d+\.button\("))
             def volume_maximum():
                 image, path = _refresh_volume_pixels(ctx, name + '-before', audio=not video)
@@ -1399,7 +1467,7 @@ def run_media(ctx):
                 return (position, path, color) if position is not None and 122 <= position <= 134 else None
             before_thumb, volume_before_path, thumb_color = gui.SESSION.until(
                 'native volume thumb visibly reaches the maximum endpoint', volume_maximum)
-            gui.click(window, x + w - pad - 140 * scale + 35 * scale, y + h - 32 * scale)
+            gui.click(window, x + w - pad - 140 * scale + 35 * scale, control_center)
             def volume_moved():
                 image, path = _refresh_volume_pixels(ctx, name + '-quarter', audio=not video)
                 position = _refresh_volume_thumb(image, thumb_color)
@@ -1409,9 +1477,11 @@ def run_media(ctx):
             observed['volume_control'] = {'before_thumb_x': before_thumb, 'after_thumb_x': volume_thumb,
                 'track_x': 2, 'track_width': 136, 'before_crop': volume_before_path,
                 'after_crop': volume_after_path, 'assertion': 'native slider thumb at quarter position'}
-            upload.click_label(window, ctx['destination'], 'Close')
-            gui.SESSION.until('player overlay closed', lambda: not upload.label_rect(
-                window, ctx['destination'], 'Play', region=(x, y + h - 60 * scale, w, 60 * scale)))
+            upload.click_label(window, ctx['destination'], 'Close', region=close_region,
+                               psm=None if video else 7)
+            gui.SESSION.until('player closed', lambda: not upload.label_rect(
+                window, ctx['destination'], 'Play',
+                region=play_region or (x, y + h - 60 * scale, w, 60 * scale)))
             # Reopening the cached asset must create paused playback at the start,
             # rather than hiding a still-running decoder/player behind the overlay.
             gui.click(window, *thumbnail_point)
@@ -1426,6 +1496,7 @@ def run_media(ctx):
                 assert _refresh_frame_hash(reopened_after) == initial_hash, 'closed video resumed stale playback'
                 observed['reopened_video_frame_hash'] = _refresh_frame_hash(reopened)
                 observed['reopened_after_wait_frame_hash'] = _refresh_frame_hash(reopened_after)
+                gui.framed_keys(window, 'Escape')
             else:
                 reopened = gui.SESSION.until('closed player reopened stopped at start', lambda:
                     (value if value and value[0] <= 1 and value[1] >= 11 else None)
@@ -1435,7 +1506,7 @@ def run_media(ctx):
                 assert reopened_after[0] <= 1, 'closed player resumed stale playback'
                 observed['reopened_clock'] = reopened
                 observed['reopened_after_wait_clock'] = reopened_after
-            gui.framed_keys(window, 'Escape')
+                upload.click_label(window, ctx['destination'], 'Close', region=close_region, psm=7)
         # Info exposes selectable original URL/metadata without OCR prose pins.
         popup = gui.open_native_popup(window, lambda: (
             gui.move_pointer(window, *thumbnail_point),

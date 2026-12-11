@@ -397,6 +397,16 @@ struct MediaPreviewController::Impl {
                     state.player.volume(value);
             });
         }
+        void setDocked(bool docked) {
+            blocker->setVisible(!docked);
+            panel->setFocusOnPointerPress(!docked);
+            for (auto *button : {dismiss, play, consent})
+                button->inputArea()->setFocusOnPointerPress(!docked);
+            for (auto *slider : {seek, volume})
+                for (const auto &node : slider->children())
+                    if (auto *area = dynamic_cast<InputArea *>(node.get()))
+                        area->setFocusOnPointerPress(!docked);
+        }
         ~Overlay() override { release(); }
         void release() {
             gif.reset();
@@ -450,16 +460,19 @@ struct MediaPreviewController::Impl {
         void doLayout(Renderer &r) override {
             renderer = &r;
             blocker->setSize(width(), height());
-            const float margin = std::min({16 * scale, width() / 8, height() / 8});
+            const bool docked = state.docked();
+            const float margin = docked ? 0.f : std::min({16 * scale, width() / 8, height() / 8});
             const bool media = isMedia(state.overlayKind) && !state.showingInfo;
             const auto frame = state.player.frame();
             const bool compact =
                 media && (state.overlayKind == PreviewKind::Audio || frame.empty());
-            const float w =
-                std::max(0.f, std::min((compact ? 480 : 1000) * scale, width() - 2 * margin));
+            const float w = docked ? width()
+                                   : std::max(0.f, std::min((compact ? 480 : 1000) * scale,
+                                                          width() - 2 * margin));
             const bool stacked = compact && w < 400 * scale;
-            const float h = std::max(0.f, std::min((compact ? (stacked ? 216 : 180) : 740) * scale,
-                                                   height() - 2 * margin));
+            const float desiredHeight = (compact ? (stacked ? 216 : 180) : 740) * scale;
+            const float h =
+                docked ? height() : std::max(0.f, std::min(desiredHeight, height() - 2 * margin));
             panel->setPosition((width() - w) / 2, (height() - h) / 2);
             panel->setSize(w, h);
             background->setSize(w, h);
@@ -467,12 +480,13 @@ struct MediaPreviewController::Impl {
             background->setFill(fill);
             const auto ink = themePairedForeground(fill, themeForegroundColor("on_surface"));
             background->setRadius(themeCornerRadius());
-            const float pad = std::min((compact ? 16 : 12) * scale, w / 8);
+            const float pad = std::min((compact && !docked ? 16 : 12) * scale, w / 8);
             const float inner = std::max(0.f, w - 2 * pad);
             const float dismissWidth = std::min(80 * scale, inner);
             const auto &font = themeUiFont();
             labelStyle(*title, Style::fontSizeCaption * scale, font);
-            labelStyle(*status, (compact ? 18.f : Style::fontSizeCaption) * scale, font);
+            labelStyle(*status, (docked ? 14.f : compact ? 18.f : Style::fontSizeCaption) * scale,
+                       font);
             labelStyle(*transferDetail, Style::fontSizeCaption * scale, font, 3);
             status->setColor(
                 transferFailed ? themePairedForeground(fill, themeForegroundColor("error")) : ink);
@@ -483,11 +497,11 @@ struct MediaPreviewController::Impl {
             mediaIcon->setName(state.overlayKind == PreviewKind::Audio ? "music" : "video");
             mediaIcon->setColor(themePairedForeground(fill, themeForegroundColor("primary")));
             mediaIcon->setSize(20 * scale, 20 * scale);
-            mediaIcon->setPosition(pad, pad + 6 * scale);
+            mediaIcon->setPosition(pad, docked ? 8 * scale : pad + 6 * scale);
             const float titleInset = media ? 28 * scale : 0;
-            title->setPosition(pad + titleInset, pad + (media ? 7 * scale : 0));
+            title->setPosition(pad + titleInset, docked ? 10 * scale : pad + (media ? 7 * scale : 0));
             title->setMaxWidth(std::max(0.f, inner - dismissWidth - titleInset - 10 * scale));
-            dismiss->setPosition(w - pad - dismissWidth, pad);
+            dismiss->setPosition(w - pad - dismissWidth, docked ? 6 * scale : pad);
             dismiss->setSize(dismissWidth, 32 * scale);
             status->setMaxWidth(inner);
             transferDetail->setMaxWidth(inner);
@@ -496,10 +510,11 @@ struct MediaPreviewController::Impl {
             const float bottom = media || waiting ? 112 * scale : 40 * scale;
             image->setPosition(pad, 52 * scale);
             image->setSize(inner, std::max(0.f, h - 52 * scale - bottom));
-            status->setPosition(pad, compact ? 58 * scale : std::max(0.f, h - bottom));
-            transferDetail->setPosition(pad, 86 * scale);
+            status->setPosition(
+                pad, docked ? 32 * scale : compact ? 58 * scale : std::max(0.f, h - bottom));
+            transferDetail->setPosition(pad, (docked ? 50 : 86) * scale);
             const float trackHeight = 4 * scale;
-            transferTrack->setPosition(pad, 112 * scale);
+            transferTrack->setPosition(pad, (docked ? 66 : 112) * scale);
             transferTrack->setSize(inner, trackHeight);
             transferTrack->setRadius(trackHeight / 2);
             transferTrack->setFill(themeForegroundColor("surface_variant"));
@@ -527,20 +542,21 @@ struct MediaPreviewController::Impl {
             seek->setVisible(playable);
             volume->setVisible(playable);
             consent->setVisible(waiting && state.mode(entry->second.kind) != PreviewMode::Off);
-            consent->setPosition(pad, std::max(0.f, h - 48 * scale));
+            const float controlY = std::max(0.f, h - (docked ? 36 : 48) * scale);
+            consent->setPosition(pad, controlY);
             consent->setSize(std::min(inner, 240 * scale), 32 * scale);
             if (waiting)
                 consent->setText(entry->second.kind == PreviewKind::Image   ? "Load image"
                                  : entry->second.kind == PreviewKind::Audio ? "Load audio"
                                  : entry->second.kind == PreviewKind::Video ? "Load video"
                                                                             : "Load link preview");
-            play->setPosition(pad, std::max(0.f, h - 48 * scale));
-            play->setSize(80 * scale, 32 * scale);
+            play->setPosition(pad, controlY);
+            play->setSize(std::min(80 * scale, inner), 32 * scale);
             seek->setPosition(stacked ? pad : pad + 92 * scale,
-                              std::max(0.f, h - (stacked ? 88 : 48) * scale));
+                              stacked ? std::max(0.f, controlY - 40 * scale) : controlY);
             seek->setSize(stacked ? inner : std::max(0.f, inner - 250 * scale), 32 * scale);
             const float volumeWidth = std::clamp(inner - 92 * scale, 0.f, 140 * scale);
-            volume->setPosition(w - pad - volumeWidth, std::max(0.f, h - 48 * scale));
+            volume->setPosition(w - pad - volumeWidth, controlY);
             volume->setSize(volumeWidth, 32 * scale);
             for (auto *button : {dismiss, play, consent})
                 button->setControlHeight(32 * scale);
@@ -584,6 +600,7 @@ struct MediaPreviewController::Impl {
     Model &model;
     Node &host;
     Overlay *overlay;
+    Node *audioDock = nullptr;
     InputDispatcher *dispatcher = nullptr;
     InputDispatcher::TabFocusSnapshot returnFocus;
     PreviewService service;
@@ -600,6 +617,7 @@ struct MediaPreviewController::Impl {
     bool progressive = false;
     bool decodeChanged = false;
     bool windowActive = false;
+    float viewportWidth = 0, viewportHeight = 0;
     double mediaLimit() const { return std::clamp(model.settings.previewMediaMaxSeconds, 1, 7200); }
     using Policy = std::tuple<PreviewMode, PreviewMode, PreviewMode, int, int, int, bool>;
     Policy policy;
@@ -608,6 +626,28 @@ struct MediaPreviewController::Impl {
         auto view = std::make_unique<Overlay>(*this);
         overlay = view.get();
         host.addChild(std::move(view));
+    }
+    bool docked() const { return overlay->parent() != &host; }
+    bool owns(const Node *node) const {
+        for (; node; node = node->parent())
+            if (node == overlay)
+                return true;
+        return false;
+    }
+    void attach(Node &target) {
+        auto *parent = overlay->parent();
+        if (parent != &target) {
+            target.addChild(parent->removeChild(overlay));
+            overlay->setDocked(&target != &host);
+            overlay->setPosition(0, 0);
+            if (&target == &host)
+                overlay->setSize(viewportWidth, viewportHeight);
+        }
+    }
+    InputDispatcher::TabFocusSnapshot focusBeforeOpen() const {
+        if (dispatcher && (!overlay->visible() || (docked() && !owns(dispatcher->focusedArea()))))
+            return dispatcher->captureTabFocus();
+        return returnFocus;
     }
     static float prepareCaption(Renderer &renderer, Label &caption, Label &site, const Entry &entry,
                                 float width, float scale) {
@@ -806,6 +846,7 @@ struct MediaPreviewController::Impl {
     }
     void close(bool restore, bool preserveOpening = false) {
         const bool wasActive = overlay->visible();
+        const bool wasDocked = docked();
         if (!preserveOpening) {
             if (auto *manager = overlay->animationManager())
                 manager->cancelForOwner(overlay->panel);
@@ -828,21 +869,28 @@ struct MediaPreviewController::Impl {
         overlay->setVisible(false);
         overlay->setHitTestVisible(false);
         if (dispatcher && wasActive) {
-            dispatcher->cancelPointerCapture();
-            dispatcher->setFocus(nullptr);
-            if (restore)
-                dispatcher->restoreTabFocus(std::move(returnFocus));
+            if (!wasDocked || owns(dispatcher->capturedArea()) ||
+                owns(dispatcher->pendingTouchPressArea()))
+                dispatcher->cancelPointerCapture();
+            if (!wasDocked || owns(dispatcher->focusedArea())) {
+                dispatcher->setFocus(nullptr);
+                if (restore)
+                    dispatcher->restoreTabFocus(std::move(returnFocus));
+            }
         }
     }
     void show(std::uint64_t id, Entry &entry) {
-        showingInfo = false;
-        overlay->info->setVisible(false);
-        if (mode(entry.kind) == PreviewMode::Off)
+        if (mode(entry.kind) == PreviewMode::Off ||
+            (entry.kind == PreviewKind::Audio && !audioDock))
             return;
         const bool opening = !overlay->visible();
-        auto focus =
-            dispatcher && !overlay->visible() ? dispatcher->captureTabFocus() : returnFocus;
+        const bool restoreDockFocus =
+            dispatcher && !opening && (!docked() || owns(dispatcher->focusedArea()));
+        auto focus = focusBeforeOpen();
         close(false, !opening);
+        showingInfo = false;
+        overlay->info->setVisible(false);
+        attach(entry.kind == PreviewKind::Audio ? *audioDock : host);
         returnFocus = std::move(focus);
         overlayId = id;
         overlayKind = entry.kind;
@@ -870,10 +918,14 @@ struct MediaPreviewController::Impl {
         overlay->setVisible(true);
         overlay->setHitTestVisible(true);
         overlay->markLayoutDirty();
-        if (dispatcher)
-            dispatcher->setFocus(
-                (entry.needsConsent ? overlay->consent : overlay->dismiss)->inputArea());
-        if (opening)
+        if (dispatcher) {
+            if (!docked())
+                dispatcher->setFocus(
+                    (entry.needsConsent ? overlay->consent : overlay->dismiss)->inputArea());
+            else if (restoreDockFocus)
+                dispatcher->restoreTabFocus(returnFocus);
+        }
+        if (opening && !docked())
             beginOpening();
     }
     void info(std::uint64_t id) {
@@ -882,9 +934,9 @@ struct MediaPreviewController::Impl {
             return;
         auto &entry = it->second;
         const bool opening = !overlay->visible();
-        auto focus =
-            dispatcher && !overlay->visible() ? dispatcher->captureTabFocus() : returnFocus;
+        auto focus = focusBeforeOpen();
         close(false, !opening);
+        attach(host);
         returnFocus = std::move(focus);
         overlayId = id;
         showingInfo = true;
@@ -933,6 +985,9 @@ struct MediaPreviewController::Impl {
             return;
         auto &entry = it->second;
         entry.lastUse = ++clock;
+        if (overlay->visible() && docked() && overlayId == id && !entry.needsConsent &&
+            (entry.pending || player.loaded()))
+            return;
         if (entry.asset) {
             show(id, entry);
             return;
@@ -961,13 +1016,33 @@ MediaPreviewController::MediaPreviewController(Model &model, Node &host, std::st
     : impl_(std::make_unique<Impl>(model, host, std::move(caBundle))) {}
 MediaPreviewController::~MediaPreviewController() {
     invalidate();
-    impl_->host.removeChild(impl_->overlay);
+    impl_->overlay->parent()->removeChild(impl_->overlay);
 }
 void MediaPreviewController::setInputDispatcher(InputDispatcher &dispatcher) {
     impl_->dispatcher = &dispatcher;
 }
 void MediaPreviewController::setChanged(std::function<void()> callback) {
     impl_->changed = std::move(callback);
+}
+void MediaPreviewController::setAudioDock(Node *pane) {
+    auto &s = *impl_;
+    if (s.audioDock != pane) {
+        if (s.docked()) {
+            s.close(true);
+            s.attach(s.host);
+        }
+        s.audioDock = pane;
+    }
+}
+float MediaPreviewController::layoutAudioDock(Node &pane, float x, float y, float width,
+                                              float maxHeight, float scale) {
+    auto &s = *impl_;
+    if (!s.docked() || s.overlay->parent() != &pane || !active())
+        return 0;
+    const float height = std::min((width < 400 * scale ? 148 : 112) * scale, maxHeight);
+    s.overlay->setPosition(x, y);
+    s.overlay->setSize(width, height);
+    return height;
 }
 void MediaPreviewController::invalidate() {
     auto &s = *impl_;
@@ -1102,7 +1177,8 @@ bool MediaPreviewController::openUrl(std::string_view url, std::uint64_t message
         return true;
     }
     const auto kind = urlKind(url);
-    if (kind == PreviewKind::Link || s.mode(kind) == PreviewMode::Off)
+    if (kind == PreviewKind::Link || s.mode(kind) == PreviewMode::Off ||
+        (kind == PreviewKind::Audio && !s.audioDock))
         return false;
     bind(0, url, true, false, server);
     auto it = s.entries.find(0);
@@ -1114,6 +1190,7 @@ bool MediaPreviewController::openUrl(std::string_view url, std::uint64_t message
 }
 void MediaPreviewController::close() { impl_->close(true); }
 bool MediaPreviewController::active() const { return impl_->overlay->visible(); }
+bool MediaPreviewController::modalActive() const { return active() && !impl_->docked(); }
 bool MediaPreviewController::ready(std::uint64_t id) const {
     auto it = impl_->entries.find(id);
     return it != impl_->entries.end() && static_cast<bool>(it->second.asset);
@@ -1217,7 +1294,10 @@ void MediaPreviewController::update(float width, float height, float scale,
     }
     if (proxyChanged)
         s.notify();
-    s.overlay->setSize(std::max(0.f, width), std::max(0.f, height));
+    s.viewportWidth = std::max(0.f, width);
+    s.viewportHeight = std::max(0.f, height);
+    if (!s.docked())
+        s.overlay->setSize(s.viewportWidth, s.viewportHeight);
     s.overlay->scale = std::max(.1f, scale);
     for (auto &result : s.service.poll()) {
         if (result.generation != s.generation)
@@ -1279,10 +1359,15 @@ void MediaPreviewController::update(float width, float height, float scale,
             }
         }
         if (s.overlay->visible() && s.overlayId == it->first && !s.showingInfo) {
-            if (entry.asset && s.progressive && s.player.loaded()) {
+            if (entry.asset && ((s.progressive && s.player.loaded()) ||
+                                (s.docked() && entry.kind == PreviewKind::Audio))) {
                 s.overlayAsset = entry.asset;
                 s.overlay->dismiss->setText("Close");
                 s.overlay->setTransferDetail({});
+                if (!s.progressive || !s.player.loaded()) {
+                    s.progressive = false;
+                    s.player.load(entry.asset, s.mediaLimit());
+                }
             } else if (entry.asset || entry.needsConsent ||
                        (entry.pending && isMedia(entry.kind) && s.overlayKind != entry.kind))
                 s.show(it->first, entry);
@@ -1309,18 +1394,19 @@ void MediaPreviewController::update(float width, float height, float scale,
         }
     }
     const bool overlayActive = active();
+    const bool modal = modalActive();
     if (s.windowActive) {
         const auto now = GifPlayback::Clock::now();
         const bool animate = s.model.settings.fx != FxLevel::Off &&
                              !s.model.settings.reducedMotion && MotionService::instance().enabled();
         for (const auto &weak : s.cardPins)
             if (const auto pin = weak.lock(); pin && pin->asset) {
-                if (overlayActive)
+                if (modal)
                     pin->gif->pause();
                 else
                     pin->gif->tick(now, animate, makeCurrent);
             }
-        if (overlayActive)
+        if (modal)
             s.overlay->gif.tick(now, animate, makeCurrent);
     }
     if (overlayActive) {
@@ -1394,7 +1480,7 @@ void MediaPreviewController::update(float width, float height, float scale,
     }
 }
 bool MediaPreviewController::handleKey(const InputArea::KeyData &key) {
-    if (!active())
+    if (!modalActive())
         return false;
     if (!key.preedit && key.pressed && key.sym == XKB_KEY_Escape) {
         close();

@@ -1579,7 +1579,7 @@ struct Ui::Impl {
         }
         if (!dispatcher || !windowActive || !visibleWithinNode(uploadText, scene.get()) ||
             paletteOpen || jumpOpen || reactionTarget || topicSource ||
-            (dialogs && dialogs->active()) || (media && media->active()))
+            (dialogs && dialogs->active()) || (media && media->modalActive()))
             return false;
         auto *previous = dispatcher->focusedArea();
         auto *native = nativeInputFor(previous);
@@ -1957,7 +1957,7 @@ struct Ui::Impl::PaneView final : Node {
                                     ui.workspace.focused == pane.id && selected && !ui.paletteOpen &&
                                     !ui.jumpOpen && !ui.reactionTarget && !ui.dialogs->active());
         if (ui.paletteOpen || ui.jumpOpen || ui.reactionTarget || ui.dialogs->active() ||
-            ui.topicSource || ui.uploadStage != UploadStage::Closed || ui.media->active())
+            ui.topicSource || ui.uploadStage != UploadStage::Closed || ui.media->modalActive())
             transcript->cancelAutoscroll();
         transcript->sync();
         composer->setVisible(exists && !readOnly && !guide);
@@ -1987,7 +1987,10 @@ struct Ui::Impl::PaneView final : Node {
         place(*titleLine, 0, 0, width(), headerHeight);
         place(*titleDivider, left, std::max(0.f, headerHeight - 1.f), innerWidth,
               std::min(1.f, headerHeight));
-        const float top = headerHeight + panelGap;
+        const float headerTop = headerHeight + panelGap;
+        const float dockHeight = ui.media->layoutAudioDock(
+            *this, left, headerTop, innerWidth, std::max(0.f, height() - headerTop - 96 * s), s);
+        const float top = headerTop + (dockHeight > 0 ? dockHeight + panelGap : 0);
         const float available = std::max(0.f, height() - top);
         const bool composing = composer->visible();
         const auto activeBuffer = ui.model.buffers.find(pane.buffer);
@@ -4216,7 +4219,7 @@ BufferChromeCallbacks Ui::Impl::chromeCallbacks() {
 void Ui::Impl::showTopic(std::uint64_t id, Node &anchor) {
     const auto pane = workspace.panes.find(id);
     if (pane == workspace.panes.end() || paletteOpen || jumpOpen || reactionTarget ||
-        dialogs->active() || media->active())
+        dialogs->active() || media->modalActive())
         return;
     const auto buffer = model.buffers.find(pane->second.buffer);
     if (buffer == model.buffers.end() || buffer->second.kind != "channel")
@@ -4267,7 +4270,7 @@ void Ui::Impl::dismissTopic(bool restoreFocus) {
 
 bool Ui::Impl::statusControlsAvailable() const {
     return !paletteOpen && !jumpOpen && !reactionTarget && !dialogs->active() && !topicSource &&
-           uploadStage == UploadStage::Closed && !media->active();
+           uploadStage == UploadStage::Closed && !media->modalActive();
 }
 
 void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> pointer) {
@@ -4330,7 +4333,7 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
         return;
     }
     if (command == "direct-transfers") {
-        if (uploadStage == UploadStage::Closed && !media->active())
+        if (uploadStage == UploadStage::Closed && !media->modalActive())
             dialogs->open("dcc");
         return;
     }
@@ -4733,6 +4736,7 @@ void Ui::Impl::pruneViews() {
     for (auto it = views.begin(); it != views.end();) {
         if (!workspace.panes.contains(it->first)) {
             media->invalidate();
+            media->setAudioDock(nullptr);
             scene->removeChild(it->second);
             it = views.erase(it);
         } else
@@ -4750,6 +4754,8 @@ void Ui::Impl::syncViews() {
             views[id] = static_cast<PaneView *>(scene->addChild(std::move(view)));
             pane.focusComposer = focusComposer;
         }
+    const auto focused = views.find(workspace.focused);
+    media->setAudioDock(focused == views.end() ? nullptr : focused->second);
     for (const auto &[id, view] : views)
         view->sync(conversationRect, id == workspace.focused);
 }
@@ -5120,7 +5126,7 @@ void Ui::Impl::refresh(ShellResize resize) {
         if (pane == workspace.panes.end() || pane->second.buffer != topicSource->second ||
             buffer == model.buffers.end() || buffer->second.kind != "channel" ||
             workspace.focused != topicSource->first || paletteOpen || jumpOpen || reactionTarget ||
-            dialogs->active() || media->active()) {
+            dialogs->active() || media->modalActive()) {
             dismissTopic(false);
         } else {
             pane->second.focusComposer = false;
@@ -5708,7 +5714,7 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
     if (KeySymbol::isTab(event.sym) && (event.modifiers == 0 || event.modifiers == KeyMod::Shift) &&
         editors.focusControls(event.modifiers == KeyMod::Shift))
         return consume();
-    if (!composer && dispatcher && !dialogs->active() && !media->active() &&
+    if (!composer && dispatcher && !dialogs->active() && !media->modalActive() &&
         uploadStage == UploadStage::Closed &&
         (!area || (!area->textInputClient() && !area->capturesAllKeys())) &&
         isPlainPrintableKey(event.utf32, event.modifiers, event.preedit) &&

@@ -176,25 +176,32 @@ void consent(Certificate &certificate) {
     model.settings.previewAllowLocal = true;
     model.settings.imagePreviews = model.settings.mediaPreviews = PreviewMode::Click;
     Node root;
+    root.setSize(800, 600);
+    auto &pane = *root.addChild(std::make_unique<Node>());
+    pane.setSize(800, 600);
     InputDispatcher dispatcher;
     dispatcher.setSceneRoot(&root);
     MediaPreviewController controller(model, root, certificate.caPath);
     controller.setInputDispatcher(dispatcher);
+    controller.setAudioDock(&pane);
     unsigned changed = 0;
     controller.setChanged([&] { ++changed; });
     const auto url = server.endpoint + "/disguised.png";
     controller.bind(1, url, true);
     assert(server.requests == 0);
     assert(controller.openUrl(url, 1));
+    assert(controller.active() && controller.modalActive());
     const auto initial = changed;
     until([&] {
         controller.update(800, 600, 1);
-        return changed > initial;
+        return !controller.modalActive() && loadButton(pane);
     });
     // The server has sent headers only: classification cannot consume the audio body.
     assert(!server.releaseBody && server.requests == 1);
-    assert(controller.active() && !controller.ready() && !controller.error().empty());
-    auto *button = loadButton(root);
+    assert(changed > initial && controller.active() && !controller.ready() &&
+           !controller.error().empty());
+    assert(controller.layoutAudioDock(pane, 24, 16, 480, 160, 1) > 0);
+    auto *button = loadButton(pane);
     assert(button && button->visible() && button->enabled());
     assert(button->label() && button->label()->text() == "Load audio");
     for (unsigned i = 0; i < 20; ++i) {
@@ -204,9 +211,10 @@ void consent(Certificate &certificate) {
     assert(server.requests == 1 && !controller.ready());
     dispatcher.setFocus(button->inputArea());
     assert(dispatcher.focusedArea() == button->inputArea());
-    // Route through the controller, native dispatcher and the real Button key handler.
-    assert(controller.handleKey({.sym = XKB_KEY_Return, .pressed = true}));
-    assert(controller.handleKey({.sym = XKB_KEY_Return, .pressed = false}));
+    // The reclassified audio controls use the usual focused-control key path.
+    assert(!controller.handleKey({.sym = XKB_KEY_Return, .pressed = true}));
+    dispatcher.keyEvent(XKB_KEY_Return, 0, 0, true);
+    dispatcher.keyEvent(XKB_KEY_Return, 0, 0, false);
     server.releaseBody = true;
     until([&] {
         controller.update(800, 600, 1);
@@ -214,7 +222,7 @@ void consent(Certificate &certificate) {
     });
     assert(server.requests == 2 && controller.ready() && controller.error().empty());
     assert(controller.replacesUrl(0));
-    assert(controller.active());
+    assert(controller.active() && !controller.modalActive());
     controller.close();
     assert(!controller.active());
 }
@@ -565,23 +573,34 @@ void pointerControls(Certificate &certificate) {
     PreviewImageRenderer renderer(context);
     Node root;
     root.setSize(800, 600);
+    auto &pane = *root.addChild(std::make_unique<Node>());
+    pane.setSize(800, 600);
     InputDispatcher dispatcher;
     dispatcher.setSceneRoot(&root);
     MediaPreviewController controller(model, root, certificate.caPath);
     controller.setInputDispatcher(dispatcher);
+    controller.setAudioDock(&pane);
     unsigned backgroundClicks = 0;
-    auto row = std::make_unique<InputArea>();
-    row->setPosition(20, 20);
-    row->setSize(400, 160);
-    row->setOnClick([&](const auto &) { ++backgroundClicks; });
+    auto background = std::make_unique<InputArea>();
+    background->setPosition(550, 200);
+    background->setSize(200, 160);
+    background->setOnClick([&](const auto &) { ++backgroundClicks; });
+    auto *backgroundArea = background.get();
+    pane.addChild(std::move(background));
+    auto editor = std::make_unique<Input>();
+    auto *composer = editor.get();
+    composer->setPosition(20, 420);
+    composer->setSize(400, 40);
+    pane.addChild(std::move(editor));
     auto card = std::make_unique<MediaPreviewCard>(controller);
+    card->setPosition(20, 200);
     card->bind(1, server.endpoint + "/pointer.wav", true);
     card->sync(renderer, 400, 1);
     auto *cardNode = card.get();
-    row->addChild(std::move(card));
-    auto *rowNode = root.addChild(std::move(row));
+    pane.addChild(std::move(card));
     auto update = [&] {
         controller.update(800, 600, 1);
+        controller.layoutAudioDock(pane, 24, 16, 480, 160, 1);
         root.layout(renderer);
     };
     update();
@@ -596,7 +615,8 @@ void pointerControls(Certificate &certificate) {
         assert(dispatcher.pointerButton(x, y, BTN_LEFT, false, 2, 2, false));
     };
     auto pendingDismiss = [&] {
-        assert(controller.active() && !controller.ready(1) && controller.error(1).empty());
+        assert(controller.active() && !controller.modalActive() && !controller.ready(1) &&
+               controller.error(1).empty());
         assert(!buttonWithText(root, "Play") && !buttonWithText(root, "Pause"));
         assert(!buttonWithText(root, "Close"));
         std::vector<Slider *> sliders;
@@ -616,12 +636,19 @@ void pointerControls(Certificate &certificate) {
     });
     assert(server.requests == 1 && !server.releaseBody);
     assert(visibleLabelWithText(*cardNode, "Downloading · 50%"));
+    click(*backgroundArea);
+    assert(backgroundClicks == 1 && controller.active());
+    auto *composerArea = composer->inputArea();
+    dispatcher.setFocus(composerArea);
+    for (const auto sym : {XKB_KEY_x, XKB_KEY_space, XKB_KEY_Return, XKB_KEY_Tab, XKB_KEY_Escape})
+        assert(!controller.handleKey({.sym = sym, .pressed = true}));
+    dispatcher.keyEvent(XKB_KEY_x, 'x', 0, true);
+    dispatcher.keyEvent(XKB_KEY_x, 'x', 0, false);
+    assert(composer->value() == "x" && controller.active());
     auto *cancel = pendingDismiss();
-    dispatcher.setFocus(cancel);
-    assert(controller.handleKey({.sym = XKB_KEY_Tab, .pressed = true}));
-    assert(dispatcher.focusedArea() == cancel);
     click(*cancel);
-    assert(!controller.active() && !controller.ready(1) && backgroundClicks == 0);
+    assert(!controller.active() && !controller.ready(1) && backgroundClicks == 1);
+    assert(dispatcher.focusedArea() == composerArea);
     update();
     assert(visibleLabelWithText(*cardNode, "Download canceled · Click to load"));
 
@@ -636,7 +663,7 @@ void pointerControls(Certificate &certificate) {
         return visibleLabelWithText(root, "Downloading audio") &&
                visibleLabelWithText(root, "1.9 KiB received");
     });
-    assert(server.requests == 2 && !server.releaseBody && backgroundClicks == 0);
+    assert(server.requests == 2 && !server.releaseBody && backgroundClicks == 1);
     pendingDismiss();
     server.releaseBody = true;
 
@@ -648,11 +675,10 @@ void pointerControls(Certificate &certificate) {
     });
     auto *close = buttonWithText(root, "Close");
     auto *play = buttonWithText(root, "Play");
-    assert(controller.ready(1) && close && !buttonWithText(root, "Cancel"));
+    assert(controller.active() && !controller.modalActive() && controller.ready(1) && close &&
+           !buttonWithText(root, "Cancel"));
     assert(visibleLabelWithText(root, "0:00 / 0:00 · Ready to play"));
-    dispatcher.setFocus(close->inputArea());
-    assert(controller.handleKey({.sym = XKB_KEY_Tab, .pressed = true}));
-    assert(dispatcher.focusedArea() == play->inputArea());
+    assert(!buttonWithText(root, "Pause"));
     std::vector<Slider *> sliders;
     collectSliders(root, sliders);
     assert(sliders.size() == 2);
@@ -662,23 +688,32 @@ void pointerControls(Certificate &certificate) {
     assert(end >= 20);
     auto *seekArea = firstArea(*seek);
     assert(seekArea);
-    float seekX = 0, seekY = 0;
-    Node::mapToScene(seekArea, seekArea->width() / 2, seekArea->height() / 2, seekX, seekY);
-    assert(dispatcher.inputAreaAt(seekX, seekY) == seekArea);
-    assert(dispatcher.pointerButton(seekX, seekY, BTN_LEFT, true, 3, 3, false));
-    assert(dispatcher.pointerButton(seekX, seekY, BTN_LEFT, false, 4, 4, false));
+    click(*seekArea);
     assert(!seek->dragging() && seek->value() == end / 2);
     // Updates replace the slider value with the paused player's position, not the click target.
     until([&] {
-        controller.update(800, 600, 1);
+        update();
         return seek->value() == end / 2;
     });
     assert(play->label()->text() == "Play");
     dispatcher.setFocus(seekArea);
-    assert(controller.handleKey({.sym = XKB_KEY_End, .pressed = true}));
+    assert(!controller.handleKey({.sym = XKB_KEY_End, .pressed = true}));
+    dispatcher.keyEvent(XKB_KEY_End, 0, 0, true);
+    dispatcher.keyEvent(XKB_KEY_End, 0, 0, false);
     assert(seek->value() == end);
-    controller.close();
-    root.removeChild(rowNode);
+    auto *volume = sliders.back();
+    assert(volume->enabled() && volume->value() == volume->maxValue());
+    auto *volumeArea = firstArea(*volume);
+    assert(volumeArea);
+    click(*volumeArea);
+    update();
+    assert(!volume->dragging() && volume->value() == volume->maxValue() / 2);
+    assert(play->label()->text() == "Play");
+
+    dispatcher.setFocus(composerArea);
+    click(*close->inputArea());
+    assert(!controller.active() && dispatcher.focusedArea() == composerArea);
+    pane.removeChild(cardNode);
 }
 class PreviewMenu final : public SelectPopupContext {
   public:
@@ -1273,7 +1308,8 @@ void thumbnailConsumers(Certificate &certificate, const std::string &body) {
     rightClick();
     menu.choose("Info");
     auto *info = infoInput(root);
-    assert(controller.active() && info && info->value() == url && server.requests == 0);
+    assert(controller.active() && controller.modalActive() && info && info->value() == url &&
+           server.requests == 0);
     auto *overlay = root.children().front().get();
     auto *panel = overlay->children().at(1).get();
     root.layout(renderer);
@@ -1343,13 +1379,14 @@ void thumbnailConsumers(Certificate &certificate, const std::string &body) {
     assert(clipboard.text == url);
     controller.close();
     area->dispatchKey(XKB_KEY_Return, 0, 0, true);
-    assert(controller.active());
+    assert(controller.active() && controller.modalActive());
     until([&] {
         controller.update(800, 600, 1);
         return controller.ready(42) || !controller.error(42).empty();
     });
     assert(controller.ready(42) && controller.replacesUrl(42) && server.requests == 1);
-    controller.close();
+    assert(controller.handleKey({.sym = XKB_KEY_Escape, .pressed = true}));
+    assert(!controller.active());
     view->sync(renderer, 400, 1);
     root.layout(renderer);
     auto *inlinePlate = dynamic_cast<Box *>(view->children().front().get());

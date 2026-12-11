@@ -801,6 +801,49 @@ void cancellation(Certificate &cert) {
     assert(server.requests == before + 3); // The queued request never reached the listener.
 }
 
+void progressiveCancellation(Certificate &cert) {
+    Server server(cert, [](std::string_view) {
+        return Reply{std::string(4096, 'x'), "Content-Type: audio/ogg\r\n", 200, true, true, 1024};
+    });
+    PreviewService service(cert.caPath);
+    assert(service.request(request(1, server.endpoint + "/stall", PreviewKind::Audio)) ==
+           PreviewService::Admission::Queued);
+    std::shared_ptr<const PreviewDownload> download;
+    until([&] {
+        const auto progress = service.progress();
+        if (!progress || !progress->download || progress->received < 1024)
+            return false;
+        download = progress->download;
+        return true;
+    });
+    assert(download->total() == 0 && !download->complete());
+    assert(service.poll().empty());
+    std::array<char, 16> bytes;
+    std::atomic<bool> waiting{false}, returned{false};
+    assert(download->read(1008, bytes, {}, waiting) == bytes.size());
+    assert(std::all_of(bytes.begin(), bytes.end(), [](char c) { return c == 'x'; }));
+
+    for (bool cancelRequest : {false, true}) {
+        returned = false;
+        std::jthread reader([&](std::stop_token stop) {
+            assert(download->read(1024, bytes, stop, waiting) < 0);
+            assert(!waiting);
+            returned = true;
+        });
+        until([&] { return waiting.load(); });
+        if (cancelRequest)
+            service.cancel(1);
+        else
+            reader.request_stop();
+        until([&] { return returned.load(); });
+    }
+    assert(!service.progress() && !download->complete());
+    assert(download->read(0, bytes, {}, waiting) < 0);
+    server.releaseBody = true;
+    until([&] { return service.usage().pendingAssets == 0; });
+    assert(service.poll().empty() && service.usage().assets == 0);
+}
+
 void pendingUsage(Certificate &cert, const Bytes &image) {
     Server server(cert, [&](std::string_view path) {
         return Reply{binary(image),
@@ -926,6 +969,7 @@ int main() {
     headersOnly(cert, PreviewKind::Link, "video/mp4", PreviewKind::Video);
     headersOnly(cert, PreviewKind::Link, "application/octet-stream", PreviewKind::Unsupported);
     cancellation(cert);
+    progressiveCancellation(cert);
     cacheLifetime(cert, image);
     pendingUsage(cert, image);
     std::cout << "preview checks passed\n";

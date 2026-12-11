@@ -165,7 +165,8 @@ def run_smart_presence(ctx):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, add_help=False)
     parser.add_argument("--scope", required=True,
-                        choices=("badges", "typing", "typing-bubble", "fools", "transcript", "incoming", "uploads", "media",
+                        choices=("badges", "typing", "typing-bubble", "fools", "transcript", "incoming", "uploads",
+                                 "media", "progressive-audio",
                                  "notifications", "commands", "replies", "chat-controls", "irc-polish",
                                  "spelling", "unread-divider", "smart-presence", "activity-blur",
                                  "settings-tree", "settings-refinements", "transcript-refinements", "topic-refinements", "operator-tools",
@@ -232,6 +233,7 @@ import base64
 import http.server
 from pathlib import Path
 import re
+import select
 import ssl
 import subprocess
 import threading
@@ -820,9 +822,19 @@ def run_uploads(ctx):
 
 
 
+class _RefreshMediaGate:
+    def __init__(self, prefix, *, chunked=False):
+        self.prefix = prefix
+        self.chunked = chunked
+        self.release = threading.Event()
+        self.started_at = None
+        self.disconnected_at = None
+
+
 class _RefreshMediaOrigin:
-    def __init__(self, lab, assets):
+    def __init__(self, lab, assets, *, gates=None):
         self.assets, self.requests, self.lock = assets, [], threading.Lock()
+        self.gates, self.stopping = gates or {}, threading.Event()
         fixture = self
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -835,11 +847,57 @@ class _RefreshMediaOrigin:
                     self.send_error(404)
                     return
                 data, mime, *status = asset
+                gate = fixture.gates.get(self.path)
+                chunked = gate is not None and gate.chunked
+                if chunked:
+                    self.protocol_version = 'HTTP/1.1'
                 self.send_response(status[0] if status else 200)
                 self.send_header('Content-Type', mime)
-                self.send_header('Content-Length', str(len(data)))
+                if chunked:
+                    self.send_header('Transfer-Encoding', 'chunked')
+                    self.send_header('Connection', 'close')
+                else:
+                    self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                def write_body(body):
+                    if chunked:
+                        self.wfile.write(f'{len(body):x}\r\n'.encode())
+                    self.wfile.write(body)
+                    if chunked:
+                        self.wfile.write(b'\r\n')
+
+                if gate is None:
+                    self.wfile.write(data)
+                    return
+                gate.started_at = time.monotonic()
+                offset = gate.prefix
+                view = memoryview(data)
+                write_body(view[:offset])
+                next_chunk = time.monotonic() + .5
+                while not fixture.stopping.is_set():
+                    try:
+                        if gate.release.is_set():
+                            write_body(view[offset:])
+                            if chunked:
+                                self.wfile.write(b'0\r\n\r\n')
+                            return
+                        if time.monotonic() >= next_chunk:
+                            end = min(offset + 256, (gate.prefix + len(data)) // 2)
+                            if end > offset:
+                                write_body(view[offset:end])
+                                offset = end
+                            next_chunk += .5
+                        if not select.select([self.connection], [], [], .05)[0]:
+                            continue
+                        self.connection.settimeout(.25)
+                        if self.connection.recv(1):
+                            continue
+                    except TimeoutError:
+                        continue
+                    except (ConnectionError, ssl.SSLEOFError):
+                        pass
+                    gate.disconnected_at = time.monotonic()
+                    return
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.daemon_threads = True
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -851,6 +909,7 @@ class _RefreshMediaOrigin:
         self.thread.start()
         return self
     def __exit__(self, *exc):
+        self.stopping.set()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=5)
@@ -928,7 +987,7 @@ def _refresh_volume_thumb(image, color):
     return sum(matches) / len(matches)
 
 
-def _refresh_clock(ctx, *, audio):
+def _refresh_clock(ctx, *, audio, allow_unknown=False):
     x, y, w, h, scale = _refresh_overlay(ctx, audio=audio)
     left, top = (12 * scale, y + 54 * scale) if audio else (8 * scale, y + h - 116 * scale)
     # Isolate the native status line in the compact audio panel or below the video.
@@ -937,6 +996,9 @@ def _refresh_clock(ctx, *, audio):
     text = ' '.join(word['text'] for word in words)
     match = re.search(r'(\d+):([0-5]\d)\s*/\s*(\d+):([0-5]\d)', text)
     if not match:
+        if allow_unknown and (elapsed := re.match(r'(\d+):([0-5]\d)\b', text)):
+            minutes, seconds = map(int, elapsed.groups())
+            return minutes * 60 + seconds, None, text
         return None
     a, b, c, d = map(int, match.groups())
     return a * 60 + b, c * 60 + d, text
@@ -946,6 +1008,167 @@ def _refresh_media_close(ctx):
     x, y, w, h, scale = _refresh_overlay(ctx)
     return upload.label_rect(ctx['window'], ctx['destination'], 'Close',
         region=(x + w - 100 * scale, y, 100 * scale, 64 * scale))
+
+
+def run_progressive_audio(ctx):
+    """Play each admitted audio format while private HTTPS withholds the suffix."""
+    ctx['env'] = dict(ctx['env'], ALSOFT_DRIVERS='null')
+    _refresh_restart(ctx, 'previews', dict(links='"click"', images='"click"', media='"click"',
+        allow_local='true', max_height='120', media_max_mib='16', media_max_seconds='60'))
+    window, destination = ctx['window'], Path(ctx['destination'])
+    assets = {}
+    for name, mime, codec in (
+            ('/progressive.mp3', 'audio/mpeg', ['-c:a', 'libmp3lame', '-b:a', '192k', '-write_xing', '0']),
+            ('/progressive.wav', 'audio/wav', ['-c:a', 'pcm_s16le']),
+            ('/progressive.ogg', 'audio/ogg', ['-c:a', 'libvorbis', '-b:a', '128k']),
+            ('/progressive.opus', 'audio/opus', ['-c:a', 'libopus', '-b:a', '128k']),
+            ('/progressive.flac', 'audio/flac', ['-c:a', 'flac']),
+            ('/progressive.m4a', 'audio/mp4', ['-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart']),
+            ('/tail-metadata.m4a', 'audio/mp4', ['-c:a', 'aac', '-b:a', '160k'])):
+        path = ctx['lab'].root / name[1:]
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+            'anoisesrc=color=pink:amplitude=0.3:sample_rate=48000:duration=16:seed=819', '-ac', '2',
+            *codec, str(path)], env=ctx['env'], check=True, timeout=15)
+        assets[name] = (path.read_bytes(), mime)
+    assets['/cancel.wav'] = assets['/progressive.wav']
+    gates = {name: _RefreshMediaGate(len(data) // (5 if name.endswith('.wav') else 2),
+                                    chunked=name.endswith('.flac'))
+             for name, (data, _) in assets.items()}
+    origin = ctx['cleanup'].enter_context(_RefreshMediaOrigin(ctx['lab'], assets, gates=gates))
+    x, y, w, h, scale = _refresh_overlay(ctx, audio=True)
+    dismiss = (x + w - 88 * scale, y + 22 * scale, 64 * scale, 20 * scale)
+    play_control = (x + 12 * scale, y + h - 52 * scale, 88 * scale, 40 * scale)
+    seek_point = (x + (16 + 92) * scale + (w - 282 * scale) * .85, y + h - 32 * scale)
+
+    def label(text, region):
+        return upload.label_rect(window, destination, text, region=region, psm=7)
+
+    def click(rect):
+        left, top, width, height = rect
+        gui.click(window, left + width / 2, top + height / 2)
+
+    def clock():
+        return _refresh_clock(ctx, audio=True, allow_unknown=True)
+
+    def progress_matches(fraction):
+        frame = gui.native_rgb_capture(window)
+        row = round(y + 114 * scale) * frame['width']
+        left, right = round(x + 21 * scale), round(x + w - 21 * scale)
+        pixels = frame['pixels']
+        first, last = (pixels[3 * (row + column):3 * (row + column + 1)]
+                       for column in (left, right - 1))
+        if first == last:
+            return None
+        boundary = next(column for column in range(left, right)
+                        if pixels[3 * (row + column):3 * (row + column + 1)] != first)
+        actual = (boundary - x - 16 * scale) / (w - 32 * scale)
+        return actual if abs(actual - fraction) < .03 else None
+
+    def quarter_volume(name):
+        volume, _ = _refresh_volume_pixels(ctx, 'progressive' + name[-4:], audio=True)
+        thumb = _refresh_volume_thumb(volume, volume.getpixel((35, 13)))
+        return thumb if thumb is not None and 29 <= thumb <= 41 else None
+
+    evidence = []
+    for name, gate in gates.items():
+        cancel = name == '/cancel.wav'
+        fallback = name == '/tail-metadata.m4a'
+        check_controls = name == '/progressive.wav'
+        assert gate.prefix >= 16 * 1024, ('Fixture is too small for progressive admission', name)
+        before = len(origin.snapshot())
+        text = 'Synthetic gated audio ' + origin.url + name
+        ctx['observer'].send(f"PRIVMSG {ctx['channel']} :{text}")
+        ctx['expected_messages'].extend(ctx['channel_messages'](text, ctx['query_target']))
+        gui.wait_messages(ctx['proc'], ctx['database_path'], ctx['expected_messages'])
+        upload.focus_composer(window)
+        gui.framed_keys(window, 'alt+greater')
+        load = gui.SESSION.until('native unloaded audio preview card for ' + name, lambda:
+            upload.label_rect(window, destination, 'Load preview'))
+        assert len(origin.snapshot()) == before, 'Audio fetched before explicit consent'
+        click(load)
+        cancel_button = gui.SESSION.until('pending audio offers Cancel for ' + name,
+                                          lambda: label('Cancel', dismiss))
+        observed = dict(asset=name, prefix_bytes=gate.prefix, total_bytes=len(assets[name][0]),
+                        has_content_length=not gate.chunked)
+        if gate.chunked:
+            def received_bytes():
+                return upload.label_rect(window, destination, 'received',
+                    region=(x + 12 * scale, y + 84 * scale, w - 24 * scale, 25 * scale), psm=7)
+            gui.SESSION.until('unknown-length transfer shows bytes received', received_bytes)
+        else:
+            fraction = gate.prefix / len(assets[name][0])
+            observed['native_progress_fraction'] = gui.SESSION.until('native byte-based progress track',
+                lambda: progress_matches(fraction))
+
+        if fallback:
+            # The normal M4A has its moov box after the gated mdat. Give the
+            # native worker a chance to probe; there must be no playable prefix.
+            time.sleep(.35)
+            assert not label('Play', play_control), 'Tail-metadata M4A was playable without its moov box'
+            assert gate.disconnected_at is None, 'Fallback abandoned the pending private download'
+            gate.release.set()
+            close = gui.SESSION.until('tail-metadata M4A became a completed private asset',
+                                      lambda: label('Close', dismiss))
+        play = gui.SESSION.until('explicit native Play for ' + name,
+                                 lambda: label('Play', play_control))
+        initial = gui.SESSION.until('initial paused audio clock', clock)
+        assert initial[0] == 0, ('Audio autoplayed before Play', name, initial)
+        if check_controls:
+            gui.click(window, *seek_point)
+            gui.click(window, x + w - (16 + 140 - 35) * scale, y + h - 32 * scale)
+            gui.SESSION.until('volume thumb moves during transfer', lambda: quarter_volume(name))
+            zero = clock()
+            assert zero and zero[0] == 0, ('Paused playback moved before Play or sought early', zero)
+        click(play)
+        advanced = gui.SESSION.until('Play advances actual audio clock for ' + name, lambda:
+            value if (value := clock()) and (2 if check_controls else 1) <= value[0] <= 4 else None)
+        assert gate.disconnected_at is None and gate.release.is_set() == fallback
+        observed.update(initial_clock=initial)
+        observed['fallback_play_clock' if fallback else 'before_release_clock'] = advanced
+        if cancel or check_controls:
+            buffering = gui.SESSION.until('progressive reader waiting for the withheld WAV suffix', lambda:
+                value if (value := clock()) and re.search(r'\bbuffering\b', value[2], re.I) else None)
+            observed['buffering_clock'] = buffering
+        if cancel:
+            assert gate.started_at is not None and gate.disconnected_at is None
+            cancel_at = time.monotonic()
+            click(cancel_button)
+            disconnected = gui.SESSION.until('Cancel disconnects the blocked private HTTPS response',
+                                              lambda: gate.disconnected_at)
+            assert disconnected - cancel_at < 2, 'Cancel did not promptly disconnect the response'
+            assert not gate.release.is_set(), 'Cancel must not unblock the origin by releasing the suffix'
+            gui.SESSION.until('Cancel removes the audio overlay', lambda:
+                not label('Cancel', dismiss) and not label('Pause', play_control))
+            observed['peer_closed_before_suffix_release'] = True
+        elif fallback:
+            assert initial[1] is not None and 15 <= initial[1] <= 17, initial
+            click(close)
+        else:
+            gate.release.set()
+            close = gui.SESSION.until('finished audio download changes Cancel to Close',
+                                      lambda: label('Close', dismiss))
+            complete = clock()
+            assert complete and complete[0] >= advanced[0], (
+                'Completing download reset playback', name, advanced, complete)
+            if check_controls or name.endswith('.mp3'):
+                assert complete[1] is not None and 15 <= complete[1] <= 17, complete
+            continued = gui.SESSION.until('playback keeps advancing with no second Play', lambda:
+                value if (value := clock()) and value[0] > complete[0] else None)
+            assert label('Pause', play_control), 'Download completion changed play state'
+            if check_controls:
+                upload.click_label(window, destination, 'Pause', region=play_control, psm=7)
+                gui.click(window, *seek_point)
+                sought = gui.SESSION.until('completed audio can seek beyond the gated prefix', lambda:
+                    value if (value := clock()) and 12 <= value[0] <= 15 else None)
+                observed['post_completion_seek_clock'] = sought
+            click(close)
+            observed.update(first_completed_clock=complete, continued_clock=continued)
+        requests = origin.snapshot()[before:]
+        assert [path for path, _ in requests] == [name], ('Playback refetched the private origin', requests)
+        assert all(key.lower() not in ('authorization', 'cookie', 'proxy-authorization', 'range')
+                   for _, headers in requests for key in headers), requests
+        evidence.append(observed)
+    return _refresh_return(ctx, 'progressive-audio', evidence)
 
 
 def run_media(ctx):

@@ -16,6 +16,8 @@
 #include <fcntl.h>
 #include <limits>
 #include <mutex>
+#include <optional>
+#include <stop_token>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -26,6 +28,10 @@ namespace {
 constexpr char assetUri[] = "blastasset://owned";
 constexpr std::int64_t maxPixels = 3840LL * 2160;
 constexpr std::size_t frameBytes = 960 * 540 * 4;
+enum Property : std::uint64_t { Duration, Position, Pause, Eof, CachePause };
+constexpr std::uint64_t rewindCommand = 2;
+
+bool validLimit(double seconds) { return std::isfinite(seconds) && seconds > 0 && seconds <= 7200; }
 } // namespace
 
 struct MediaPlayer::Impl {
@@ -33,6 +39,11 @@ struct MediaPlayer::Impl {
     const AudioOutput audioOutput;
     mpv_handle *mpv = nullptr;
     std::shared_ptr<const PreviewAsset> asset;
+    std::shared_ptr<const PreviewDownload> download;
+    std::stop_source streamStop{std::nostopstate};
+    std::atomic<bool> waiting{false};
+    std::optional<bool> cachePaused;
+    bool eof = false, rewinding = false, deferOggSize = false;
     int fd = -1;
     std::int64_t bytes = 0, offset = 0;
     std::atomic<bool> opened{false};
@@ -60,26 +71,45 @@ struct MediaPlayer::Impl {
         info->cookie = &self;
         info->read_fn = [](void *cookie, char *buffer, std::uint64_t size) -> std::int64_t {
             auto &s = *static_cast<Impl *>(cookie);
-            auto count = std::min<std::uint64_t>(size, s.bytes - s.offset);
-            count = std::min<std::uint64_t>(count, std::numeric_limits<ssize_t>::max());
-            ssize_t n;
-            do {
-                n = ::pread(s.fd, buffer, count, s.offset);
-            } while (n < 0 && errno == EINTR);
+            std::int64_t n;
+            if (s.download) {
+                n = s.download->read(s.offset, {buffer, static_cast<std::size_t>(size)},
+                                     s.streamStop.get_token(), s.waiting);
+            } else {
+                auto count = std::min<std::uint64_t>(size, s.bytes - s.offset);
+                count = std::min<std::uint64_t>(count, std::numeric_limits<ssize_t>::max());
+                do {
+                    n = ::pread(s.fd, buffer, count, s.offset);
+                } while (n < 0 && errno == EINTR);
+            }
             if (n > 0)
                 s.offset += n;
             return n;
         };
         info->seek_fn = [](void *cookie, std::int64_t offset) -> std::int64_t {
             auto &s = *static_cast<Impl *>(cookie);
-            if (offset < 0 || offset > s.bytes)
+            const auto size = s.download ? s.download->received() : std::uint64_t(s.bytes);
+            if (offset < 0 || static_cast<std::uint64_t>(offset) > size)
                 return MPV_ERROR_GENERIC;
             return s.offset = offset;
         };
         info->size_fn = [](void *cookie) -> std::int64_t {
-            return static_cast<Impl *>(cookie)->bytes;
+            auto &s = *static_cast<Impl *>(cookie);
+            if (s.download) {
+                if (s.deferOggSize && !s.download->complete())
+                    return MPV_ERROR_UNSUPPORTED;
+                const auto total = s.download->total();
+                return total ? static_cast<std::int64_t>(total) : MPV_ERROR_UNSUPPORTED;
+            }
+            return s.bytes;
         };
         info->close_fn = [](void *) {};
+#if MPV_CLIENT_API_VERSION >= MPV_MAKE_VERSION(1, 106)
+        if (self.download)
+            info->cancel_fn = [](void *cookie) {
+                static_cast<Impl *>(cookie)->streamStop.request_stop();
+            };
+#endif
         return 0;
     }
 
@@ -144,6 +174,45 @@ struct MediaPlayer::Impl {
         mpv_render_context_free(context);
     }
 
+    bool setDuration(double seconds) {
+        if (!std::isfinite(seconds) || seconds < 0 || (!download && seconds == 0) ||
+            seconds > limit) {
+            error = "Media duration " + std::to_string(seconds) +
+                    " seconds is outside allowed range (0, " + std::to_string(limit) + "]";
+            return false;
+        }
+        duration = seconds;
+        return true;
+    }
+
+    bool property(std::uint64_t id, const mpv_event_property &value) {
+        if (value.format == MPV_FORMAT_NONE)
+            return true;
+        switch (id) {
+        case Duration:
+            if (deferOggSize && !download->complete())
+                return true;
+            return setDuration(*static_cast<const double *>(value.data));
+        case Position: {
+            const auto seconds = *static_cast<const double *>(value.data);
+            if (!std::isfinite(seconds) || seconds < 0 || seconds > limit)
+                return false;
+            position = seconds;
+            break;
+        }
+        case Pause:
+            paused = *static_cast<const int *>(value.data) != 0;
+            break;
+        case Eof:
+            eof = *static_cast<const int *>(value.data) != 0;
+            break;
+        case CachePause:
+            cachePaused = *static_cast<const int *>(value.data) != 0;
+            break;
+        }
+        return true;
+    }
+
     bool metadata() {
         double seconds = 0;
         const int durationResult = mpv_get_property(mpv, "duration", MPV_FORMAT_DOUBLE, &seconds);
@@ -151,12 +220,8 @@ struct MediaPlayer::Impl {
             error = std::string("Media duration unavailable: ") + mpv_error_string(durationResult);
             return false;
         }
-        if (!std::isfinite(seconds) || seconds <= 0 || seconds > limit) {
-            error = "Media duration " + std::to_string(seconds) +
-                    " seconds is outside allowed range (0, " + std::to_string(limit) + "]";
+        if (!setDuration(seconds))
             return false;
-        }
-        duration = seconds;
         std::int64_t vid = 0;
         video = mpv_get_property(mpv, "vid", MPV_FORMAT_INT64, &vid) >= 0 && vid > 0;
         if (video) {
@@ -184,6 +249,7 @@ MediaPlayer::~MediaPlayer() { close(); }
 
 void MediaPlayer::close() {
     auto &s = *impl_;
+    s.streamStop.request_stop();
     if (s.renderer.joinable()) {
         {
             std::lock_guard lock(s.mutex);
@@ -200,6 +266,10 @@ void MediaPlayer::close() {
         ::close(s.fd);
     s.fd = -1;
     s.asset.reset();
+    s.download.reset();
+    s.waiting = false;
+    s.cachePaused.reset();
+    s.eof = s.rewinding = false;
     s.ready = false;
     s.paused = true;
     s.video = s.fresh = false;
@@ -207,18 +277,19 @@ void MediaPlayer::close() {
     s.position = s.duration = 0;
 }
 
+bool MediaPlayer::fail(const char *message) {
+    if (impl_->error.empty())
+        impl_->error = message;
+    close();
+    return false;
+}
+
 bool MediaPlayer::load(std::shared_ptr<const PreviewAsset> asset, double maxSeconds) {
     close();
     auto &s = *impl_;
     s.error.clear();
-    auto fail = [&](const char *message) {
-        if (s.error.empty())
-            s.error = message;
-        close();
-        return false;
-    };
-    if (!asset || !std::isfinite(maxSeconds) || maxSeconds <= 0 || maxSeconds > 7200 ||
-        asset->bytes == 0 || asset->bytes > 512ULL * 1024 * 1024)
+    if (!asset || !validLimit(maxSeconds) || asset->bytes == 0 ||
+        asset->bytes > PreviewService::maxAssetBytes)
         return fail("Invalid media asset or duration limit");
     s.fd = ::open(asset->path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     struct stat st{};
@@ -228,6 +299,28 @@ bool MediaPlayer::load(std::shared_ptr<const PreviewAsset> asset, double maxSeco
         return fail("Media asset is not a private owned regular file");
     s.asset = std::move(asset);
     s.bytes = st.st_size;
+    return start(maxSeconds);
+}
+
+bool MediaPlayer::loadProgressive(std::shared_ptr<const PreviewDownload> download,
+                                  double maxSeconds) {
+    close();
+    auto &s = *impl_;
+    s.error.clear();
+    if (!download || !validLimit(maxSeconds))
+        return fail("Invalid media download or duration limit");
+    s.download = std::move(download);
+    s.streamStop = std::stop_source{};
+    std::array<char, 4> magic;
+    s.deferOggSize = s.download->received() >= magic.size() &&
+                     s.download->read(0, magic, s.streamStop.get_token(), s.waiting) ==
+                         static_cast<std::int64_t>(magic.size()) &&
+                     std::memcmp(magic.data(), "OggS", magic.size()) == 0;
+    return start(maxSeconds);
+}
+
+bool MediaPlayer::start(double maxSeconds) {
+    auto &s = *impl_;
     s.offset = 0;
     s.limit = maxSeconds;
     s.opened = false;
@@ -269,11 +362,11 @@ bool MediaPlayer::load(std::shared_ptr<const PreviewAsset> asset, double maxSeco
         {"demuxer-lavf-analyzeduration", "2"},
         {"demuxer-max-bytes", "16MiB"},
         {"demuxer-max-back-bytes", "1MiB"},
-        {"cache", "no"},
+        {"cache", s.download ? "yes" : "no"},
         {"hwdec", "no"},
         {"vd-lavc-threads", "2"},
         {"vd-lavc-o", "max_pixels=8294400"},
-        {"vo", "libmpv"},
+        {"vo", s.download ? "null" : "libmpv"},
         {"sws-fast", "yes"},
         {"osd-level", "0"},
         {"video-timing-offset", "0"},
@@ -286,21 +379,33 @@ bool MediaPlayer::load(std::shared_ptr<const PreviewAsset> asset, double maxSeco
     for (auto [name, value] : options)
         if (!s.option(name, value))
             return fail("Unsafe player configuration");
+    if (s.download && (!s.option("vid", "no") || !s.option("stream-buffer-size", "4KiB") ||
+                       !s.option("cache-pause", "yes") || !s.option("cache-pause-initial", "yes")))
+        return fail("Cannot configure progressive audio player");
     if (s.audioOutput == AudioOutput::Null && !s.option("ao", "null"))
         return fail("Cannot configure null audio output");
     const std::string end = std::to_string(maxSeconds);
     if (!s.option("end", end.c_str()) || mpv_initialize(s.mpv) < 0 ||
         mpv_stream_cb_add_ro(s.mpv, "blastasset", &s, Impl::open) < 0)
         return fail("Cannot initialize private media player");
-    s.renderer = std::thread([&s] { s.renderLoop(); });
-    int initialized;
-    {
-        std::unique_lock lock(s.mutex);
-        s.changed.wait(lock, [&] { return s.done; });
-        initialized = s.renderResult;
+    if (s.download) {
+        if (mpv_observe_property(s.mpv, Duration, "duration", MPV_FORMAT_DOUBLE) < 0 ||
+            mpv_observe_property(s.mpv, Position, "time-pos", MPV_FORMAT_DOUBLE) < 0 ||
+            mpv_observe_property(s.mpv, Pause, "pause", MPV_FORMAT_FLAG) < 0 ||
+            mpv_observe_property(s.mpv, Eof, "eof-reached", MPV_FORMAT_FLAG) < 0 ||
+            mpv_observe_property(s.mpv, CachePause, "paused-for-cache", MPV_FORMAT_FLAG) < 0)
+            return fail("Cannot observe progressive audio state");
+    } else {
+        s.renderer = std::thread([&s] { s.renderLoop(); });
+        int initialized;
+        {
+            std::unique_lock lock(s.mutex);
+            s.changed.wait(lock, [&] { return s.done; });
+            initialized = s.renderResult;
+        }
+        if (initialized < 0)
+            return fail("Software video output is unavailable");
     }
-    if (initialized < 0)
-        return fail("Software video output is unavailable");
     volume(s.volume);
     const char *command[] = {"loadfile", assetUri, "replace", nullptr};
     if (mpv_command_async(s.mpv, 1, command) < 0)
@@ -317,7 +422,21 @@ void MediaPlayer::poll() {
         const auto *event = mpv_wait_event(s.mpv, 0);
         if (event->event_id == MPV_EVENT_NONE)
             break;
-        if (event->event_id == MPV_EVENT_FILE_LOADED) {
+        if (s.download && event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+            const auto &value = *static_cast<mpv_event_property *>(event->data);
+            if (!s.property(event->reply_userdata, value))
+                failed = true;
+        } else if (s.download && event->event_id == MPV_EVENT_GET_PROPERTY_REPLY) {
+            if (event->error == MPV_ERROR_PROPERTY_UNAVAILABLE ||
+                (event->error >= 0 &&
+                 s.property(Duration, *static_cast<mpv_event_property *>(event->data))))
+                s.ready = true;
+            else
+                failed = true;
+        } else if (event->event_id == MPV_EVENT_FILE_LOADED && s.download) {
+            if (mpv_get_property_async(s.mpv, Duration, "duration", MPV_FORMAT_DOUBLE) < 0)
+                failed = true;
+        } else if (event->event_id == MPV_EVENT_FILE_LOADED) {
             s.ready = s.metadata();
             if (!s.ready) {
                 if (s.error.empty())
@@ -338,13 +457,20 @@ void MediaPlayer::poll() {
         } else if (event->event_id == MPV_EVENT_COMMAND_REPLY && event->error < 0) {
             s.error = "Media command failed";
             failed = true;
+        } else if (s.download && event->event_id == MPV_EVENT_COMMAND_REPLY &&
+                   event->reply_userdata == rewindCommand) {
+            s.rewinding = false;
+            int pause = 0;
+            mpv_set_property_async(s.mpv, 0, "pause", MPV_FORMAT_FLAG, &pause);
         } else if (event->event_id == MPV_EVENT_QUEUE_OVERFLOW ||
                    event->event_id == MPV_EVENT_SHUTDOWN) {
             s.error = "Media player stopped unexpectedly";
             failed = true;
         }
+        if (failed)
+            break;
     }
-    if (!failed && s.ready) {
+    if (!failed && s.ready && !s.download) {
         if (!s.metadata()) {
             if (s.error.empty())
                 s.error = "Media exceeded playback limits";
@@ -367,6 +493,8 @@ void MediaPlayer::poll() {
         close();
         return;
     }
+    if (s.download)
+        return;
     int result;
     {
         // Never hold this mutex across a client/core API call. The renderer is
@@ -390,6 +518,20 @@ void MediaPlayer::playPause() {
     auto &s = *impl_;
     if (!s.mpv || !s.ready)
         return;
+    if (s.download) {
+        if (s.rewinding)
+            return;
+        if (s.paused && s.eof) {
+            if (s.download->complete()) {
+                const char *rewind[] = {"seek", "0", "absolute+exact", nullptr};
+                s.rewinding = mpv_command_async(s.mpv, rewindCommand, rewind) >= 0;
+            }
+        } else {
+            const char *cycle[] = {"cycle", "pause", nullptr};
+            mpv_command_async(s.mpv, 0, cycle);
+        }
+        return;
+    }
     // Revalidate immediately before the only operation that can unpause playback.
     if (!s.metadata()) {
         if (s.error.empty())
@@ -412,21 +554,33 @@ void MediaPlayer::seek(double seconds) {
     auto &s = *impl_;
     if (!s.mpv || !s.ready || !std::isfinite(seconds))
         return;
+    if (s.download && (!s.download->complete() || s.duration <= 0))
+        return;
     seconds = std::clamp(seconds, 0.0, std::min(s.duration, s.limit));
-    mpv_set_property(s.mpv, "time-pos", MPV_FORMAT_DOUBLE, &seconds);
+    if (s.download)
+        mpv_set_property_async(s.mpv, 0, "time-pos", MPV_FORMAT_DOUBLE, &seconds);
+    else
+        mpv_set_property(s.mpv, "time-pos", MPV_FORMAT_DOUBLE, &seconds);
 }
 void MediaPlayer::volume(double percent) {
     auto &s = *impl_;
     if (!std::isfinite(percent))
         return;
     s.volume = std::clamp(percent, 0.0, 100.0);
-    if (s.mpv)
+    if (s.download)
+        mpv_set_property_async(s.mpv, 0, "volume", MPV_FORMAT_DOUBLE, &s.volume);
+    else if (s.mpv)
         mpv_set_property(s.mpv, "volume", MPV_FORMAT_DOUBLE, &s.volume);
 }
 bool MediaPlayer::loaded() const { return impl_->mpv != nullptr; }
 bool MediaPlayer::ready() const { return impl_->ready; }
 bool MediaPlayer::paused() const { return impl_->paused; }
 bool MediaPlayer::hasVideo() const { return impl_->video; }
+bool MediaPlayer::buffering() const {
+    const auto &s = *impl_;
+    return s.download && s.ready && !s.paused &&
+           (s.cachePaused ? *s.cachePaused : s.waiting.load());
+}
 double MediaPlayer::position() const { return impl_->position; }
 double MediaPlayer::duration() const { return impl_->duration; }
 double MediaPlayer::volume() const { return impl_->volume; }

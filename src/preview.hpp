@@ -1,9 +1,13 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,6 +35,29 @@ struct PreviewAsset {
     PreviewAsset(const PreviewAsset &) = delete;
     PreviewAsset &operator=(const PreviewAsset &) = delete;
 };
+// A pathless view of an admitted audio transfer. Only successful transfers expose an asset.
+class PreviewDownload {
+  public:
+    // Unavailable bytes wait for data, failure or stop. Zero means EOF for a nonempty output.
+    std::int64_t read(std::uint64_t offset, std::span<char> output, std::stop_token stop,
+                      std::atomic<bool> &waiting) const;
+    std::uint64_t received() const;
+    std::uint64_t total() const; // Zero until known; actual size after completion.
+    bool complete() const;
+
+  private:
+    friend class PreviewService;
+    struct File;
+    PreviewDownload() = default;
+    void finish(std::shared_ptr<const PreviewAsset> asset);
+
+    mutable std::mutex mutex_;
+    mutable std::condition_variable_any wake_;
+    std::shared_ptr<File> file_;
+    std::shared_ptr<const PreviewAsset> asset_;
+    std::uint64_t received_ = 0, total_ = 0;
+    bool failed_ = false;
+};
 class PreviewService {
   public:
     struct Request {
@@ -55,6 +82,7 @@ class PreviewService {
     };
     struct Progress {
         std::uint64_t id, received, total;
+        std::shared_ptr<const PreviewDownload> download{};
     };
     enum class Admission { Queued, Invalid, Full };
     static constexpr std::size_t maxAssets = 16;
@@ -75,7 +103,7 @@ class PreviewService {
     void cancel(std::uint64_t id);
     void cancelAll();
     std::vector<Result> poll();
-    // Active audio/video request only; zero total means unknown.
+    // Active audio/video request only; zero total means unknown. The handle is audio-only.
     std::optional<Progress> progress() const;
     // Asset and pending counts are disjoint in one atomic budget snapshot. Assets include
     // writes/unpolled results/player pins; pendingAssets covers queued/downloading non-Link

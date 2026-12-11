@@ -7,6 +7,7 @@
 
 namespace blast {
 struct PreviewAsset;
+class PreviewDownload;
 
 // All calls, including frame consumption, belong to the UI thread.
 class MediaPlayer {
@@ -17,6 +18,7 @@ class MediaPlayer {
     MediaPlayer(const MediaPlayer &) = delete;
     MediaPlayer &operator=(const MediaPlayer &) = delete;
     bool load(std::shared_ptr<const PreviewAsset> asset, double maxSeconds);
+    bool loadProgressive(std::shared_ptr<const PreviewDownload> download, double maxSeconds);
     void poll();
     void playPause();
     void seek(double seconds);
@@ -26,6 +28,7 @@ class MediaPlayer {
     bool ready() const;
     bool paused() const;
     bool hasVideo() const;
+    bool buffering() const;
     double position() const;
     double duration() const;
     double volume() const;
@@ -37,6 +40,8 @@ class MediaPlayer {
     int height() const { return 540; }
 
   private:
+    bool start(double maxSeconds);
+    bool fail(const char *message);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

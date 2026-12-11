@@ -147,6 +147,106 @@ PreviewAsset::~PreviewAsset() {
     }
 }
 
+struct PreviewDownload::File {
+    std::string dir, path;
+    int fd = -1, reader = -1;
+
+    ~File() {
+        close();
+        if (reader >= 0)
+            ::close(reader);
+        if (!path.empty())
+            ::unlink(path.c_str());
+        if (!dir.empty())
+            ::rmdir(dir.c_str());
+    }
+    bool open(bool progressive = false) {
+        std::error_code error;
+        const auto root = std::filesystem::temp_directory_path(error);
+        if (error)
+            return false;
+        dir = (root / "blastirc-preview-XXXXXX").string();
+        if (!::mkdtemp(dir.data())) {
+            dir.clear();
+            return false;
+        }
+        path = dir + "/asset";
+        fd = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                    0600);
+        if (fd < 0 || ::fchmod(fd, 0600))
+            return false;
+        if (progressive)
+            reader = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        return !progressive || reader >= 0;
+    }
+    bool append(std::span<const char> bytes, const std::atomic<bool> &abort) {
+        while (!bytes.empty() && !abort) {
+            const auto n = ::write(fd, bytes.data(), bytes.size());
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                return false;
+            bytes = bytes.subspan(static_cast<std::size_t>(n));
+        }
+        return bytes.empty();
+    }
+    bool close() { return fd < 0 || ::close(std::exchange(fd, -1)) == 0; }
+};
+
+std::int64_t PreviewDownload::read(std::uint64_t offset, std::span<char> output,
+                                   std::stop_token stop, std::atomic<bool> &waiting) const {
+    std::unique_lock lock(mutex_);
+    if (stop.stop_requested() || failed_)
+        return -1;
+    if (output.empty())
+        return 0;
+    const auto ready = [&] { return failed_ || asset_ || offset < received_; };
+    if (!ready()) {
+        waiting = true;
+        wake_.wait(lock, stop, ready);
+        waiting = false;
+    }
+    if (stop.stop_requested() || failed_)
+        return -1;
+    if (offset >= received_)
+        return 0;
+
+    const auto file = file_;
+    const auto length = std::min<std::uint64_t>(received_ - offset, output.size());
+    lock.unlock();
+    ssize_t n;
+    do {
+        n = ::pread(file->reader, output.data(), length, static_cast<off_t>(offset));
+    } while (n < 0 && errno == EINTR && !stop.stop_requested());
+    return n > 0 && !stop.stop_requested() ? n : -1;
+}
+
+std::uint64_t PreviewDownload::received() const {
+    std::lock_guard lock(mutex_);
+    return received_;
+}
+std::uint64_t PreviewDownload::total() const {
+    std::lock_guard lock(mutex_);
+    return total_;
+}
+bool PreviewDownload::complete() const {
+    std::lock_guard lock(mutex_);
+    return static_cast<bool>(asset_);
+}
+void PreviewDownload::finish(std::shared_ptr<const PreviewAsset> asset) {
+    {
+        std::lock_guard lock(mutex_);
+        asset_ = std::move(asset);
+        failed_ = !asset_;
+        if (failed_) {
+            file_.reset();
+            received_ = 0;
+        }
+        total_ = received_;
+    }
+    wake_.notify_all();
+}
+
 std::optional<std::string> PreviewService::url(std::string_view value, bool local) {
     if (!ready() || value.empty() || value.size() > 4096)
         return {};
@@ -541,13 +641,15 @@ struct PreviewService::Impl {
     struct Transfer {
         Impl &owner;
         const Request &request;
+        CURL *handle;
         std::vector<std::uint8_t> bytes{};
         std::string location{}, contentType{};
         std::size_t headers = 0;
         long status = 0;
         PreviewKind kind = PreviewKind::Unsupported;
         bool classified = false, limited = false, blocked = false, youtube = false;
-        bool trackProgress = false;
+        bool trackProgress = false, cacheFailed = false;
+        std::shared_ptr<PreviewDownload> download{};
         Progress reported{};
         std::chrono::steady_clock::time_point reportedAt{};
     };
@@ -561,6 +663,7 @@ struct PreviewService::Impl {
     bool stopping = false, available = false;
     std::uint64_t active = 0, last = 0;
     std::optional<Progress> activeProgress;
+    std::shared_ptr<PreviewDownload> activeDownload;
     bool local = false, blocked = false;
     const std::string caBundle;
 
@@ -580,12 +683,19 @@ struct PreviewService::Impl {
         {
             std::lock_guard lock(mutex);
             stopping = true;
-            abort = true;
+            abortActive();
             discardQueued();
         }
         wake.notify_one();
         if (worker.joinable())
             worker.join();
+    }
+    void abortActive() {
+        abort = true;
+        if (activeDownload) {
+            activeDownload->finish({});
+            activeDownload.reset();
+        }
     }
     void releasePending(std::size_t count) {
         if (!count)
@@ -639,13 +749,20 @@ struct PreviewService::Impl {
         if (!t.trackProgress)
             return 0;
 
-        const auto length = total > 0 && total <= static_cast<curl_off_t>(t.request.maxBytes)
-                                ? static_cast<std::uint64_t>(total)
-                                : 0;
-        auto bytes = static_cast<std::uint64_t>(
-            std::clamp(received, curl_off_t{0}, static_cast<curl_off_t>(t.bytes.size())));
-        if (length)
-            bytes = std::min(bytes, length);
+        std::uint64_t length, bytes;
+        if (t.download) {
+            std::lock_guard lock(t.download->mutex_);
+            length = t.download->total_;
+            bytes = t.download->received_;
+        } else {
+            length = total > 0 && total <= static_cast<curl_off_t>(t.request.maxBytes)
+                         ? static_cast<std::uint64_t>(total)
+                         : 0;
+            bytes = static_cast<std::uint64_t>(
+                std::clamp(received, curl_off_t{0}, static_cast<curl_off_t>(t.bytes.size())));
+            if (length)
+                bytes = std::min(bytes, length);
+        }
         if (bytes == t.reported.received && length == t.reported.total)
             return 0;
 
@@ -658,7 +775,7 @@ struct PreviewService::Impl {
         std::lock_guard lock(t.owner.mutex);
         if (t.owner.abort)
             return 1;
-        t.reported = {t.request.id, bytes, length};
+        t.reported = {t.request.id, bytes, length, t.download};
         t.reportedAt = now;
         t.owner.activeProgress = t.reported;
         return 0;
@@ -673,6 +790,8 @@ struct PreviewService::Impl {
             return 0;
         }
         t.headers += n;
+        if (t.download)
+            return n; // Trailers cannot change admission once the audio body has started.
         try {
             std::string_view line(p, n);
             if (line.starts_with("HTTP/")) {
@@ -722,6 +841,58 @@ struct PreviewService::Impl {
         }
         return n;
     }
+    static std::size_t receiveAudio(Transfer &t, std::span<const char> bytes) {
+        if (!t.trackProgress || t.status != 200 || bytes.empty())
+            return 0;
+        const bool first = !t.download;
+        if (first) {
+            auto file = std::make_shared<PreviewDownload::File>();
+            if (!file->open(true)) {
+                t.cacheFailed = true;
+                return 0;
+            }
+            t.download.reset(new PreviewDownload);
+            t.download->file_ = std::move(file);
+            curl_off_t length = -1;
+            if (curl_easy_getinfo(t.handle, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &length) ==
+                    CURLE_OK &&
+                length > 0 && static_cast<std::uint64_t>(length) <= t.request.maxBytes)
+                t.download->total_ = static_cast<std::uint64_t>(length);
+        }
+
+        auto &download = *t.download;
+        {
+            std::lock_guard lock(download.mutex_);
+            if (!download.file_)
+                return 0;
+            if (bytes.size() > t.request.maxBytes - download.received_) {
+                t.limited = true;
+                return 0;
+            }
+            {
+                const auto &budget = *t.owner.budget;
+                std::lock_guard budgetLock(t.owner.budget->mutex);
+                if (budget.files >= slots ||
+                    download.received_ + bytes.size() > cacheLimit - budget.bytes) {
+                    t.cacheFailed = true;
+                    return 0;
+                }
+            }
+            if (!download.file_->append(bytes, t.owner.abort)) {
+                t.cacheFailed = true;
+                return 0;
+            }
+            download.received_ += bytes.size();
+        }
+        if (first) {
+            std::lock_guard lock(t.owner.mutex);
+            if (t.owner.abort)
+                return 0;
+            t.owner.activeDownload = t.download;
+        } else
+            download.wake_.notify_all();
+        return bytes.size();
+    }
     static std::size_t receive(char *p, std::size_t size, std::size_t count, void *data) noexcept {
         auto &t = *static_cast<Transfer *>(data);
         if (t.owner.abort || (size && count > t.request.maxBytes / size)) {
@@ -731,6 +902,13 @@ struct PreviewService::Impl {
         const auto n = size * count;
         if (t.status >= 300 && t.status < 400)
             return 0; // Redirect bodies are never consumed.
+        if (t.request.kind == PreviewKind::Audio) {
+            try {
+                return receiveAudio(t, {p, n});
+            } catch (...) {
+                return 0;
+            }
+        }
         const auto limit = t.request.kind == PreviewKind::Link
                                ? std::min<std::uint64_t>(htmlLimit, t.request.maxBytes)
                            : t.request.kind == PreviewKind::Image
@@ -777,7 +955,7 @@ struct PreviewService::Impl {
                 result.error = "transport initialization";
                 return result;
             }
-            Transfer t{*this, r};
+            Transfer t{*this, r, handle.get()};
             t.youtube = youtube;
             blocked = false;
             auto set = [&](CURLoption o, auto v) {
@@ -848,6 +1026,7 @@ struct PreviewService::Impl {
                 result.error =
                     blocked                                        ? "public-address policy"
                     : t.limited || code == CURLE_FILESIZE_EXCEEDED ? "response size limit"
+                    : t.cacheFailed ? "cache capacity or write failure"
                     : code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE
                         ? "TLS verification"
                     : code == CURLE_OPERATION_TIMEDOUT ? "HTTPS transfer timed out"
@@ -899,11 +1078,19 @@ struct PreviewService::Impl {
                         return result;
                 }
             }
-            if (t.bytes.empty()) {
+            const auto size = t.download ? t.download->received() : t.bytes.size();
+            if (!size) {
                 result.error = "empty asset";
                 return result;
             }
-            result.asset = save(t.bytes, pending);
+            if (t.download) {
+                std::lock_guard lock(t.download->mutex_);
+                if (t.download->file_)
+                    result.asset = save(*t.download->file_, {}, size, pending);
+            } else {
+                PreviewDownload::File file;
+                result.asset = save(file, t.bytes, size, pending);
+            }
             if (!result.asset) {
                 result.gif.reset();
                 result.error = "cache capacity or write failure";
@@ -913,13 +1100,15 @@ struct PreviewService::Impl {
         result.error = "canceled";
         return result;
     }
-    std::shared_ptr<const PreviewAsset> save(std::span<const std::uint8_t> bytes, bool &pending) {
+    std::shared_ptr<const PreviewAsset> save(PreviewDownload::File &file,
+                                             std::span<const std::uint8_t> bytes,
+                                             std::uint64_t size, bool &pending) {
         {
             std::lock_guard lock(budget->mutex);
-            if (budget->files >= slots || bytes.size() > cacheLimit - budget->bytes)
+            if (budget->files >= slots || size > cacheLimit - budget->bytes)
                 return {};
             ++budget->files;
-            budget->bytes += bytes.size();
+            budget->bytes += size;
             if (pending) {
                 --budget->pending;
                 pending = false;
@@ -936,57 +1125,24 @@ struct PreviewService::Impl {
                     budget->bytes -= bytes;
                 }
             }
-        } reservation{budget, bytes.size()};
-        struct Temporary {
-            std::string dir, path;
-            int fd = -1;
-            ~Temporary() {
-                if (fd >= 0)
-                    ::close(fd);
-                if (!path.empty())
-                    ::unlink(path.c_str());
-                if (!dir.empty())
-                    ::rmdir(dir.c_str());
-            }
-        } temp;
-        std::error_code error;
-        const auto root = std::filesystem::temp_directory_path(error);
-        if (error)
+        } reservation{budget, size};
+        if (!bytes.empty() &&
+            (!file.open() ||
+             !file.append({reinterpret_cast<const char *>(bytes.data()), bytes.size()}, abort)))
             return {};
-        temp.dir = (root / "blastirc-preview-XXXXXX").string();
-        if (!::mkdtemp(temp.dir.data())) {
-            temp.dir.clear();
+        if (!file.close() || abort)
             return {};
-        }
-        temp.path = temp.dir + "/asset";
-        temp.fd =
-            ::open(temp.path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (temp.fd < 0 || ::fchmod(temp.fd, 0600))
-            return {};
-        std::size_t offset = 0;
-        while (offset < bytes.size() && !abort) {
-            const auto n = ::write(temp.fd, bytes.data() + offset, bytes.size() - offset);
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0)
-                return {};
-            offset += static_cast<std::size_t>(n);
-        }
-        const auto closed = ::close(temp.fd);
-        temp.fd = -1;
-        if (closed || abort)
-            return {};
-        auto *asset = new PreviewAsset(temp.path, bytes.size());
-        temp.path.clear();
-        temp.dir.clear();
+        auto *asset = new PreviewAsset(file.path, size);
+        file.path.clear();
+        file.dir.clear();
         reservation.owned = false;
         // shared_ptr invokes this deleter even if allocating its control block fails.
         return std::shared_ptr<const PreviewAsset>(asset, [state = budget](const PreviewAsset *a) {
-            const auto size = a->bytes;
+            const auto assetBytes = a->bytes;
             delete a;
             std::lock_guard lock(state->mutex);
             --state->files;
-            state->bytes -= size;
+            state->bytes -= assetBytes;
         });
     }
     void run() noexcept {
@@ -1017,11 +1173,18 @@ struct PreviewService::Impl {
                 releasePending(1);
             {
                 std::lock_guard lock(mutex);
+                std::shared_ptr<const PreviewAsset> completed;
                 if (!stopping && !abort) {
                     try {
                         results.push_back(std::move(result));
+                        if (activeDownload)
+                            completed = results.back().asset;
                     } catch (...) {
                     }
+                }
+                if (activeDownload) {
+                    activeDownload->finish(std::move(completed));
+                    activeDownload.reset();
                 }
                 active = 0;
                 activeProgress.reset();
@@ -1070,13 +1233,13 @@ void PreviewService::cancel(std::uint64_t id) {
     impl_->releasePending(pending);
     std::erase_if(impl_->results, [&](const auto &r) { return r.id == id; });
     if (impl_->active == id)
-        impl_->abort = true;
+        impl_->abortActive();
 }
 void PreviewService::cancelAll() {
     std::lock_guard lock(impl_->mutex);
     impl_->discardQueued();
     impl_->results.clear();
-    impl_->abort = true;
+    impl_->abortActive();
 }
 std::vector<PreviewService::Result> PreviewService::poll() {
     std::lock_guard lock(impl_->mutex);

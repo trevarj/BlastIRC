@@ -597,8 +597,10 @@ struct MediaPreviewController::Impl {
     std::shared_ptr<const PreviewAsset> overlayAsset;
     std::uint64_t directSourceId = 0;
     bool showingInfo = false;
+    bool progressive = false;
     bool decodeChanged = false;
     bool windowActive = false;
+    double mediaLimit() const { return std::clamp(model.settings.previewMediaMaxSeconds, 1, 7200); }
     using Policy = std::tuple<PreviewMode, PreviewMode, PreviewMode, int, int, int, bool>;
     Policy policy;
     explicit Impl(Model &m, Node &root, std::string caBundle)
@@ -819,6 +821,7 @@ struct MediaPreviewController::Impl {
             }
         }
         player.close();
+        progressive = false;
         overlayAsset.reset();
         overlayId = 0;
         overlay->release();
@@ -863,7 +866,7 @@ struct MediaPreviewController::Impl {
             overlay->showTransfer(entry);
         syncConsent(entry);
         if (entry.asset && isMedia(entry.kind))
-            player.load(entry.asset, std::clamp(model.settings.previewMediaMaxSeconds, 1, 7200));
+            player.load(entry.asset, mediaLimit());
         overlay->setVisible(true);
         overlay->setHitTestVisible(true);
         overlay->markLayoutDirty();
@@ -1276,8 +1279,12 @@ void MediaPreviewController::update(float width, float height, float scale,
             }
         }
         if (s.overlay->visible() && s.overlayId == it->first && !s.showingInfo) {
-            if (entry.asset || entry.needsConsent ||
-                (entry.pending && isMedia(entry.kind) && s.overlayKind != entry.kind))
+            if (entry.asset && s.progressive && s.player.loaded()) {
+                s.overlayAsset = entry.asset;
+                s.overlay->dismiss->setText("Close");
+                s.overlay->setTransferDetail({});
+            } else if (entry.asset || entry.needsConsent ||
+                       (entry.pending && isMedia(entry.kind) && s.overlayKind != entry.kind))
                 s.show(it->first, entry);
             else if (!entry.error.empty())
                 s.overlay->status->setText(entry.error);
@@ -1317,11 +1324,30 @@ void MediaPreviewController::update(float width, float height, float scale,
             s.overlay->gif.tick(now, animate, makeCurrent);
     }
     if (overlayActive) {
+        const bool wasReady = s.player.ready();
         s.player.poll();
         const auto it = s.entries.find(s.overlayId);
         if (!s.showingInfo && isMedia(s.overlayKind) && it != s.entries.end() &&
-            !it->second.pending && !it->second.needsConsent) {
+            !it->second.needsConsent) {
             auto &entry = it->second;
+            if (entry.pending && !s.progressive && entry.progress && entry.progress->download &&
+                entry.progress->received >= 16 * 1024) {
+                s.progressive = true;
+                s.player.loadProgressive(entry.progress->download, s.mediaLimit());
+            }
+            if (s.progressive && !entry.error.empty()) {
+                s.player.close();
+                s.progressive = false;
+            } else if (s.progressive && entry.asset && !s.player.error().empty()) {
+                s.progressive = false;
+                s.player.load(entry.asset, s.mediaLimit());
+            }
+            const bool ready = s.player.ready();
+            if (entry.pending && !ready) {
+                if (wasReady)
+                    s.overlay->showTransfer(entry);
+                return;
+            }
             const auto duration = s.player.duration();
             if (duration > 0)
                 entry.duration = duration;
@@ -1335,19 +1361,25 @@ void MediaPreviewController::update(float width, float height, float scale,
                     s.overlay->setTransferDetail(download ? entry.error : s.player.error(), -1,
                                                  true);
                 }
-            } else if (s.player.ready()) {
+            } else if (ready) {
                 const double position = s.player.position();
-                s.overlay->status->setText(
-                    clockText(position) + " / " + clockText(duration) +
-                    (position < 1 && s.player.paused() ? " · Ready to play" : " · Volume"));
+                const char *phase = " · Volume";
+                if (s.player.buffering())
+                    phase = " · Buffering…";
+                else if (position < 1 && s.player.paused())
+                    phase = " · Ready to play";
+                else if (entry.pending)
+                    phase = " · Downloading";
+                s.overlay->status->setText(clockText(position) + " / " +
+                                           (duration > 0 ? clockText(duration) : "--:--") + phase);
             } else {
                 s.overlay->status->setText(std::string("Preparing ") + mediaName(s.overlayKind) +
                                            "…");
             }
             s.overlay->play->setText(s.player.paused() ? "Play" : "Pause");
-            s.overlay->play->setEnabled(s.player.ready());
+            s.overlay->play->setEnabled(ready);
             s.overlay->settingControls = true;
-            s.overlay->seek->setEnabled(s.player.ready());
+            s.overlay->seek->setEnabled(ready && !entry.pending && duration > 0);
             // Whole ticks avoid the slider's small-change cutoff even for very short clips.
             // Give short clips at least 20 steps and keep long clips' arrow step near 100 ms.
             const double ticks = duration > 0 ? std::max(20., std::ceil(duration * 10)) : 0;

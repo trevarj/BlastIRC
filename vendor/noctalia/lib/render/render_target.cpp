@@ -128,6 +128,9 @@ void RenderTarget::resize(std::uint32_t bufferWidth, std::uint32_t bufferHeight)
 bool RenderTarget::isReady() const noexcept { return m_surfaceTarget != nullptr && m_surfaceTarget->isReady(); }
 
 void RenderTarget::destroy() {
+  if (m_blurCacheOwner != nullptr) {
+    m_blurCacheOwner->releaseForegroundBlurCaches(*this);
+  }
   if (m_surfaceTarget != nullptr) {
     m_surfaceTarget->destroy();
     m_surfaceTarget.reset();

@@ -109,6 +109,9 @@ public:
   }
 
 private:
+  friend class RenderContext;
+
+  RenderContext* m_blurCacheOwner = nullptr;
   std::unique_ptr<RenderSurfaceTarget> m_surfaceTarget;
   ScaledRenderer m_renderer;
   float m_contentScale = 1.0F;

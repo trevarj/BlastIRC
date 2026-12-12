@@ -5201,11 +5201,14 @@ void Ui::Impl::refresh(ShellResize resize) {
           paletteHeight);
     for (const auto &content : palettePanel->children())
         place(*content, 0, 0, paletteWidth, paletteHeight);
-    const auto paletteFill = themeForegroundColor("surface_container_high");
-    palettePanel->setFill(paletteFill);
-    paletteTitle->setColor(themePairedForeground(paletteFill, themeForegroundColor("on_surface")));
-    paletteHelp->setColor(
-        themePairedForeground(paletteFill, themeForegroundColor("on_surface_variant")));
+    if (paletteOpen) {
+        const auto paletteFill = themeForegroundColor("surface_container_high");
+        palettePanel->setFill(paletteFill);
+        paletteTitle->setColor(
+            themePairedForeground(paletteFill, themeForegroundColor("on_surface")));
+        paletteHelp->setColor(
+            themePairedForeground(paletteFill, themeForegroundColor("on_surface_variant")));
+    }
     palettePanel->setRadius(themeCornerRadius());
     paletteQuery->setFrameRadius(themeCornerRadius());
     if (paletteScale != scale || paletteFont != themeUiFont().family ||

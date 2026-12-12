@@ -18,7 +18,6 @@ class RenderTarget;
 class RenderFramebuffer;
 enum class RenderGraphicsResetStatus;
 struct Mat3;
-struct RenderScissor;
 
 class RenderContext {
 public:
@@ -58,6 +57,7 @@ public:
   std::uint64_t textMetricsGeneration() const noexcept { return m_textMetricsGeneration; }
 
 private:
+  friend class RenderTarget;
   friend class ScaledRenderer;
 
   // Scale-parameterized measurement/text ops. ScaledRenderer forwards here with
@@ -81,13 +81,14 @@ private:
   );
   TextMetrics measureGlyphScaled(float scale, char32_t codepoint, float fontSize);
 
+  struct PreparedClip;
+  struct RenderPass;
+
   bool makeCurrentNoSurface();
   void handleGraphicsReset(RenderGraphicsResetStatus status);
   void renderNode(
-      float renderScale, const Node* node, const Mat3& parentTransform, float parentOpacity, float sw, float sh,
-      float bw, float bh, float clipLeft, float clipTop, float clipRight, float clipBottom, bool hasClip,
-      bool ignoreNodeOpacity, bool parentPaintContained, const RenderScissor* partition = nullptr,
-      bool localBlurSource = false
+      RenderPass& pass, const Node* node, const Mat3& parentTransform, float parentOpacity, const PreparedClip& clip,
+      bool ignoreNodeOpacity, bool parentPaintContained, bool localBlurSource = false
   );
 
   struct ForegroundBlurCache {
@@ -100,8 +101,13 @@ private:
     bool used = false;
     std::vector<std::pair<const Node*, std::uint64_t>> proxySources;
   };
-  std::unordered_map<std::uint64_t, ForegroundBlurCache> m_foregroundBlur;
-  RenderFramebuffer* m_activeFramebuffer = nullptr;
+  using ForegroundBlurCaches = std::unordered_map<std::uint64_t, ForegroundBlurCache>;
+
+  static void abandonForegroundBlurCaches(ForegroundBlurCaches& caches) noexcept;
+  void releaseForegroundBlurCaches(RenderTarget& target);
+  void clearForegroundBlurCaches(bool abandon = false);
+
+  std::unordered_map<RenderTarget*, ForegroundBlurCaches> m_foregroundBlur;
   std::uint64_t m_foregroundBlurFailures = 0;
 
   std::unique_ptr<RenderBackend> m_backend;

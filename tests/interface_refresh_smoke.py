@@ -14,6 +14,7 @@ The mention-highlight scope measures the static conversation accent across all l
 """
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -218,6 +219,8 @@ def main():
 
     # Reuse the existing owned fixture and teardown, not a second GUI harness.
     gui.run_advanced_scope = run
+    if options.scope == "idle-redraw":
+        os.environ["BLASTIRC_TRACE_PEOPLE_REFRESH"] = "1"
     sys.argv = [sys.argv[0], *remaining, "--probe", "shell"]
     gui.run(allow_focused_geometry=options.scope in ('typing-bubble', 'network-sidebar'))
 
@@ -282,7 +285,7 @@ def _refresh_return(ctx, scope, evidence):
 
 
 def run_idle_redraw(ctx):
-    """A settled connected window stops drawing, then paints the next wire message."""
+    """A settled connected window stops drawing and reconciling its member list."""
     proc, window = ctx['proc'], ctx['window']
     _policy_effects(ctx, fx='off')
     _policy_chat(ctx, friends=[ctx['query_target']])
@@ -297,15 +300,30 @@ def run_idle_redraw(ctx):
     debug = proc.native_debug_path
     surface, _, _ = gui.main_surface_ids(debug)
     commit = re.compile(rb'wl_surface[@#]%d\.commit\(' % surface)
+    people_refresh = re.compile(rb'BlastIRC people refresh: (\d+) members\n')
     time.sleep(.5)
-    offset = debug.stat().st_size
+    before_idle = debug.read_bytes()
+    members = int(people_refresh.findall(before_idle)[-1])
+    assert members >= 2, members
+    offset = len(before_idle)
     time.sleep(.5)
-    idle = len(commit.findall(debug.read_bytes()[offset:]))
+    idle_trace = debug.read_bytes()[offset:]
+    idle = len(commit.findall(idle_trace))
+    idle_people = len(people_refresh.findall(idle_trace))
     assert idle == 0, ('Unchanged connected window committed frames', idle)
+    assert idle_people == 0, ('Unchanged member list was reconciled', idle_people)
     _policy_send(ctx, '\x04B34FD5,B34FD5IDLEWAKE', target=ctx['channel'])
     _policy_wait_box(ctx, (179, 79, 213))
     assert commit.search(debug.read_bytes()[offset:])
-    return _refresh_return(ctx, 'idle-redraw', {'idle_commits': idle, 'painted_incoming': True})
+    for command, expected in [('PART', members - 1), ('JOIN', members)]:
+        offset = debug.stat().st_size
+        ctx['observer'].send(f'{command} {ctx["channel"]}')
+        gui.SESSION.until(f'People refresh after wire {command}', lambda:
+            str(expected).encode() in people_refresh.findall(debug.read_bytes()[offset:]))
+    return _refresh_return(ctx, 'idle-redraw', {
+        'idle_commits': idle, 'idle_people_refreshes': idle_people,
+        'members_after_part': members - 1, 'members_after_join': members, 'painted_incoming': True,
+    })
 
 
 def run_network_sidebar(ctx):

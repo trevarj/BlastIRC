@@ -17,10 +17,13 @@
 #include <core/input/key_symbols.h>
 #include <core/timer_manager.h>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <render/scene/input_area.h>
 #include <render/scene/rect_node.h>
+#include <span>
 #include <ui/controls/button.h>
 #include <ui/controls/flex.h>
 #include <ui/controls/glyph.h>
@@ -2802,15 +2805,18 @@ struct People::Impl final : VirtualListAdapter {
     VirtualListView *list = nullptr;
     std::map<std::string, Member> members;
     std::vector<Member *> order;
+    std::vector<const Member *> sourceOrder;
     std::string buffer, keyboardNick;
     std::uint64_t epoch = 0, nextKey = 0, visualRevision = 0;
-    float zoom = 1, lastRadius = -1;
+    float zoom = 1, lastRadius = -1, lastWidth = 0, lastHeight = 0;
     std::uint64_t lastThemeRevision = 0;
     std::string lastFont, lastFeatures, lastAvatarStyle;
     FontWeight lastWeight = FontWeight::Normal;
     bool lastAvatars = false;
     decltype(Settings::friends) cachedFriends;
-    std::string cachedFriendMapping;
+    decltype(Settings::nickColors) cachedNickColors;
+    std::string cachedFriendMapping, cachedNickPalette;
+    bool animateArrivals = false, fadingArrivals = false;
     SidebarMode mode = SidebarMode::Hidden;
 
     Impl(People &node, Model &value, std::function<void(std::string)> command,
@@ -2956,10 +2962,10 @@ struct People::Impl final : VirtualListAdapter {
         owner.setExcludeSubtreeFromTabOrder(mode == SidebarMode::Hidden);
         if (mode == SidebarMode::Hidden)
             return;
-        ++epoch;
         bool reordered = false, changed = false;
         if (buffer != focused) {
             buffer.assign(focused);
+            sourceOrder.clear();
             members.clear();
             order.clear();
             keyboardNick.clear();
@@ -2973,20 +2979,64 @@ struct People::Impl final : VirtualListAdapter {
         const std::string_view mapping = network == model.networks.end()
                                              ? std::string_view{"rfc1459"}
                                              : std::string_view(network->second.caseMapping);
+        const auto nicks =
+            channel ? std::span<const Nick>(found->second.nicks) : std::span<const Nick>{};
+        const auto emptyText = channel ? "No members are loaded for this channel."
+                                       : "Select a channel to see its members.";
+        const auto &settings = model.settings;
+        const auto &font = themeUiFont();
+        const auto revision = themeRevision();
+        const float radius = themeCornerRadius();
         const bool mappingChanged = cachedFriendMapping != mapping;
+        const bool friendRulesChanged = cachedFriends != settings.friends || mappingChanged;
+        const bool animate = !settings.reducedMotion && settings.fx != FxLevel::Off;
+        const bool stylingChanged = presentationChanged || zoom != scale || lastRadius != radius ||
+                                    lastThemeRevision != revision || lastFont != font.family ||
+                                    lastFeatures != font.features || lastWeight != font.weight ||
+                                    lastAvatars != settings.avatars ||
+                                    lastAvatarStyle != settings.avatarStyle;
+        const bool paletteChanged =
+            cachedNickColors != settings.nickColors || cachedNickPalette != settings.nickPalette;
+        // The source-order index borrows the last reconciled members; compare the exact inputs
+        // without repeating their map lookups, color computation, or row styling while idle.
+        if (!reordered && !stylingChanged && !friendRulesChanged && !paletteChanged &&
+            animateArrivals == animate && !fadingArrivals && lastWidth == width &&
+            lastHeight == height && empty->text() == emptyText &&
+            std::ranges::equal(nicks, sourceOrder, [](const Nick &nick, const Member *member) {
+                return nick.name == member->name && nick.account == member->account &&
+                       nick.prefix == member->prefix && nick.away == member->away &&
+                       nick.arrived == member->arrived;
+            }))
+            return;
+
+        static const bool traceRefresh = std::getenv("BLASTIRC_TRACE_PEOPLE_REFRESH") != nullptr;
+        if (traceRefresh)
+            std::fprintf(stderr, "BlastIRC people refresh: %zu members\n", nicks.size());
+
+        lastWidth = width;
+        lastHeight = height;
+        animateArrivals = animate;
+        fadingArrivals = false;
+        if (paletteChanged) {
+            cachedNickColors = settings.nickColors;
+            cachedNickPalette = settings.nickPalette;
+        }
+        ++epoch;
+        sourceOrder.clear();
+        sourceOrder.reserve(nicks.size());
         if (mappingChanged) {
             ++visualRevision;
             changed = true;
         }
-        const bool friendRulesChanged = cachedFriends != model.settings.friends || mappingChanged;
         if (friendRulesChanged) {
-            cachedFriends = model.settings.friends;
+            cachedFriends = settings.friends;
             cachedFriendMapping = mapping;
         }
         if (channel)
-            for (const auto &nick : found->second.nicks) {
+            for (const auto &nick : nicks) {
                 auto [it, inserted] = members.try_emplace(nick.name);
                 auto &member = it->second;
+                sourceOrder.push_back(&member);
                 member.seen = epoch;
                 if (inserted) {
                     member.name = nick.name;
@@ -3032,9 +3082,12 @@ struct People::Impl final : VirtualListAdapter {
                 bool colorOverride;
                 auto color = memberColor(model, member.name, member.hash, colorOverride);
                 float fade = member.away ? .4f : 1.f;
-                if (!model.settings.reducedMotion && model.settings.fx != FxLevel::Off &&
-                    member.arrived > 0)
-                    fade *= std::clamp(float((model.now - member.arrived) / .18), 0.f, 1.f);
+                if (animate && member.arrived > 0) {
+                    const float progress =
+                        std::clamp(float((model.now - member.arrived) / .18), 0.f, 1.f);
+                    fadingArrivals |= progress < 1.f;
+                    fade *= progress;
+                }
                 color.a *= fade;
                 if (member.color != color || member.colorOverride != colorOverride) {
                     member.colorOverride = colorOverride;
@@ -3080,14 +3133,7 @@ struct People::Impl final : VirtualListAdapter {
             }
             list->notifyDataChanged();
         }
-        const auto &font = themeUiFont();
-        const auto revision = themeRevision();
-        const float radius = themeCornerRadius();
-        if (presentationChanged || zoom != scale || lastRadius != radius ||
-            lastThemeRevision != revision || lastFont != font.family ||
-            lastFeatures != font.features || lastWeight != font.weight ||
-            lastAvatars != model.settings.avatars ||
-            lastAvatarStyle != model.settings.avatarStyle) {
+        if (stylingChanged) {
             zoom = scale;
             lastRadius = radius;
             lastThemeRevision = revision;
@@ -3127,8 +3173,7 @@ struct People::Impl final : VirtualListAdapter {
         list->setSize(navigation->width(), navigation->height());
         list->setContentScale(scale);
         empty->setVisible(expanded && order.empty());
-        empty->setText(channel ? "No members are loaded for this channel."
-                               : "Select a channel to see its members.");
+        empty->setText(emptyText);
         labelFont(*empty, 13 * scale);
         empty->setColor(ink);
         empty->setPosition(padding, top);

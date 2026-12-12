@@ -118,6 +118,20 @@ namespace {
 
 } // namespace
 
+struct RenderContext::PreparedClip {
+  float left = 0.0F, top = 0.0F, right = 0.0F, bottom = 0.0F;
+  bool hasClip = false;
+  const RenderScissor* partition = nullptr;
+  RenderScissor scissor{};
+};
+
+struct RenderContext::RenderPass {
+  RenderTarget& target;
+  float renderScale, sw, sh, bw, bh;
+  ForegroundBlurCaches* blurCaches = nullptr;
+  RenderFramebuffer* framebuffer = nullptr;
+};
+
 RenderContext::RenderContext() = default;
 
 RenderContext::~RenderContext() { cleanup(); }
@@ -150,18 +164,40 @@ void RenderContext::restoreAfterGraphicsReset(GlSharedContext& shared) {
   invalidateGpuResourcesNextFrame();
 }
 
+void RenderContext::abandonForegroundBlurCaches(ForegroundBlurCaches& caches) noexcept {
+  for (auto& [identity, cache] : caches) {
+    if (cache.image)
+      cache.image->abandon();
+    if (cache.scratch)
+      cache.scratch->abandon();
+  }
+}
+
+void RenderContext::releaseForegroundBlurCaches(RenderTarget& target) {
+  const auto entry = m_foregroundBlur.find(&target);
+  if (!entry->second.empty() && !makeCurrentNoSurface()) {
+    abandonForegroundBlurCaches(entry->second);
+  }
+  m_foregroundBlur.erase(entry);
+  target.m_blurCacheOwner = nullptr;
+}
+
+void RenderContext::clearForegroundBlurCaches(bool abandon) {
+  for (auto& [target, caches] : m_foregroundBlur) {
+    target->m_blurCacheOwner = nullptr;
+    if (abandon) {
+      abandonForegroundBlurCaches(caches);
+    }
+  }
+  m_foregroundBlur.clear();
+}
+
 void RenderContext::prepareForGraphicsReset() {
   if (m_backend == nullptr) {
     return;
   }
 
-  for (auto& [identity, cache] : m_foregroundBlur) {
-    if (cache.image) cache.image->abandon();
-    if (cache.scratch) cache.scratch->abandon();
-  }
-  m_foregroundBlur.clear();
-  m_activeFramebuffer = nullptr;
-
+  clearForegroundBlurCaches(true);
   m_textRenderer.abandonGlyphTextures();
   m_glyphRenderer.abandonGlyphTextures();
   m_backend->abandonAfterGraphicsReset();
@@ -211,10 +247,12 @@ void RenderContext::renderScene(RenderTarget& target, Node* sceneRoot, Node* ove
     return;
   }
   const auto totalStart = std::chrono::steady_clock::now();
+  if (target.m_blurCacheOwner != nullptr && target.m_blurCacheOwner != this) {
+    target.m_blurCacheOwner->releaseForegroundBlurCaches(target);
+  }
   if (!m_backend->beginFrame(target)) {
     return;
   }
-  const float renderScale = target.contentScale();
 
   for (Node* root : {sceneRoot, overlay}) {
     if (root != nullptr && m_gpuResourceGeneration != 0 && root->gpuResourceGeneration() != m_gpuResourceGeneration) {
@@ -223,30 +261,42 @@ void RenderContext::renderScene(RenderTarget& target, Node* sceneRoot, Node* ove
   }
 
   if (m_glyphTexturesDirty) {
-    m_foregroundBlur.clear();
+    clearForegroundBlurCaches();
     m_textRenderer.invalidateGlyphTextures();
     m_glyphRenderer.invalidateGlyphTextures();
     m_glyphTexturesDirty = false;
   }
 
-  for (auto& [identity, cache] : m_foregroundBlur) {
-    cache.used = false;
+  RenderPass pass{
+      target,
+      target.contentScale(),
+      static_cast<float>(target.logicalWidth()),
+      static_cast<float>(target.logicalHeight()),
+      static_cast<float>(target.bufferWidth()),
+      static_cast<float>(target.bufferHeight())
+  };
+  if (const auto entry = m_foregroundBlur.find(&target); entry != m_foregroundBlur.end()) {
+    pass.blurCaches = &entry->second;
+    for (auto& [identity, cache] : *pass.blurCaches) {
+      cache.used = false;
+    }
   }
 
   const auto drawStart = std::chrono::steady_clock::now();
   {
     UiPhaseScope renderPhase(UiPhase::Render);
-    const auto sw = static_cast<float>(target.logicalWidth());
-    const auto sh = static_cast<float>(target.logicalHeight());
-    const auto bw = static_cast<float>(target.bufferWidth());
-    const auto bh = static_cast<float>(target.bufferHeight());
     for (const Node* root : {sceneRoot, overlay}) {
       if (root != nullptr) {
-        renderNode(renderScale, root, Mat3::identity(), 1.0F, sw, sh, bw, bh, 0.0F, 0.0F, sw, sh, false, false, false);
+        renderNode(pass, root, Mat3::identity(), 1.0F, {}, false, false);
       }
     }
   }
-  std::erase_if(m_foregroundBlur, [](const auto& entry) { return !entry.second.used; });
+  if (pass.blurCaches != nullptr) {
+    std::erase_if(*pass.blurCaches, [](const auto& entry) { return !entry.second.used; });
+    if (pass.blurCaches->empty()) {
+      releaseForegroundBlurCaches(target);
+    }
+  }
   float ms = elapsedSince(drawStart);
   logSlowRenderOperation(
       ms, "scene draw took {:.1F}ms ({}x{} logical, {}x{} buffer)", ms, target.logicalWidth(), target.logicalHeight(),
@@ -357,19 +407,20 @@ void RenderContext::handleGraphicsReset(RenderGraphicsResetStatus status) {
 }
 
 void RenderContext::renderNode(
-    float renderScale, const Node* node, const Mat3& parentTransform, float parentOpacity, float sw, float sh, float bw,
-    float bh, float clipLeft, float clipTop, float clipRight, float clipBottom, bool hasClip, bool ignoreNodeOpacity,
-    bool parentPaintContained, const RenderScissor* partition, bool localBlurSource
+    RenderPass& pass, const Node* node, const Mat3& parentTransform, float parentOpacity, const PreparedClip& clip,
+    bool ignoreNodeOpacity, bool parentPaintContained, bool localBlurSource
 ) {
   if (!node->visible()) {
     return;
   }
 
+  const auto renderScale = pass.renderScale;
+  const auto sw = pass.sw, sh = pass.sh, bw = pass.bw, bh = pass.bh;
   const Mat3 worldTransform = localBlurSource ? Mat3::identity() : parentTransform * nodeLocalTransform(node);
   const float effectiveOpacity = ignoreNodeOpacity ? parentOpacity : parentOpacity * node->opacity();
   const bool paintContained = parentPaintContained || node->paintContained();
   const bool canCull = paintContained
-      && hasClip
+      && clip.hasClip
       && node->type() != NodeType::RenderProxy
       && node->width() > 0.0F
       && node->height() > 0.0F;
@@ -382,26 +433,21 @@ void RenderContext::renderNode(
   }
 
   if (canCull
-      && (boundsRight + kPaintCullSlack <= clipLeft
-          || boundsLeft - kPaintCullSlack >= clipRight
-          || boundsBottom + kPaintCullSlack <= clipTop
-          || boundsTop - kPaintCullSlack >= clipBottom)) {
+      && (boundsRight + kPaintCullSlack <= clip.left
+          || boundsLeft - kPaintCullSlack >= clip.right
+          || boundsBottom + kPaintCullSlack <= clip.top
+          || boundsTop - kPaintCullSlack >= clip.bottom)) {
     return;
   }
 
-  if (hasClip || partition != nullptr) {
-    auto scissor = hasClip ? scissorForClip(sw, sh, bw, bh, clipLeft, clipTop, clipRight, clipBottom)
-                          : RenderScissor{0, 0, static_cast<std::int32_t>(bw), static_cast<std::int32_t>(bh)};
-    if (partition != nullptr) {
-      scissor = intersectScissors(scissor, *partition);
+  const auto applyClip = [&] {
+    if (clip.hasClip) {
+      m_backend->setScissor(clip.scissor);
+    } else {
+      m_backend->disableScissor();
     }
-    if (partition != nullptr && (scissor.width <= 0 || scissor.height <= 0)) {
-      return;
-    }
-    m_backend->setScissor(scissor);
-  } else {
-    m_backend->disableScissor();
-  }
+  };
+  applyClip();
   if (node->foregroundBlurRadius() > 0.0F && !localBlurSource) {
     // Capture locally, without inherited opacity or clipping; composite once in
     // the original scene. Never continue into the sharp-source traversal.
@@ -415,28 +461,23 @@ void RenderContext::renderNode(
       ++m_foregroundBlurFailures;
       return;
     }
-    auto& cache = m_foregroundBlur[node->renderIdentity()];
+    if (pass.blurCaches == nullptr) {
+      pass.blurCaches = &m_foregroundBlur.try_emplace(&pass.target).first->second;
+      pass.target.m_blurCacheOwner = this;
+    }
+    auto& cache = (*pass.blurCaches)[node->renderIdentity()];
     cache.used = true;
     const auto w = static_cast<std::uint32_t>(pixelsWide);
     const auto h = static_cast<std::uint32_t>(pixelsHigh);
-    auto* previousFramebuffer = m_activeFramebuffer;
     const auto restoreSceneState = [&] {
-      m_activeFramebuffer = previousFramebuffer;
-      if (previousFramebuffer) {
-        m_backend->bindFramebuffer(*previousFramebuffer);
+      if (pass.framebuffer != nullptr) {
+        m_backend->bindFramebuffer(*pass.framebuffer);
       } else {
         m_backend->bindDefaultFramebuffer();
       }
       m_backend->setViewport(static_cast<std::uint32_t>(bw), static_cast<std::uint32_t>(bh));
       m_backend->setBlendMode(RenderBlendMode::PremultipliedAlpha);
-      if (hasClip || partition != nullptr) {
-        auto scissor = hasClip ? scissorForClip(sw, sh, bw, bh, clipLeft, clipTop, clipRight, clipBottom)
-                              : RenderScissor{0, 0, static_cast<std::int32_t>(bw), static_cast<std::int32_t>(bh)};
-        if (partition) scissor = intersectScissors(scissor, *partition);
-        m_backend->setScissor(scissor);
-      } else {
-        m_backend->disableScissor();
-      }
+      applyClip();
     };
     try {
       if (!cache.image || !cache.scratch || cache.image->width() != w || cache.image->height() != h) {
@@ -458,14 +499,23 @@ void RenderContext::renderNode(
         cache.proxySources.clear();
         collectProxySources(node, cache.proxySources);
         const auto failuresBeforeCapture = m_foregroundBlurFailures;
-        m_activeFramebuffer = cache.image.get();
         m_backend->bindFramebuffer(*cache.image);
         m_backend->setViewport(w, h);
         m_backend->disableScissor();
         m_backend->clear(rgba(0.0F, 0.0F, 0.0F, 0.0F));
         m_backend->setBlendMode(RenderBlendMode::PremultipliedAlpha);
-        renderNode(renderScale, node, Mat3::identity(), 1.0F, width, height, pixelsWide, pixelsHigh,
-                   0.0F, 0.0F, width, height, true, true, false, nullptr, true);
+        RenderPass capture{pass.target, renderScale, width,           height,
+                           pixelsWide,  pixelsHigh,  pass.blurCaches, cache.image.get()};
+        const PreparedClip captureClip{
+            0.0F,
+            0.0F,
+            width,
+            height,
+            true,
+            nullptr,
+            RenderScissor{0, 0, static_cast<std::int32_t>(w), static_cast<std::int32_t>(h)}
+        };
+        renderNode(capture, node, Mat3::identity(), 1.0F, captureClip, true, false, true);
         m_backend->disableScissor();
         m_backend->setBlendMode(RenderBlendMode::Disabled);
         // The native Gaussian shader supports up to forty physical taps.
@@ -623,10 +673,7 @@ void RenderContext::renderNode(
     }
     if (source != nullptr && !sourceContainsProxy) {
       const Mat3 sourceParent = worldTransform * Mat3::translation(-source->x(), -source->y());
-      renderNode(
-          renderScale, source, sourceParent, effectiveOpacity, sw, sh, bw, bh, clipLeft, clipTop, clipRight, clipBottom,
-          hasClip, true, false, partition
-      );
+      renderNode(pass, source, sourceParent, effectiveOpacity, clip, true, false);
     }
     return;
   }
@@ -649,95 +696,94 @@ void RenderContext::renderNode(
     break;
   }
 
-  // Fast path: children are already in zIndex order (the common case — most
-  // callers never touch zIndex, or set it identically across siblings). Skip
-  // allocating/sorting a side vector and iterate the child list directly.
-  // Only fall back to the sorted copy when there's an actual out-of-order
-  // pair, which removes a per-node heap allocation from every rendered frame.
   const auto& children = node->children();
-  bool childrenSorted = true;
-  for (std::size_t i = 1; i < children.size(); ++i) {
-    if (children[i]->zIndex() < children[i - 1]->zIndex()) {
-      childrenSorted = false;
-      break;
-    }
-  }
-
-  std::vector<const Node*> orderedChildren;
-  if (!childrenSorted) {
-    orderedChildren.reserve(children.size());
-    for (const auto& child : children) {
-      orderedChildren.push_back(child.get());
-    }
-    std::ranges::stable_sort(orderedChildren, [](const Node* a, const Node* b) { return a->zIndex() < b->zIndex(); });
-  }
-
-  float childClipLeft = clipLeft;
-  float childClipTop = clipTop;
-  float childClipRight = clipRight;
-  float childClipBottom = clipBottom;
-  bool childHasClip = hasClip;
-
-  if (node->clipChildren()) {
-    childClipLeft = hasClip ? std::max(childClipLeft, boundsLeft) : boundsLeft;
-    childClipTop = hasClip ? std::max(childClipTop, boundsTop) : boundsTop;
-    childClipRight = hasClip ? std::min(childClipRight, boundsRight) : boundsRight;
-    childClipBottom = hasClip ? std::min(childClipBottom, boundsBottom) : boundsBottom;
-    childHasClip = true;
-  }
-
-  RenderScissor childPartition{};
-  const RenderScissor* childPartitionPtr = partition;
-  if (node->clipChildren() && node->pixelPartitionClip() != nullptr) {
-    const auto& edges = *node->pixelPartitionClip();
-    const Vec2 a = worldTransform.transformPoint(edges.left, edges.top);
-    const Vec2 b = worldTransform.transformPoint(edges.right, edges.bottom);
-    if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y)) {
-      return;
-    }
-    childPartition = scissorForClip(sw, sh, bw, bh, std::min(a.x, b.x), std::min(a.y, b.y),
-                                   std::max(a.x, b.x), std::max(a.y, b.y), true);
-    if (hasClip) {
-      childPartition = intersectScissors(
-          childPartition, scissorForClip(sw, sh, bw, bh, clipLeft, clipTop, clipRight, clipBottom));
-    }
-    if (partition != nullptr) {
-      childPartition = intersectScissors(childPartition, *partition);
-    }
-    if (childPartition.width <= 0 || childPartition.height <= 0) {
-      return;
-    }
-    childPartitionPtr = &childPartition;
-  }
-
-  if (childHasClip && (childClipRight <= childClipLeft || childClipBottom <= childClipTop)) {
+  if (children.empty()) {
     return;
   }
 
-  if (childrenSorted) {
-    for (const auto& child : children) {
-      renderNode(
-          renderScale, child.get(), worldTransform, effectiveOpacity, sw, sh, bw, bh, childClipLeft, childClipTop,
-          childClipRight, childClipBottom, childHasClip, false, paintContained, childPartitionPtr
-      );
+  const auto drawChildren = [&](const PreparedClip& childClip) {
+    // Fast path: children are already in zIndex order (the common case — most
+    // callers never touch zIndex, or set it identically across siblings).
+    bool childrenSorted = true;
+    for (std::size_t i = 1; i < children.size(); ++i) {
+      if (children[i]->zIndex() < children[i - 1]->zIndex()) {
+        childrenSorted = false;
+        break;
+      }
     }
+    if (childrenSorted) {
+      for (const auto& child : children) {
+        renderNode(pass, child.get(), worldTransform, effectiveOpacity, childClip, false, paintContained);
+      }
+    } else {
+      std::vector<const Node*> orderedChildren;
+      orderedChildren.reserve(children.size());
+      for (const auto& child : children) {
+        orderedChildren.push_back(child.get());
+      }
+      std::ranges::stable_sort(orderedChildren, [](const Node* a, const Node* b) { return a->zIndex() < b->zIndex(); });
+      for (const auto* child : orderedChildren) {
+        renderNode(pass, child, worldTransform, effectiveOpacity, childClip, false, paintContained);
+      }
+    }
+  };
+
+  if (!node->clipChildren()) {
+    drawChildren(clip);
+    return;
+  }
+
+  PreparedClip childClip{
+      .left = clip.hasClip ? std::max(clip.left, boundsLeft) : boundsLeft,
+      .top = clip.hasClip ? std::max(clip.top, boundsTop) : boundsTop,
+      .right = clip.hasClip ? std::min(clip.right, boundsRight) : boundsRight,
+      .bottom = clip.hasClip ? std::min(clip.bottom, boundsBottom) : boundsBottom,
+      .hasClip = true,
+      .partition = clip.partition,
+  };
+  if (childClip.right <= childClip.left || childClip.bottom <= childClip.top) {
+    return;
+  }
+
+  RenderScissor childPartition{};
+  if (const auto* edges = node->pixelPartitionClip()) {
+    const Vec2 a = worldTransform.transformPoint(edges->left, edges->top);
+    const Vec2 b = worldTransform.transformPoint(edges->right, edges->bottom);
+    if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y)) {
+      return;
+    }
+    childPartition = scissorForClip(
+        sw, sh, bw, bh, std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y), true
+    );
+    if (clip.hasClip) {
+      childPartition = intersectScissors(childPartition, clip.scissor);
+    }
+    childClip.partition = &childPartition;
+  }
+
+  if (clip.hasClip
+      && childClip.left == clip.left
+      && childClip.top == clip.top
+      && childClip.right == clip.right
+      && childClip.bottom == clip.bottom) {
+    childClip.scissor = childClip.partition == clip.partition ? clip.scissor : childPartition;
   } else {
-    for (const auto* child : orderedChildren) {
-      renderNode(
-          renderScale, child, worldTransform, effectiveOpacity, sw, sh, bw, bh, childClipLeft, childClipTop,
-          childClipRight, childClipBottom, childHasClip, false, paintContained, childPartitionPtr
-      );
+    childClip.scissor =
+        scissorForClip(sw, sh, bw, bh, childClip.left, childClip.top, childClip.right, childClip.bottom);
+    if (childClip.partition != nullptr) {
+      childClip.scissor = intersectScissors(childClip.scissor, *childClip.partition);
     }
   }
+  if (childClip.partition != nullptr && (childClip.scissor.width <= 0 || childClip.scissor.height <= 0)) {
+    return;
+  }
+  drawChildren(childClip);
 }
 
 void RenderContext::cleanup() {
-  if (m_backend != nullptr) {
-    // Need a current context to destroy GL resources, but we may not have a surface.
-    m_backend->makeCurrentNoSurface();
-  }
-  m_foregroundBlur.clear();
-  m_activeFramebuffer = nullptr;
+  // Need a current context to destroy GL resources, but we may not have a surface.
+  const bool current = m_backend != nullptr && m_backend->makeCurrentNoSurface();
+  clearForegroundBlurCaches(!current || m_graphicsResetPending);
 
   // Text renderers first — they destroy GL textures and need a current context.
   m_textRenderer.cleanup();

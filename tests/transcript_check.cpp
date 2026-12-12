@@ -184,10 +184,12 @@ class CpuGlyphDrawSink final : public RenderBackend {
 class TranscriptTestRenderer final : public Renderer {
   public:
     TranscriptTestRenderer() { text.initialize(&backend, &textures); }
+    size_t textMeasurements = 0;
     TextMetrics measureText(std::string_view value, float size, const TextFont &font = {},
                             float width = 0, int lines = 0, TextAlign align = TextAlign::Start,
                             TextEllipsize ellipsize = TextEllipsize::End,
                             bool markup = false) override {
+        ++textMeasurements;
         return metrics(
             text.measure(1.f, value, size, font, width, lines, align, ellipsize, markup));
     }
@@ -6734,6 +6736,80 @@ void followAndReflow(TranscriptTestRenderer &renderer, blast::Theme &theme, blas
     assert(model.actions.empty());
 }
 
+void preparedTranscriptScroll(TranscriptTestRenderer &renderer) {
+    blast::Model model;
+    model.settings.themeSource = "builtin";
+    model.settings.reducedMotion = true;
+    model.settings.timestamps = model.settings.avatars = false;
+    blast::Theme theme;
+    theme.update(model);
+    auto &buffer = model.buffers["prepared"];
+    buffer.id = buffer.target = "prepared";
+    buffer.historyState.beginning = true;
+    for (int i = 0; i < 80; ++i) {
+        blast::Message message;
+        message.id = message.text = "PreparedRow" + std::to_string(i);
+        message.nick = "Alice";
+        buffer.messages.push_back(std::move(message));
+    }
+    blast::PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
+    Clipboard clipboard;
+    blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+    const LayoutRect rect{17, 23, 560, 240};
+    view.sync();
+    view.arrange(renderer, rect);
+    auto *scroll = find<ScrollView>(view);
+    assert(scroll && scroll->maxScrollOffset() > rect.height * 2);
+    const auto frame = [&] {
+        view.sync();
+        if (view.layoutDirty())
+            view.arrange(renderer, rect);
+        view.clearDirty();
+    };
+    scroll->setScrollOffset(0);
+    frame();
+    const auto edge = body(view, "PreparedRow1", true);
+    const auto *edgeSurface = find<blast::MaterialNode>(edge.content);
+    assert(edgeSurface);
+    const auto edgeBounds = sceneBounds(*edgeSurface);
+    const float start = edgeBounds.y + edgeBounds.height - rect.y - 6;
+    scroll->setScrollOffset(start);
+    frame();
+    assert(!edge.row.excludeSubtreeFromTabOrder());
+    const auto anchor = body(view, "PreparedRow3", true);
+    const auto before = sceneBounds(anchor.fragment);
+    const auto measurements = renderer.textMeasurements;
+    for (int i = 1; i <= 6; ++i) {
+        scroll->setScrollOffset(start + 2 * i);
+        frame();
+        const auto painted = sceneBounds(anchor.fragment);
+        near(painted.y, before.y - 2 * i);
+        auto *hit = Node::hitTestStrict(&view, painted.x + painted.width / 2,
+                                        painted.y + painted.height / 2);
+        while (hit && hit != &anchor.row)
+            hit = hit->parent();
+        assert(hit == &anchor.row);
+    }
+    assert(edge.row.excludeSubtreeFromTabOrder());
+    assert(renderer.textMeasurements == measurements);
+    near(scroll->scrollOffset(), start + 12);
+    assert(!pane.following);
+
+    auto older = buffer.messages.front();
+    older.id = older.text = "PrependedPrepared";
+    older.history = true;
+    buffer.messages.push_front(std::move(older));
+    frame();
+    near(sceneBounds(body(view, "PreparedRow3", true).fragment).y, before.y - 12);
+    assert(renderer.textMeasurements > measurements);
+
+    scroll->setScrollOffset(scroll->maxScrollOffset() - 20);
+    frame();
+    const auto tail = sceneBounds(body(view, "PreparedRow77", true).fragment);
+    assert(tail.y >= rect.y && tail.y + tail.height <= rect.y + rect.height);
+    assert(!pane.following && model.actions.empty());
+}
+
 void smoothWheel(TranscriptTestRenderer &renderer, std::string_view renameTarget = "") {
     struct MotionState {
         bool enabled = MotionService::instance().enabled();
@@ -12043,6 +12119,7 @@ void runTranscriptCheck() {
     for (const float zoom : {1.f, 2.f})
         for (const bool traditional : {false, true})
             check(renderer, zoom, traditional);
+    preparedTranscriptScroll(renderer);
     smoothWheel(renderer);
     smoothWheel(renderer, "wheel");
     smoothWheel(renderer, "uncommitted-wheel-rename");

@@ -1287,6 +1287,8 @@ struct TranscriptView::Impl {
     std::string active, composerFocusKey;
     Cache *cache = nullptr;
     bool arranging = false, readEligible = false, windowActive = false, switched = false;
+    std::optional<std::pair<double, double>> preparedScrollRange;
+    bool scrollHoverPending = false;
     struct LayoutInputs {
         uint64_t theme, metrics, mentions;
         float renderScale, scale, textSize;
@@ -1423,6 +1425,58 @@ struct TranscriptView::Impl {
             scroll->cancelPendingScrollRequests();
         }
     }
+    bool olderHistoryInReach(float offset) const {
+        return cache->historyDemandActive && history->visible() && offset <= history->height();
+    }
+    bool scrollPreparedRows(float offset) {
+        if (!preparedScrollRange || offset < preparedScrollRange->first ||
+            offset > preparedScrollRange->second || view.layoutDirty() || switched ||
+            pane.following || cache->following || pane.unseen != cache->unseen ||
+            focusRevealTarget || actionFocus || selectedIdentity || selectedText ||
+            textDrag.armed || navigationRevealIdentity || !jumpTarget.empty() || popupOwned ||
+            typingActive || typingExpansion > 0 || olderHistoryInReach(offset))
+            return false;
+        const auto *buffer = current();
+        if (!buffer || active != pane.buffer || !buffer->historyState.gaps.empty() ||
+            buffer->messagesRevision != cache->messagesRevision ||
+            buffer->messages.size() != cache->rows.size() || buffer->readMarker != cache->marker ||
+            buffer->unread != cache->unreadCount ||
+            buffer->participationRevision != cache->participationRevision ||
+            !revealPolicyCurrent(*buffer) || !lastLayoutInputs ||
+            lastLayoutInputs->theme != themeRevision() ||
+            lastLayoutInputs->metrics != selectionRenderer->textMetricsGeneration() ||
+            lastLayoutInputs->renderScale != selectionRenderer->renderScale())
+            return false;
+        if (dispatcher) {
+            for (const Node *node = dispatcher->focusedArea(); node; node = node->parent())
+                if (node == &view)
+                    return false;
+            for (const Node *node :
+                 {dispatcher->capturedArea(), dispatcher->pendingTouchPressArea()})
+                for (; node; node = node->parent())
+                    if (node == canvas)
+                        return false;
+        }
+        const auto viewport = viewportBounds();
+        if (!viewport)
+            return false;
+        // The native translation already moved paint and pointer hit boxes.
+        const float right = viewport->x + viewport->width, bottom = viewport->y + viewport->height;
+        for (const auto &slot : slots)
+            if (slot.area->visible() && slot.material) {
+                if (slot.clickArmed || slot.area->pressed())
+                    return false;
+                float l, t, r, b;
+                Node::transformedBounds(slot.material, l, t, r, b);
+                slot.area->setExcludeSubtreeFromTabOrder(
+                    !slot.area->hitTestVisible() ||
+                    std::min(r, right) <= std::max(l, viewport->x) ||
+                    std::min(b, bottom) <= std::max(t, viewport->y));
+            }
+        // Hover can start native control animations; don't dispatch it inside a scroll setter.
+        scrollHoverPending = true;
+        return true;
+    }
     bool validFocusReveal() {
         if (!focusRevealTarget)
             return false;
@@ -1495,13 +1549,15 @@ struct TranscriptView::Impl {
                 revealScrollbar();
                 if (cache)
                     ++cache->gapNavigation;
+                const bool revealingFocus = focusRevealTarget.has_value();
                 cancelFocusReveal();
                 pane.following = scroll->maxScrollOffset() - value <= 1;
                 if (pane.following)
                     pane.unseen = 0;
                 if (!autoscrolling)
                     focus(pane.id);
-                view.markLayoutDirty();
+                if (revealingFocus || !scrollPreparedRows(value))
+                    view.markLayoutDirty();
             }
         });
         auto body = std::make_unique<InputArea>();
@@ -1519,7 +1575,10 @@ struct TranscriptView::Impl {
             if (towardOlder && (!cache->historyDemandActive || data.scrollStepStartsGesture()))
                 cache->historyDemandKeys.clear();
             cache->historyDemandActive = towardOlder;
-            view.markLayoutDirty();
+            if (const auto *buffer = current();
+                buffer && (!buffer->historyState.gaps.empty() ||
+                           olderHistoryInReach(scroll->scrollOffset())))
+                view.markLayoutDirty();
             return false; // Observe intent even at the clamp; retain native scrolling.
         });
         canvas = body.get();
@@ -6327,11 +6386,15 @@ struct TranscriptView::Impl {
             markRead(*buffer);
         }
         tickAutoscroll();
+        if (std::exchange(scrollHoverPending, false) && dispatcher && !view.layoutDirty())
+            dispatcher->syncPointerHover();
         visuals();
     }
 
     void layout(Renderer &renderer, bool allowFocusReveal = true) {
         selectionRenderer = &renderer;
+        preparedScrollRange.reset();
+        scrollHoverPending = false;
         arranging = true;
         auto *buffer = current();
         const float width = std::max(1.f, view.width());
@@ -7258,6 +7321,18 @@ struct TranscriptView::Impl {
             moveTextSelection(textDrag.x, textDrag.y);
         visuals();
         markRead(*buffer);
+        if (!visible.empty() && std::ranges::none_of(slots, [&](const Slot &slot) {
+                return slot.area->visible() && (slot.preview || slot.statusSpinner ||
+                                                c.rows[slot.index].entranceStarted >= 0);
+            })) {
+            const double start = c.heights.prefix(visible.front());
+            const double end = c.heights.prefix(visible.back() + 1);
+            // Refill before reaching the edge of the materialized overscan.
+            preparedScrollRange.emplace(start == 0 ? 0 : c.header + start + 50 * g.scale,
+                                        end == c.heights.prefix(c.rows.size())
+                                            ? scroll->maxScrollOffset()
+                                            : c.header + end - height - 75 * g.scale);
+        }
     }
 };
 

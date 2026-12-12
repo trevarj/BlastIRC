@@ -410,6 +410,7 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
         transparent.fill = rgba(0.F, 0.F, 0.F, 0.F);
         source.setStyle(transparent);
         source.setSize(64, 48);
+        source.setClipChildren(true);
         auto fill = std::make_unique<RectNode>();
         RoundedRectStyle style;
         style.fill = rgba(.2F, .4F, .6F, .5F);
@@ -421,6 +422,7 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
         reference.setSize(64, 48);
         Node partitioned;
         partitioned.setSize(64, 48);
+        partitioned.setClipChildren(true);
         const std::array<float, 4> xs{0.F, 17.3F, 39.7F, 64.F};
         const std::array<float, 4> ys{0.F, 13.2F, 31.6F, 48.F};
         for (std::size_t row = 0; row + 1 < ys.size(); ++row)
@@ -460,6 +462,77 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
                         assert(std::abs(delta) <= 1);
                     }
                 }
+        }
+        {
+            struct BlurSource final : CustomDrawNode {
+                mutable int captures = 0;
+                void draw(RenderBackend &, const CustomDrawContext &) const override {
+                    ++captures;
+                    GLint viewport[4]{};
+                    glGetIntegerv(GL_VIEWPORT, viewport);
+                    assert(viewport[2] == 20 && viewport[3] == 16);
+                }
+            } blurSource;
+            blurSource.setSize(20, 16);
+            auto blurInk = std::make_unique<RectNode>();
+            auto *inkNode = blurInk.get();
+            RoundedRectStyle inkStyle;
+            inkStyle.fill = rgbHex(0xffffff);
+            inkStyle.noAa = true;
+            blurInk->setStyle(inkStyle);
+            blurInk->setPosition(10, 0);
+            blurInk->setSize(10, 16);
+            blurSource.addChild(std::move(blurInk));
+
+            Node blurScene;
+            blurScene.setPosition(8.25F, 6.5F);
+            blurScene.setSize(20, 16);
+            blurScene.setClipChildren(true);
+            blurScene.setPixelPartitionClip(9, 0, 20, 16);
+            auto blur = std::make_unique<RenderProxyNode>(&blurSource);
+            blur->setSize(20, 16);
+            blur->setForegroundBlurRadius(4);
+            blurScene.addChild(std::move(blur));
+
+            const std::unique_ptr<wl_surface, decltype(&wl_surface_destroy)> menuSurface(
+                wl_compositor_create_surface(compositor), wl_surface_destroy);
+            assert(menuSurface);
+            RenderTarget menuTarget;
+            const auto createMenu = [&] {
+                menuTarget.create(menuSurface.get(), context);
+                menuTarget.setLogicalSize(64, 48);
+                menuTarget.resize(101, 83);
+            };
+            createMenu();
+
+            const auto initial = capture(blurScene);
+            const auto alpha = [&](int x, int y) {
+                return initial[(std::size_t(82 - y) * 101 + x) * 4 + 3];
+            };
+            assert(blurSource.captures == 1 && alpha(26, 18) == 0 && alpha(27, 18) > 0 &&
+                   alpha(29, 18) < 255);
+
+            Node menu;
+            context.renderScene(menuTarget, &menu);
+            assert(capture(blurScene) == initial && blurSource.captures == 1);
+            context.renderScene(menuTarget, &blurScene);
+            assert(capture(blurScene) == initial && blurSource.captures == 2);
+
+            inkStyle.fill = rgbHex(0xff0000);
+            inkNode->setStyle(inkStyle);
+            const auto updated = capture(blurScene);
+            context.renderScene(menuTarget, &blurScene);
+            assert(updated != initial && blurSource.captures == 4);
+
+            menuTarget.destroy();
+            createMenu();
+            context.renderScene(menuTarget, &blurScene);
+            assert(capture(blurScene) == updated && blurSource.captures == 5);
+
+            context.invalidateGlyphTexturesNextFrame();
+            assert(capture(blurScene) == updated && blurSource.captures == 6);
+            context.renderScene(menuTarget, &blurScene);
+            assert(blurSource.captures == 7);
         }
         // Compare live trail and blink against the same native caret and text without effects.
         using Shape = Input::CaretShape;

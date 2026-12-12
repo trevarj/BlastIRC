@@ -1602,10 +1602,8 @@ def run_media(ctx):
         return popup
 
     def menu_action(popup, label):
-        # Selected native rows invert their text colors; use the existing menu
-        # order, and prove the actions through clipboard/HTTPS results, not OCR.
-        keys = {'Copy text': (), 'Load preview': ('ctrl+n',)}[label]
-        gui.popup_keys(window, popup, 'Home', *keys, 'Return', root_changed=False)
+        keys = {'Copy text': ('Home',), 'Load preview': ('End', 'Up')}[label]
+        gui.popup_keys(window, popup, *keys, 'Return', root_changed=False)
 
     def copy_url(colors, url, label):
         gui.seed_clipboard('native-html-copy-sentinel-' + label, ctx['cleanup'])

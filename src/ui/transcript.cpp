@@ -3368,6 +3368,10 @@ struct TranscriptView::Impl {
             item.value = actions.size() - 1;
             return item;
         };
+        auto separate = [&] {
+            if (!entries.back().separator)
+                entries.emplace_back().separator = true;
+        };
         std::optional<ContextMenuEntry> deletion;
         actions.emplace_back("Copy text", [this, bufferId, key] {
             const auto found = model.buffers.find(bufferId);
@@ -3383,45 +3387,6 @@ struct TranscriptView::Impl {
             }
         });
         entries.push_back(actionEntry("clipboard"));
-        const auto index = cache->keys.at(key);
-        const auto identity = cache->rows[index].focusIdentity;
-        const auto url = cache->rows[index].previewUrl;
-        if (mediaController && !entry->presence && !foolish(found->second, *entry) &&
-            mediaController->canLoadPreview(identity, url)) {
-            const auto *context = sourceContext(found->second, *entry);
-            const auto source = std::array{
-                entry->id,       entry->nick,         entry->reply,        entry->sourceBuffer,
-                entry->sourceId, entry->sourceServer, entry->sourceTarget, found->second.kind,
-                context->id,     context->server,     context->target};
-            actions.emplace_back("Load preview", [this, bufferId, identity, source,
-                                                  text = entry->text, url] {
-                const auto found = model.buffers.find(bufferId);
-                const auto index = identityIndex(identity);
-                if (bufferId != active || pane.buffer != bufferId || found == model.buffers.end() ||
-                    !readable(found->second, index) || !mediaController)
-                    return;
-                const auto &entry = found->second.messages[index];
-                const auto *context = sourceContext(found->second, entry);
-                if (entry.text != text || entry.presence || foolish(found->second, entry) ||
-                    std::array{entry.id, entry.nick, entry.reply, entry.sourceBuffer,
-                               entry.sourceId, entry.sourceServer, entry.sourceTarget,
-                               found->second.kind, context->id, context->server,
-                               context->target} != source)
-                    return;
-                const auto document =
-                    parseIrcFormatting(entry.text, themeForegroundColor("on_surface"),
-                                       themeSurfaceColor("surface_container"));
-                const auto links = detectLinks(document);
-                if (!links.empty() && links.front().url == url)
-                    mediaController->loadPreview(identity, url);
-            });
-            entries.push_back(actionEntry("download"));
-        }
-        if (found->second.kind == "mentions" || found->second.kind == "search") {
-            actions.emplace_back("Open original",
-                                 [this, bufferId, key] { openOriginal(bufferId, key); });
-            entries.push_back(actionEntry("arrow-up-right"));
-        }
         const auto *bookmarkSource = sourceContext(found->second, *entry);
         if (bookmarkSource && sourceBodyVisible(model, *bookmarkSource, entry->nick, entry->own) &&
             !entry->presence && !entry->deleted && !entry->pending && !entry->nick.empty() &&
@@ -3438,6 +3403,7 @@ struct TranscriptView::Impl {
             });
             entries.push_back(actionEntry("bookmark"));
         }
+        separate();
         if (quotable(found->second, *entry)) {
             actions.emplace_back("Reply", [this, bufferId, key] { reply(bufferId, key); });
             entries.push_back(actionEntry("arrow-back-up"));
@@ -3502,6 +3468,46 @@ struct TranscriptView::Impl {
                 deletion = actionEntry("trash");
             }
         }
+        separate();
+        const auto index = cache->keys.at(key);
+        const auto identity = cache->rows[index].focusIdentity;
+        const auto url = cache->rows[index].previewUrl;
+        if (mediaController && !entry->presence && !foolish(found->second, *entry) &&
+            mediaController->canLoadPreview(identity, url)) {
+            const auto *context = sourceContext(found->second, *entry);
+            const auto source = std::array{
+                entry->id,       entry->nick,         entry->reply,        entry->sourceBuffer,
+                entry->sourceId, entry->sourceServer, entry->sourceTarget, found->second.kind,
+                context->id,     context->server,     context->target};
+            actions.emplace_back("Load preview", [this, bufferId, identity, source,
+                                                  text = entry->text, url] {
+                const auto found = model.buffers.find(bufferId);
+                const auto index = identityIndex(identity);
+                if (bufferId != active || pane.buffer != bufferId || found == model.buffers.end() ||
+                    !readable(found->second, index) || !mediaController)
+                    return;
+                const auto &entry = found->second.messages[index];
+                const auto *context = sourceContext(found->second, entry);
+                if (entry.text != text || entry.presence || foolish(found->second, entry) ||
+                    std::array{entry.id, entry.nick, entry.reply, entry.sourceBuffer,
+                               entry.sourceId, entry.sourceServer, entry.sourceTarget,
+                               found->second.kind, context->id, context->server,
+                               context->target} != source)
+                    return;
+                const auto document =
+                    parseIrcFormatting(entry.text, themeForegroundColor("on_surface"),
+                                       themeSurfaceColor("surface_container"));
+                const auto links = detectLinks(document);
+                if (!links.empty() && links.front().url == url)
+                    mediaController->loadPreview(identity, url);
+            });
+            entries.push_back(actionEntry("download"));
+        }
+        if (found->second.kind == "mentions" || found->second.kind == "search") {
+            actions.emplace_back("Open original",
+                                 [this, bufferId, key] { openOriginal(bufferId, key); });
+            entries.push_back(actionEntry("arrow-up-right"));
+        }
         if (found->second.kind != "mentions" && !found->second.server.empty() &&
             !entry->nick.empty()) {
             const auto nick = entry->nick;
@@ -3512,17 +3518,14 @@ struct TranscriptView::Impl {
                     cache->keys.contains(key) && readable(found->second, cache->keys.at(key)))
                     command("nick-action:" + bufferId + "\n" + nick + "\nwhois");
             });
-            ContextMenuEntry separator;
-            separator.separator = true;
-            entries.push_back(std::move(separator));
             entries.push_back(actionEntry("user"));
         }
         if (deletion) {
-            ContextMenuEntry separator;
-            separator.separator = true;
-            entries.push_back(std::move(separator));
+            separate();
             entries.push_back(std::move(*deletion));
         }
+        if (entries.back().separator)
+            entries.pop_back();
         popup(anchor, std::move(actions), std::move(entries), pointer);
     }
 

@@ -3982,7 +3982,7 @@ def native_reply_excerpt_region(window, preferences, destination, label):
 
 def begin_native_reply(window, layout, zoom, destination, *, label="loaded-reply", search=False,
                        expected_copy=None):
-    """Choose Reply=1 on the actual unique 19A7D3 incoming message-body swatch.
+    """Choose Reply on the actual unique 19A7D3 incoming message-body swatch.
 
     The caller first checks the real wire policy and SQLite referenceable row.
     Default: wait for the freshly received marker to paint, without scrolling.
@@ -4142,7 +4142,7 @@ def begin_native_reply(window, layout, zoom, destination, *, label="loaded-reply
         popup = open_native_popup(window, right_click)
         bounds_evidence = pointer_popup_bounds(window, popup, point)
     menu_capture = capture_window(window, destination, label + "-message-context")
-    _composer_popup_option(window, popup, 1)
+    _composer_popup_option(window, popup, 2)
     resolved = _composer_native(window, *expected)
     reply_capture = capture_window(window, destination, label + "-resolved-context")
     framed_keys(window, "shift+Tab")

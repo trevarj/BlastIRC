@@ -931,7 +931,7 @@ void retainedBufferStateCheck(bool directMessage, blast::SidebarMode peoplePrefe
             ui.update(720, minimumHeight, 1);
             ui.root().layout(renderer);
             unchanged();
-            ui.update(2000, 1200, 1);
+            ui.update(2400, 1200, 1);
             unchanged();
             ui.execute("toggle-navigation");
             unchanged();
@@ -1143,9 +1143,9 @@ void retainedBufferStateCheck(bool directMessage, blast::SidebarMode peoplePrefe
         for (int step = 0; step < 3 && model.settings.peopleMode != SidebarMode::Expanded; ++step)
             ui.execute("toggle-people");
         frame(820, 650);
-        presentation(ui, model, buffers[0], SidebarMode::Compact);
+        presentation(ui, model, buffers[0], SidebarMode::Compact, SidebarMode::Compact);
         frame(720, 480);
-        presentation(ui, model, buffers[0], SidebarMode::Hidden);
+        presentation(ui, model, buffers[0], SidebarMode::Compact, SidebarMode::Compact);
         assert(model.settings.peopleMode == SidebarMode::Expanded);
         assert(model.settings.workspace.at("native_navigation_mode") == "expanded");
         frame();
@@ -1270,7 +1270,7 @@ void retainedBufferStateCheck(bool directMessage, blast::SidebarMode peoplePrefe
         assert(model.settings.workspace.at("native_navigation_mode") == "hidden");
         assert(model.settings.peopleMode == SidebarMode::Expanded);
         ui.execute("toggle-navigation");
-        frame(720, 480);
+        frame(860, 480);
         if (directMessage) {
             // A queued DM switch and navigation toggle still apply to the retained DM editor.
             auto *sidebar = visibleNode<Sidebar>(ui.root());
@@ -1279,7 +1279,7 @@ void retainedBufferStateCheck(bool directMessage, blast::SidebarMode peoplePrefe
             assert(query && visible(*query));
             click(dispatcher, *query);
             click(dispatcher, *navigationToggle);
-            frame(720, 480);
+            frame(860, 480);
             presentation(ui, model, destination, SidebarMode::Hidden, SidebarMode::Compact);
             assert(model.settings.workspace.at("native_navigation_mode") == "compact");
             assert(model.settings.peopleMode == SidebarMode::Expanded);
@@ -7918,7 +7918,7 @@ void alphaForegroundCheck() {
     ui.setWindowActive(true);
     const auto frame = [&] {
         theme.update(model);
-        ui.update(1600, std::max(1000.f, static_cast<float>(minimumWindowHeight(renderer))), 1);
+        ui.update(2000, std::max(1000.f, static_cast<float>(minimumWindowHeight(renderer))), 1);
         ui.root().layout(renderer);
     };
     // Both ordinary and unusually tall native struts must fit without font-specific policy.

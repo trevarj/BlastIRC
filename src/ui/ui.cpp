@@ -132,11 +132,15 @@ float conversationPaddingY(float height, float scale) {
 float panelWidth(SidebarMode mode, float expanded, float compact) {
     return mode == SidebarMode::Expanded ? expanded : mode == SidebarMode::Compact ? compact : 0.f;
 }
+constexpr float expandedNavigationChatWidth = 480.f;
+float minimumChatWidth(float scale) {
+    return std::max(360 * scale,
+                    EditorStore::minimumComposerWidth(scale) + 2 * panePaddingX * scale);
+}
 float fittedRailWidth(const Workspace &workspace, float width, float outer, float scale) {
     float preferred = workspace.serverRailWidth().value_or(76.f) * scale;
     if (workspace.serverRailWidth()) {
-        const float minimumChat = std::max(360 * scale, EditorStore::minimumComposerWidth(scale) +
-                                                            2 * panePaddingX * scale);
+        const float minimumChat = minimumChatWidth(scale);
         preferred = std::min(
             preferred,
             std::max(Workspace::minServerRailWidth * scale,
@@ -163,10 +167,11 @@ std::pair<SidebarMode, SidebarMode> fitSidebarModes(SidebarMode navigation, Side
     };
     if (people == SidebarMode::Expanded && chatFor(navigation, people) < minimumChat)
         people = SidebarMode::Compact;
+    if (navigation == SidebarMode::Expanded &&
+        chatFor(navigation, people) < std::max(minimumChat, expandedNavigationChatWidth * scale))
+        navigation = SidebarMode::Compact;
     if (people == SidebarMode::Compact && chatFor(navigation, people) < minimumChat)
         people = SidebarMode::Hidden;
-    if (navigation == SidebarMode::Expanded && chatFor(navigation, people) < minimumChat)
-        navigation = SidebarMode::Compact;
     return {navigation, people};
 }
 bool withinNode(const Node *node, const Node *root) {
@@ -2070,9 +2075,7 @@ void Ui::Impl::updateRegularPanelModes() {
                            ? fittedRailWidth(workspace, width, outer, currentScale) + outer
                            : 0.f;
     const float remaining = std::max(1.f, width - 2 * outer - rail);
-    const float minimum =
-        std::max(360 * currentScale,
-                 EditorStore::minimumComposerWidth(currentScale) + 2 * panePaddingX * currentScale);
+    const float minimum = minimumChatWidth(currentScale);
     const auto pane = workspace.panes.find(workspace.focused);
     const auto buffer = pane == workspace.panes.end() ? model.buffers.end()
                                                       : model.buffers.find(pane->second.buffer);
@@ -2088,8 +2091,9 @@ void Ui::Impl::updateRegularPanelModes() {
 bool Ui::Impl::resizePanel(std::size_t panel, float logicalWidth) {
     if (!std::isfinite(logicalWidth) || jumpOpen || paletteOpen || dialogs->active())
         return false;
-    const float minimumChat =
-        std::max(360 * scale, EditorStore::minimumComposerWidth(scale) + 2 * panePaddingX * scale);
+    float minimumChat = minimumChatWidth(scale);
+    if (navigationMode == SidebarMode::Expanded)
+        minimumChat = std::max(minimumChat, expandedNavigationChatWidth * scale);
     const float current = (panel == 0 ? rail->width() : sidebar->width()) / scale;
     const float maximum = current + std::max(0.f, conversationRect.width - minimumChat) / scale;
     logicalWidth = std::min(logicalWidth, maximum);
@@ -5044,8 +5048,7 @@ void Ui::Impl::refresh(ShellResize resize) {
     const float compactNavigationWidth =
         workspace.compactChannelSidebarWidth().value_or(compactPanelExtent) * scale;
     const float expandedPeopleWidth = peopleExpandedExtent * scale;
-    const float chatMinimum =
-        std::max(360 * scale, EditorStore::minimumComposerWidth(scale) + 2 * panePaddingX * scale);
+    const float chatMinimum = minimumChatWidth(scale);
     const float railWidth = workspace.serverRailVisible ? preferredRailWidth : 0.f;
     const float railExtent = workspace.serverRailVisible ? railWidth + outer : 0.f;
     const float remaining = std::max(1.f, width - 2 * outer - railExtent);

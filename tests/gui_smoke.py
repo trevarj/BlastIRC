@@ -702,7 +702,7 @@ def read_layout(path):
 
     if available() < chat_minimum and people == "expanded":
         people = "compact"
-    if available() < chat_minimum and navigation == "expanded":
+    if available() < max(chat_minimum, 480 * scale) and navigation == "expanded":
         navigation = "compact"
     if available() < chat_minimum and people == "compact":
         people = "hidden"

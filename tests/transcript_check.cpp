@@ -13,6 +13,7 @@
 #include <cmath>
 #include <core/input/key_modifiers.h>
 #include <core/text_clipboard.h>
+#include <core/timer_manager.h>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -6983,24 +6984,31 @@ void transcriptAffordanceMotion(TranscriptTestRenderer &renderer) {
             thumb = area;
     assert(thumb);
     Node::mapToScene(thumb, thumb->width() / 2, thumb->height() / 2, x, y);
+    dispatcher.pointerEnter(x, y, 300);
     assert(dispatcher.pointerButton(x, y, BTN_LEFT, true, 301, 3010, false));
     view.sync();
     auto *heldFocus = dispatcher.focusedArea();
-    const auto wait = [&](int ms) {
+    const auto wait = [](int ms) {
         std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-        animations.tick(ms);
-        view.sync();
+        TimerManager::instance().tick();
     };
     wait(650);
+    animations.tick(650);
+    view.sync();
     near(bar->opacity(), 1);
     near(scroll->scrollOffset(), heldOffset);
     assert(dispatcher.pointerCaptured() && dispatcher.focusedArea() == heldFocus);
     dispatcher.pointerButton(x, y, BTN_LEFT, false, 302, 3020, false);
     view.sync();
     near(bar->opacity(), 1);
+    assert(!animations.hasActive());
+    view.clearDirty();
     wait(650); // Idle expires; the fade starts from the visible value.
+    assert(animations.hasActive() && view.paintDirty());
     near(bar->opacity(), 1);
     wait(170);
+    animations.tick(170);
+    view.sync();
     near(bar->opacity(), 0);
     near(sceneBounds(*bar).x, barBounds.x);
     near(sceneBounds(*bar).width, barBounds.width);

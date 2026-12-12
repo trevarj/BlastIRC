@@ -367,18 +367,21 @@ void RenderContext::renderNode(
 
   const Mat3 worldTransform = localBlurSource ? Mat3::identity() : parentTransform * nodeLocalTransform(node);
   const float effectiveOpacity = ignoreNodeOpacity ? parentOpacity : parentOpacity * node->opacity();
+  const bool paintContained = parentPaintContained || node->paintContained();
+  const bool canCull = paintContained
+      && hasClip
+      && node->type() != NodeType::RenderProxy
+      && node->width() > 0.0F
+      && node->height() > 0.0F;
   float boundsLeft = 0.0F;
   float boundsTop = 0.0F;
   float boundsRight = 0.0F;
   float boundsBottom = 0.0F;
-  Node::transformedBounds(node, worldTransform, boundsLeft, boundsTop, boundsRight, boundsBottom);
+  if (canCull || node->clipChildren()) {
+    Node::transformedBounds(node, worldTransform, boundsLeft, boundsTop, boundsRight, boundsBottom);
+  }
 
-  const bool paintContained = parentPaintContained || node->paintContained();
-  if (paintContained
-      && hasClip
-      && node->type() != NodeType::RenderProxy
-      && node->width() > 0.0F
-      && node->height() > 0.0F
+  if (canCull
       && (boundsRight + kPaintCullSlack <= clipLeft
           || boundsLeft - kPaintCullSlack >= clipRight
           || boundsBottom + kPaintCullSlack <= clipTop
@@ -508,14 +511,26 @@ void RenderContext::renderNode(
 
   switch (node->type()) {
   case NodeType::Rect: {
-    const auto* rect = static_cast<const RectNode*>(node);
-    auto style = rect->style();
-    style.fill.a *= effectiveOpacity;
-    style.border.a *= effectiveOpacity;
-    for (auto& stop : style.gradientStops) {
-      stop.color.a *= effectiveOpacity;
+    const auto& style = static_cast<const RectNode*>(node)->style();
+    if (effectiveOpacity == 0.0F
+        || (style.fillMode != FillMode::LinearGradient
+            && style.fill.a == 0.0F
+            && (style.borderWidth <= 0.0F || style.border.a == 0.0F))) {
+      break;
     }
-    m_backend->drawRect(sw, sh, node->width(), node->height(), style, worldTransform);
+    if (effectiveOpacity == 1.0F) {
+      m_backend->drawRect(sw, sh, node->width(), node->height(), style, worldTransform);
+      break;
+    }
+    auto faded = style;
+    faded.fill.a *= effectiveOpacity;
+    faded.border.a *= effectiveOpacity;
+    if (faded.fillMode == FillMode::LinearGradient) {
+      for (auto& stop : faded.gradientStops) {
+        stop.color.a *= effectiveOpacity;
+      }
+    }
+    m_backend->drawRect(sw, sh, node->width(), node->height(), faded, worldTransform);
     break;
   }
   case NodeType::Text: {

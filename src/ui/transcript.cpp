@@ -17,10 +17,12 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <core/files/resource_paths.h>
 #include <core/input/key_modifiers.h>
 #include <core/text_clipboard.h>
+#include <core/timer_manager.h>
 #include <cstdio>
 #include <ctime>
 #include <limits>
@@ -1262,7 +1264,8 @@ struct TranscriptView::Impl {
     FocusPane focus;
     ScrollView *scroll = nullptr;
     Scrollbar *historyScrollbar = nullptr;
-    AnimationManager::Id scrollbarIdle = 0, scrollbarFade = 0;
+    Timer scrollbarIdle;
+    AnimationManager::Id scrollbarFade = 0;
     bool scrollbarCaptured = false, scrollbarActivity = false, focusScrollActivity = false;
     Node *canvas = nullptr;
     Button *history = nullptr, *unseen = nullptr;
@@ -1694,11 +1697,10 @@ struct TranscriptView::Impl {
         return false;
     }
     void resetScrollbar() {
-        if (auto *manager = view.animationManager()) {
-            manager->cancel(scrollbarIdle);
+        scrollbarIdle.stop();
+        if (auto *manager = view.animationManager())
             manager->cancel(scrollbarFade);
-        }
-        scrollbarIdle = scrollbarFade = 0;
+        scrollbarFade = 0;
         scrollbarCaptured = false;
         scrollbarActivity = false;
         if (historyScrollbar)
@@ -1712,37 +1714,34 @@ struct TranscriptView::Impl {
     // animation-list changes until the ordinary sync/layout pass.
     void revealScrollbar() { scrollbarActivity = true; }
     void armScrollbarIdle() {
-        if (!scrollbarCanShow())
-            return;
+        scrollbarIdle.stop();
         auto *manager = view.animationManager();
         if (!manager)
             return;
-        manager->cancel(scrollbarIdle);
         manager->cancel(scrollbarFade);
-        scrollbarIdle = scrollbarFade = 0;
+        scrollbarFade = 0;
         historyScrollbar->setOpacity(1);
         // Capture release schedules a normal input frame; a stationary hold needs no timer.
-        if (scrollbarHasCapture())
+        if (scrollbarCaptured)
             return;
-        scrollbarIdle = manager->animateTimer(
-            0, 1, 600, Easing::Linear, {},
-            [this] {
-                scrollbarIdle = 0;
-                if (!scrollbarCanShow()) {
-                    resetScrollbar();
-                } else if (scrollbarHasCapture()) {
-                    armScrollbarIdle();
-                } else if (model.settings.reducedMotion || model.settings.fx == FxLevel::Off ||
-                           !MotionService::instance().enabled()) {
-                    historyScrollbar->setOpacity(0);
-                } else {
-                    scrollbarFade = view.animationManager()->animate(
-                        1, 0, 150, Easing::EaseOutCubic,
-                        [this](float value) { historyScrollbar->setOpacity(value); },
-                        [this] { scrollbarFade = 0; }, &scrollbarFade);
-                }
-            },
-            &scrollbarIdle);
+        scrollbarIdle.start(std::chrono::milliseconds(600), [this] {
+            if (!scrollbarCanShow() || scrollbarActivity)
+                return;
+            scrollbarCaptured = scrollbarHasCapture();
+            if (scrollbarCaptured)
+                return;
+            auto *manager = view.animationManager();
+            if (!manager || model.settings.reducedMotion || model.settings.fx == FxLevel::Off ||
+                !MotionService::instance().enabled()) {
+                historyScrollbar->setOpacity(0);
+            } else {
+                scrollbarFade = manager->animate(
+                    1, 0, 150, Easing::EaseOutCubic,
+                    [this](float value) { historyScrollbar->setOpacity(value); },
+                    [this] { scrollbarFade = 0; }, &scrollbarFade);
+                view.markPaintDirty();
+            }
+        });
     }
     void syncScrollbar() {
         if (!scrollbarCanShow()) {

@@ -36,6 +36,7 @@ private:
   void applySize();
   void applyState();
   void applyAnimatedState(float t);
+  void positionThumb();
   void doLayout(Renderer& renderer) override;
   LayoutSize doMeasure(Renderer& renderer, const LayoutConstraints& constraints) override;
   void doArrange(Renderer& renderer, const LayoutRect& rect) override;

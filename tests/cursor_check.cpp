@@ -383,7 +383,10 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
         };
 
         // The live source outlives both proxy trees. No cloned models or text/AA dependencies.
-        Node source;
+        RectNode source;
+        RoundedRectStyle transparent;
+        transparent.fill = rgba(0.F, 0.F, 0.F, 0.F);
+        source.setStyle(transparent);
         source.setSize(64, 48);
         auto fill = std::make_unique<RectNode>();
         RoundedRectStyle style;

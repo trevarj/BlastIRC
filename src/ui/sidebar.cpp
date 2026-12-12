@@ -12,12 +12,13 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <core/input/key_symbols.h>
+#include <core/timer_manager.h>
 #include <cstdint>
 #include <iterator>
 #include <map>
-#include <render/animation/animation_manager.h>
 #include <render/scene/input_area.h>
 #include <render/scene/rect_node.h>
 #include <ui/controls/button.h>
@@ -1431,8 +1432,8 @@ struct Sidebar::Impl {
     ScrollView *scroll = nullptr;
     Scrollbar *scrollbar = nullptr;
     LucideIcon *moreBelow = nullptr;
-    AnimationManager::Id scrollbarIdle = 0;
-    bool layingOutScroll = false, scrollActivity = false;
+    Timer scrollbarIdle;
+    bool layingOutScroll = false, scrollActivity = false, scrollbarCaptured = false;
     Node *canvas = nullptr, *filterHeader = nullptr;
     Label *empty = nullptr;
     std::map<std::string, Group> groups;
@@ -1598,41 +1599,49 @@ struct Sidebar::Impl {
     }
 
     void resetScrollbar() {
-        if (auto *manager = owner.animationManager(); manager && scrollbarIdle)
-            manager->cancel(scrollbarIdle);
-        scrollbarIdle = 0;
-        scrollActivity = false;
+        scrollbarIdle.stop();
+        scrollActivity = scrollbarCaptured = false;
         setScrollbarShown(false);
     }
 
-    void armScrollbarIdle(AnimationManager &manager) {
-        if (scrollbarIdle)
-            manager.cancel(scrollbarIdle);
-        scrollbarIdle = manager.animateTimer(
-            0, 1, 600, Easing::Linear, {},
-            [this, &manager] {
-                scrollbarIdle = 0;
-                for (const auto &node : scrollbar->children())
-                    if (auto *area = dynamic_cast<InputArea *>(node.get());
-                        area && area->pressed()) {
-                        armScrollbarIdle(manager);
-                        return;
-                    }
-                setScrollbarShown(false);
-            },
-            scrollbar);
+    bool scrollbarCanShow() const {
+        if (!expandedInteractive || mode != SidebarMode::Expanded || hintsActive ||
+            scroll->maxScrollOffset() <= 1)
+            return false;
+        for (const Node *node = scrollbar; node; node = node->parent())
+            if (!node->visible())
+                return false;
+        return true;
+    }
+
+    bool scrollbarHasCapture() const {
+        return std::ranges::any_of(scrollbar->children(), [](const auto &node) {
+            const auto *area = dynamic_cast<const InputArea *>(node.get());
+            return area && area->pressed();
+        });
+    }
+
+    void updateScrollbarIdle(bool captured) {
+        scrollbarCaptured = captured;
+        if (captured) {
+            scrollbarIdle.stop();
+        } else {
+            scrollbarIdle.start(std::chrono::milliseconds(600), [this] {
+                if (!scrollbarCanShow() || scrollActivity)
+                    return;
+                scrollbarCaptured = scrollbarHasCapture();
+                if (!scrollbarCaptured)
+                    setScrollbarShown(false);
+            });
+        }
     }
 
     void updateScrollbar() {
-        if (!expandedInteractive || mode != SidebarMode::Expanded || hintsActive ||
-            scroll->maxScrollOffset() <= 1) {
+        if (!scrollbarCanShow()) {
             resetScrollbar();
-        } else if (scrollActivity) {
-            scrollActivity = false;
-            if (auto *manager = owner.animationManager()) {
-                setScrollbarShown(true);
-                armScrollbarIdle(*manager);
-            }
+        } else if (std::exchange(scrollActivity, false)) {
+            setScrollbarShown(true);
+            updateScrollbarIdle(scrollbarHasCapture());
         }
     }
 
@@ -2218,6 +2227,11 @@ struct Sidebar::Impl {
         if (mode == SidebarMode::Hidden) {
             resetScrollbar();
             return;
+        }
+        if (scrollbar->opacity() > 0 && scrollbarCanShow()) {
+            const bool captured = scrollbarHasCapture();
+            if (captured != scrollbarCaptured)
+                updateScrollbarIdle(captured);
         }
         ++epoch;
         const bool shortHeader = height < 360 * scale;

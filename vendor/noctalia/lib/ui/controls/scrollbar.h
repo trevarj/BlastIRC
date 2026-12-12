@@ -45,7 +45,7 @@ private:
   float currentOffset() const noexcept;
   float thickness() const noexcept;
   void applyPalette();
-  void applyThumbPosition(float scrollOffset, float maxScroll);
+  void applyThumbPosition();
   void applyGeometry();
   void updateExpanded();
   void setExpanded(bool expanded);
@@ -73,5 +73,8 @@ private:
   float m_dragStartOffset = 0.0F;
   float m_lastScrollOffset = 0.0F;
   bool m_shown = false;
+  bool m_geometryDirty = true;
+  bool m_geometryRtl = false;
+  bool m_expandTarget = false;
   ScrollOrientation m_orientation = ScrollOrientation::Vertical;
 };

@@ -40,11 +40,13 @@ namespace {
               colorSpecFromRole(ColorRole::SurfaceContainer), colorSpecFromRole(ColorRole::OutlineVariant),
               colorSpecFromRole(ColorRole::OnSurface)
           ),
-          .hover =
-              makeState(colorSpecFromRole(ColorRole::Hover), clearColorSpec(), colorSpecFromRole(ColorRole::OnHover)),
+          .hover = makeState(
+              colorSpecFromRole(ColorRole::SurfaceContainerHigh), colorSpecFromRole(ColorRole::OutlineVariant),
+              colorSpecFromRole(ColorRole::OnSurface)
+          ),
           .pressed = makeState(
-              colorSpecFromRole(ColorRole::Primary), colorSpecFromRole(ColorRole::Primary),
-              colorSpecFromRole(ColorRole::OnPrimary)
+              colorSpecFromRole(ColorRole::SurfaceContainerHighest), colorSpecFromRole(ColorRole::OutlineVariant),
+              colorSpecFromRole(ColorRole::OnSurface)
           ),
           .disabled = makeState(
               colorSpecFromRole(ColorRole::SurfaceContainer, kDisabledAlpha),
@@ -133,11 +135,17 @@ namespace {
     case ButtonVariant::Ghost:
       return Button::ButtonPalette{
           .borderWidth = 0.0F,
-          .normal = makeState(clearColorSpec(), clearColorSpec(), colorSpecFromRole(ColorRole::OnSurface)),
-          .hover =
-              makeState(colorSpecFromRole(ColorRole::Hover), clearColorSpec(), colorSpecFromRole(ColorRole::OnHover)),
+          .normal = makeState(
+              colorSpecFromRole(ColorRole::SurfaceContainerHigh, 0.0F), clearColorSpec(),
+              colorSpecFromRole(ColorRole::OnSurface)
+          ),
+          .hover = makeState(
+              colorSpecFromRole(ColorRole::SurfaceContainerHigh), clearColorSpec(),
+              colorSpecFromRole(ColorRole::OnSurface)
+          ),
           .pressed = makeState(
-              colorSpecFromRole(ColorRole::SurfaceContainer), clearColorSpec(), colorSpecFromRole(ColorRole::OnSurface)
+              colorSpecFromRole(ColorRole::SurfaceContainerHighest), clearColorSpec(),
+              colorSpecFromRole(ColorRole::OnSurface)
           ),
           .disabled =
               makeState(clearColorSpec(), clearColorSpec(), colorSpecFromRole(ColorRole::OnSurface, kDisabledAlpha)),
@@ -253,15 +261,8 @@ Button::Button() {
   m_inputArea->setFrameSize(width(), height());
 
   applyVariant();
-  m_paletteConn = paletteChanged().connect([this] {
-    // Re-derive color slots from the (possibly updated) palette and push
-    // them immediately if no hover/press animation is in flight. Otherwise
-    // the running animation keeps its old snapshot for one more tick and
-    // the next applyVisualState() will resync.
-    applyVariant();
-  });
-  m_buttonBordersConn =
-      Style::buttonBordersChanged().connect([this] { setBorder(m_targetBorder, effectiveBorderWidth()); });
+  m_paletteConn = paletteChanged().connect([this] { applyVisualState(); });
+  m_buttonBordersConn = Style::buttonBordersChanged().connect([this] { applyBorder(); });
 }
 
 Button::~Button() {
@@ -443,8 +444,8 @@ void Button::ensureBadge() {
   label->setFontSize(Style::fontSizeCaption * 0.85F);
   m_badgeLabel = static_cast<Label*>(badge->addChild(std::move(label)));
 
-  m_badge = static_cast<Flex*>(addChild(std::move(badge)));
-  applyColors(m_targetBg, m_targetBorder, m_targetLabel);
+  m_badge = static_cast<Flex*>(insertContent(std::move(badge)));
+  applyColors(m_displayedBg, m_displayedBorder, m_displayedLabel);
 }
 
 void Button::updateInputArea() {
@@ -509,16 +510,10 @@ void Button::setOpaqueSurface(bool opaque) {
 }
 
 void Button::applyVariant() {
-  m_palette = m_customPalette.value_or(paletteForVariant(m_variant));
-  setBorder(m_palette.normal.border, effectiveBorderWidth());
-
-  // Only seed targets before the first visual state application. Once the
-  // button has been painted, applyVisualState() must compare against the
-  // previous targets so variant/palette changes actually propagate.
-  if (!m_visualStateInitialized) {
-    m_targetBg = resolveColorSpec(m_palette.normal.bg);
-    m_targetBorder = resolveColorSpec(m_palette.normal.border);
-    m_targetLabel = resolveColorSpec(m_palette.normal.label);
+  const float previousBorderWidth = m_palette.borderWidth;
+  m_palette = m_customPalette ? *m_customPalette : paletteForVariant(m_variant);
+  if (previousBorderWidth != m_palette.borderWidth) {
+    applyBorder();
   }
   applyVisualState();
 }
@@ -539,47 +534,37 @@ void Button::refreshInputAreaEnabled() {
   }
 }
 
+Node* Button::insertContent(std::unique_ptr<Node> child, const Node* before) {
+  const auto& kids = children();
+  const Node* anchor = before != nullptr ? before : m_inputArea;
+  const auto it = std::ranges::find_if(kids, [anchor](const auto& sibling) { return sibling.get() == anchor; });
+  return insertChildAt(static_cast<std::size_t>(it - kids.begin()), std::move(child));
+}
+
 void Button::ensureLabel() {
   if (m_label != nullptr) {
     return;
   }
-  auto label = std::make_unique<Label>();
-  m_label = static_cast<Label*>(addChild(std::move(label)));
+  m_label = static_cast<Label*>(insertContent(std::make_unique<Label>()));
+  m_label->setColor(m_displayedLabel);
   setMinHeight(Style::controlHeight);
   setPadding(Style::spaceSm, Style::spaceMd);
   if (m_glyph != nullptr) {
     setDirection(FlexDirection::Horizontal);
     setGap(Style::spaceXs);
   }
-  applyColors(m_targetBg, m_targetBorder, m_targetLabel);
 }
 
 void Button::ensureGlyph() {
   if (m_glyph != nullptr) {
     return;
   }
-  // insertChildAt so the glyph lands before the label in the children vector,
-  // which is what Flex iterates to assign layout positions
-  if (m_label != nullptr) {
-    const auto& kids = children();
-    std::size_t labelIndex = 0;
-    for (std::size_t i = 0; i < kids.size(); ++i) {
-      if (kids[i].get() == m_label) {
-        labelIndex = i;
-        break;
-      }
-    }
-    auto glyph = std::make_unique<Glyph>();
-    m_glyph = static_cast<Glyph*>(insertChildAt(labelIndex, std::move(glyph)));
-  } else {
-    auto glyph = std::make_unique<Glyph>();
-    m_glyph = static_cast<Glyph*>(addChild(std::move(glyph)));
-  }
+  m_glyph = static_cast<Glyph*>(insertContent(std::make_unique<Glyph>(), m_label));
+  m_glyph->setColor(m_displayedLabel);
   if (m_label != nullptr) {
     setDirection(FlexDirection::Horizontal);
     setGap(Style::spaceXs);
   }
-  applyColors(m_targetBg, m_targetBorder, m_targetLabel);
 }
 
 void Button::applyColors(const Color& bg, const Color& border, const Color& label) {
@@ -587,7 +572,7 @@ void Button::applyColors(const Color& bg, const Color& border, const Color& labe
   m_displayedBorder = border;
   m_displayedLabel = label;
   setFill(bg);
-  setBorder(border, effectiveBorderWidth());
+  applyBorder();
   if (m_label != nullptr) {
     m_label->setColor(label);
   }
@@ -623,8 +608,12 @@ void Button::applyColors(const Color& bg, const Color& border, const Color& labe
   }
 }
 
-float Button::effectiveBorderWidth() const noexcept {
-  return Style::buttonBordersEnabled() ? m_palette.borderWidth : 0.0F;
+void Button::applyBorder() {
+  if (m_focusRing) {
+    setBorder(m_displayedLabel, Style::focusRingWidth);
+  } else {
+    setBorder(m_displayedBorder, Style::buttonBordersEnabled() ? m_palette.borderWidth : 0.0F);
+  }
 }
 
 void Button::resolveVisualStateColors(Color& targetBg, Color& targetBorder, Color& targetLabel) const {
@@ -639,18 +628,11 @@ void Button::resolveVisualStateColors(Color& targetBg, Color& targetBorder, Colo
     color.a *= m_surfaceOpacity;
     return color;
   };
-  const bool isKeyboardFocused = m_enabled && m_keyboardFocusHint;
-  const bool isInputFocused = m_enabled && m_inputArea != nullptr && m_inputArea->focused();
-  const bool keyboardNavFocus = isKeyboardFocused
-      && (m_variant == ButtonVariant::TabActive
-          || m_variant == ButtonVariant::Tab
-          || m_variant == ButtonVariant::Ghost);
-  bool isHovered = m_enabled && (m_hoveredVisual || (!m_hoverSuppressed && hovered()));
-  if (isInputFocused && !keyboardNavFocus) {
-    isHovered = true;
-  }
-  bool isPressed = m_enabled && (m_pressedVisual || pressed());
-  bool isSelected = m_enabled && m_selected;
+  const bool keyboardNavFocus =
+      m_keyboardFocusHint && (m_variant == ButtonVariant::TabActive || m_variant == ButtonVariant::Tab);
+  const bool focusAsHover = !m_focusRing && !keyboardNavFocus && m_inputArea->focused();
+  const bool isHovered = m_hoveredVisual || (!m_hoverSuppressed && hovered()) || focusAsHover;
+  const bool isPressed = m_pressedVisual || pressed();
 
   if (!m_enabled) {
     targetBg = background(m_palette.disabled.bg);
@@ -660,7 +642,7 @@ void Button::resolveVisualStateColors(Color& targetBg, Color& targetBorder, Colo
     targetBg = background(m_palette.pressed.bg);
     targetBorder = resolveColorSpec(m_palette.pressed.border);
     targetLabel = resolveColorSpec(m_palette.pressed.label);
-  } else if (isSelected && m_palette.selected.has_value()) {
+  } else if (m_selected && m_palette.selected.has_value()) {
     targetBg = background(m_palette.selected->bg);
     targetBorder = resolveColorSpec(m_palette.selected->border);
     targetLabel = resolveColorSpec(m_palette.selected->label);
@@ -668,7 +650,7 @@ void Button::resolveVisualStateColors(Color& targetBg, Color& targetBorder, Colo
     targetBg = background(colorSpecFromRole(ColorRole::Secondary));
     targetBorder = resolveColorSpec(clearColorSpec());
     targetLabel = resolveColorSpec(colorSpecFromRole(ColorRole::OnSecondary));
-  } else if (isHovered || isSelected) {
+  } else if (isHovered || m_selected) {
     targetBg = background(m_palette.hover.bg);
     targetBorder = resolveColorSpec(m_palette.hover.border);
     targetLabel = resolveColorSpec(m_palette.hover.label);
@@ -680,6 +662,14 @@ void Button::resolveVisualStateColors(Color& targetBg, Color& targetBorder, Colo
 }
 
 void Button::applyVisualState() {
+  const bool focusRing = m_enabled
+      && (m_variant == ButtonVariant::Default || m_variant == ButtonVariant::Ghost)
+      && (m_keyboardFocusHint || m_inputArea->focused());
+  if (m_focusRing != focusRing) {
+    m_focusRing = focusRing;
+    applyBorder();
+  }
+
   Color targetBg;
   Color targetBorder;
   Color targetLabel;

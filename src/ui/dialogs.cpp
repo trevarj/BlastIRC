@@ -704,7 +704,7 @@ struct Dialogs::Impl {
 
     void track(Node *node, MetricKind kind) {
         Metric metric{node, kind};
-        if (auto *flex = dynamic_cast<Flex *>(node)) {
+        if (auto *flex = dynamic_cast<Flex *>(node); flex && kind != MetricKind::Toggle) {
             metric.gap = flex->gap();
             metric.top = flex->paddingTop();
             metric.right = flex->paddingRight();
@@ -748,7 +748,8 @@ struct Dialogs::Impl {
         if (!metricsDirty && appliedZoom == zoom && appliedCorners == corners)
             return;
         for (const auto &metric : metrics) {
-            if (auto *flex = dynamic_cast<Flex *>(metric.node)) {
+            if (auto *flex = dynamic_cast<Flex *>(metric.node);
+                flex && metric.kind != MetricKind::Toggle) {
                 flex->setGap(metric.gap * zoom);
                 flex->setPadding(metric.top * zoom, metric.right * zoom, metric.bottom * zoom,
                                  metric.left * zoom);

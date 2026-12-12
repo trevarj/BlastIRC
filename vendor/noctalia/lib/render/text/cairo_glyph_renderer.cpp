@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -275,8 +276,10 @@ CairoGlyphRenderer::lookupOrRasterize(float contentScale, char32_t codepoint, fl
   // A8 (alpha coverage) rasterization: color gets applied in the shader via
   // u_tint, so the cache is color-independent. cairo draws coverage by setting
   // an opaque source on the A8 surface (rgb is ignored for A8).
-  cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_A8, pxWidth, pxHeight);
-  cairo_t* cr = cairo_create(surface);
+  const std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> surface(
+      cairo_image_surface_create(CAIRO_FORMAT_A8, pxWidth, pxHeight), cairo_surface_destroy
+  );
+  cairo_t* cr = cairo_create(surface.get());
   cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
   cairo_paint(cr);
   cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
@@ -284,30 +287,29 @@ CairoGlyphRenderer::lookupOrRasterize(float contentScale, char32_t codepoint, fl
   cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0);
   cairo_show_glyphs(cr, &glyph, 1);
   cairo_destroy(cr);
-  cairo_surface_flush(surface);
-
-  const int stride = cairo_image_surface_get_stride(surface);
-  unsigned char* data = cairo_image_surface_get_data(surface);
-
-  // Repack tightly to pxWidth bytes per row (cairo's stride is 4-byte aligned).
-  std::vector<unsigned char> tight(static_cast<std::size_t>(pxWidth) * static_cast<std::size_t>(pxHeight));
-  for (int y = 0; y < pxHeight; ++y) {
-    const auto row = static_cast<std::size_t>(y);
-    std::memcpy(
-        tight.data() + row * static_cast<std::size_t>(pxWidth), data + row * static_cast<std::size_t>(stride),
-        static_cast<std::size_t>(pxWidth)
-    );
-  }
-  cairo_surface_destroy(surface);
   cairo_scaled_font_destroy(scaledFont);
 
   if (m_textureManager == nullptr) {
     return nullptr;
   }
 
-  entry.texture = m_textureManager->loadFromPixels(
-      tight.data(), pxWidth, pxHeight, TextureDataFormat::Alpha, TextureFilter::Linear
-  );
+  cairo_surface_flush(surface.get());
+  const int stride = cairo_image_surface_get_stride(surface.get());
+  const unsigned char* data = cairo_image_surface_get_data(surface.get());
+
+  // Cairo rounds rows up to a multiple of four; the texture upload expects tightly packed rows.
+  std::vector<unsigned char> tight;
+  if (stride != pxWidth) {
+    tight.resize(static_cast<std::size_t>(pxWidth) * pxHeight);
+    for (int y = 0; y < pxHeight; ++y) {
+      const auto row = static_cast<std::size_t>(y);
+      std::memcpy(tight.data() + row * pxWidth, data + row * stride, static_cast<std::size_t>(pxWidth));
+    }
+    data = tight.data();
+  }
+
+  entry.texture =
+      m_textureManager->loadFromPixels(data, pxWidth, pxHeight, TextureDataFormat::Alpha, TextureFilter::Linear);
   if (entry.texture.id == 0) {
     return nullptr;
   }

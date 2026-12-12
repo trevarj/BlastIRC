@@ -13,18 +13,15 @@
 #include <memory>
 
 Toggle::Toggle() {
-  setAlign(FlexAlign::Center);
-  setDirection(FlexDirection::Horizontal);
   setMirrorInRtl(false);
-  setBorder(colorSpecFromRole(ColorRole::OutlineVariant), Style::borderWidth);
 
   auto thumb = std::make_unique<RectNode>();
   m_thumb = static_cast<RectNode*>(addChild(std::move(thumb)));
+  m_thumb->setParticipatesInLayout(false);
 
   auto area = std::make_unique<InputArea>();
   area->setOnEnter([this](const InputArea::PointerData& /*data*/) { applyState(); });
   area->setOnLeave([this] { applyState(); });
-  area->setOnPress([this](const InputArea::PointerData& /*data*/) { applyState(); });
   area->setOnClick([this](const InputArea::PointerData& /*data*/) {
     if (!m_enabled) {
       return;
@@ -48,6 +45,7 @@ Toggle::Toggle() {
 
   applySize();
   applyState();
+  applyAnimatedState(m_animationProgress);
   m_paletteConn = paletteChanged().connect([this] { applyAnimatedState(m_animationProgress); });
 }
 
@@ -57,21 +55,24 @@ void Toggle::setChecked(bool checked) {
   }
   m_checked = checked;
 
-  if (animationManager() != nullptr) {
+  const float target = m_checked ? 1.0F : 0.0F;
+  if (auto* manager = animationManager()) {
     if (m_animId != 0) {
-      animationManager()->cancel(m_animId);
+      manager->cancel(m_animId);
+      m_animId = 0;
     }
-    float from = m_checked ? 0.0F : 1.0F;
-    float to = m_checked ? 1.0F : 0.0F;
-    m_animId = animationManager()->animate(
-        from, to, Style::animFast, Easing::EaseOutCubic, [this](float t) { applyAnimatedState(t); },
-        [this] { m_animId = 0; }, this
-    );
-    // Mark dirty so the surface's frame loop restarts and ticks the animation
-    markPaintDirty();
+    if (m_animationProgress != target) {
+      m_animId = manager->animate(
+          m_animationProgress, target, Style::animFast, Easing::EaseOutCubic,
+          [this](float t) { applyAnimatedState(t); }, [this] { m_animId = 0; }, this
+      );
+      // Mark dirty so the surface's frame loop restarts and ticks the animation
+      markPaintDirty();
+    }
   } else {
-    applyState();
+    applyAnimatedState(target);
   }
+  applyState();
 }
 
 void Toggle::setCheckedImmediate(bool checked) {
@@ -83,6 +84,7 @@ void Toggle::setCheckedImmediate(bool checked) {
     animationManager()->cancel(m_animId);
     m_animId = 0;
   }
+  applyAnimatedState(m_checked ? 1.0F : 0.0F);
   applyState();
 }
 
@@ -103,14 +105,15 @@ void Toggle::setToggleSize(ToggleSize size) {
   }
   m_size = size;
   applySize();
-  applyState();
 }
 
 void Toggle::setScale(float scale) {
-  m_scale = std::max(0.1F, scale);
+  scale = std::max(0.1F, scale);
+  if (m_scale == scale) {
+    return;
+  }
+  m_scale = scale;
   applySize();
-  applyState();
-  markLayoutDirty();
 }
 
 void Toggle::setOnChange(std::function<void(bool)> callback) { m_onChange = std::move(callback); }
@@ -135,6 +138,7 @@ bool Toggle::pressed() const noexcept { return m_inputArea != nullptr && m_input
 
 void Toggle::doLayout(Renderer& renderer) {
   Flex::doLayout(renderer);
+  positionThumb();
 
   if (m_inputArea != nullptr) {
     m_inputArea->setPosition(0.0F, 0.0F);
@@ -167,48 +171,45 @@ void Toggle::applySize() {
     break;
   }
 
+  const float trackHeight = m_thumbSize + m_inset * 2.0F;
+  setMinWidth(trackHeight + m_travel);
+  setMinHeight(trackHeight);
+  setRadius(trackHeight * 0.5F);
+
   m_thumb->setFrameSize(m_thumbSize, m_thumbSize);
-  setRadius((m_thumbSize + (m_inset * 2.0F)) * 0.5F);
-}
-
-void Toggle::applyState() { applyAnimatedState(m_checked ? 1.0F : 0.0F); }
-
-void Toggle::applyAnimatedState(float t) {
-  m_animationProgress = t;
-  const Color trackColor = lerpColor(colorForRole(ColorRole::OutlineVariant), colorForRole(ColorRole::Primary), t);
-  const Color thumbColor = lerpColor(colorForRole(ColorRole::OnPrimary), colorForRole(ColorRole::OnPrimary), t);
-  const float thumbX = m_inset + m_travel * (Style::rtl() ? 1.0F - t : t);
-  ColorSpec borderColor = colorSpecFromRole(ColorRole::OutlineVariant);
-
-  if (m_enabled) {
-    if (m_inputArea != nullptr && m_inputArea->focused()) {
-      borderColor = focusRingColorSpec();
-    } else if (hovered()) {
-      borderColor = colorSpecFromRole(ColorRole::Hover);
-    } else if (m_checked) {
-      borderColor = colorSpecFromRole(ColorRole::Primary);
-    }
-  }
-
-  setFill(trackColor);
-  setBorder(borderColor, m_inputArea != nullptr && m_inputArea->focused() ? Style::focusRingWidth : Style::borderWidth);
-  m_thumb->setPosition(thumbX, m_inset);
-
   auto thumbStyle = m_thumb->style();
   thumbStyle.fillMode = FillMode::Solid;
   thumbStyle.radius = m_thumbSize * 0.5F;
   thumbStyle.softness = 1.0F;
   thumbStyle.borderWidth = 0.0F;
-  thumbStyle.fill = thumbColor;
   m_thumb->setStyle(thumbStyle);
+  positionThumb();
+}
 
-  // Padding keeps Flex size consistent regardless of thumb position
-  const float rightPad = m_inset + m_travel - (thumbX - m_inset);
-  setPadding(m_inset, rightPad, m_inset, thumbX);
-
-  if (m_enabled) {
-    setOpacity(1.0F);
-  } else {
-    setOpacity(0.55F);
+void Toggle::applyState() {
+  const bool focused = m_enabled && m_inputArea != nullptr && m_inputArea->focused();
+  ColorSpec borderColor = colorSpecFromRole(ColorRole::OutlineVariant);
+  if (focused) {
+    borderColor = focusRingColorSpec();
+  } else if (m_enabled && hovered()) {
+    borderColor = colorSpecFromRole(ColorRole::Hover);
+  } else if (m_enabled && m_checked) {
+    borderColor = colorSpecFromRole(ColorRole::Primary);
   }
+  setBorder(borderColor, focused ? Style::focusRingWidth : Style::borderWidth);
+  setOpacity(m_enabled ? 1.0F : 0.55F);
+}
+
+void Toggle::applyAnimatedState(float t) {
+  m_animationProgress = t;
+  setFill(lerpColor(colorForRole(ColorRole::OutlineVariant), colorForRole(ColorRole::Primary), t));
+  auto thumbStyle = m_thumb->style();
+  thumbStyle.fill = lerpColor(colorForRole(ColorRole::OnSurfaceVariant), colorForRole(ColorRole::OnPrimary), t);
+  m_thumb->setStyle(thumbStyle);
+  positionThumb();
+}
+
+void Toggle::positionThumb() {
+  const float progress = Style::rtl() ? 1.0F - m_animationProgress : m_animationProgress;
+  m_thumb->setPosition(m_inset + m_travel * progress, m_inset);
 }

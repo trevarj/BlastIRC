@@ -16,6 +16,7 @@
 #include <functional>
 #include <hb-ot.h>
 #include <limits>
+#include <memory>
 #include <pango/pango-attributes.h>
 #include <pango/pangocairo.h>
 #include <pango/pangofc-fontmap.h>
@@ -1007,8 +1008,10 @@ void CairoTextRenderer::rasterizeLayout(
     const int tileH = tilePlan.heightPx;
 
     const cairo_format_t fmt = tinted ? CAIRO_FORMAT_A8 : CAIRO_FORMAT_ARGB32;
-    cairo_surface_t* surface = cairo_image_surface_create(fmt, pxWidth, tileH);
-    cairo_t* cr = cairo_create(surface);
+    const std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> surface(
+        cairo_image_surface_create(fmt, pxWidth, tileH), cairo_surface_destroy
+    );
+    cairo_t* cr = cairo_create(surface.get());
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
@@ -1031,23 +1034,18 @@ void CairoTextRenderer::rasterizeLayout(
     }
 
     cairo_destroy(cr);
-    cairo_surface_flush(surface);
+    cairo_surface_flush(surface.get());
 
-    const int stride = cairo_image_surface_get_stride(surface);
-    unsigned char* data = cairo_image_surface_get_data(surface);
+    const int stride = cairo_image_surface_get_stride(surface.get());
+    unsigned char* data = cairo_image_surface_get_data(surface.get());
     if (!tinted) {
       swizzleBgraToRgba(data, pxWidth, tileH, stride);
     }
 
-    // Repack tightly because the backend upload path expects contiguous rows.
-    tight.resize(static_cast<std::size_t>(tightRowBytes) * static_cast<std::size_t>(tileH));
-    for (int y = 0; y < tileH; ++y) {
-      std::memcpy(tight.data() + y * tightRowBytes, data + y * stride, static_cast<std::size_t>(tightRowBytes));
-    }
     // Near-transparent antialias fringes are not part of visible-ink centering.
     if (entry.glyphInkKnown) {
       for (int y = 0; y < tileH; ++y) {
-        const auto* row = tight.data() + y * tightRowBytes + (tinted ? 0 : 3);
+        const auto* row = data + static_cast<std::size_t>(y) * stride + (tinted ? 0 : 3);
         for (int x = 0; x < pxWidth; ++x) {
           if (row[x * bytesPerPixel] >= 32) {
             visibleInkTop = std::min(visibleInkTop, tilePlan.yTopPx + y);
@@ -1057,7 +1055,6 @@ void CairoTextRenderer::rasterizeLayout(
         }
       }
     }
-    cairo_surface_destroy(surface);
 
     if (m_textureManager == nullptr) {
       entry.tiles.clear();
@@ -1066,8 +1063,17 @@ void CairoTextRenderer::rasterizeLayout(
       return;
     }
 
+    // Repack only padded rows because the backend upload path expects contiguous rows.
+    if (stride != tightRowBytes) {
+      tight.resize(static_cast<std::size_t>(tightRowBytes) * tileH);
+      for (int y = 0; y < tileH; ++y) {
+        const auto row = static_cast<std::size_t>(y);
+        std::memcpy(tight.data() + row * tightRowBytes, data + row * stride, static_cast<std::size_t>(tightRowBytes));
+      }
+      data = tight.data();
+    }
     TextureHandle texture = m_textureManager->loadFromPixels(
-        tight.data(), pxWidth, tileH, tinted ? TextureDataFormat::Alpha : TextureDataFormat::Rgba, TextureFilter::Linear
+        data, pxWidth, tileH, tinted ? TextureDataFormat::Alpha : TextureDataFormat::Rgba, TextureFilter::Linear
     );
     if (texture.id == 0) {
       for (auto& tile : entry.tiles) {
@@ -1258,12 +1264,6 @@ void CairoTextRenderer::draw(
     }
     entry->glyphInkCenterY = glyphInkCenter;
     entry->glyphInkKnown = true;
-  }
-  if (entry->tiles.size() > 1) {
-    kLog.warn(
-        "draw tiles={} pxW={} pxH={} baseXY=({}, {})", entry->tiles.size(), entry->pixelWidth, entry->pixelHeight, x,
-        baselineY
-    );
   }
 
   const float invScale = 1.0F / contentScale;

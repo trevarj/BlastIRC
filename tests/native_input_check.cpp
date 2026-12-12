@@ -1,5 +1,6 @@
 #include "ui/irc_format.hpp"
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <core/application_identity.h>
 #include <core/input/key_modifiers.h>
@@ -18,6 +19,7 @@
 #include <render/scene/text_node.h>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <ui/controls/box.h>
 #include <ui/controls/button.h>
 #include <ui/controls/context_menu_popup.h>
@@ -1151,6 +1153,63 @@ static void checkCancelPendingScrollRequests() {
     MotionService::instance().setEnabled(motionEnabled);
 }
 
+static void checkScrollAnimationAtBoundary() {
+    using namespace std::chrono_literals;
+    ScaledRenderer renderer;
+    AnimationManager animations;
+    ScrollView scroll;
+    scroll.setAnimationManager(&animations);
+    scroll.setViewportPaddingV(0);
+    auto content = std::make_unique<Box>();
+    content->setSize(240, 600);
+    scroll.content()->addChild(std::move(content));
+    scroll.arrange(renderer, {.width = 240, .height = 140});
+
+    auto &motion = MotionService::instance();
+    const bool enabled = motion.enabled();
+    const float speed = motion.speed();
+    motion.setEnabled(true);
+    motion.setSpeed(4);
+    scroll.scrollBy(scroll.maxScrollOffset());
+    assert(animations.hasActive());
+
+    motion.setSpeed(0.05F);
+    scroll.scrollBy(40);
+    scroll.scrollBy(40);
+    std::this_thread::sleep_for(80ms);
+    animations.tick(0);
+    assert(!animations.hasActive() && scroll.scrollOffset() == scroll.maxScrollOffset());
+
+    motion.setSpeed(4);
+    scroll.scrollBy(-80);
+    assert(animations.hasActive());
+    std::this_thread::sleep_for(80ms);
+    animations.tick(0);
+    assert(!animations.hasActive() && scroll.scrollOffset() == scroll.maxScrollOffset() - 80);
+
+    motion.setSpeed(speed);
+    motion.setEnabled(enabled);
+}
+
+static void checkExplicitTransformOrigin() {
+    Node root;
+    root.setSize(100, 100);
+    auto owner = std::make_unique<InputArea>();
+    owner->setPosition(20, 30);
+    owner->setSize(40, 20);
+    owner->setTransformOrigin(0, 0);
+    owner->setScale(0.5F);
+    auto *area = static_cast<InputArea *>(root.addChild(std::move(owner)));
+
+    InputDispatcher dispatcher;
+    dispatcher.setSceneRoot(&root);
+    assert(dispatcher.inputAreaAt(23, 33) == area);
+    assert(dispatcher.inputAreaAt(45, 37) == nullptr);
+    float x = 0, y = 0;
+    assert(Node::mapFromScene(area, 23, 33, x, y));
+    assert(x == 6 && y == 6);
+}
+
 static void checkKeyedParentFocusFallback() {
     InputDispatcher dispatcher;
     Node root;
@@ -1749,6 +1808,8 @@ int main() {
     checkDeferredTouchOriginalIdentity();
     checkToolbarPointerFocus();
     checkCancelPendingScrollRequests();
+    checkScrollAnimationAtBoundary();
+    checkExplicitTransformOrigin();
     checkKeyedParentFocusFallback();
     checkContextMenuHierarchyAndOutsideRelease();
     checkContextMenuMotion();

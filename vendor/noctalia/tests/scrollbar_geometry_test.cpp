@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <linux/input-event-codes.h>
 #include <memory>
 #include <print>
 #include <string_view>
@@ -241,12 +242,55 @@ int main() {
       std::println(stderr, "scrollbar_geometry_test: clearDirty() left the tree dirty");
       ++gFailures;
     }
-    harness.trackArea->dispatchEnter(1.0F, 1.0F);
+    harness.thumbArea->dispatchEnter(1.0F, 1.0F);
     if (!harness.view->paintDirty()) {
       std::println(stderr, "scrollbar_geometry_test: hover did not request a repaint");
       ++gFailures;
     }
+
+    // Press and release on a hovered thumb must leave the pending expansion alone.
+    harness.view->clearDirty();
+    harness.thumbArea->dispatchPress(1.0F, 1.0F, BTN_LEFT, true);
+    harness.thumbArea->dispatchPress(1.0F, 1.0F, BTN_LEFT, false);
+    TEST_CHECK(!harness.view->paintDirty());
     settle(animations);
+    TEST_NEAR(harness.thumb->width(), Style::scrollbarHoverWidth, 0.01F);
+  }
+
+  // Offset-only samples must still pick up geometry changes when the extents stay the same.
+  {
+    Scrollbar bar;
+    auto* track = bar.children()[kTrackIndex].get();
+    auto* thumb = bar.children()[kThumbIndex].get();
+    auto* thumbArea = static_cast<InputArea*>(bar.children()[kThumbAreaIndex].get());
+    bar.update(100.0F, 400.0F, 0.0F);
+    thumbArea->dispatchEnter(1.0F, 1.0F);
+    TEST_NEAR(thumb->x(), Style::scrollbarWidth - Style::scrollbarHoverWidth, 0.01F);
+    bar.update(100.0F, 400.0F, 300.0F);
+    TEST_NEAR(thumb->y() + thumb->height(), 100.0F, 0.01F);
+    TEST_NEAR(thumbArea->y(), thumb->y(), 0.01F);
+
+    Style::setRtl(true);
+    bar.update(100.0F, 400.0F, 300.0F);
+    TEST_NEAR(thumb->x(), 0.0F, 0.01F);
+    TEST_NEAR(thumbArea->hitTestOutset().right, Style::scrollbarHitSlop, 0.01F);
+    TEST_NEAR(thumbArea->hitTestOutset().left, 0.0F, 0.01F);
+    Style::setRtl(false);
+
+    bar.setTrackInset(7.0F);
+    bar.update(100.0F, 400.0F, 300.0F);
+    TEST_NEAR(thumb->y() + thumb->height(), 93.0F, 0.01F);
+    bar.setOrientation(ScrollOrientation::Horizontal);
+    bar.update(100.0F, 400.0F, 300.0F);
+    TEST_NEAR(thumb->x() + thumb->width(), 93.0F, 0.01F);
+    TEST_NEAR(thumbArea->hitTestOutset().top, Style::scrollbarHitSlop, 0.01F);
+
+    bar.setTrackInset(49.0F);
+    bar.update(100.0F, 400.0F, 150.0F);
+    TEST_NEAR(thumb->x(), 49.0F, 0.01F);
+    TEST_NEAR(thumb->width(), 2.0F, 0.01F);
+    bar.update(100.0F, 100.0F, 0.0F);
+    TEST_CHECK(!bar.visible() && !track->visible() && !thumb->visible() && !thumbArea->visible());
   }
 
   // A thumb thinner than the bar is thick would render as a blob.

@@ -23,6 +23,7 @@
 #include <core/input/key_modifiers.h>
 #include <core/input/key_symbols.h>
 #include <core/text_clipboard.h>
+#include <core/timer_manager.h>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1673,8 +1674,10 @@ void sidebarScrollCueCheck() {
     scroll->setScrollOffset(scroll->maxScrollOffset());
     frame();
     assert(!visible(*cue) && bar->opacity() == 1 && bar->hitTestVisible());
-    g_usleep(625000);
     animations.tick(0);
+    assert(!animations.hasActive());
+    g_usleep(625000);
+    TimerManager::instance().tick();
     assert(bar->opacity() == 0 && !bar->hitTestVisible());
     assert(scroll->contentViewportWidth() == contentWidth);
     scroll->setScrollOffset(0);

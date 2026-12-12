@@ -31,6 +31,7 @@
 #include <render/core/texture_manager.h>
 #include <render/scene/glyph_node.h>
 #include <render/scene/input_dispatcher.h>
+#include <render/scene/rect_node.h>
 #include <render/text/cairo_text_renderer.h>
 #include <thread>
 #include <tuple>
@@ -1118,6 +1119,64 @@ void settingsTreeControls() {
     assert(model.settings.retentionDays == 42); // Close is not Undo.
 }
 
+void toggleMotion() {
+    auto &motion = MotionService::instance();
+    const bool priorEnabled = motion.enabled();
+    const bool priorRtl = Style::rtl();
+    motion.setEnabled(true);
+    Style::setRtl(false);
+
+    AnimationManager animations;
+    PangoRenderer renderer;
+    Flex root;
+    root.setAnimationManager(&animations);
+    auto *toggle = static_cast<Toggle *>(root.addChild(std::make_unique<Toggle>()));
+    constexpr float scale = 1.25f;
+    toggle->setScale(scale);
+    root.layout(renderer);
+    auto *thumb = find<RectNode>(*toggle, [](const RectNode &rect) { return rect.zIndex() == 0; });
+    assert(thumb);
+    const float offX = Style::toggleInsetMd * scale;
+    const float onX = offX + Style::toggleTravelMd * scale;
+    const float trackHeight = (Style::toggleThumbSizeMd + 2 * Style::toggleInsetMd) * scale;
+    const float trackWidth = trackHeight + Style::toggleTravelMd * scale;
+    assert(thumb->x() == offX && toggle->width() == trackWidth && toggle->height() == trackHeight);
+
+    InputDispatcher dispatcher;
+    dispatcher.setSceneRoot(&root);
+    auto *area = dispatcher.firstTabFocusUnder(toggle);
+    assert(area);
+    toggle->setChecked(true);
+    assert(animations.hasActive() && thumb->x() == offX);
+
+    dispatcher.pointerEnter(toggle->x() + trackWidth / 2, toggle->y() + trackHeight / 2, 1);
+    assert(toggle->hovered() && thumb->x() == offX);
+    dispatcher.setFocus(area);
+    assert(area->focused() && thumb->x() == offX);
+    toggle->setEnabled(false);
+    assert(thumb->x() == offX);
+    toggle->setEnabled(true);
+
+    toggle->setChecked(false);
+    assert(!animations.hasActive() && thumb->x() == offX);
+
+    toggle->setChecked(true);
+    root.clearDirty();
+    motion.setEnabled(false);
+    assert(thumb->x() == onX && root.paintDirty() && !root.layoutDirty());
+    animations.tick(0);
+
+    Style::setRtl(true);
+    root.layout(renderer);
+    assert(thumb->x() == offX && toggle->width() == trackWidth && toggle->height() == trackHeight);
+    toggle->setCheckedImmediate(false);
+    assert(thumb->x() == onX);
+
+    dispatcher.setSceneRoot(nullptr);
+    Style::setRtl(priorRtl);
+    motion.setEnabled(priorEnabled);
+}
+
 void settingsTreeAnimatedSelection() {
     using namespace blast;
     auto &motion = MotionService::instance();
@@ -1931,6 +1990,7 @@ void runSettingsCheck() {
     certificateControls();
     dataStorageControls();
     settingsTreeControls();
+    toggleMotion();
     settingsTreeAnimatedSelection();
     dialogOpeningMotion();
     bindingGeometryControls();
@@ -2650,6 +2710,15 @@ void runSettingsCheck() {
     sync();
     assert(!model.settings.sound && !model.settings.cues.at("mention").enabled);
     assert(std::abs(model.settings.masterVolume - .7f) < .001f);
+    search("Sound enabled");
+    openResult();
+    PangoRenderer soundRenderer;
+    dialogs.layout(soundRenderer);
+    auto *soundEnabled = named<Toggle>(dialogs, "Sound enabled");
+    const auto *soundThumb =
+        find<RectNode>(*soundEnabled, [](const RectNode &rect) { return rect.zIndex() == 0; });
+    assert(soundThumb && soundThumb->x() + soundThumb->width() < soundEnabled->width() &&
+           soundThumb->y() + soundThumb->height() < soundEnabled->height());
 
     category("Networks");
     assert(!find<Input>(dialogs, [&](const Input &field) {

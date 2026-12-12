@@ -103,11 +103,12 @@ public:
 
 private:
   void refreshInputAreaEnabled();
+  Node* insertContent(std::unique_ptr<Node> child, const Node* before = nullptr);
   void ensureLabel();
   void ensureGlyph();
   void applyVariant();
   void applyVisualState();
-  float effectiveBorderWidth() const noexcept;
+  void applyBorder();
   void resolveVisualStateColors(Color& bg, Color& border, Color& label) const;
   void doLayout(Renderer& renderer) override;
   LayoutSize doMeasure(Renderer& renderer, const LayoutConstraints& constraints) override;
@@ -155,6 +156,7 @@ private:
   bool m_enabled = true;
   bool m_selected = false;
   bool m_keyboardFocusHint = false;
+  bool m_focusRing = false;
   bool m_hoverSuppressed = false;
   bool m_hoveredVisual = false;
   bool m_pressedVisual = false;

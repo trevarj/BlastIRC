@@ -138,7 +138,6 @@ void TimerManager::tick() {
 
   const auto now = std::chrono::steady_clock::now();
   std::vector<TimerEntry> dueEntries;
-  dueEntries.reserve(timerEntries().size());
 
   for (auto it = timerEntries().begin(); it != timerEntries().end();) {
     if (it->second.dueAt > now) {

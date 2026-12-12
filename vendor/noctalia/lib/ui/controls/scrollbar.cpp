@@ -10,6 +10,7 @@
 #include "ui/style.h"
 
 #include <algorithm>
+#include <cmath>
 #include <linux/input-event-codes.h>
 #include <memory>
 #include <wayland-client-protocol.h>
@@ -102,12 +103,19 @@ void Scrollbar::setOrientation(ScrollOrientation orientation) {
     return;
   }
   m_orientation = orientation;
+  m_geometryDirty = true;
   markLayoutDirty();
 }
 
 void Scrollbar::setOnScrollChanged(std::function<void(float)> callback) { m_onScrollChanged = std::move(callback); }
 
-void Scrollbar::setTrackInset(float inset) { m_trackInset = std::max(0.0F, inset); }
+void Scrollbar::setTrackInset(float inset) {
+  const float clamped = std::max(0.0F, inset);
+  if (m_trackInset != clamped) {
+    m_trackInset = clamped;
+    m_geometryDirty = true;
+  }
+}
 
 void Scrollbar::setContentScale(float scale) {
   const float clamped = std::max(0.1F, scale);
@@ -133,9 +141,20 @@ float Scrollbar::thickness() const noexcept {
 }
 
 void Scrollbar::update(float viewportExtent, float contentExtent, float scrollOffset) {
+  m_lastScrollOffset = scrollOffset;
+  if (!m_geometryDirty
+      && m_geometryRtl == Style::rtl()
+      && m_viewportExtent == viewportExtent
+      && m_contentExtent == contentExtent) {
+    if (m_shown) {
+      applyThumbPosition();
+    }
+    return;
+  }
+
+  m_geometryDirty = false;
   m_viewportExtent = viewportExtent;
   m_contentExtent = contentExtent;
-  m_lastScrollOffset = scrollOffset;
   m_maxScroll = std::max(0.0F, contentExtent - viewportExtent);
 
   m_shown = contentExtent > viewportExtent + 0.5F;
@@ -146,13 +165,13 @@ void Scrollbar::update(float viewportExtent, float contentExtent, float scrollOf
   if (!m_shown) {
     m_thumbTravel = 0.0F;
     setExpanded(false);
-    return;
   }
 
   applyGeometry();
 }
 
 void Scrollbar::applyGeometry() {
+  m_geometryRtl = Style::rtl();
   if (!m_shown) {
     return;
   }
@@ -161,11 +180,11 @@ void Scrollbar::applyGeometry() {
   // content, so the outer edge stays put and no relayout is needed while hovering.
   const float thick = thickness();
   const float overlay = thick - Style::scrollbarWidth * m_contentScale;
-  m_crossOffset = Style::rtl() && m_orientation == ScrollOrientation::Vertical ? 0.0F : -overlay;
+  m_crossOffset = m_geometryRtl && m_orientation == ScrollOrientation::Vertical ? 0.0F : -overlay;
   const float slop = Style::scrollbarHitSlop * m_contentScale;
   const HitTestOutset outset = m_orientation == ScrollOrientation::Horizontal
       ? HitTestOutset{.top = slop}
-      : (Style::rtl() ? HitTestOutset{.right = slop} : HitTestOutset{.left = slop});
+      : (m_geometryRtl ? HitTestOutset{.right = slop} : HitTestOutset{.left = slop});
   m_trackArea->setHitTestOutset(outset);
   m_thumbArea->setHitTestOutset(outset);
 
@@ -198,7 +217,7 @@ void Scrollbar::applyGeometry() {
   }
 
   applyPalette();
-  applyThumbPosition(m_lastScrollOffset, m_maxScroll);
+  applyThumbPosition();
 }
 
 void Scrollbar::updateExpanded() {
@@ -210,9 +229,10 @@ void Scrollbar::updateExpanded() {
 
 void Scrollbar::setExpanded(bool expanded) {
   const float target = expanded ? 1.0F : 0.0F;
-  if (m_expansion == target && m_expandAnim == 0) {
+  if (m_expandAnim != 0 ? expanded == m_expandTarget : m_expansion == target) {
     return;
   }
+  m_expandTarget = expanded;
   AnimationManager* animations = animationManager();
   if (animations == nullptr) {
     applyExpansion(target);
@@ -237,16 +257,19 @@ void Scrollbar::applyExpansion(float expansion) {
 
 void Scrollbar::applyPalette() {
   const float radius = thickness() * 0.5F;
-  if (m_track != nullptr) {
-    m_track->setStyle(makeSolid(resolveColorSpec(scrollbarTrackColor()), radius));
-  }
-  if (m_thumb != nullptr) {
-    m_thumb->setStyle(makeSolid(resolveColorSpec(scrollbarThumbColor()), radius));
-  }
+  Color track = resolveColorSpec(scrollbarTrackColor());
+  track.a *= std::lerp(0.4F, 0.75F, m_expansion);
+  m_track->setStyle(makeSolid(track, radius));
+
+  const Color thumb = lerpColor(
+      resolveColorSpec(scrollbarThumbColor()), colorForRole(ColorRole::OnSurface, 0.88F),
+      std::lerp(0.4F, 1.0F, m_expansion)
+  );
+  m_thumb->setStyle(makeSolid(thumb, radius));
 }
 
-void Scrollbar::applyThumbPosition(float scrollOffset, float maxScroll) {
-  const float t = maxScroll > 0.0F ? std::clamp(scrollOffset / maxScroll, 0.0F, 1.0F) : 0.0F;
+void Scrollbar::applyThumbPosition() {
+  const float t = m_maxScroll > 0.0F ? std::clamp(m_lastScrollOffset / m_maxScroll, 0.0F, 1.0F) : 0.0F;
   const float thumbPosition = m_trackInset + t * m_thumbTravel;
   if (m_orientation == ScrollOrientation::Horizontal) {
     m_thumb->setPosition(thumbPosition, m_crossOffset);

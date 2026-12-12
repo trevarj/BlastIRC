@@ -1969,8 +1969,8 @@ def set_message_style(proc, window, preferences, database_path, args, destinatio
         layout = read_layout(preferences)
         actions = title_actions(layout, args.zoom, channel=channel)
         popup = open_title_menu(window, actions)
-        # Channels also have Channel tools before Close; queries do not.
-        open_native_submenu(window, popup, 5 if channel else 4, from_end=True)
+        # Both menus have Channel directory near the end; channels also have Channel tools.
+        open_native_submenu(window, popup, 6 if channel else 5, from_end=True)
         popup_keys(window, popup, "Home", *(["Down"] * ("bubbles", "irc", "stacked").index(mode)), "Return")
         overrides[buffer] = mode
         wait_preference(proc, preferences, "presentation", "message_layouts", overrides)

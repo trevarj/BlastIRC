@@ -2622,13 +2622,14 @@ def run_activity_blur(ctx):
                             for index, value in enumerate(box)) for box in (before, after)]
         assert current_flanks == translated, ('Activity relative geometry changed', translated, current_flanks)
         current = gui.native_rgb_capture(w)
-        current_summary_box = (summary_box[0], summary_box[1] + dy,
-                               summary_box[2], summary_box[3] + dy)
+        current_summary_box = (summary_box[0] + dx, summary_box[1] + dy,
+                               summary_box[2] + dx, summary_box[3] + dy)
         actual = _policy_crop(current, current_summary_box)
+        summary_max_channel_delta = max(abs(a - b) for a, b in zip(original, actual, strict=True))
         result_path = _policy_capture(ctx, 'ordinary-activity-blurred-policy')
-        assert actual == original, (
-            'Ordinary collapsed mixed-sender activity changed under fool blur policy',
-            summary_box, str(reference_path), str(result_path))
+        assert summary_max_channel_delta <= 1, (
+            'Ordinary collapsed mixed-sender activity changed beyond 8-bit rounding',
+            summary_box, summary_max_channel_delta, str(reference_path), str(result_path))
         current_fool_box = tuple(value + (dx if index % 2 == 0 else dy)
                                  for index, value in enumerate(fool_box))
         assert _policy_crop(current, current_fool_box) != _policy_crop(reference, fool_box), \
@@ -2690,7 +2691,8 @@ def run_activity_blur(ctx):
             'fool_text_reference_box': text_box, 'fool_blurred_text_box': blurred_text_box,
             'fool_sharp_edge_energy': sharp_energy, 'fool_blurred_edge_energy': blurred_energy,
             'fool_unrevealed_clipboard': copied,
-            'ordinary_summary_pixels_unchanged': True, 'adjacent_fool_concealed': True,
+            'ordinary_summary_max_channel_delta': summary_max_channel_delta,
+            'adjacent_fool_concealed': True,
             'captures': [str(reference_path), str(result_path)]})
 
 

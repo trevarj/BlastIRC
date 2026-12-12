@@ -21,6 +21,7 @@
 #include <render/scene/rect_node.h>
 #include <render/scene/text_node.h>
 #include <render/text/cairo_text_renderer.h>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <ui/controls/input.h>
@@ -381,6 +382,27 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
                    std::size_t(target.bufferWidth()) * target.bufferHeight() * 4);
             return readback.pixels;
         };
+
+        // Change tint, baked RGB, and finally opacity on already-rasterized text.
+        TextNode ink;
+        ink.setPosition(5, 35);
+        ink.setFontSize(26);
+        const auto checkInk = [&](Color color, std::array<int, 4> expected) {
+            ink.setColor(color);
+            const auto frame = capture(ink);
+            std::array<int, 4> peak{};
+            for (std::size_t i = 0; i < frame.size(); ++i)
+                peak[i % 4] = std::max(peak[i % 4], int(frame[i]));
+            for (std::size_t channel = 0; channel < peak.size(); ++channel)
+                assert(std::abs(peak[channel] - expected[channel]) <= 2);
+        };
+        for (const bool markup : {false, true}) {
+            ink.setText(markup ? "H<span foreground=\"#00ff00\">H</span>" : "HH");
+            ink.setUseMarkup(markup);
+            checkInk(rgba(1, 0, 0, .5F), {128, markup ? 128 : 0, 0, 128});
+            checkInk(rgbHex(0x0000ff), {0, markup ? 255 : 0, 255, 255});
+            checkInk(rgbHex(0xff0000), {255, markup ? 255 : 0, 0, 255});
+        }
 
         // The live source outlives both proxy trees. No cloned models or text/AA dependencies.
         RectNode source;
@@ -1882,6 +1904,31 @@ int main(int argc, char **argv) {
     CairoTextRenderer text;
     text.initialize(nullptr, nullptr);
     const TextFont font{.family = "sans-serif", .features = {}};
+    {
+        // Reuse caller storage, then revisit the old keys while that storage still differs.
+        const std::string narrow(64, 'i');
+        std::string value = narrow;
+        TextFont selected = font;
+        const float initial = text.measure(1.F, value, 40, selected).width;
+        const auto initialFont = text.measureFont(1.F, 40, selected);
+        assert(initial > 0 &&
+               near(initialFont.capHeight, -text.measure(1.F, "H", 40, font).inkTop));
+
+        std::ranges::fill(value, 'W');
+        const float wider = text.measure(1.F, value, 40, selected).width;
+        assert(wider > initial && near(text.measure(1.F, narrow, 40, selected).width, initial));
+
+        selected.family = "monospace";
+        const float mono = text.measure(1.F, value, 40, selected).width;
+        const auto monoFont = text.measureFont(1.F, 40, selected);
+        assert(mono > 0 && near(text.measure(1.F, narrow, 40, selected).width, mono));
+        assert(near(monoFont.capHeight, -text.measure(1.F, "H", 40, selected).inkTop));
+        assert(near(text.measure(1.F, value, 40, font).width, wider));
+        const auto revisitedFont = text.measureFont(1.F, 40, font);
+        assert(near(revisitedFont.top, initialFont.top) &&
+               near(revisitedFont.bottom, initialFont.bottom) &&
+               near(revisitedFont.capHeight, initialFont.capHeight));
+    }
     std::vector<TextCursorStop> cells;
     for (float scale : {1.F, 2.F}) {
         text.measureCursorStopsWrapped(scale, "Wi", 16, {0, 1, 2}, 0, cells, font, true);

@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // Forward declarations to avoid dragging Pango headers into every TU.
@@ -113,61 +114,71 @@ private:
   // Reused per-layout scratch; no line-bound allocation on each cursor query.
   std::vector<CursorLineBounds> m_cursorLineBounds;
 
-  struct CacheKey {
+  struct FontSizeKey {
+    std::uint32_t sizeBits;
+    std::uint32_t scaleBits;
+    bool operator==(const FontSizeKey&) const = default;
+  };
+
+  struct MetricsParams {
+    FontSizeKey fontSize;
+    std::uint32_t maxWidthBits;
+    std::uint16_t maxLines;
+    TextAlign align;
+    TextEllipsize ellipsize;
+    bool useMarkup;
+    bool operator==(const MetricsParams&) const = default;
+  };
+
+  struct RasterParams {
+    MetricsParams layout;
+    std::uint32_t colorRgba = 0;
+    bool coverageOnly;
+    bool operator==(const RasterParams&) const = default;
+  };
+
+  template <typename Params> struct TextKeyView {
+    std::string_view text;
+    const TextFont& font;
+    const Params& params;
+
+    bool operator==(const TextKeyView& other) const noexcept {
+      return params == other.params && text == other.text && font == other.font;
+    }
+  };
+
+  template <typename Params> struct TextKey {
     std::string text;
     TextFont font;
-    std::uint32_t sizeBits = 0;     // exact normalized fontSize bits
-    std::uint32_t colorRgba = 0;    // packed r<<24|g<<16|b<<8|a
-    std::uint32_t maxWidthBits = 0; // exact normalized maxWidth bits; 0 = no limit
-    std::uint32_t scaleBits = 0;    // exact normalized contentScale bits
-    std::uint16_t maxLines = 0;     // 0 = no explicit limit (use '\n'-count fallback)
-    TextAlign align = TextAlign::Start;
-    TextEllipsize ellipsize = TextEllipsize::End;
-    bool useMarkup = false;
-    bool coverageOnly = false;
+    Params params;
 
-    bool operator==(const CacheKey& other) const noexcept;
-  };
-  struct CacheKeyHash {
-    std::size_t operator()(const CacheKey& k) const noexcept;
+    explicit TextKey(TextKeyView<Params> view) : text(view.text), font(view.font), params(view.params) {}
+    operator TextKeyView<Params>() const noexcept { return {text, font, params}; }
   };
 
-  // Color-independent key used to cache logical TextMetrics. measure() is
-  // called from layout paths that run every frame on dirty surfaces; rebuilding
-  // a PangoLayout for each call was the top allocation hot-spot in heaptrack.
-  struct MetricsKey {
-    std::string text;
-    TextFont font;
-    std::uint32_t sizeBits = 0;
-    std::uint32_t maxWidthBits = 0;
-    std::uint32_t scaleBits = 0;
-    std::uint16_t maxLines = 0;
-    TextAlign align = TextAlign::Start;
-    TextEllipsize ellipsize = TextEllipsize::End;
-    bool useMarkup = false;
+  using CacheKey = TextKey<RasterParams>;
+  using CacheKeyView = TextKeyView<RasterParams>;
+  using MetricsKey = TextKey<MetricsParams>;
+  using MetricsKeyView = TextKeyView<MetricsParams>;
+  using FontMetricsKey = std::pair<TextFont, FontSizeKey>;
+  using FontMetricsKeyView = std::pair<const TextFont&, const FontSizeKey&>;
 
-    bool operator==(const MetricsKey& other) const noexcept;
-  };
-  struct MetricsKeyHash {
-    std::size_t operator()(const MetricsKey& k) const noexcept;
+  struct KeyHash {
+    using is_transparent = void;
+    std::size_t operator()(const CacheKeyView& key) const noexcept;
+    std::size_t operator()(const MetricsKeyView& key) const noexcept;
+    std::size_t operator()(const FontMetricsKeyView& key) const noexcept;
   };
 
-  // Color- and text-independent key for measureFont(), which derives font
-  // metrics from a font at a given size/scale. measureFont()
-  // runs every frame from bar layout; each underlying pango_context_get_metrics
-  // call makes Pango accumulate internal cache structures that are never
-  // reclaimed during the run (heaptrack: top leak, ~24MB over a 30m session).
-  // Memoizing collapses ~15k calls/run down to the handful of distinct fonts.
-  // An empty family means the active family; clearCaches() runs when it changes.
-  struct FontMetricsKey {
-    TextFont font;
-    std::uint32_t sizeBits = 0;
-    std::uint32_t scaleBits = 0;
-    bool operator==(const FontMetricsKey& other) const noexcept;
+  template <typename View> struct KeyEqual {
+    using is_transparent = void;
+    bool operator()(const View& left, const View& right) const noexcept { return left == right; }
   };
-  struct FontMetricsKeyHash {
-    std::size_t operator()(const FontMetricsKey& k) const noexcept;
-  };
+
+  static MetricsParams metricsParams(
+      float contentScale, float fontSize, float maxWidth, int maxLines, TextAlign align, TextEllipsize ellipsize,
+      bool useMarkup
+  );
 
   // LruList is a list of pointers into map keys — we break the otherwise
   // circular type dependency (CacheEntry ↔ CacheMap) this way. CacheKey* is
@@ -199,9 +210,9 @@ private:
     LruList::iterator lruIt;
   };
 
-  using CacheMap = std::unordered_map<CacheKey, CacheEntry, CacheKeyHash>;
-  using MetricsMap = std::unordered_map<MetricsKey, TextMetrics, MetricsKeyHash>;
-  using FontMetricsMap = std::unordered_map<FontMetricsKey, TextMetrics, FontMetricsKeyHash>;
+  using CacheMap = std::unordered_map<CacheKey, CacheEntry, KeyHash, KeyEqual<CacheKeyView>>;
+  using MetricsMap = std::unordered_map<MetricsKey, TextMetrics, KeyHash, KeyEqual<MetricsKeyView>>;
+  using FontMetricsMap = std::unordered_map<FontMetricsKey, TextMetrics, KeyHash, KeyEqual<FontMetricsKeyView>>;
 
   // Font description for `font` at a raster pixel size; an empty family resolves to
   // the active family. Caller owns it (pango_font_description_free).

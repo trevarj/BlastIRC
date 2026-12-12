@@ -3223,11 +3223,16 @@ EditorStore::Impl::Composer::Composer(Impl &impl, PaneState &state)
         requestUpload(*uploadButton, pointer);
     });
     formatButton =
-        iconButton(*toolbar, "plus", "Formatting toolbar", [this] { toggleFormatting(); });
+        iconButton(*toolbar, "type", "Formatting toolbar", [this] { toggleFormatting(); });
     formatButton->inputArea()->setFocusOnPointerPress(false);
     formatButton->inputArea()->setTabFocusKey(focusKey("plus"));
     sendButton =
         iconButton(*toolbar, "send", "Send message", [this] { owner.execute("send", pane); });
+    auto sendColors = Button::defaultPalette(ButtonVariant::Ghost);
+    sendColors.normal.bg = colorSpecFromRole(ColorRole::Primary, .12f);
+    sendColors.hover.bg = colorSpecFromRole(ColorRole::Primary, .20f);
+    sendColors.pressed.bg = colorSpecFromRole(ColorRole::Primary, .28f);
+    sendButton->setCustomPalette(sendColors);
     sendButton->inputArea()->setTabFocusKey(focusKey("send"));
     addChild(std::move(toolbar));
     input->inputArea()->setTooltipProvider([this]() -> TooltipContent { return help(); });

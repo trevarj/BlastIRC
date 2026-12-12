@@ -11781,10 +11781,17 @@ void nativeReactionRow(TranscriptTestRenderer &renderer) {
                     const float lane =
                         tight ? 0 : (blast::presentationMetrics().avatarSize + 10) * scale;
                     const float available = std::max(1.f, canvas.width - 18 * scale - inset - lane);
-                    budget = std::min(available, std::max(240 * scale, available * .9f)) -
-                             2 * (tight ? 2 : 12) * scale;
+                    const float fraction = tight ? .96f : .90f;
+                    budget = std::min(available, std::max(240 * scale, available * fraction)) -
+                             2 * (tight ? 6 : 12) * scale;
                 }
                 const auto bodyBounds = sceneBounds(rendered.body);
+                if (bubbles && tight) {
+                    const auto surface = sceneBounds(*bubbleSurface(rendered));
+                    assert(bodyBounds.x - surface.x >= 6 * scale - .02f);
+                    assert(surface.x + surface.width - bodyBounds.x - bodyBounds.width >=
+                           6 * scale - .02f);
+                }
                 budget =
                     std::max(0.f, std::min(budget, canvas.x + canvas.width - inset - bodyBounds.x));
                 std::size_t count = 0;

@@ -883,11 +883,10 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     result.channel = !result.bubbles && result.conversation;
     result.tight = result.bubbles && (width < 400 * result.scale || height < 180 * result.scale);
     if (result.bubbles) {
-        result.metrics.padding = 12;
-        result.metrics.widthFraction = .90f;
+        result.metrics.padding = result.tight ? 6 : 12;
+        result.metrics.widthFraction = result.tight ? .96f : .90f;
     }
     if (result.tight) {
-        result.metrics.padding = 2;
         result.metrics.inset = 4;
         result.metrics.headerHeight = 18;
         result.metrics.avatarSize = std::min(result.metrics.avatarSize, 24.f);

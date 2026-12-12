@@ -1775,16 +1775,16 @@ def probe_composer_context(proc, window, preferences, database_path, args, desti
             assert "y" in record["repositioned_axes"], ("Bottom-edge menu was not repositioned", record)
         return popup
 
-    def tail_action(popup, offset):
+    def tail_action(popup, offset, *, root_changed=True):
         # Enabled/disabled Undo and Redo vary with real history. The stable tail
         # is Cut, Copy, Paste, Select all, Formatting, Foreground, Background.
-        popup_keys(window, popup, "End", *(["Up"] * offset), "Return")
+        popup_keys(window, popup, "End", *(["Up"] * offset), "Return", root_changed=root_changed)
 
     popup = open_context("composer-context-selection-retained")
-    popup_keys(window, popup, "Escape")
+    popup_keys(window, popup, "Escape", root_changed=False)
     assert _composer_native(window, text, len(text), 0) == selected
     popup = open_context("composer-context-copy")
-    tail_action(popup, 5)
+    tail_action(popup, 5, root_changed=False)
     SESSION.until("context Copy owns the real clipboard", lambda: clipboard_text() == text)
     _composer_native(window, text, len(text), 0)
     popup = open_context("composer-context-cut")
@@ -3945,16 +3945,6 @@ def _composer_native(window, text, cursor, anchor):
     return result
 
 
-def _composer_popup_option(window, popup, index):
-    navigation = ("Home",) + ("Down",) * index
-    marker = GUI_DEBUG[window][1].stat().st_size
-    key(*navigation)
-    await_native_frame(window, marker,
-                       re.compile(r"wl_keyboard[@#]\d+\.key\(\d+,\s*\d+,\s*\d+,\s*1\)"),
-                       len(navigation), surface=int(popup["surface"]))
-    popup_keys(window, popup, "Return")
-
-
 def native_reply_excerpt_region(window, preferences, destination, label):
     """Locate the native excerpt from its actual rendered heading/glyph extent."""
     import csv
@@ -4136,13 +4126,13 @@ def begin_native_reply(window, layout, zoom, destination, *, label="loaded-reply
     popup = open_native_popup(window, right_click)
     bounds_evidence = pointer_popup_bounds(window, popup, point)
     if expected_copy is not None:
-        _composer_popup_option(window, popup, 0)
-        SESSION.until("message Copy text owns exact raw IRC text on clipboard",
+        select_native_menu(window, popup, (0,), root_changed=False)
+        SESSION.until("message Copy text owns exact plain text on clipboard",
                       lambda: clipboard_text() == expected_copy)
         popup = open_native_popup(window, right_click)
         bounds_evidence = pointer_popup_bounds(window, popup, point)
     menu_capture = capture_window(window, destination, label + "-message-context")
-    _composer_popup_option(window, popup, 2)
+    select_native_menu(window, popup, (2,))
     resolved = _composer_native(window, *expected)
     reply_capture = capture_window(window, destination, label + "-resolved-context")
     framed_keys(window, "shift+Tab")
@@ -4282,8 +4272,9 @@ def probe_reply_paste(proc, window, prefs, db, args, dest, observer, *, query_id
             expected.append((query_id, own_nick, text, 1, 0))
 
         nonce = os.urandom(5).hex()
-        seed_text = (f"Astra loaded reply {nonce}: "
-                     f"\x0419A7D3,19A7D3Reply{nonce}\x0f real incoming context.")
+        seed_marker = f"Reply{nonce}"
+        plain_seed = f"Astra loaded reply {nonce}: {seed_marker} real incoming context."
+        seed_text = plain_seed.replace(seed_marker, f"\x0419A7D3,19A7D3{seed_marker}\x0f")
         seed_line = f"PRIVMSG {own_nick} :{seed_text}"
         assert len(seed_line.encode("utf-8")) <= 510, "Seed exceeds ordinary IRC framing limit"
         observer.send(seed_line)
@@ -4319,7 +4310,7 @@ def probe_reply_paste(proc, window, prefs, db, args, dest, observer, *, query_id
                              "observer_echo_tags": seed_echo}
         if supported:
             reply = begin_native_reply(window, layout, args.zoom, dest, label="reply-loaded",
-                                       expected_copy=seed_text)
+                                       expected_copy=plain_seed)
             evidence["captures"].extend(reply["captures"])
         else:
             print("Native reply component UNAVAILABLE (bulk still required): " + reason, flush=True)
@@ -4328,21 +4319,17 @@ def probe_reply_paste(proc, window, prefs, db, args, dest, observer, *, query_id
         type_text(original)
         length = len(original.encode("utf-8"))
         _composer_native(window, original, length, length)
+        save_state(proc, prefs, db)  # BEFORE clipboard read/selection.
+        wait_rows(proc, db, "SELECT draft FROM buffers WHERE id=?", (query_id,), [(original,)])
         # Establish an ACTUAL first-line caret, before any asynchronous paste or
         # selection. Home/End here are native keys, not the command-palette locator.
         framed_keys(window, "ctrl+Home")
         first = _composer_native(window, original, 0, 0)
-        framed_keys(window, "ctrl+End")
-        end = _composer_native(window, original, length, length)
-        assert first["caret"][1] == end["caret"][1], (
-            "Controlled original draft is not one native shaped line", first, end)
-        save_state(proc, prefs, db)  # BEFORE clipboard read/selection.
-        wait_rows(proc, db, "SELECT draft FROM buffers WHERE id=?", (query_id,), [(original,)])
-        # A Core save may precede the next native layout.
-        # Bind this baseline to the following command's completed, painted state.
         original_action = framed_keys(window, "ctrl+End")
         original_state = observe_native_input(window, dest, "reply-saved-original-caret",
                                               original, length, length, after_action=original_action)
+        assert first["caret"][1] == original_state["caret"][1], (
+            "Controlled original draft is not one native shaped line", first, original_state)
         evidence["native_states"]["original_saved"] = original_state
         payload = "\x02one\x02\r\n\r\n/quit\r\n猫😀\r\n \r\nlast\r\n"
         normalized = "\x02one\x02\n\n/quit\n猫😀\n \nlast\n"
@@ -4377,23 +4364,22 @@ def probe_reply_paste(proc, window, prefs, db, args, dest, observer, *, query_id
             await_native_frame(window, offset, rectangle)
             evidence["native_states"][label] = unchanged_document(expanded)
             evidence["captures"].append(str(capture_window(window, dest, label + "-destination-bounded-preview")))
-            # ModeLine has no InputArea. Clear focus there, then reverse native
-            # traversal wraps to the composer's last controls: Cancel, Separate,
-            # Insert. This avoids the editor's configured Tab completion binding.
+            # Clear focus on the ModeLine so reverse Tab wraps past Cancel reply
+            # (when present) to the paste actions, bypassing input completion.
             marker = GUI_DEBUG[window][1].stat().st_size
             click(window, bounds["WIDTH"] / 2, bounds["HEIGHT"] - 13 * args.zoom)
             await_native_frame(window, marker,
                                re.compile(r"wl_pointer[@#]\d+\.button\(\d+,\s*\d+,\s*272,\s*0\)"))
             SESSION.until("pending-paste native Input focus released", lambda: native_input_state(window) is None)
-            framed_keys(window, *(["shift+Tab"] * (3 - index)))
+            framed_keys(window, *(["shift+Tab"] * (3 - index + supported)))
             assert native_input_state(window) is None, "Clipboard confirmation did not retain native button focus"
             evidence["captures"].append(str(capture_window(window, dest, label + "-confirmation-button-focused")))
-            framed_keys(window, "Return")
+            return framed_keys(window, "Return")
 
-        confirm_paste(original_state, "paste-cancel", 2)
-        after_cancel = unchanged_document(original_state)
-        assert after_cancel["caret"] == original_state["caret"], (original_state, after_cancel)
-        evidence["native_states"]["cancel_restored"] = after_cancel
+        cancel_action = confirm_paste(original_state, "paste-cancel", 2)
+        evidence["native_states"]["cancel_restored"] = observe_native_input(
+            window, dest, "paste-cancel-restored-caret", original, length, length,
+            expected=original_state, after_action=cancel_action)
         exact_wire("cancel-no-send")
         exact_rows()
 
@@ -4780,7 +4766,7 @@ def probe_reaction_picker(proc, window, prefs, db, args, dest, observer, *,
         # Select the complete document through explicit native endpoints.
         framed_keys(window, "ctrl+Home", "ctrl+shift+End")
         copied_selection = _composer_native(window, multiline, total_bytes, 0)
-        framed_keys(window, "ctrl+c")
+        key("ctrl+c")
         SESSION.until("native C-e retains exact multiline UTF-8 clipboard bytes",
                       lambda: clipboard_text() == multiline)
         copied_multiline = clipboard_text()

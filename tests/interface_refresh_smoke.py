@@ -1040,8 +1040,9 @@ def _refresh_clock(ctx, *, audio, allow_unknown=False):
 
 def _refresh_media_close(ctx):
     x, y, w, h, scale = _refresh_overlay(ctx)
+    # The viewer focuses Close on open. OCR only the caption, not its focus ring.
     return upload.label_rect(ctx['window'], ctx['destination'], 'Close',
-        region=(x + w - 92 * scale, y + 12 * scale, 80 * scale, 32 * scale), psm=7)
+        region=(x + w - 80 * scale, y + 18 * scale, 56 * scale, 20 * scale), psm=7)
 
 
 def run_progressive_audio(ctx):
@@ -1557,6 +1558,12 @@ def run_media(ctx):
         upload.focus_composer(window)
         gui._composer_native(window, '', 0, 0)
     # The original URL, not a placeholder tile, owns HTML consent and copying.
+    # Inline IRC clocks don't add a footer to the first bubble of a minute.
+    # Disable entrance effects so a visible IRC row is already interactive.
+    _policy_effects(ctx, fx='off')
+    gui.set_message_style(ctx['proc'], window, ctx['preferences'], ctx['database_path'],
+                          ctx['args'], ctx['destination'], ctx['channel_id'], 'irc',
+                          label='media-html-channel-irc')
     marker_serial = 0
     def html_rows(value, target):
         nonlocal marker_serial
@@ -1719,6 +1726,9 @@ def run_media(ctx):
         allow_local='true', max_height='120', media_max_mib='16', media_max_seconds='60'),
         focus=ctx['query_id'])
     window = ctx['window']
+    gui.set_message_style(ctx['proc'], window, ctx['preferences'], ctx['database_path'],
+                          ctx['args'], ctx['destination'], ctx['query_id'], 'irc',
+                          label='media-html-query-irc')
     _, reference = html_rows('Native automatic plain reference', ctx['own_nick'])
     reference_gap = reference[2][1] - reference[0][1]
     before = origin.snapshot()

@@ -112,7 +112,7 @@ struct ModeLine::Impl {
         Box *focus;
         std::optional<Group> group;
         Label *marker = nullptr, *suffix = nullptr, *network = nullptr;
-        std::array<Box *, 2> dividers{};
+        Box *divider = nullptr;
     };
     struct Slot {
         Button button;
@@ -300,8 +300,7 @@ struct ModeLine::Impl {
             button.title->setColor(colors.text);
             button.marker->setColor(colors.mention);
             button.suffix->setColor(button.marker->visible() ? colors.mention : colors.count);
-            for (auto *divider : button.dividers)
-                divider->setFill(colors.divider);
+            button.divider->setFill(colors.divider);
             return;
         }
         if (button.group) {
@@ -508,11 +507,9 @@ struct ModeLine::Impl {
                             activityChip ? lineLabel(*content) : nullptr,
                             activityChip ? lineLabel(*content) : nullptr,
                             activityChip ? lineLabel(*content) : nullptr,
-                            activityChip ? std::array{child<Box>(*content), child<Box>(*content)}
-                                         : std::array<Box *, 2>{}};
-        for (auto *divider : button.dividers)
-            if (divider)
-                divider->setHitTestVisible(false);
+                            activityChip ? child<Box>(*content) : nullptr};
+        if (button.divider)
+            button.divider->setHitTestVisible(false);
         area->setOnFocusGain([this, button] {
             pointerFocused = nullptr;
             updateFocus(button);
@@ -1005,6 +1002,8 @@ void ModeLine::sync(float userScale, SidebarMode effectiveNavigation, std::strin
     }
     p.enableButton(p.overflow, allowActivityMenu);
     p.styleButton(p.overflow, font);
+    auto titleFont = font;
+    titleFont.weight = std::max(font.weight, FontWeight::SemiBold);
     auto bold = font;
     bold.weight = FontWeight::Bold;
     for (auto &slot : p.slots) {
@@ -1012,7 +1011,7 @@ void ModeLine::sync(float userScale, SidebarMode effectiveNavigation, std::strin
         style(*slot.button.marker, bold, p.scale);
         style(*slot.button.suffix, bold, p.scale);
         style(*slot.button.network, font, p.scale);
-        p.styleButton(slot.button, font);
+        p.styleButton(slot.button, titleFont);
     }
 }
 
@@ -1032,6 +1031,8 @@ void ModeLine::doLayout(Renderer &renderer) {
     using enum Impl::Group;
     const float contentHeight = std::max(0.f, height() - p.contentBottomInset);
     const auto &font = themeUiFont();
+    auto titleFont = font;
+    titleFont.weight = std::max(font.weight, FontWeight::SemiBold);
     auto bold = font;
     bold.weight = FontWeight::Bold;
     const auto measure = [&](std::string_view value) {
@@ -1040,11 +1041,11 @@ void ModeLine::doLayout(Renderer &renderer) {
     const float ellipsis = measure("…");
     const float gap = std::min(12 * p.scale, width() / 32);
     const float inset = 4 * p.scale;
-    const float cardInset = 6 * p.scale, cardGap = 4 * p.scale;
+    const float cardInset = 6 * p.scale, cardGap = 4 * p.scale, countGap = 4 * p.scale;
     const float dividerWidth = std::max(1.f, std::round(p.scale));
     const float dividerInset = 4 * p.scale;
     const float dividerSpan = 2 * dividerInset + dividerWidth;
-    const float cardChrome = 2 * (cardInset + dividerSpan);
+    const float cardChrome = 2 * cardInset + countGap + dividerSpan;
     const float iconPrefix = std::round(14 * p.scale) + std::ceil(4 * p.scale);
     std::array<float, GroupCount> ideal{}, used{}, labelWidths{}, iconWidths{};
     for (size_t i = 0; i < ideal.size(); ++i)
@@ -1099,16 +1100,20 @@ void ModeLine::doLayout(Renderer &renderer) {
     const auto markerSpan = [&](const Impl::Activity &entry) {
         return entry.mentioned ? marker + markerGap : 0.f;
     };
-    const float channelMinimum = count ? measure("#…") : 0.f;
-    const float dmMinimum = count ? measure("DM …") : 0.f;
+    const auto measureTitle = [&](std::string_view value) {
+        return textWidth(renderer, value, p.scale, titleFont);
+    };
+    const float networkMinimum = count ? measure("M…") : 0.f;
+    const float channelMinimum = count ? measureTitle("#…") : 0.f;
+    const float dmMinimum = count ? measureTitle("DM …") : 0.f;
     const auto minTitle = [&](const Impl::Activity &entry, float natural) {
         return std::min(natural, entry.query ? dmMinimum : channelMinimum);
     };
     float ledgerFloor = overflowFloor;
     if (count) {
         const auto &first = p.ordered.front()->second;
-        const float firstMinimum = std::min(measure(first.name), ellipsis) +
-                                   minTitle(first, measure(first.chatTitle)) +
+        const float firstMinimum = std::min(measure(first.name), networkMinimum) +
+                                   minTitle(first, measureTitle(first.chatTitle)) +
                                    measureBold(first.countText) + markerSpan(first) + cardChrome +
                                    (count > 1 ? cardGap + menuWidth(count - 1) : 0.f);
         if (remaining >= firstMinimum + nickFloor + nameFloor)
@@ -1127,7 +1132,7 @@ void ModeLine::doLayout(Renderer &renderer) {
     for (size_t i = 0; i < count && naturalTotal <= remaining; ++i) {
         const auto &entry = p.ordered[i]->second;
         const auto name = measure(entry.name);
-        const auto title = measure(entry.chatTitle);
+        const auto title = measureTitle(entry.chatTitle);
         const auto countWidth = measureBold(entry.countText);
         p.measuredChips.push_back({name, title, countWidth});
         naturalTotal += name + title + countWidth + markerSpan(entry) + cardChrome +
@@ -1144,14 +1149,11 @@ void ModeLine::doLayout(Renderer &renderer) {
         const float fixed = countWidth + mark + cardChrome + trailingGap;
         const float reserve = allFit ? 0.f : menuWidth(count - shown - 1);
         const float namesRoom = std::floor(remaining - reserve - fixed);
-        const float nameMin = std::min(naturalName, ellipsis);
-        const float titleMin = minTitle(entry, naturalTitle);
-        if (namesRoom < nameMin + titleMin)
+        const float nameMin = std::min(naturalName, networkMinimum);
+        if (namesRoom < nameMin + minTitle(entry, naturalTitle))
             break;
-        const float nameWidth =
-            std::min({naturalName, namesRoom - titleMin,
-                      std::max({nameMin, namesRoom - naturalTitle, std::floor(namesRoom * .35f)})});
-        const float title = std::min(naturalTitle, namesRoom - nameWidth);
+        const float title = std::min(naturalTitle, namesRoom - nameMin);
+        const float nameWidth = std::min(naturalName, namesRoom - title);
 
         auto &slot = p.slotAt(shown);
         if (slot.id != id) {
@@ -1168,27 +1170,22 @@ void ModeLine::doLayout(Renderer &renderer) {
             button.marker->visible() != entry.mentioned)
             button.area->setTooltip(entry.caption);
         button.marker->setText("@");
-        style(*button.title, font, p.scale);
+        style(*button.title, titleFont, p.scale);
         style(*button.network, font, p.scale);
         style(*button.marker, bold, p.scale);
         style(*button.suffix, bold, p.scale);
         const float chipWidth = nameWidth + title + fixed - trailingGap;
         p.moveButton(button, x, chipWidth, contentHeight);
         float offset = cardInset;
-        const auto placeDivider = [&](Box &divider) {
-            divider.setPosition(offset + dividerInset, contentHeight / 4);
-            divider.setSize(dividerWidth, contentHeight / 2);
-            offset += dividerSpan;
-        };
-        placeLabel(*button.network, renderer, offset, nameWidth, contentHeight);
-        offset += nameWidth;
-        placeDivider(*button.dividers[0]);
         placeLabel(*button.marker, renderer, offset, entry.mentioned ? marker : 0, contentHeight);
         offset += mark;
         placeLabel(*button.title, renderer, offset, title, contentHeight);
-        offset += title;
-        placeDivider(*button.dividers[1]);
+        offset += title + countGap;
         placeLabel(*button.suffix, renderer, offset, countWidth, contentHeight);
+        offset += countWidth;
+        button.divider->setPosition(offset + dividerInset, contentHeight / 4);
+        button.divider->setSize(dividerWidth, contentHeight / 2);
+        placeLabel(*button.network, renderer, offset + dividerSpan, nameWidth, contentHeight);
         p.enableButton(button, p.allowed);
         x += chipWidth + trailingGap;
         remaining -= chipWidth + trailingGap;

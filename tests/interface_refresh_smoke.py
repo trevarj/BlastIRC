@@ -10102,8 +10102,8 @@ def run_muted_unread(ctx):
         width, height = gui.GUI_SIZE
         status_height = (22 if layout['tight'] else 26 if layout['compact'] else 30)*z
         region = (0, height-status_height, width, status_height)
-        local_caption = normalize('Local/' + ctx['channel'] + ': 1')
-        other_caption = normalize('Other/' + ctx['channel'] + ': 1')
+        local_caption = normalize(ctx['channel'] + ' 1 Local')
+        other_caption = normalize(ctx['channel'] + ' 1 Other')
         def observed():
             found = words(label + '-hidden-summary', region)
             text = normalize(''.join(item['text'] for item in found))

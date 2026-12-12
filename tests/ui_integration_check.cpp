@@ -9159,8 +9159,8 @@ void hiddenUnreadStatusCheck(
         buffer.kind = std::move(kind);
         return id;
     };
-    const auto normal = add("test", "#ops", "channel");
-    const auto mention = add("zremote", "#ops", "channel");
+    const auto normal = add("test", "#release-operations", "channel");
+    const auto mention = add("zremote", "#release-operations", "channel");
     const auto dm = add("test", "ada", "query");
     const auto archived = add("test", "#archived", "channel");
     const auto fools = add("test", "#fools", "channel");
@@ -9252,19 +9252,20 @@ void hiddenUnreadStatusCheck(
         lerpColor(themeForegroundColor("background"), themeForegroundColor("on_surface"), .07f);
     const auto card = [&](const std::string &id, std::string_view tooltip, std::string_view network,
                           std::string_view target, std::string_view count, bool mentioned = false,
-                          bool truncated = false) {
+                          bool abbreviated = false) {
         auto *area = activity(id);
         assert(area && areaWithTooltip(*area, tooltip) == area);
         auto *name = shownLabel(*area, network);
         auto *chat = shownLabel(*area, target);
         auto *number = shownLabel(*area, count);
         auto *at = marker(id);
-        assert(name && chat && fits(number));
+        assert(name && fits(chat) && fits(number));
+        assert(fits(name) != abbreviated);
         assert(mentioned ? fits(at) : !at);
-        assert(truncated ? !fits(name) || !fits(chat) : fits(name) && fits(chat));
+        assert(name->font().weight < chat->font().weight &&
+               chat->font().weight < number->font().weight);
 
-        Box *plate = nullptr;
-        std::vector<Box *> rules;
+        Box *plate = nullptr, *rule = nullptr;
         const auto findBoxes = [&](auto &&self, Node &node) -> void {
             if (!visible(node))
                 return;
@@ -9273,14 +9274,15 @@ void hiddenUnreadStatusCheck(
                     assert(!plate);
                     plate = box;
                 } else if (box->height() > box->width() && box->width() > 0) {
-                    rules.push_back(box);
+                    assert(!rule);
+                    rule = box;
                 }
             }
             for (const auto &child : node.children())
                 self(self, *child);
         };
         findBoxes(findBoxes, *area);
-        assert(plate && rules.size() == 2);
+        assert(plate && rule);
         const auto fill = plate->style().fill;
         assert((fill != restingFill) == area->hovered());
         assert(name->color() != chat->color() && number->color() != chat->color());
@@ -9290,35 +9292,33 @@ void hiddenUnreadStatusCheck(
             const float ink = relativeLuminance(label->color());
             assert((std::max(ink, background) + .05f) / (std::min(ink, background) + .05f) >= 4.5f);
         }
-        std::ranges::sort(rules, {}, [&](const auto *rule) { return bounds(*rule)[0]; });
         const auto [left, top, right, bottom] = bounds(*plate);
         const auto hit = bounds(*area);
         assert(hit[0] <= left && right <= hit[2] && hit[1] < top && bottom <= hit[3]);
-        for (const auto *node :
-             std::array<const Node *, 6>{name, at, chat, number, rules[0], rules[1]})
+        for (const auto *node : std::array<const Node *, 5>{at, chat, number, rule, name})
             if (node) {
                 const auto [x, y, endX, endY] = bounds(*node);
                 assert(left <= x && endX <= right && top <= y && endY <= bottom);
                 assert(std::abs(y + endY - top - bottom) <= 1.f);
             }
-        assert(bounds(*name)[2] < bounds(*rules[0])[0]);
-        assert(bounds(*rules[0])[2] < bounds(*(at ? at : chat))[0]);
         if (at)
             assert(bounds(*at)[2] < bounds(*chat)[0]);
-        assert(bounds(*chat)[2] < bounds(*rules[1])[0]);
-        assert(bounds(*rules[1])[2] < bounds(*number)[0]);
+        assert(bounds(*chat)[2] < bounds(*number)[0]);
+        assert(bounds(*number)[2] < bounds(*rule)[0]);
+        assert(bounds(*rule)[2] < bounds(*name)[0]);
         const auto distance = [](Color a, Color b) {
             const float r = a.r - b.r, g = a.g - b.g, bDiff = a.b - b.b;
             return r * r + g * g + bDiff * bDiff;
         };
-        const auto ruleFill = rules[0]->style().fill;
-        assert(ruleFill == rules[1]->style().fill && ruleFill != fill &&
-               distance(ruleFill, fill) < distance(ruleFill, chat->color()));
-        assert(rules[0]->height() < plate->height() && rules[1]->height() < plate->height());
+        const auto ruleFill = rule->style().fill;
+        assert(ruleFill != fill && distance(ruleFill, fill) < distance(ruleFill, chat->color()));
+        assert(rule->height() < plate->height());
         return plate;
     };
-    auto *localPlate = card(normal, "Local/#ops: 12", "Local", "#ops", "12");
-    auto *remotePlate = card(mention, "Remote/#ops: 1", "Remote", "#ops", "1");
+    auto *localPlate =
+        card(normal, "Local/#release-operations: 12", "Local", "#release-operations", "12");
+    auto *remotePlate =
+        card(mention, "Remote/#release-operations: 1", "Remote", "#release-operations", "1");
     std::array plates{localPlate, remotePlate,
                       card(fools, "Local/#fools: 1", "Local", "#fools", "1"),
                       card(dm, "Local/DM ada: 2", "Local", "DM ada", "2")};
@@ -9339,7 +9339,7 @@ void hiddenUnreadStatusCheck(
     dispatcher.pointerMotion(hoverPoint[0], hoverPoint[1], 1);
     frame();
     assert(activity(normal)->hovered() && !activity(mention)->hovered());
-    card(normal, "Local/#ops: 12", "Local", "#ops", "12");
+    card(normal, "Local/#release-operations: 12", "Local", "#release-operations", "12");
     assert(remotePlate->style().fill == restingFill);
 
     // Keep the same card hovered while the live palette transitions.
@@ -9401,14 +9401,14 @@ void hiddenUnreadStatusCheck(
     model.now = now;
     frame();
     assert(localPlate->style().fill == restingFill);
-    const auto *otherTitle = shownLabel(*activity(mention), "#ops");
+    const auto *otherTitle = shownLabel(*activity(mention), "#release-operations");
     const auto normalColor = otherTitle->color();
     const auto normalWeight = otherTitle->font().weight;
     for (int i = 0; i < 15; ++i)
         incoming(mention);
     const auto newestMention = incoming(mention, false, false, true);
     frame();
-    card(mention, "@Remote/#ops: 17", "Remote", "#ops", "17", true);
+    card(mention, "@Remote/#release-operations: 17", "Remote", "#release-operations", "17", true);
     const auto *at = marker(mention);
     assert(at->color() != normalColor && at->font().weight > normalWeight);
     click(dispatcher, *at);
@@ -9426,19 +9426,28 @@ void hiddenUnreadStatusCheck(
     assert(!overflowControl() && !areaWithKey(*line, "status-mark-all-read"));
     assert(bounds(*activity(mention))[2] <= bounds(*statusLabel("status-nick", "Me"))[0]);
     // Find a width that has room for one activity card and the overflow control.
-    float overflowOnlyWidth = 0;
+    float overflowOnlyWidth = 0, narrowAliasWidth = 0;
     for (width = 64; width <= 600; width += 4) {
         frame();
-        if (overflowControl() && !activity(mention) && !activity(normal) && !activity(dm) &&
-            !activity(fools))
+        if (!overflowControl() || activity(normal) || activity(dm) || activity(fools))
+            continue;
+        auto *area = activity(mention);
+        if (!area) {
             overflowOnlyWidth = width;
-        if (overflowControl() && activity(mention) && !activity(normal) && !activity(dm) &&
-            !activity(fools))
+            continue;
+        }
+        auto *alias = shownLabel(*area, "Remote");
+        assert(alias && fits(shownLabel(*area, "17")));
+        if (fits(shownLabel(*area, "#release-operations")) && !fits(alias))
             break;
+        if (!narrowAliasWidth)
+            narrowAliasWidth = alias->maxWidth();
+        assert(alias->maxWidth() == narrowAliasWidth);
     }
     auto *overflow = overflowControl();
     assert(width <= 600 && overflow && fits(visibleLabelContaining(*overflow, "+3 chats")));
-    card(mention, "@Remote/#ops: 17", "Remote", "#ops", "17", true, true);
+    card(mention, "@Remote/#release-operations: 17", "Remote", "#release-operations", "17", true,
+         true);
     const auto omitted = [&](std::initializer_list<std::string_view> expected) {
         assert(menu.open && overflowControl());
         const auto point = pointerPoint(*overflowControl());
@@ -9455,7 +9464,7 @@ void hiddenUnreadStatusCheck(
                                    expected.end()));
     };
     const auto omittedOrdinary = [&] {
-        omitted({"Local/#ops: 12", "Local/#fools: 1", "Local/DM ada: 2"});
+        omitted({"Local/#release-operations: 12", "Local/#fools: 1", "Local/DM ada: 2"});
     };
     const auto select = [&](std::string_view caption) {
         // Native dismissal precedes the selection callback.
@@ -9481,13 +9490,13 @@ void hiddenUnreadStatusCheck(
         omittedOrdinary();
     };
     openByKey(XKB_KEY_Return);
-    select("Local/#ops: 12");
+    select("Local/#release-operations: 12");
     frame();
     assert(model.activeBuffer == normal);
     backToOrigin();
     openByKey(XKB_KEY_space);
     model.buffers.at(normal).unread = 0;
-    select("Local/#ops: 12");
+    select("Local/#release-operations: 12");
     assert(model.activeBuffer == edgeBuffers[0]);
     model.buffers.at(normal).unread = 12;
     openByKey(XKB_KEY_Return);
@@ -9525,7 +9534,8 @@ void hiddenUnreadStatusCheck(
     assert(overflowControl() && !activity(mention) &&
            fits(visibleLabelContaining(*overflowControl(), "+4 chats")));
     click(dispatcher, *overflowControl());
-    omitted({"@Remote/#ops: 17", "Local/#ops: 12", "Local/#fools: 1", "Local/DM ada: 2"});
+    omitted({"@Remote/#release-operations: 17", "Local/#release-operations: 12",
+             "Local/#fools: 1", "Local/DM ada: 2"});
     width = 2000;
     frame();
     assert(!menu.open && !overflowControl() && activity(dm));
@@ -9553,7 +9563,7 @@ void hiddenUnreadStatusCheck(
     model.buffers.at(mention).unread = 0;
     incoming(mention);
     frame();
-    card(mention, "Remote/#ops: 1", "Remote", "#ops", "1");
+    card(mention, "Remote/#release-operations: 1", "Remote", "#release-operations", "1");
     model.buffers.at(mention).unread = 0;
     frame();
     assert(!activity(mention));

@@ -2030,6 +2030,8 @@ void EditorStore::Impl::Composer::contextMenu(const InputArea::PointerData *poin
     add(request.menu, "Paste", "paste", "clipboard", !composing);
     add(request.menu, "Select all", "select-all", "select-all", !composing);
     request.menu.push_back(separator);
+    add(request.menu, "Insert text…", "insert-text", "typography",
+        !composing && paste.empty() && composerWritable(owner.model, buffer));
     ContextMenuEntry formats;
     formats.label = "Formatting";
     formats.icon = "typography";
@@ -2177,7 +2179,11 @@ void EditorStore::Impl::Composer::contextMenu(const InputArea::PointerData *poin
                         }
                         return;
                     }
-                    owner.execute(operation, pane);
+                    if (operation == "insert-text") {
+                        if (owner.command)
+                            owner.command("insert-text:" + std::to_string(pane.id) + '\n' + source);
+                    } else
+                        owner.execute(operation, pane);
                 },
             .onDismiss =
                 [this, token, generation] {
@@ -2843,7 +2849,7 @@ void EditorStore::Impl::Composer::updateCompletion(bool force) {
         emojiQuery = query;
     emojiSuppressed.clear();
     emojiSuppressedStart = std::string::npos;
-    owner.emojiMatches = owner.catalog().matches(emojiQuery);
+    owner.emojiMatches = owner.catalog().composerMatches(emojiQuery);
     if (owner.emojiMatches.empty())
         return;
     emojiSelected = std::min(emojiSelected, owner.emojiMatches.size() - 1);
@@ -4103,6 +4109,22 @@ EditorStore::UploadInsertResult EditorStore::insertUpload(const UploadOrigin &or
         return UploadInsertResult::Inserted;
     }
     return UploadInsertResult::Missing;
+}
+std::function<bool(std::string_view)> EditorStore::beginTextInsertion(PaneState &pane) {
+    for (const auto *view : impl_->views) {
+        if (&view->pane != &pane || view->buffer != pane.buffer || !visibleInScene(*view->input))
+            continue;
+        if (view->input->composing() || !view->paste.empty()) {
+            impl_->model.status = "Finish composition or paste review before inserting text.";
+            return {};
+        }
+        if (auto origin = captureUploadOrigin(pane.id))
+            return [this, origin = std::move(*origin)](std::string_view text) {
+                return insertUpload(origin, text) == UploadInsertResult::Inserted;
+            };
+        break;
+    }
+    return {};
 }
 bool EditorStore::prependQuote(PaneState &pane, std::string_view buffer, std::string_view text) {
     if (pane.buffer != buffer || !composerWritable(impl_->model, pane.buffer) || text.empty())

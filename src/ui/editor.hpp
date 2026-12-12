@@ -55,6 +55,7 @@ class EditorStore {
     // Pane-local transcript readability; absent/stale reveal state keeps fool previews masked.
     void setReplyReadable(std::function<bool(std::uint64_t, const std::string &)>);
     bool prependQuote(PaneState &, std::string_view buffer, std::string_view plainText);
+    std::function<bool(std::string_view)> beginTextInsertion(PaneState &);
     // The pane hosts the reply outside normal flow; detach before destroying that host.
     void setReplyHost(std::uint64_t paneId, Node *);
     float replyContextHeight(std::uint64_t paneId, Renderer &, float innerWidth) const;

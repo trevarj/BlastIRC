@@ -18,6 +18,7 @@
 #include "mode_line.hpp"
 #include "presentation.hpp"
 #include "sidebar.hpp"
+#include "symbols.hpp"
 #include "transcript.hpp"
 #include "workspace.hpp"
 #include <algorithm>
@@ -328,6 +329,8 @@ std::string_view paletteCommandIcon(std::string_view command) {
         return "message";
     if (command == "message-react")
         return "mood-smile";
+    if (command == "insert-text")
+        return "typography";
     if (command == "send" || command == "reply")
         return "message";
     if (command == "copy")
@@ -447,6 +450,8 @@ std::string bindingStroke(const InputArea::KeyData &key) {
 }
 namespace {
 bool workspaceCommand(std::string_view name) {
+    if (name == "insert-text")
+        return true;
     const auto command = bindingCommands().find(name);
     return command != bindingCommands().end() &&
            (command->second.group == BindingGroup::Irc ||
@@ -954,12 +959,19 @@ struct Ui::Impl {
     SidebarMode widthDragMode = SidebarMode::Expanded;
     bool animatePanelToggle = false;
     JumpOverlay *jump = nullptr;
-    emoji::Picker *reactionPicker = nullptr;
+    emoji::Picker *picker = nullptr;
+    symbols::Catalog symbolCatalog;
+    struct TextInsertion {
+        std::uint64_t pane;
+        std::string buffer;
+        std::function<bool(std::string_view)> insert;
+    };
+    std::optional<TextInsertion> textInsertion;
     TopicPopover *topicPopover = nullptr;
     std::optional<std::pair<std::uint64_t, std::string>> topicSource;
     InputDispatcher::TabFocusSnapshot topicFocus;
     std::optional<TranscriptMessageTarget> reactionTarget, paletteMessageTarget;
-    std::uint32_t reactionActivationKey = 0;
+    std::uint32_t pickerActivationKey = 0;
     std::vector<std::string_view> jumpCandidates;
     std::string jumpPrefix, jumpServer, jumpCancelBinding, jumpCancelChord;
     WorkspaceRect conversationRect;
@@ -1378,8 +1390,8 @@ struct Ui::Impl {
         model.bufferRenamed = {};
         if (scene->popupContext())
             scene->popupContext()->closeSelectDropdown();
-        if (reactionPicker)
-            reactionPicker->hide();
+        if (picker)
+            picker->hide();
         editors.setOverlayHost(nullptr);
         shutdownMedia();
         scene.reset();
@@ -1389,7 +1401,7 @@ struct Ui::Impl {
     void rebuildMatches(bool keepSelection = false);
     void rebuildPaletteRows();
     void choose();
-    void dismissPalette();
+    void dismissPalette(bool restorePreviousFocus = false);
     void startJump();
     void updateJumpCandidates();
     void finishJump(bool committed, std::string buffer = {});
@@ -1441,8 +1453,13 @@ struct Ui::Impl {
     void composerEdited(std::uint64_t paneId);
     bool transcriptOwnsFocus() const;
     bool messageCommand(std::string_view command);
+    bool pickerOpen() const { return reactionTarget || textInsertion; }
+    void showPicker(std::string_view title, emoji::Picker::Search search = {});
     void showReactionPicker(TranscriptMessageTarget target);
-    void finishReactionPicker(std::string glyph = {});
+    PaneState *textInsertionPane(std::uint64_t pane, const std::string &buffer);
+    void showInsertText(std::uint64_t pane, const std::string &buffer);
+    void validateTextInsertion();
+    void finishPicker(std::string glyph = {}, bool restoreFocus = true);
     bool statusControlsAvailable() const;
     void run(std::string command, std::optional<InputArea::PointerData> pointer = {});
     void drainPending();
@@ -1544,7 +1561,8 @@ struct Ui::Impl {
             }
             if (scene->popupContext())
                 scene->popupContext()->closeSelectDropdown();
-            finishReactionPicker();
+            if (reactionTarget)
+                finishPicker();
             media->invalidate();
             queue(model, "save");
             return true;
@@ -1582,7 +1600,7 @@ struct Ui::Impl {
             return false;
         }
         if (!dispatcher || !windowActive || !visibleWithinNode(uploadText, scene.get()) ||
-            paletteOpen || jumpOpen || reactionTarget || topicSource ||
+            paletteOpen || jumpOpen || pickerOpen() || topicSource ||
             (dialogs && dialogs->active()) || (media && media->modalActive()))
             return false;
         auto *previous = dispatcher->focusedArea();
@@ -1959,8 +1977,8 @@ struct Ui::Impl::PaneView final : Node {
         transcript->setReadEligible(!guide && !readOnly && ui.windowActive &&
                                     ui.conversationFocus == pane.id &&
                                     ui.workspace.focused == pane.id && selected && !ui.paletteOpen &&
-                                    !ui.jumpOpen && !ui.reactionTarget && !ui.dialogs->active());
-        if (ui.paletteOpen || ui.jumpOpen || ui.reactionTarget || ui.dialogs->active() ||
+                                    !ui.jumpOpen && !ui.pickerOpen() && !ui.dialogs->active());
+        if (ui.paletteOpen || ui.jumpOpen || ui.pickerOpen() || ui.dialogs->active() ||
             ui.topicSource || ui.uploadStage != UploadStage::Closed || ui.media->modalActive())
             transcript->cancelAutoscroll();
         transcript->sync();
@@ -2210,7 +2228,7 @@ bool Ui::Impl::messageCommand(std::string_view command) {
     const bool react = command == "message-react" || command.starts_with("message-react:");
     if (!previous && !next && !reply && !react)
         return false;
-    if (jumpOpen || paletteOpen || dialogs->active() || reactionTarget) {
+    if (jumpOpen || paletteOpen || dialogs->active() || pickerOpen()) {
         model.status = "Close the current dialog before selecting a message";
         return true;
     }
@@ -2277,7 +2295,7 @@ bool Ui::Impl::messageCommand(std::string_view command) {
         showReactionPicker(std::move(*target));
     return true;
 }
-void Ui::Impl::showReactionPicker(TranscriptMessageTarget target) {
+void Ui::Impl::showPicker(std::string_view title, emoji::Picker::Search search) {
     if (jumpRestorePending)
         completeJumpRestore();
     else {
@@ -2286,41 +2304,94 @@ void Ui::Impl::showReactionPicker(TranscriptMessageTarget target) {
         jumpFocus =
             dispatcher ? dispatcher->captureTabFocus() : InputDispatcher::TabFocusSnapshot{};
     }
-    if (!reactionPicker) {
-        reactionPicker = static_cast<emoji::Picker *>(
+    if (!picker) {
+        picker = static_cast<emoji::Picker *>(
             scene->addChild(std::make_unique<emoji::Picker>(editors.emojiCatalog())));
-        reactionPicker->setZIndex(1080);
         if (dispatcher)
-            reactionPicker->setInputDispatcher(*dispatcher);
+            picker->setInputDispatcher(*dispatcher);
     }
-    reactionTarget = std::move(target);
-    reactionActivationKey = 0;
-    cancelPointerCapture();
+    pickerActivationKey = 0;
+    retirePointerCapture();
     for (auto &[id, pane] : workspace.panes)
         pane.focusComposer = false;
-    reactionPicker->sync(width, height, scale, motionEnabled());
-    reactionPicker->show(
-        "React to " + reactionTarget->nick, {},
-        [this](std::string glyph) { finishReactionPicker(std::move(glyph)); },
-        [this] { finishReactionPicker(); });
+    picker->sync(width, height, scale, motionEnabled());
+    picker->show(title, {}, [this](std::string glyph) { finishPicker(std::move(glyph)); },
+                 [this] { finishPicker(); }, std::move(search));
 }
-void Ui::Impl::finishReactionPicker(std::string glyph) {
-    if (!reactionTarget)
+void Ui::Impl::showReactionPicker(TranscriptMessageTarget target) {
+    reactionTarget = std::move(target);
+    showPicker("React to " + reactionTarget->nick);
+}
+PaneState *Ui::Impl::textInsertionPane(std::uint64_t id, const std::string &buffer) {
+    if (id != workspace.focused || buffer != model.activeBuffer || !model.buffers.contains(buffer))
+        return nullptr;
+    const auto pane = workspace.panes.find(id);
+    const auto view = views.find(id);
+    if (pane == workspace.panes.end() || pane->second.buffer != buffer || view == views.end() ||
+        !visibleWithinNode(view->second->composer, scene.get()))
+        return nullptr;
+    return &pane->second;
+}
+void Ui::Impl::showInsertText(std::uint64_t id, const std::string &buffer) {
+    if (!statusControlsAvailable())
         return;
-    auto target = std::move(*reactionTarget);
-    reactionTarget.reset();
-    reactionActivationKey = 0;
-    reactionPicker->hide();
-    if (!glyph.empty()) {
+    auto *input = nativeInputFor(dispatcher ? dispatcher->focusedArea() : nullptr);
+    if (input && input->composing())
+        return;
+    auto *pane = textInsertionPane(id, buffer);
+    auto insert = pane ? editors.beginTextInsertion(*pane) : std::function<bool(std::string_view)>{};
+    if (!insert) {
+        model.status = "No writable draft is ready for text insertion";
+        return;
+    }
+    textInsertion.emplace(TextInsertion{id, buffer, std::move(insert)});
+    if (scene->popupContext())
+        scene->popupContext()->closeSelectDropdown();
+    showPicker("Insert text", [this](std::string_view query) { return symbolCatalog.matches(query); });
+}
+void Ui::Impl::validateTextInsertion() {
+    if (!textInsertion)
+        return;
+    if (dialogs->active() || media->modalActive() || topicSource ||
+        uploadStage != UploadStage::Closed)
+        finishPicker({}, false);
+    else if (!textInsertionPane(textInsertion->pane, textInsertion->buffer)) {
+        model.status = "The original draft is no longer available";
+        finishPicker({}, false);
+    }
+}
+void Ui::Impl::finishPicker(std::string glyph, bool restoreFocus) {
+    if (!pickerOpen())
+        return;
+    auto target = std::exchange(reactionTarget, std::nullopt);
+    auto insertion = std::exchange(textInsertion, std::nullopt);
+    pickerActivationKey = 0;
+    retireSubtreePointerCapture(*picker);
+    picker->hide();
+    if (!glyph.empty() && target) {
         const auto source = views.find(workspace.focused);
-        if (source == views.end() || source->second->pane.buffer != target.buffer ||
-            !source->second->transcript->reactToMessage(target, std::move(glyph)))
+        if (source == views.end() || source->second->pane.buffer != target->buffer ||
+            !source->second->transcript->reactToMessage(*target, std::move(glyph)))
             model.status = "Message or reaction capability is no longer available";
+    } else if (!glyph.empty() && insertion) {
+        if (!statusControlsAvailable() || !textInsertionPane(insertion->pane, insertion->buffer)) {
+            model.status = "The original draft is no longer available";
+            return;
+        }
+        if (insertion->insert(glyph)) {
+            jumpFocus = {.index = std::nullopt,
+                         .key = "composer:" + std::to_string(insertion->pane) + ":input",
+                         .fallbackKey = std::nullopt};
+            jumpHadFocus = jumpWasComposerInput = true;
+        } else
+            model.status = "The draft changed before text could be inserted";
     }
     // Reuse the existing single bounded native-return slot; no modal stack or event replay.
-    jumpRestorePending = true;
-    jumpRestoreAfterLayout = false;
-    restoreJumpFocus(false);
+    if (restoreFocus) {
+        jumpRestorePending = true;
+        jumpRestoreAfterLayout = false;
+        restoreJumpFocus(false);
+    }
 }
 void Ui::Impl::beforeBufferRename(std::string_view oldId, std::string_view newId) {
     dismissTopic();
@@ -2337,7 +2408,7 @@ void Ui::Impl::remapBuffer(std::string_view oldId, std::string_view newId) {
     for (const auto &[id, view] : views)
         view->transcript->remapBuffer(oldId, newId);
     std::uint64_t oldPane = 0, newPane = 0;
-    if ((jumpOpen || jumpRestorePending || paletteOpen || reactionTarget || dialogs->active()) &&
+    if ((jumpOpen || jumpRestorePending || paletteOpen || pickerOpen() || dialogs->active()) &&
         oldId != newId)
         for (const auto &[id, pane] : workspace.panes) {
             if (pane.buffer == oldId)
@@ -2366,6 +2437,11 @@ void Ui::Impl::remapBuffer(std::string_view oldId, std::string_view newId) {
     for (auto *target : {&reactionTarget, &paletteMessageTarget})
         if (*target && (*target)->buffer == oldId)
             (*target)->buffer = newId;
+    if (textInsertion && oldId != newId &&
+        (textInsertion->buffer == oldId || textInsertion->buffer == newId)) {
+        model.status = "The original draft is no longer available";
+        finishPicker();
+    }
     if (jumpOpen) {
         jump->remap(oldId, newId);
         updateJumpCandidates();
@@ -3299,8 +3375,9 @@ void Ui::Impl::createPalette() {
     palette = scene->addChild(std::move(overlay));
 }
 void Ui::Impl::showPalette(bool universal) {
-    if (reactionTarget) {
-        model.status = "Close the reaction picker before opening the palette";
+    if (pickerOpen()) {
+        model.status = reactionTarget ? "Close the reaction picker before opening the palette"
+                                      : "Close Insert text before opening the palette";
         return;
     }
     universalPalette = universal;
@@ -3331,14 +3408,18 @@ void Ui::Impl::showPalette(bool universal) {
     if (dispatcher)
         dispatcher->setFocus(paletteQuery->inputArea());
 }
-void Ui::Impl::dismissPalette() {
+void Ui::Impl::dismissPalette(bool restorePreviousFocus) {
     paletteOpen = false;
     resetPanelOpacity(*palettePanel);
     retireSubtreePointerCapture(*palette);
     palette->setVisible(false);
-    if (dialogs->active()) {
-        if (dispatcher)
-            dispatcher->restoreTabFocus(std::move(paletteFocus));
+    if (restorePreviousFocus || dialogs->active()) {
+        if (dispatcher) {
+            if (restorePreviousFocus)
+                dispatcher->setFocus(nullptr);
+            if (!restorePreviousFocus || paletteHadFocus)
+                dispatcher->restoreTabFocus(std::move(paletteFocus));
+        }
     } else if (auto view = views.find(workspace.focused); view != views.end()) {
         auto &target = *view->second;
         if (target.visible() && target.composer->visible()) {
@@ -3353,7 +3434,7 @@ void Ui::Impl::dismissPalette() {
     paletteMessageTarget.reset();
 }
 void Ui::Impl::startJump() {
-    if (jumpOpen || reactionTarget || dialogs->active() || editors.composing())
+    if (jumpOpen || pickerOpen() || dialogs->active() || editors.composing())
         return;
     if (dispatcher)
         if (auto *input = dispatcher->focusedArea(); input && input->textInputClient())
@@ -3770,15 +3851,10 @@ void Ui::Impl::choose() {
         if (!paletteOpen)
             paletteMessageTarget.reset();
     } else if (commands && (value == "message-prev" || value == "message-next" ||
-                            value == "message-reply" || value == "message-react")) {
+                            value == "message-reply" || value == "message-react" ||
+                            value == "insert-text")) {
         auto target = std::move(paletteMessageTarget);
-        paletteMessageTarget.reset();
-        paletteOpen = false;
-        palette->setVisible(false);
-        if (dispatcher) {
-            dispatcher->setFocus(nullptr);
-            dispatcher->restoreTabFocus(std::move(paletteFocus));
-        }
+        dismissPalette(true);
         if (target && (value == "message-reply" || value == "message-react"))
             run(value + ":" + target->buffer + "\n" + std::to_string(target->identity));
         else
@@ -3805,6 +3881,8 @@ void Ui::Impl::choose() {
 void Ui::Impl::focus(std::uint64_t id, bool focusComposer) {
     if (!workspace.panes.contains(id))
         return;
+    if (textInsertion && id != textInsertion->pane)
+        finishPicker({}, false);
     workspace.focus(id);
     model.activeBuffer = workspace.panes.at(id).buffer;
     if (const auto buffer = model.buffers.find(model.activeBuffer);
@@ -4221,7 +4299,7 @@ BufferChromeCallbacks Ui::Impl::chromeCallbacks() {
 
 void Ui::Impl::showTopic(std::uint64_t id, Node &anchor) {
     const auto pane = workspace.panes.find(id);
-    if (pane == workspace.panes.end() || paletteOpen || jumpOpen || reactionTarget ||
+    if (pane == workspace.panes.end() || paletteOpen || jumpOpen || pickerOpen() ||
         dialogs->active() || media->modalActive())
         return;
     const auto buffer = model.buffers.find(pane->second.buffer);
@@ -4272,7 +4350,7 @@ void Ui::Impl::dismissTopic(bool restoreFocus) {
 }
 
 bool Ui::Impl::statusControlsAvailable() const {
-    return !paletteOpen && !jumpOpen && !reactionTarget && !dialogs->active() && !topicSource &&
+    return !paletteOpen && !jumpOpen && !pickerOpen() && !dialogs->active() && !topicSource &&
            uploadStage == UploadStage::Closed && !media->modalActive();
 }
 
@@ -4405,9 +4483,24 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
     }
     if (messageCommand(command))
         return;
+    if (command == "insert-text") {
+        showInsertText(workspace.focused, model.activeBuffer);
+        return;
+    }
+    if (command.starts_with("insert-text:")) {
+        constexpr std::size_t prefix = std::string_view("insert-text:").size();
+        if (const auto split = command.find('\n', prefix); split != std::string::npos) {
+            std::uint64_t pane = 0;
+            const auto [end, error] =
+                std::from_chars(command.data() + prefix, command.data() + split, pane);
+            if (error == std::errc{} && end == command.data() + split)
+                showInsertText(pane, command.substr(split + 1));
+        }
+        return;
+    }
     if ((command == "backward-char" || command == "forward-char" ||
          command == "beginning-of-line" || command == "end-of-line") &&
-        !jumpOpen && !paletteOpen && !reactionTarget && !dialogs->active() &&
+        !jumpOpen && !paletteOpen && !pickerOpen() && !dialogs->active() &&
         transcriptOwnsFocus()) {
         if (const auto view = views.find(workspace.focused);
             view != views.end() && view->second->transcript->keyboardTextSelection()) {
@@ -4416,19 +4509,19 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
         }
     }
     if (command == "scroll-up" || command == "scroll-down") {
-        if (!jumpOpen && !paletteOpen && !reactionTarget && !dialogs->active())
+        if (!jumpOpen && !paletteOpen && !pickerOpen() && !dialogs->active())
             if (const auto view = views.find(workspace.focused); view != views.end())
                 view->second->transcript->scrollHalfPage(command == "scroll-up" ? -1 : 1);
         return;
     }
     if (command == "beginning-of-buffer" || command == "end-of-buffer") {
-        if (!jumpOpen && !paletteOpen && !reactionTarget && !dialogs->active())
+        if (!jumpOpen && !paletteOpen && !pickerOpen() && !dialogs->active())
             if (const auto view = views.find(workspace.focused); view != views.end())
                 view->second->transcript->scrollToBoundary(command == "end-of-buffer");
         return;
     }
     if (command == "copy-region") {
-        if (!jumpOpen && !paletteOpen && !reactionTarget && !dialogs->active() &&
+        if (!jumpOpen && !paletteOpen && !pickerOpen() && !dialogs->active() &&
             (transcriptOwnsFocus() ||
              (dispatcher && editors.ownsFocus(dispatcher->focusedArea())))) {
             if (const auto view = views.find(workspace.focused); view != views.end()) {
@@ -4444,7 +4537,7 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
             return;
     }
     if ((command == "cycle-spelling" || command == "complete") &&
-        (jumpOpen || paletteOpen || reactionTarget || dialogs->active() ||
+        (jumpOpen || paletteOpen || pickerOpen() || dialogs->active() ||
          (dispatcher && !editors.ownsFocus(dispatcher->focusedArea()))))
         return;
     const bool insertNick = command.starts_with("insert-nick:");
@@ -4564,7 +4657,8 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
                             {rule ? rule->nick : nick, all ? std::string{} : server, display});
             } else
                 return;
-            finishReactionPicker();
+            if (reactionTarget)
+                finishPicker();
             queue(model, "save");
         } else if (action == "palette") {
             model.settings.nickColors.erase(nick);
@@ -4636,8 +4730,8 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
         }
         if (scene->popupContext())
             scene->popupContext()->closeSelectDropdown();
-        if (reactionTarget) {
-            finishReactionPicker();
+        if (pickerOpen()) {
+            finishPicker();
             return;
         }
         if (!paletteOpen && !dialogs->active() && transcriptOwnsFocus()) {
@@ -4810,7 +4904,7 @@ void Ui::Impl::layoutPanels(WorkspaceRect area, float railWidth, float navigatio
     for (std::size_t i = 0; i < navigationDividers.size(); ++i)
         navigationDividers[i]->setFill(
             widthHandles[i]->focused() ? themeForegroundColor("secondary") : dividerColor);
-    const bool handlesAvailable = !jumpOpen && !paletteOpen && !dialogs->active();
+    const bool handlesAvailable = !jumpOpen && !paletteOpen && !pickerOpen() && !dialogs->active();
     const bool railHandleVisible = railVisible && handlesAvailable;
     if (!railHandleVisible && widthHandles[0]->visible())
         retirePanel(*widthHandles[0], networksButton, true);
@@ -4866,6 +4960,8 @@ void Ui::Impl::observeLocalResets() {
         shellDirty = true;
     }
     if (std::exchange(draftResetRevision, model.draftResetRevision) != model.draftResetRevision) {
+        if (textInsertion)
+            finishPicker();
         closeUploadMenu();
         uploadOrigin = {};
         if (uploadStage == UploadStage::Choosing) {
@@ -4891,7 +4987,7 @@ void Ui::Impl::refresh(ShellResize resize) {
     if (model.activeBuffer != publishedActive)
         externalActive = model.activeBuffer;
     drainPending();
-    if (widthDrag && (jumpOpen || paletteOpen || dialogs->active()))
+    if (widthDrag && (jumpOpen || paletteOpen || pickerOpen() || dialogs->active()))
         retirePointerCapture();
     if (!externalActive.empty() && model.buffers.contains(externalActive))
         model.activeBuffer = externalActive;
@@ -5127,14 +5223,14 @@ void Ui::Impl::refresh(ShellResize resize) {
         dialogs->open("dcc-request");
     }
     dialogs->sync(width, height, scale);
-    if (reactionPicker)
-        reactionPicker->sync(width, height, scale, motionEnabled());
+    if (picker)
+        picker->sync(width, height, scale, motionEnabled());
     if (topicSource) {
         const auto pane = workspace.panes.find(topicSource->first);
         const auto buffer = model.buffers.find(topicSource->second);
         if (pane == workspace.panes.end() || pane->second.buffer != topicSource->second ||
             buffer == model.buffers.end() || buffer->second.kind != "channel" ||
-            workspace.focused != topicSource->first || paletteOpen || jumpOpen || reactionTarget ||
+            workspace.focused != topicSource->first || paletteOpen || jumpOpen || pickerOpen() ||
             dialogs->active() || media->modalActive()) {
             dismissTopic(false);
         } else {
@@ -5144,9 +5240,6 @@ void Ui::Impl::refresh(ShellResize resize) {
                 topicPopover->topicInput().setValue(buffer->second.topic);
         }
     }
-    if (paletteOpen || jumpOpen || reactionTarget || dialogs->active())
-        for (auto &[id, pane] : workspace.panes)
-            pane.focusComposer = false;
     if (mediaBuffer != model.activeBuffer || mediaFoolRules != model.settings.foolRules ||
         mediaFoolDisplay != model.settings.foolDisplay ||
         mediaBufferFools != model.settings.bufferFools) {
@@ -5175,9 +5268,13 @@ void Ui::Impl::refresh(ShellResize resize) {
         if (source == views.end() || source->second->pane.buffer != reactionTarget->buffer ||
             !model.buffers.contains(reactionTarget->buffer)) {
             model.status = "The selected conversation is no longer available";
-            finishReactionPicker();
+            finishPicker();
         }
     }
+    validateTextInsertion();
+    if (paletteOpen || jumpOpen || pickerOpen() || dialogs->active())
+        for (auto &[id, pane] : workspace.panes)
+            pane.focusComposer = false;
     editors.sync();
     if (uploadMenuAnchor && (uploadMenuDismissed || !uploadMenuCurrent()))
         closeUploadMenu();
@@ -5278,8 +5375,8 @@ bool Ui::Impl::repairFocus() {
         target = jump;
     else if (paletteOpen)
         target = palette;
-    else if (reactionTarget && !dialogs->active())
-        target = reactionPicker;
+    else if (pickerOpen() && !dialogs->active())
+        target = picker;
     else if (dialogs->active())
         target = dialogs;
     else if (topicSource)
@@ -5316,8 +5413,8 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
         const bool mediaHandled = media->handleKey(event);
         if (jumpActivationKey == keyId)
             jumpActivationKey = 0;
-        if (reactionActivationKey == keyId)
-            reactionActivationKey = 0;
+        if (pickerActivationKey == keyId)
+            pickerActivationKey = 0;
         repeatCommands.erase(keyId);
         const bool handled = isConsumed();
         if (physical)
@@ -5347,7 +5444,7 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
         // Resolve prior native-control actions and explicit composer focus before this key.
         if (!pending.empty())
             refresh();
-        else if (!paletteOpen && !dialogs->active()) {
+        else if (!paletteOpen && !jumpOpen && !pickerOpen() && !dialogs->active()) {
             const auto pane = workspace.panes.find(workspace.focused);
             if (pane != workspace.panes.end() && pane->second.focusComposer)
                 editors.sync();
@@ -5454,14 +5551,14 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
         refresh();
         return consume();
     }
-    if (reactionPicker && reactionPicker->active() && !paletteOpen && !dialogs->active()) {
+    if (pickerOpen() && !paletteOpen && !dialogs->active()) {
         const bool imeText = event.preedit || event.utf32 >= 0x80;
         const bool cancel = event.sym == XKB_KEY_Escape || keyStroke == "c-g";
-        if (!imeText && isConsumed() && (reactionActivationKey == keyId || cancel))
+        if (!imeText && isConsumed() && (pickerActivationKey == keyId || cancel))
             return true;
-        if (reactionPicker->handleKey(event)) {
-            if (cancel && reactionTarget)
-                reactionActivationKey = keyId;
+        if (picker->handleKey(event)) {
+            if (cancel && pickerOpen())
+                pickerActivationKey = keyId;
             return consume();
         }
         return false;
@@ -5582,8 +5679,8 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
                 choose();
             if (jumpOpen)
                 jumpActivationKey = keyId;
-            if (reactionTarget)
-                reactionActivationKey = keyId;
+            if (pickerOpen())
+                pickerActivationKey = keyId;
             return consume();
         }
         if (KeySymbol::isTab(event.sym)) {
@@ -5652,7 +5749,7 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
             (scrolling && dialogs->active()) ||
             (dialogs->active() &&
              (command.starts_with('/') || command == "message-prev" || command == "message-next" ||
-              command == "message-reply" || command == "message-react" ||
+              command == "message-reply" || command == "message-react" || command == "insert-text" ||
               command == "conversation-back" || command == "conversation-forward" ||
               command == "next-activity")))
             continue;
@@ -5686,8 +5783,8 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
         run(command);
         if (command == "jump-channel" && jumpOpen)
             jumpActivationKey = keyId;
-        if (command == "message-react" && reactionTarget)
-            reactionActivationKey = keyId;
+        if ((command == "message-react" || command == "insert-text") && pickerOpen())
+            pickerActivationKey = keyId;
         refresh();
         return consume();
     }
@@ -5762,8 +5859,8 @@ void Ui::setInputDispatcher(InputDispatcher &dispatcher) {
     impl_->dispatcher = &dispatcher;
     impl_->editors.setInputDispatcher(dispatcher);
     impl_->media->setInputDispatcher(dispatcher);
-    if (impl_->reactionPicker)
-        impl_->reactionPicker->setInputDispatcher(dispatcher);
+    if (impl_->picker)
+        impl_->picker->setInputDispatcher(dispatcher);
     if (impl_->topicPopover)
         impl_->topicPopover->setInputDispatcher(dispatcher);
     for (const auto &[id, view] : impl_->views) {
@@ -5959,7 +6056,7 @@ bool Ui::handlePointerButton(std::uint32_t button, bool pressed, float x, float 
         return true;
     }
     if (pressed && !touch && button == BTN_MIDDLE && impl_->dispatcher && !impl_->jumpOpen &&
-        !impl_->paletteOpen && !impl_->reactionTarget && !impl_->topicSource &&
+        !impl_->paletteOpen && !impl_->pickerOpen() && !impl_->topicSource &&
         impl_->uploadStage == Impl::UploadStage::Closed && !impl_->dialogs->active()) {
         auto *hit = impl_->dispatcher->inputAreaAt(x, y);
         for (const auto &[id, view] : impl_->views)
@@ -5969,7 +6066,7 @@ bool Ui::handlePointerButton(std::uint32_t button, bool pressed, float x, float 
             }
     }
     if (pressed && impl_->dispatcher && !impl_->jumpOpen && !impl_->paletteOpen &&
-        !impl_->reactionTarget && !impl_->dialogs->active()) {
+        !impl_->pickerOpen() && !impl_->dialogs->active()) {
         const auto view = impl_->views.find(impl_->workspace.focused);
         auto *hit = impl_->dispatcher->inputAreaAt(x, y);
         const bool windowGesture = hit == impl_->titleMove ||
@@ -6054,7 +6151,8 @@ void Ui::beginPointerInteraction(float x, float y, bool preparePressGeometry) {
     }
     if (pendingReturn)
         cancelTranscriptReveals();
-    if (!impl_->jumpOpen && !impl_->paletteOpen && !impl_->dialogs->active() &&
+    if (!impl_->jumpOpen && !impl_->paletteOpen && !impl_->pickerOpen() &&
+        !impl_->dialogs->active() &&
         inside({impl_->sidebar->x(), impl_->sidebar->y(), impl_->sidebar->width(),
                 impl_->sidebar->height()},
                x, y))
@@ -6084,6 +6182,7 @@ void Ui::flush() {
     if (!externalActive.empty() && impl_->model.buffers.contains(externalActive))
         impl_->model.activeBuffer = externalActive;
     impl_->workspace.reconcile();
+    impl_->validateTextInsertion();
     impl_->pruneViews();
     if (const auto buffer = impl_->model.buffers.find(impl_->model.activeBuffer);
         previousBuffer != impl_->model.activeBuffer && buffer != impl_->model.buffers.end()) {

@@ -40,6 +40,7 @@ zlib_dep = dependency('zlib')
 xml_dep = dependency('libxml-2.0')
 mpv_dep = dependency('mpv')
 hunspell_dep = dependency('hunspell')
+icu_dep = dependency('icu-uc')
 pango_dep = dependency('pango')
 sqlite_dep = dependency('sqlite3')
 toml_dep = dependency('tomlplusplus')
@@ -132,7 +133,7 @@ word_completion_dep = declare_dependency(
 )
 
 app_deps = [irc_dep, avatar_dep, preview_dep, picker_dep, spell_dep, word_completion_dep, noctalia_ui_codecs_dep,
-  mpv_dep, sdl_dep, sdl_mixer_dep, fontconfig_dep] + storage_deps
+  mpv_dep, sdl_dep, sdl_mixer_dep, fontconfig_dep, icu_dep] + storage_deps
 application_sources = files('src/application.cpp', 'src/application_history.cpp', 'src/application_dcc.cpp')
 app_core_sources = application_sources + files(
   'src/desktop_core.cpp',
@@ -149,6 +150,7 @@ app_core_sources = application_sources + files(
   'src/ui/command_completion.cpp',
   'src/ui/emoji.cpp',
   'src/ui/emoji_picker.cpp',
+  'src/ui/symbols.cpp',
   'src/ui/message_selection.cpp',
   'src/ui/transcript.cpp',
   'src/ui/foundry_avatar.cpp',
@@ -255,6 +257,10 @@ if get_option('tests')
   word_completion_check = executable('blastirc-word-completion-check', 'tests/word_completion_check.cpp',
     dependencies: word_completion_dep, cpp_args: check_args + app_cpp_args)
   test('word_completion', word_completion_check)
+
+  symbols_check = executable('blastirc-symbols-check', 'tests/symbols_check.cpp', 'src/ui/symbols.cpp',
+    include_directories: src_inc, dependencies: [noctalia_ui_dep, icu_dep], cpp_args: check_args)
+  test('symbol_search', symbols_check)
 
   media_player_check = executable('blastirc-media-player-check',
     'tests/media_player_check.cpp', 'src/ui/media_player.cpp',
@@ -393,6 +399,7 @@ endif
 install_subdir(noctalia_translations, install_dir: asset_dir)
 install_subdir(noctalia_fonts, install_dir: asset_dir)
 install_data(noctalia_emoji, install_dir: asset_dir)
+install_subdir('assets/face-font', install_dir: asset_dir)
 install_subdir('assets/lucide', install_dir: asset_dir)
 install_subdir('assets/sfx', install_dir: asset_dir)
 install_data('assets/icon.png', 'assets/action-star.svg', 'assets/tray-icon.png', install_dir: asset_dir)
@@ -408,6 +415,7 @@ install_data('packaging/io.github.trevarj.blastirc.metainfo.xml',
 
 license_dir = get_option('datadir') / 'licenses' / 'blastirc'
 install_data('LICENSE', install_dir: license_dir)
+install_data('assets/face-font/OFL.txt', install_dir: license_dir, rename: 'blastirc-faces-OFL.txt')
 install_data('assets/lucide/LICENSE', install_dir: license_dir, rename: 'lucide-LICENSE')
 install_data('assets/sfx/LICENSE', install_dir: license_dir, rename: 'sfx-LICENSE')
 install_data(noctalia_license, install_dir: license_dir, rename: 'noctalia-ui-LICENSE.txt')
@@ -422,6 +430,7 @@ foreach bundle_dir : [
   noctalia_translations,
   noctalia_emoji[0],
   noctalia_fonts,
+  meson.project_source_root() / 'assets' / 'face-font',
   meson.project_source_root() / 'assets' / 'lucide',
   meson.project_source_root() / 'assets' / 'sfx',
   meson.project_source_root() / 'assets' / 'foundry',

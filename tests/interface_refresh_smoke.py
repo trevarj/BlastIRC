@@ -172,7 +172,7 @@ def main():
                                  "spelling", "unread-divider", "smart-presence", "activity-blur",
                                  "settings-tree", "settings-refinements", "transcript-refinements", "topic-refinements", "operator-tools",
                                  "nick-popup", "whois-profile", "messaging-refinements",
-                                 "cursor-affordances", "composer-affordances", "overlay-refinements",
+                                 "cursor-affordances", "composer-affordances", "insert-text", "overlay-refinements",
                                  "activity-pins", "input-routing", "logo-alignment",
                                  "minimum-height", "message-links", "typing-focus", "mentions-unread",
                                  "startup-history-sync", "history-async", "jump-bottom", "scrollbar", "buffer-boundaries",
@@ -7818,6 +7818,69 @@ def _native_word_ink(ctx, box, *, padding=2):
     return {'box': region, 'plate': plate, 'ink': ink, 'contrast': ratio,
             'ink_pixels': count, 'plate_pixels': plate_count,
             'core_colors': [rgb for _, _, rgb in candidates]}
+
+
+def run_insert_text(ctx):
+    """Use both native picker entry points, then accept an inline face."""
+    p, w, prefs, db = (ctx[key] for key in ('proc', 'window', 'preferences', 'database_path'))
+    observer = ctx['observer']
+    frontier = len(observer.frames)
+    draft = 'x old y'
+    gui.type_text(draft)
+    gui.framed_keys(w, 'ctrl+Home', 'Right', 'Right', 'shift+Right', 'shift+Right', 'shift+Right')
+    gui._composer_native(w, draft, 5, 2)
+
+    def choose(query, label):
+        gui._composer_native(w, '', 0, 0)
+        gui.type_text(query)
+        gui._composer_native(w, query, len(query), len(query))
+        capture = str(_policy_capture(ctx, label))
+        gui.framed_keys(w, 'Return')
+        return capture
+
+    gui.command('insert-text', window=w)
+    named = choose('latin small letter sharp s', 'insert-unicode-by-name')
+    gui._composer_native(w, 'x ß y', 4, 4)
+    gui.framed_keys(w, 'ctrl+slash')
+    gui._composer_native(w, draft, 5, 2)
+
+    popup = gui.open_native_popup(w, lambda: gui.key('shift+F10'))
+    upload.click_label(w, Path(ctx['destination']), 'Insert', region=popup['rect'])
+    scalars = choose('U+1D11E', 'insert-unicode-by-codepoint')
+    before_cancel = gui._composer_native(w, 'x 𝄞 y', 6, 6)
+    gui.command('insert-text', window=w)
+    gui._composer_native(w, '', 0, 0)
+    gui.type_text('U+D800')
+    gui._composer_native(w, 'U+D800', 6, 6)
+    gui.framed_keys(w, 'Escape')
+    assert gui._composer_native(w, 'x 𝄞 y', 6, 6) == before_cancel
+
+    gui.clear_draft()
+    gui.command('insert-text', window=w)
+    table_capture = choose('table flip', 'insert-table-flip')
+    table_flip = '(╯°□°)╯︵ ┻━┻'
+    table_end = len(table_flip.encode())
+    gui._composer_native(w, table_flip, table_end, table_end)
+    gui.clear_draft()
+    alias, face = ':shrug:', '¯\\_(ツ)_/¯'
+    gui.type_text(alias)
+    gui._composer_native(w, alias, len(alias), len(alias))
+    inline = str(_policy_capture(ctx, 'insert-inline-face'))
+    gui.framed_keys(w, 'Return')
+    end = len(face.encode())
+    gui._composer_native(w, face, end, end)
+    gui.framed_keys(w, 'ctrl+slash')
+    gui._composer_native(w, alias, len(alias), len(alias))
+    gui.save_state(p, prefs, db)
+    gui.wait_rows(p, db, 'SELECT draft FROM buffers WHERE id=?', (ctx['channel_id'],), [(alias,)])
+    token = f'insert-text-{time.monotonic_ns()}'
+    observer.send(f'PING :{token}')
+    observer.wait(lambda command, params, prefix: command == 'PONG' and token in params)
+    assert not any(frame['command'] == 'PRIVMSG' and
+                   frame['prefix'].split('!', 1)[0] == ctx['own_nick']
+                   for frame in observer.frames[frontier:]), 'Inserting into a draft sent a message'
+    return _refresh_return(ctx, 'insert-text',
+                           {'name': named, 'codepoint': scalars, 'face': table_capture, 'alias': inline})
 
 
 def run_composer_affordances(ctx):

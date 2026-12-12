@@ -2,7 +2,6 @@
 
 #include "../theme/theme.hpp"
 #include <algorithm>
-#include <array>
 #include <core/input/key_modifiers.h>
 #include <core/input/key_symbols.h>
 #include <render/animation/animation_manager.h>
@@ -41,8 +40,7 @@ struct Picker::Impl {
     Label *title, *empty;
     Input *query;
     CompletionView *results;
-    // Catalog's result storage is shared with composer completion; strings remain catalog-owned.
-    std::array<Match, maxResults> matches{};
+    Search search;
     std::size_t count = 0, selected = 0;
     LayoutRect anchor{};
     float scale = 1;
@@ -65,9 +63,6 @@ struct Picker::Impl {
         title->setHitTestVisible(false);
         query = child<Input>(*panel);
         query->setMinLayoutWidth(0);
-        query->setPlaceholder("Search emoji…");
-        query->inputArea()->setTooltip(
-            "Search reactions · Up/Down select · Enter react · Escape cancel");
         query->setOnChange([this](const auto &) { refresh(); });
         query->setOnSubmit([this](const auto &) { choose(selected); });
         query->setOnKeyEvent([this](std::uint32_t sym, std::uint32_t modifiers) {
@@ -85,29 +80,26 @@ struct Picker::Impl {
         results = child<CompletionView>(*panel);
         results->setOnChoose([this](std::size_t index) { choose(index); });
         empty = child<Label>(*panel);
-        empty->setText("No matching emoji");
         empty->setUseMarkup(false);
         empty->setMaxLines(1);
         empty->setHitTestVisible(false);
     }
 
     void refresh() {
-        const auto found = catalog.matches(query->value());
-        count = std::min(found.size(), matches.size());
-        std::copy_n(found.begin(), count, matches.begin());
+        if (!owner.active())
+            return;
+        const auto found = search ? search(query->value()) : catalog.matches(query->value());
+        count = std::min(found.size(), maxResults);
         selected = 0;
-        bind();
-    }
-    void bind() {
-        results->setMatches({matches.data(), count}, selected);
-        results->setVisible(owner.visible() && count);
+        results->setMatches(found, selected);
+        results->setVisible(count != 0);
         empty->setVisible(!count);
         owner.markLayoutDirty();
     }
     void choose(std::size_t index) {
         if (!owner.active() || query->composing() || index >= count)
             return;
-        std::string glyph(matches[index].glyph);
+        std::string glyph(results->glyphAt(index));
         auto callback = std::move(onChoose);
         owner.hide();
         if (callback)
@@ -175,15 +167,24 @@ Picker::Picker(Catalog &catalog) : impl_(std::make_unique<Impl>(*this, catalog))
 Picker::~Picker() = default;
 void Picker::setInputDispatcher(InputDispatcher &dispatcher) { impl_->dispatcher = &dispatcher; }
 void Picker::show(std::string_view title, LayoutRect anchor,
-                  std::function<void(std::string)> choose, std::function<void()> cancel) {
+                  std::function<void(std::string)> choose, std::function<void()> cancel,
+                  Search search) {
     auto &state = *impl_;
     const bool opening = !active();
     if (opening)
         hide();
+    else
+        state.results->setMatches({}, 0);
     state.anchor = anchor;
     state.onChoose = std::move(choose);
     state.onCancel = std::move(cancel);
+    state.search = std::move(search);
     state.title->setText(title);
+    state.query->setPlaceholder(state.search ? "Search names, faces or U+…" : "Search emoji…");
+    state.query->inputArea()->setTooltip(
+        state.search ? "Search text · Up/Down select · Enter insert · Escape cancel"
+                     : "Search reactions · Up/Down select · Enter react · Escape cancel");
+    state.empty->setText(state.search ? "No matching text" : "No matching emoji");
     state.query->setValue("");
     setVisible(true);
     setHitTestVisible(true);
@@ -204,8 +205,12 @@ void Picker::hide() {
     auto &state = *impl_;
     if (active() && state.dispatcher)
         state.dispatcher->cancelPointerCapture();
+    setVisible(false);
+    setHitTestVisible(false);
     // Reopening on the same matches must reveal the first row after manual scrolling.
     state.results->setMatches({}, 0);
+    state.count = state.selected = 0;
+    state.search = {};
     if (auto *manager = animationManager())
         manager->cancelForOwner(state.panel);
     state.panel->setOpacity(1);
@@ -214,8 +219,6 @@ void Picker::hide() {
     state.query->inputArea()->dispatchCancel();
     if (state.dispatcher && state.dispatcher->focusedArea() == state.query->inputArea())
         state.dispatcher->setFocus(nullptr);
-    setVisible(false);
-    setHitTestVisible(false);
     state.onChoose = {};
     state.onCancel = {};
 }
@@ -267,7 +270,7 @@ bool Picker::handleKey(const InputArea::KeyData &key) {
         if (state.count) {
             state.selected = previous ? (state.selected + state.count - 1) % state.count
                                       : (state.selected + 1) % state.count;
-            state.bind();
+            state.results->setSelected(state.selected);
         }
         return true;
     }

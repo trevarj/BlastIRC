@@ -1777,22 +1777,22 @@ def probe_composer_context(proc, window, preferences, database_path, args, desti
 
     def tail_action(popup, offset, *, root_changed=True):
         # Enabled/disabled Undo and Redo vary with real history. The stable tail
-        # is Cut, Copy, Paste, Select all, Formatting, Foreground, Background.
+        # is Cut, Copy, Paste, Select all, Insert text, Formatting, Foreground, Background.
         popup_keys(window, popup, "End", *(["Up"] * offset), "Return", root_changed=root_changed)
 
     popup = open_context("composer-context-selection-retained")
     popup_keys(window, popup, "Escape", root_changed=False)
     assert _composer_native(window, text, len(text), 0) == selected
     popup = open_context("composer-context-copy")
-    tail_action(popup, 5, root_changed=False)
+    tail_action(popup, 6, root_changed=False)
     SESSION.until("context Copy owns the real clipboard", lambda: clipboard_text() == text)
     _composer_native(window, text, len(text), 0)
     popup = open_context("composer-context-cut")
-    tail_action(popup, 6)
+    tail_action(popup, 7)
     _composer_native(window, "", 0, 0)
     SESSION.until("context Cut owns the real clipboard", lambda: clipboard_text() == text)
     popup = open_context("composer-context-paste", edge=True)
-    tail_action(popup, 4)
+    tail_action(popup, 5)
     _composer_native(window, text, len(text), len(text))
     framed_keys(window, "ctrl+Home", "ctrl+shift+End")
     _composer_native(window, text, len(text), 0)

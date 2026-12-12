@@ -1,0 +1,26 @@
+{
+  "package": "Noto Sans CJK JP Regular",
+  "version": "2.004",
+  "repository": "https://github.com/notofonts/noto-cjk",
+  "revision": "523d033d6cb47f4a80c58a35753646f5c3608a78",
+  "source": "https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF/Japanese/NotoSansCJKjp-Regular.otf",
+  "copyright": "© 2014-2021 Adobe (http://www.adobe.com/).",
+  "license": "OFL-1.1",
+  "license_file": "OFL.txt",
+  "license_source": "https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/LICENSE",
+  "subset": {
+    "file": "BlastIRCFaces-Regular.otf",
+    "generator": "FontTools 4.63.0",
+    "unicodes": ["U+309C", "U+30C4", "U+30CE", "U+FE35"],
+    "family": "BlastIRC Faces",
+    "postscript_name": "BlastIRCFaces-Regular",
+    "name_ids": [0, 1, 2, 3, 4, 5, 6, 13, 14],
+    "additional_dropped_tables": ["BASE", "GDEF", "GPOS", "GSUB"],
+    "note": "Fallback only for characters in built-in faces absent from the pinned screenshot font set. Preserved source timestamps; renamed OpenType and CFF family/full/PostScript names, including CFF font dict prefixes."
+  },
+  "sha256": {
+    "NotoSansCJKjp-Regular.otf": "68a3fc98800b2a27b371f2fb79991daf3633bd89309d4ffaa6946fd587f375b5",
+    "OFL.txt": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+    "BlastIRCFaces-Regular.otf": "b10562b63cd4a26247dcefd8f2ac244262db1abbfb4c2bfa3fc1c76284727a02"
+  }
+}

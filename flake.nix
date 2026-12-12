@@ -89,6 +89,7 @@
         libxml2
         mpv-unwrapped
         hunspell
+        icu
       ];
       appFonts = pkgs.symlinkJoin {
         name = "blastirc-fonts";
@@ -160,6 +161,7 @@
         ./meson.options
         ./LICENSE
         ./assets/action-star.svg
+        ./assets/face-font
         ./assets/foundry/atlas.png
         ./assets/icon.png
         ./assets/lucide
@@ -176,6 +178,7 @@
         meta.license = with pkgs.lib.licenses; [
           mit
           cc-by-sa-40
+          ofl
         ];
         src = pkgs.lib.fileset.toSource {
           root = ./.;
@@ -301,7 +304,10 @@
         };
         icon-studio = pkgs.mkShellNoCC {
           packages = [
-            (pkgs.python3.withPackages (ps: [ ps.pillow ]))
+            (pkgs.python3.withPackages (ps: [
+              ps.pillow
+              ps.fonttools
+            ]))
             pkgs.librsvg
           ];
         };

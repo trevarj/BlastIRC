@@ -15,12 +15,13 @@ namespace blast::emoji {
 // and return-focus policy in callbacks; this component never touches drafts.
 class Picker final : public Node {
   public:
+    using Search = std::function<std::span<const Match>(std::string_view)>;
     explicit Picker(Catalog &);
     ~Picker() override;
     void setInputDispatcher(InputDispatcher &);
     // Anchor uses the overlay parent's logical coordinates. An empty anchor centers the panel.
     void show(std::string_view title, LayoutRect anchor, std::function<void(std::string)> choose,
-              std::function<void()> cancel);
+              std::function<void()> cancel, Search search = {});
     // Silent dismissal for controller teardown/source invalidation; no callback is invoked.
     void hide();
     bool active() const;

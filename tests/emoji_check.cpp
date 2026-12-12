@@ -1,6 +1,7 @@
 #include "../src/model.hpp"
 #include "../src/theme/theme.hpp"
 #include "../src/ui/emoji.hpp"
+#include "../src/ui/emoji_picker.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -8,8 +9,11 @@
 #include <render/core/renderer.h>
 #include <render/scene/input_area.h>
 #include <render/scene/rect_node.h>
+#include <string>
 #include <string_view>
 #include <ui/controls/scroll_view.h>
+#include <utility>
+#include <xkbcommon/xkbcommon-keysyms.h>
 
 namespace {
 InputArea *suggestionRow(Node &node) {
@@ -51,6 +55,21 @@ void checkEmojiCompletion() {
     const auto family = catalog.matches("family_man_woman_girl_boy");
     assert(!family.empty() && family.front().glyph == "👨‍👩‍👧‍👦");
     assert(catalog.matches("zzzzzzzzzzzzzzzzzzzzzzzzzzzz").empty());
+
+    const auto faces = catalog.composerMatches("SHRUG");
+    assert(!faces.empty() && faces.front().kind == MatchKind::Face);
+    assert(faces.front().glyph == "¯\\_(ツ)_/¯");
+    const auto reactions = catalog.matches("shrug");
+    assert(!reactions.empty() && std::ranges::all_of(reactions, [](const Match &match) {
+               return match.kind == MatchKind::Emoji;
+           }));
+    assert(faces.front().kind == MatchKind::Face && faces.front().shortcode == "shrug");
+    const auto prefix = catalog.composerMatches("shru");
+    assert(!prefix.empty() && prefix.front().shortcode == "shrug");
+    const auto composerBare = catalog.composerMatches("");
+    assert(!composerBare.empty() && std::ranges::all_of(composerBare, [](const Match &match) {
+               return match.kind == MatchKind::Emoji;
+           }));
 
     const auto bare = catalog.matches("");
     assert(bare.size() == maxResults && bare.front().glyph == "😄");
@@ -95,6 +114,27 @@ void checkEmojiCompletion() {
     row->dispatchPress(1, 1, BTN_LEFT, true);
     view.setVisible(false);
     assert(!view.visible() && !row->pressed());
+
+    std::string choice, face = "^_^";
+    std::array symbols{Match{"Ω", "U+03A9", "GREEK CAPITAL LETTER OMEGA", MatchKind::Character},
+                       Match{face, "happy", "Happy", MatchKind::Face}};
+    const auto choose = [&](std::string glyph) { choice = std::move(glyph); };
+    const auto search = [&](std::string_view) -> std::span<const Match> { return symbols; };
+    Picker picker(catalog);
+    picker.sync(800, 600, 1, false);
+    picker.show("Insert text", {}, choose, {}, search);
+    face[0] = 'x';
+    InputArea::KeyData key{};
+    key.pressed = true;
+    key.sym = XKB_KEY_Down;
+    assert(picker.handleKey(key));
+    key.sym = XKB_KEY_Return;
+    assert(picker.handleKey(key) && choice == "^_^");
+
+    picker.show("Insert text", {}, choose, {}, search);
+    picker.show("React", {}, choose, {});
+    assert(picker.handleKey(key) && choice == "😄");
+
     model.settings.transparency = false;
     theme.update(model);
 }

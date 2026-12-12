@@ -12,16 +12,20 @@ struct TextFont;
 namespace blast::emoji {
 inline constexpr std::size_t maxResults = 8;
 
+enum class MatchKind { Emoji, Face, Character };
+
 struct Match {
     std::string_view glyph, shortcode, name;
+    MatchKind kind = MatchKind::Emoji;
 };
 
 class Catalog {
   public:
     Catalog();
     ~Catalog();
-    // The bounded span changes on the next query; its strings live with the catalog.
+    // Each bounded span changes on the next query to that method; strings live with the catalog.
     std::span<const Match> matches(std::string_view query);
+    std::span<const Match> composerMatches(std::string_view colonQuery);
     std::size_t size() const;
 
   private:
@@ -35,6 +39,8 @@ class CompletionView final : public Node {
     CompletionView();
     ~CompletionView() override;
     void setMatches(std::span<const Match>, std::size_t selected);
+    void setSelected(std::size_t selected);
+    std::string_view glyphAt(std::size_t index) const;
     // Both rectangles use the overlay parent's logical coordinate system.
     void setAnchor(LayoutRect anchor, LayoutRect viewport, float scale, const TextFont &font);
     void setOnChoose(std::function<void(std::size_t)>);

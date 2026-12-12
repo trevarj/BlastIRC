@@ -2,11 +2,13 @@
 
 #include "../theme/theme.hpp"
 #include "logic.hpp"
+#include "symbols.hpp"
 #include <algorithm>
 #include <array>
 #include <core/files/resource_paths.h>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <render/core/renderer.h>
 #include <render/scene/input_area.h>
@@ -63,9 +65,11 @@ std::string normalized(std::string_view text) {
     return result;
 }
 
+constexpr int exactTermScore = 30000;
+
 int termScore(std::string_view query, std::string_view term) {
     if (query == term)
-        return 30000;
+        return exactTermScore;
     const int score = ui_logic::fuzzy(query, term);
     if (score <= -100000)
         return -100000;
@@ -120,22 +124,37 @@ class SuggestionRow final : public InputArea {
         setOnCancel([this] { paint(); });
     }
 
+    std::string_view glyphText() const { return glyph->text(); }
+    bool samePreview(Match value) const { return kind == value.kind && glyphText() == value.glyph; }
+
     void bind(Match value, bool selected) {
-        if (bound.glyph != value.glyph || bound.shortcode != value.shortcode ||
-            bound.name != value.name)
-            dispatchCancel();
-        bound = value;
-        active = selected;
-        glyph->setText(value.glyph);
-        if (shortcodeValue != value.shortcode) {
-            shortcodeValue = value.shortcode;
-            caption.clear();
-            caption += ':';
-            caption += value.shortcode;
-            caption += ':';
-            shortcode->setText(caption);
+        bool changed = glyph->setText(value.glyph);
+        if (kind != value.kind) {
+            kind = value.kind;
+            styleGlyph();
+            changed = true;
         }
-        name->setText(value.name);
+        if (kind == MatchKind::Character) {
+            changed |= shortcode->setText(value.name);
+            changed |= name->setText(value.shortcode);
+        } else {
+            if (caption.empty() ||
+                std::string_view(caption).substr(1, caption.size() - 2) != value.shortcode) {
+                caption.clear();
+                caption += ':';
+                caption += value.shortcode;
+                caption += ':';
+            }
+            changed |= shortcode->setText(caption);
+            changed |= name->setText(value.name);
+        }
+        if (changed)
+            dispatchCancel();
+        setSelected(selected);
+    }
+
+    void setSelected(bool selected) {
+        active = selected;
         paint();
     }
 
@@ -149,14 +168,12 @@ class SuggestionRow final : public InputArea {
             if (label->font().features != font.features)
                 label->setFontFeatures(font.features);
         }
-        glyph->setFontSize(24 * zoom);
+        styleGlyph();
         shortcode->setFontSize(13 * zoom);
         name->setFontSize(11 * zoom);
         paint();
         markLayoutDirty();
     }
-
-    Match bound{};
 
   protected:
     LayoutSize doMeasure(Renderer &, const LayoutConstraints &constraints) override {
@@ -165,6 +182,24 @@ class SuggestionRow final : public InputArea {
     }
     void doLayout(Renderer &renderer) override {
         background->setSize(width(), height());
+        if (kind == MatchKind::Face) {
+            const float pad = 8 * zoom;
+            const float inner = std::max(0.f, width() - 2 * pad);
+            glyph->setMaxWidth(inner);
+            shortcode->setMaxWidth(inner);
+            glyph->measure(renderer);
+            shortcode->measure(renderer);
+            const float nameX = std::min(inner, shortcode->width() + 6 * zoom);
+            name->setMaxWidth(inner - nameX);
+            name->measure(renderer);
+            const float captionHeight = std::max(shortcode->height(), name->height());
+            const float y = (height() - glyph->height() - captionHeight) / 2;
+            glyph->setPosition(pad, y);
+            const float captionY = y + glyph->height();
+            shortcode->setPosition(pad, captionY + (captionHeight - shortcode->height()) / 2);
+            name->setPosition(pad + nameX, captionY + (captionHeight - name->height()) / 2);
+            return;
+        }
         const float textX = 48 * zoom;
         const float textWidth = std::max(0.f, width() - textX - 8 * zoom);
         glyph->setMaxWidth(34 * zoom);
@@ -181,6 +216,8 @@ class SuggestionRow final : public InputArea {
     }
 
   private:
+    void styleGlyph() { glyph->setFontSize((kind == MatchKind::Face ? 16 : 24) * zoom); }
+
     void paint() {
         const bool highlight = active || pressed();
         const bool hover = hovered() && !highlight;
@@ -207,8 +244,8 @@ class SuggestionRow final : public InputArea {
     }
     RectNode *background;
     Label *glyph, *shortcode, *name;
-    std::string_view shortcodeValue;
     std::string caption;
+    MatchKind kind = MatchKind::Emoji;
     float zoom = 1;
     bool active = false;
 };
@@ -223,11 +260,15 @@ struct Catalog::Impl {
             return {glyph, aliases.empty() ? std::string_view(shortcode) : aliases.front(), name};
         }
     };
+    struct Results {
+        std::array<Match, maxResults> matches{};
+        std::size_t count = 0;
+        std::string raw;
+        bool valid = false;
+    };
     std::vector<Entry> entries;
-    std::array<Match, maxResults> results{};
-    std::size_t count = 0;
-    std::string cachedRaw, query;
-    bool cached = false;
+    Results reactions, composer;
+    std::string query;
 
     Impl() {
         const auto path = paths::assetPath("emoji.json");
@@ -259,7 +300,8 @@ struct Catalog::Impl {
         }
     }
 
-    std::span<const Match> matches(std::string_view raw) {
+    std::span<const Match> matches(std::string_view raw, Results &cache, bool includeFaces) {
+        auto &[results, count, cachedRaw, cached] = cache;
         if (cached && cachedRaw == raw)
             return {results.data(), count};
         cachedRaw = raw;
@@ -288,8 +330,21 @@ struct Catalog::Impl {
         struct Scored {
             int score;
             const Entry *entry;
+            const Match *face = nullptr;
         };
         std::array<Scored, maxResults> best{};
+        const auto rank = [&](Scored candidate) {
+            std::size_t at = 0;
+            // Source order is the stable tie-breaker, independent of hash iteration or locale.
+            while (at < count && best[at].score >= candidate.score)
+                ++at;
+            if (at == maxResults)
+                return;
+            count = std::min(count + 1, maxResults);
+            for (std::size_t next = count - 1; next > at; --next)
+                best[next] = best[next - 1];
+            best[at] = candidate;
+        };
         // ponytail: scan the fixed 1,913-entry catalog only when the query changes; keep just eight
         // winners.
         for (const auto &entry : entries) {
@@ -304,28 +359,30 @@ struct Catalog::Impl {
                 consider(alias, 200);
             for (const auto &keyword : entry.keywords)
                 consider(keyword, 0);
-            if (score <= -100000)
-                continue;
-            std::size_t at = 0;
-            // Source order is the stable tie-breaker, independent of hash iteration or locale.
-            while (at < count && best[at].score >= score)
-                ++at;
-            if (at == maxResults)
-                continue;
-            count = std::min(count + 1, maxResults);
-            for (std::size_t next = count - 1; next > at; --next)
-                best[next] = best[next - 1];
-            best[at] = {score, &entry};
+            if (score > -100000)
+                rank({score, &entry});
         }
+        if (includeFaces)
+            for (const auto &face : symbols::faces())
+                if (face.shortcode.starts_with(query)) {
+                    const int score = face.shortcode == query ? std::numeric_limits<int>::max()
+                                                              : exactTermScore - 1;
+                    rank({score, nullptr, &face});
+                }
         for (std::size_t i = 0; i < count; ++i)
-            results[i] = best[i].entry->match();
+            results[i] = best[i].face ? *best[i].face : best[i].entry->match();
         return {results.data(), count};
     }
 };
 
 Catalog::Catalog() : impl_(std::make_unique<Impl>()) {}
 Catalog::~Catalog() = default;
-std::span<const Match> Catalog::matches(std::string_view query) { return impl_->matches(query); }
+std::span<const Match> Catalog::matches(std::string_view query) {
+    return impl_->matches(query, impl_->reactions, false);
+}
+std::span<const Match> Catalog::composerMatches(std::string_view colonQuery) {
+    return impl_->matches(colonQuery, impl_->composer, true);
+}
 std::size_t Catalog::size() const { return impl_->entries.size(); }
 
 struct CompletionView::Impl {
@@ -394,7 +451,7 @@ void CompletionView::setMatches(std::span<const Match> matches, std::size_t sele
     const auto nextSelected = count ? std::min(selected, count - 1) : 0;
     bool changed = count != state.count;
     for (std::size_t i = 0; i < count; ++i)
-        changed = changed || state.rows[i]->bound.glyph != matches[i].glyph;
+        changed = changed || !state.rows[i]->samePreview(matches[i]);
     if (changed)
         cancelPresses(*state.scroll);
     for (std::size_t i = 0; i < maxResults; ++i) {
@@ -414,6 +471,23 @@ void CompletionView::setMatches(std::span<const Match> matches, std::size_t sele
     if (!count)
         setVisible(false);
     state.place();
+}
+
+void CompletionView::setSelected(std::size_t selected) {
+    auto &state = *impl_;
+    if (!state.count)
+        return;
+    selected = std::min(selected, state.count - 1);
+    if (selected == state.selected)
+        return;
+    state.rows[state.selected]->setSelected(false);
+    state.selected = selected;
+    state.rows[selected]->setSelected(true);
+    state.scroll->requestScrollIntoView(state.rows[selected]);
+}
+
+std::string_view CompletionView::glyphAt(std::size_t index) const {
+    return index < impl_->count ? impl_->rows[index]->glyphText() : std::string_view{};
 }
 
 void CompletionView::setAnchor(LayoutRect anchor, LayoutRect viewport, float scale,

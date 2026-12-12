@@ -53,6 +53,7 @@ inline const auto &bindingCommands() {
             {"unpin-buffer", {"Unpin chat", "", Other}},
             {"send", {"Send message", "RET", Messaging}},
             {"newline", {"Insert newline", "S-RET", Messaging}},
+            {"insert-text", {"Insert text…", "", Messaging}},
             {"beginning-of-line", {"Beginning of line", "C-a", Cursor}},
             {"end-of-line", {"End of line", "", Cursor}},
             {"backward-char", {"Previous character", "C-b", Cursor}},

@@ -344,6 +344,7 @@ void registerFonts() {
             files.increment(error);
         }
     }
+    text::registerFontFile(paths::assetPath("face-font/BlastIRCFaces-Regular.otf"));
 }
 
 // Disconnect observers before their scene owners unwind, including on compositor/renderer failure.

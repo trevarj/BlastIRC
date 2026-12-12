@@ -68,6 +68,9 @@ class People final : public Node {
     void setInteractionMode(SidebarMode mode, const std::function<void(Node &)> &retire);
     void remapBuffer(std::string_view oldId, std::string_view newId);
 
+  protected:
+    void doLayout(Renderer &) override;
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

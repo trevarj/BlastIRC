@@ -926,8 +926,8 @@ struct Ui::Impl {
     std::map<std::string, bool> mediaBufferFools;
     std::uint64_t sourceJumpRevision = 0;
     std::string mediaBuffer;
-    MaterialNode *backdrop = nullptr, *peopleMaterial = nullptr;
-    Box *topbarDivider = nullptr, *footerDivider = nullptr;
+    MaterialNode *backdrop = nullptr;
+    Box *peopleSurface = nullptr, *topbarDivider = nullptr, *footerDivider = nullptr;
     AppLogo *logo = nullptr;
     InputArea *titleMove = nullptr;
     InputArea *applicationMenu = nullptr;
@@ -1245,9 +1245,8 @@ struct Ui::Impl {
                                       "global-mentions");
         readAllButton = topbarButton("check-check", "Mark all read — all buffers on every network",
                                      "topbar-mark-all-read", "mark-all-read");
-        peopleMaterial =
-            static_cast<MaterialNode *>(scene->addChild(std::make_unique<MaterialNode>()));
-        peopleMaterial->setHitTestVisible(false);
+        peopleSurface = static_cast<Box *>(scene->addChild(std::make_unique<Box>()));
+        peopleSurface->setHitTestVisible(false);
         rail = static_cast<ServerRail *>(scene->addChild(std::make_unique<ServerRail>(
             model, callback, [this](Node &row, InputArea *replacement) {
                 retireSubtreePointerCapture(row);
@@ -4836,10 +4835,17 @@ void Ui::Impl::layoutPanels(WorkspaceRect area, float railWidth, float navigatio
     people->setInteractionMode(peopleMode, retireExpandedControl);
     people->setHitTestVisible(peopleVisible);
     people->setExcludeSubtreeFromTabOrder(!peopleVisible);
-    peopleMaterial->setVisible(peopleVisible);
-    if (peopleVisible)
-        place(*peopleMaterial, peopleRect);
-    peopleMaterial->sync();
+    peopleSurface->setVisible(peopleVisible);
+    if (peopleVisible) {
+        place(*peopleSurface, peopleRect);
+        peopleSurface->setFill(themeSurfaceColor("surface_container_low"));
+        peopleSurface->setRadius(themeCornerRadius());
+        if (peopleMode == SidebarMode::Compact)
+            peopleSurface->setBorder(withAlpha(themeForegroundColor("outline_variant"), .6f),
+                                     themeScale());
+        else
+            peopleSurface->clearBorder();
+    }
 }
 
 void Ui::Impl::drainPending() {

@@ -2798,9 +2798,10 @@ struct People::Impl final : VirtualListAdapter {
     Model &model;
     std::function<void(std::string)> execute;
     std::function<void(SidebarMenuInvocation)> menu;
-    Label *heading = nullptr, *empty = nullptr;
-    Flex *header = nullptr;
+    Label *heading = nullptr, *count = nullptr, *empty = nullptr;
+    Node *header = nullptr;
     LucideIcon *peopleIcon = nullptr;
+    RectNode *divider = nullptr;
     InputArea *navigation = nullptr;
     VirtualListView *list = nullptr;
     std::map<std::string, Member> members;
@@ -2822,16 +2823,22 @@ struct People::Impl final : VirtualListAdapter {
     Impl(People &node, Model &value, std::function<void(std::string)> command,
          std::function<void(SidebarMenuInvocation)> contextMenu)
         : owner(node), model(value), execute(std::move(command)), menu(std::move(contextMenu)) {
-        header = child<Flex>(owner);
-        header->setDirection(FlexDirection::Horizontal);
-        header->setAlign(FlexAlign::Center);
+        header = child<Node>(owner);
         peopleIcon = child<LucideIcon>(*header, "users");
         peopleIcon->setHitTestVisible(false);
         heading = child<Label>(*header);
-        heading->setFlexGrow(1);
-        heading->setMaxLines(1);
-        heading->setUseMarkup(false);
-        heading->setHitTestVisible(false);
+        heading->setText("People");
+        count = child<Label>(*header);
+        count->setText("0 members");
+        for (auto *label : {heading, count}) {
+            label->setMaxLines(1);
+            label->setEllipsize(TextEllipsize::End);
+            label->setUseMarkup(false);
+            label->setHitTestVisible(false);
+            label->setBaselineMode(LabelBaselineMode::TextFixedHeight);
+        }
+        divider = child<RectNode>(*header);
+        divider->setHitTestVisible(false);
         navigation = child<InputArea>(owner);
         navigation->setFocusable(true);
         navigation->setRetainsFocusOnPointerRelease(true);
@@ -2983,6 +2990,20 @@ struct People::Impl final : VirtualListAdapter {
             channel ? std::span<const Nick>(found->second.nicks) : std::span<const Nick>{};
         const auto emptyText = channel ? "No members are loaded for this channel."
                                        : "Select a channel to see its members.";
+        const bool expanded = mode == SidebarMode::Expanded;
+        const auto &headerFont = themeMessageFont();
+        if (expanded && (presentationChanged || zoom != scale || count->font() != headerFont)) {
+            for (auto *label : {heading, count}) {
+                if (label->font().family != headerFont.family)
+                    label->setFontFamily(headerFont.family);
+                if (label->font().features != headerFont.features)
+                    label->setFontFeatures(headerFont.features);
+                label->setFontWeight(label == heading
+                                         ? std::max(headerFont.weight, FontWeight::SemiBold)
+                                         : headerFont.weight);
+                label->setFontSize((label == heading ? 14.f : 11.f) * scale);
+            }
+        }
         const auto &settings = model.settings;
         const auto &font = themeUiFont();
         const auto revision = themeRevision();
@@ -3132,6 +3153,8 @@ struct People::Impl final : VirtualListAdapter {
                     list->scrollToIndex(std::size_t(selected - order.begin()));
             }
             list->notifyDataChanged();
+            count->setText(std::to_string(order.size()) +
+                           (order.size() == 1 ? " member" : " members"));
         }
         if (stylingChanged) {
             zoom = scale;
@@ -3147,37 +3170,67 @@ struct People::Impl final : VirtualListAdapter {
         }
         if (changed)
             list->markLayoutDirty();
-        const bool expanded = mode == SidebarMode::Expanded;
-        const float padding = (expanded ? 8.f : 4.f) * scale;
-        const float verticalPadding = padding;
         header->setVisible(expanded);
         header->setExcludeSubtreeFromTabOrder(!expanded);
         list->scrollView().setScrollbarVisible(expanded);
         list->scrollView().setReserveScrollbarGutter(expanded);
-        const float extent = std::max(32.f, 32 * scale);
-        header->setPosition(padding, verticalPadding);
-        header->setSize(std::max(0.f, width - 2 * padding), extent);
-        header->setGap(6 * scale);
-        peopleIcon->setSize(18 * scale, 18 * scale);
-        const auto ink = themePairedForeground(themeConversationBackdrop(),
-                                               themeForegroundColor("on_surface_variant"));
-        peopleIcon->setColor(ink);
-        heading->setText(std::to_string(order.size()) + " members");
-        labelFont(*heading, 12 * scale);
-        heading->setColor(ink);
-        heading->setMaxWidth(std::max(0.f, width - 2 * padding - 24 * scale));
-        const float top = verticalPadding + (expanded ? extent + 4 * scale : 0);
-        navigation->setPosition(padding, top);
-        navigation->setSize(std::max(0.f, width - 2 * padding),
-                            std::max(0.f, height - top - verticalPadding));
-        list->setSize(navigation->width(), navigation->height());
         list->setContentScale(scale);
+        const auto backdrop = themeConversationBackdrop();
+        const auto ink = themePairedForeground(backdrop, themeForegroundColor("on_surface_variant"));
+        if (expanded) {
+            const auto titleInk = themePairedForeground(backdrop, themeForegroundColor("on_surface"));
+            heading->setColor(titleInk);
+            count->setColor(ink == titleInk
+                                ? themePairedForeground(backdrop, lerpColor(titleInk, backdrop, .18f))
+                                : ink);
+            peopleIcon->setColor(ink);
+            RoundedRectStyle dividerStyle;
+            dividerStyle.fill = withAlpha(themeColor("outline_variant"), .25f * themeSurfaceAlpha());
+            divider->setStyle(dividerStyle);
+        }
         empty->setVisible(expanded && order.empty());
         empty->setText(emptyText);
         labelFont(*empty, 13 * scale);
         empty->setColor(ink);
+    }
+
+    void layout(Renderer &renderer) {
+        const bool expanded = mode == SidebarMode::Expanded;
+        const float padding = (expanded ? 8.f : 4.f) * zoom;
+        const float width = std::max(0.f, owner.width() - 2 * padding);
+        const float height = owner.height();
+        float top = padding;
+        if (expanded) {
+            const float extent = std::max(32.f, 32 * zoom);
+            const float identityHeight = std::max(
+                24 * zoom, renderer.fontRowExtent(heading->fontSize(), heading->font()));
+            const float headerHeight = std::min(
+                height, std::max(extent + (height < 360 * zoom ? 0.f : 2 * zoom),
+                                 identityHeight + 4 * zoom));
+            const float iconExtent = 18 * zoom;
+            const float titleX = iconExtent + 6 * zoom;
+            header->setPosition(padding, 0);
+            header->setSize(width, headerHeight);
+            peopleIcon->setPosition(0, (headerHeight - iconExtent) / 2);
+            peopleIcon->setSize(iconExtent, iconExtent);
+            heading->setMaxWidth(std::max(1.f, width - titleX));
+            heading->measure(renderer);
+            heading->setPosition(titleX, (headerHeight - heading->height()) / 2);
+            const float countX = titleX + heading->width() + 6 * zoom;
+            count->setMaxWidth(std::max(1.f, width - countX));
+            count->measure(renderer);
+            const float baseline = heading->y() + heading->baselineOffset();
+            count->setPosition(countX, baseline - count->baselineOffset());
+            const float dividerHeight = std::min(1.f, headerHeight);
+            divider->setPosition(0, headerHeight - dividerHeight);
+            divider->setSize(width, dividerHeight);
+            top = std::max(headerHeight, padding + extent) + 4 * zoom;
+        }
+        navigation->setPosition(padding, top);
+        navigation->setSize(width, std::max(0.f, height - top - padding));
+        list->setSize(navigation->width(), navigation->height());
         empty->setPosition(padding, top);
-        empty->setMaxWidth(std::max(0.f, width - 2 * padding));
+        empty->setMaxWidth(width);
     }
 };
 
@@ -3187,6 +3240,10 @@ People::People(Model &model, std::function<void(std::string)> execute,
     setClipChildren(true);
 }
 People::~People() = default;
+void People::doLayout(Renderer &renderer) {
+    impl_->layout(renderer);
+    Node::doLayout(renderer);
+}
 void People::sync(std::string_view focusedBuffer, float width, float height, float scale,
                   SidebarMode effectiveMode) {
     impl_->sync(focusedBuffer, width, height, scale, effectiveMode);

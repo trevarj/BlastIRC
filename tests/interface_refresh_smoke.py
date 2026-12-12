@@ -4015,6 +4015,10 @@ def run_avatar_alignment(ctx):
     artifact.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
     with ExitStack() as stack:
         nick = 'morganw'
+        nick_colors = {nick: '#F4DE5B', ctx['own_nick']: '#6EE9DA'}
+        _refresh_restart(ctx, 'nick_colors',
+                         {json.dumps(name): json.dumps(color) for name, color in nick_colors.items()},
+                         focus=ctx['channel_id'])
         guest = stack.enter_context(gui.fixtures.BootstrapClient(
             dict(ctx['lab'].endpoints['direct'], nick=nick, username=nick),
             ctx['lab'].ca_file, authenticate=False))
@@ -4067,35 +4071,44 @@ def run_avatar_alignment(ctx):
                 region = (round(x), max(round(y), marker[1] - round(44 * scale * message_scale)),
                           round(x + width), marker[1])
                 label = f'avatar-alignment-{message_scale}-{"own" if own else "incoming"}'
-                # The pill is the isolated flat rounded fill above this body.
-                # Reuse native chip extraction; its ink bounds are measured
-                # before OCR and include the descender in the actual nickname.
                 result = {'message_scale': message_scale, 'own': own, 'nick': sender, 'marker': marker}
                 try:
-                    words, chip = _policy_chip_words(ctx, image, region,
-                        round(16 * scale * message_scale), label, either_ink=True, minimum_fill=.5)
-                    fill_box, ink_box = chip['fill_box'], chip['native_ink_box']
-                    top_gap = ink_box[1] - fill_box[1]
-                    bottom_gap = fill_box[3] - ink_box[3]
-                    glyph_ok = abs(top_gap - bottom_gap) <= max(1, round(scale))
-                    result = {'message_scale': message_scale, 'own': own, 'nick': sender,
-                              'marker': marker, 'chip': chip,
-                              'glyph_top_gap': top_gap, 'glyph_bottom_gap': bottom_gap,
-                              'glyph_centered': glyph_ok}
-                    if not glyph_ok:
-                        failures.append(label + ': nickname ink is not centered in pill')
+                    sample_y = marker[1] - 1
+                    left = right = (marker[0] + marker[2]) // 2
+                    fill = raster.getpixel((left, sample_y))
+                    while left > region[0] and raster.getpixel((left - 1, sample_y)) == fill:
+                        left -= 1
+                    while right < region[2] and raster.getpixel((right, sample_y)) == fill:
+                        right += 1
+                    sample_x = (left + right) // 2
+                    top = sample_y
+                    while top > region[1] and raster.getpixel((sample_x, top - 1)) == fill:
+                        top -= 1
+                    header = raster.crop((left, top, right, marker[1]))
+                    foreground = bytes.fromhex(nick_colors[sender][1:])
+                    distance = sum((a - b) ** 2 for a, b in zip(foreground, fill))
+                    assert distance > 0, ('Missing bubble surface contrast', fill, foreground)
+                    pixels = [255 if sum((a - b) ** 2 for a, b in zip(pixel, foreground)) <
+                              distance * .25 else 0 for pixel in header.getdata()]
+                    mask = Image.new('L', header.size)
+                    mask.putdata(pixels)
+                    bounds = mask.getbbox()
+                    assert bounds, ('No native nickname ink above the body marker', region, fill)
+                    l, t, r, b = bounds
+                    assert 0 < pixels.count(255) < (r - l) * (b - t) * .65, (
+                        'Expected glyph ink, not a filled nickname plate', bounds)
+                    ink_box = (left + l, top + t, left + r, top + b)
+                    result['nickname_ink_box'] = ink_box
                     # Sprite fuses are thin and above the body. Broad painted
                     # rows isolate the visible shell, rather than its square
                     # scene node or fuse-inclusive whole-image rectangle.
                     avatar_size = round(32 * scale)
-                    # Register the avatar lane to the actual badge edge;
-                    # the conversation allocation includes extra pane gutters.
                     if own:
-                        lane_left, lane_right = round(fill_box[2] + 20 * scale), round(fill_box[2] + 56 * scale)
+                        lane_left, lane_right = round(ink_box[2] + 20 * scale), round(ink_box[2] + 56 * scale)
                     else:
-                        lane_left, lane_right = round(fill_box[0] - 56 * scale), round(fill_box[0] - 20 * scale)
-                    lane = (lane_left, max(round(y), fill_box[1] - avatar_size),
-                            lane_right, min(image['height'], fill_box[3] + avatar_size))
+                        lane_left, lane_right = round(ink_box[0] - 56 * scale), round(ink_box[0] - 20 * scale)
+                    lane = (lane_left, max(round(y), ink_box[1] - avatar_size),
+                            lane_right, min(image['height'], ink_box[3] + avatar_size))
                     avatar = raster.crop(lane)
                     canvas = max(avatar.getcolors(avatar.width * avatar.height), key=lambda item: item[0])[1]
                     rows = []
@@ -4117,20 +4130,20 @@ def run_avatar_alignment(ctx):
                         if not groups or row != groups[-1][-1] + 1:
                             groups.append([])
                         groups[-1].append(row)
-                    chip_center = (fill_box[1] + fill_box[3]) / 2
+                    ink_center = (ink_box[1] + ink_box[3]) / 2
                     group = max(groups, key=lambda values: sum(len(rows[row]) for row in values))
                     body_center = lane[1] + (group[0] + group[-1] + 1) / 2
                     body_height = group[-1] - group[0] + 1
                     # The BODY layer includes a small cap above the broad shell;
                     # allow that measured 4/96-tile difference, not a full fuse.
                     tolerance = max(2, round(avatar_size * 4 / 96) + 1)
-                    avatar_ok = body_height >= 6 * scale and abs(body_center - chip_center) <= tolerance
+                    avatar_ok = body_height >= 6 * scale and abs(body_center - ink_center) <= tolerance
                     result.update(avatar_lane=lane, avatar_body_rows=[lane[1] + group[0],
                                   lane[1] + group[-1] + 1], avatar_body_center=body_center,
-                                  chip_center=chip_center, avatar_tolerance=tolerance,
+                                  nickname_ink_center=ink_center, avatar_tolerance=tolerance,
                                   avatar_centered=avatar_ok)
                     if not avatar_ok:
-                        failures.append(label + ': visible avatar body is not centered on badge')
+                        failures.append(label + ': visible avatar body is not centered on nickname ink')
                 except AssertionError as error:
                     result['measurement_error'] = str(error)
                     failures.append(label + ': ' + str(error))

@@ -2709,47 +2709,32 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
     for (const auto &[rendered, nick, expected] :
          {std::tuple{incoming, "Alice", Color{112.f / 255, 192.f / 255, 1, 1}},
           std::tuple{outgoing, "Me", Color{230.f / 255, 184.f / 255, 106.f / 255, 1}}}) {
-        auto *chip = plainText(rendered.content, nick);
-        assert(chip);
+        auto *author = plainText(rendered.content, nick);
+        assert(author && author->color() == expected);
         auto *footer = bubbleFooter(rendered.content, zoom);
-        assert(footer && footer->fontSize() < chip->fontSize() &&
-               chip->fontSize() < rendered.text.fontSize());
+        assert(footer && footer->fontSize() < author->fontSize() &&
+               author->fontSize() < rendered.text.fontSize());
         auto authorFont = blast::themeMessageFont();
-        authorFont.weight = FontWeight::SemiBold;
-        assert(chip->font() == authorFont);
+        authorFont.weight = FontWeight::Bold;
+        assert(author->font() == authorFont);
         assert(footer->font().family == blast::themeMessageFont().family);
         assert(footer->font().weight == blast::themeMessageFont().weight);
         assert(footer->font().features.ends_with("tnum=1"));
-        near(chip->fontSize(), 14 * zoom);
+        near(author->fontSize(), 14 * zoom);
         near(footer->fontSize(), 12 * zoom);
-        const auto foreground = readableTextColorForBackground(expected);
-        near(chip->color().r, foreground.r);
-        near(chip->color().g, foreground.g);
-        near(chip->color().b, foreground.b);
-        near(chip->color().a, 1);
-        RectNode *background = nullptr;
         for (const auto &child : rendered.content.children())
-            if (auto *rect = dynamic_cast<RectNode *>(child.get());
-                rect && rect->style().fill == expected)
-                background = rect;
-        assert(background);
-        float chipX, chipY, bodyX, bodyY;
-        Node::absolutePosition(chip, chipX, chipY);
-        Node::absolutePosition(&rendered.fragment, bodyX, bodyY);
+            if (const auto *rect = dynamic_cast<RectNode *>(child.get()))
+                assert(!rect->visible() || rect->style().fill != expected);
         const auto measured =
-            renderer.measureText(chip->text(), chip->fontSize(), chip->font(), chip->maxWidth(), 1,
-                                 chip->textAlign(), chip->ellipsize(), false);
+            renderer.measureText(author->text(), author->fontSize(), author->font(),
+                                 author->maxWidth(), 1, author->textAlign(), author->ellipsize());
         const auto natural =
-            renderer.measureText(chip->text(), chip->fontSize(), chip->font(), 0, 1);
+            renderer.measureText(author->text(), author->fontSize(), author->font(), 0, 1);
         // Short native labels retain every glyph, not an ellipsis caused by a fractional limit.
         near(measured.width, natural.width);
-        assert(chipY + measured.bottom <= bodyY + .02f);
-        float backgroundX, backgroundY;
-        Node::absolutePosition(background, backgroundX, backgroundY);
-        assert(chipX + measured.inkLeft >= backgroundX - .02f &&
-               chipX + measured.inkRight <= backgroundX + background->width() + .02f);
-        assert(chipY + measured.inkTop >= backgroundY - .02f &&
-               chipY + measured.inkBottom <= backgroundY + background->height() + .02f);
+        const auto ink = nativeTextInk(renderer, *author);
+        assert(ink.y + ink.height <= sceneBounds(rendered.body).y + .02f);
+        containedBounds(ink, sceneBounds(*bubbleSurface(rendered)));
     }
     assert(grouped.row.height() < incoming.row.height());
     const auto action = body(view, "ActionOne");
@@ -7339,27 +7324,10 @@ void bubbleNickBoundaries(TranscriptTestRenderer &renderer) {
                                 Node::absolutePosition(surface, sx, sy);
                                 assert(x + bounded.inkLeft >= sx - .02f &&
                                        x + bounded.inkRight <= sx + surface->width() + .02f);
-                                RectNode *chip = nullptr;
                                 const auto control = sceneBounds(*label);
-                                for (const auto &child : rendered.content.children())
-                                    if (auto *rect = dynamic_cast<RectNode *>(child.get());
-                                        rect && rect->visible() && rect->style().fill.a > 0 &&
-                                        roundedCorners(rect->style().radius)) {
-                                        const auto bounds = sceneBounds(*rect);
-                                        if (bounds.x <= control.x + .02f &&
-                                            bounds.y <= control.y + .02f &&
-                                            bounds.x + bounds.width >=
-                                                control.x + control.width - .02f &&
-                                            bounds.y + bounds.height >= control.y - .02f) {
-                                            assert(!chip);
-                                            chip = rect;
-                                        }
-                                    }
-                                assert(chip);
-                                const auto chipBounds = sceneBounds(*chip);
                                 const auto inkBounds = nativeTextInk(renderer, *text);
-                                near(inkBounds.y + inkBounds.height * .5f,
-                                     chipBounds.y + chipBounds.height * .5f);
+                                const float center = control.y + control.height * .5f;
+                                near(inkBounds.y + inkBounds.height * .5f, center);
                                 if (((nick == "morganw" && !own) || (nick == "primary" && own)) &&
                                     avatars && sentence == "Hi" && width == 800 * zoom)
                                     for (const auto &[dpr, phase] :
@@ -7369,28 +7337,22 @@ void bubbleNickBoundaries(TranscriptTestRenderer &renderer) {
                                           std::pair{2.f, .5f}, std::pair{2.f, .75f}}) {
                                         const auto painted =
                                             renderer.paintedGlyphInk(*text, phase, dpr);
-                                        const float center =
-                                            chipBounds.y + chipBounds.height * .5f + phase;
                                         const bool centered =
                                             std::abs(painted[1].y + painted[1].height * .5f -
-                                                     center) <= .5f / dpr + .001f;
+                                                     (center + phase)) <= .5f / dpr + .001f;
                                         if (!centered) {
-                                            const auto labelBounds = sceneBounds(*label);
                                             std::fprintf(
                                                 stderr,
                                                 "nick raster nick=%s family=%s weight=%d ui=%g "
                                                 "message=%g "
-                                                "size=%g DPR=%g phase=%g pill=[%g,%g] "
-                                                "label=[%g,%g] "
+                                                "size=%g DPR=%g phase=%g label=[%g,%g] "
                                                 "ink=[%g,%g] layoutBaseline=%g labelBaseline=%g "
                                                 "origin=%g "
                                                 "alpha1=[%g,%g] alpha32=[%g,%g] alpha128=[%g,%g]\n",
                                                 nick.c_str(), text->font().family.c_str(),
                                                 int(text->fontWeight()), zoom, messageZoom,
-                                                text->fontSize(), dpr, phase, chipBounds.y + phase,
-                                                chipBounds.y + chipBounds.height + phase,
-                                                labelBounds.y + phase,
-                                                labelBounds.y + labelBounds.height + phase,
+                                                text->fontSize(), dpr, phase, control.y + phase,
+                                                control.y + control.height + phase,
                                                 bounded.inkTop, bounded.inkBottom,
                                                 bounded.layoutBaseline, label->baselineOffset(),
                                                 renderer.lastGlyphOriginY(), painted[0].y,
@@ -7410,10 +7372,11 @@ void bubbleNickBoundaries(TranscriptTestRenderer &renderer) {
                                     }
                                 assert(bool(avatar) == avatars);
                                 if (own)
-                                    near(chipBounds.x + chipBounds.width,
+                                    near(control.x + control.width,
                                          contentBounds.x + contentBounds.width);
                                 else if (!avatar || sceneBounds(*avatar).x < contentBounds.x - .02f)
-                                    near(chipBounds.x, contentBounds.x);
+                                    near(control.x, contentBounds.x);
+                                float availableWidth = contentBounds.width;
                                 if (avatar) {
                                     const auto bounds = sceneBounds(*avatar);
                                     assert(bounds.width > 0);
@@ -7421,29 +7384,18 @@ void bubbleNickBoundaries(TranscriptTestRenderer &renderer) {
                                     containedBounds(bounds, sceneBounds(rendered.row));
                                     near(bounds.y +
                                              bounds.height * blast::foundryAvatarBodyCenterY(nick),
-                                         chipBounds.y + chipBounds.height * .5f);
-                                    // Compact avatars share the author header; neither the whole
-                                    // chip nor its native focusable control may occupy the avatar's
-                                    // painted square.
-                                    const auto disjoint = [&](LayoutRect other) {
-                                        assert(bounds.x + bounds.width <= other.x + .02f ||
-                                               other.x + other.width <= bounds.x + .02f ||
-                                               bounds.y + bounds.height <= other.y + .02f ||
-                                               other.y + other.height <= bounds.y + .02f);
-                                    };
-                                    disjoint(chipBounds);
-                                    disjoint(control);
+                                         center);
+                                    assert(bounds.x + bounds.width <= control.x + .02f ||
+                                           control.x + control.width <= bounds.x + .02f);
                                     if (bounds.x >= contentBounds.x - .02f &&
-                                        bounds.x < contentBounds.x + contentBounds.width)
+                                        bounds.x < contentBounds.x + contentBounds.width) {
                                         near(bounds.x, contentBounds.x);
+                                        availableWidth -= bounds.width + 2 * zoom;
+                                    }
                                 }
                                 assert(text->fontSize() < rendered.text.fontSize());
-                                const float horizontalPadding = control.x - chipBounds.x;
-                                const bool compactAvatar =
-                                    avatar && sceneBounds(*avatar).x >= contentBounds.x - .02f;
-                                const float availableWidth =
-                                    compactAvatar ? chipBounds.width - 2 * horizontalPadding
-                                                  : contentBounds.width - 2 * horizontalPadding;
+                                assert(inkBounds.y + inkBounds.height <= contentBounds.y + .02f);
+                                availableWidth = std::floor(availableWidth + .02f);
                                 if (text->maxWidth() > 0)
                                     assert(text->maxWidth() <= availableWidth + .02f);
                                 if (nick.size() == 4 && width > 240.f)
@@ -7458,7 +7410,6 @@ void bubbleNickBoundaries(TranscriptTestRenderer &renderer) {
                                     assert(text->maxWidth() > 0);
                                     assert(bounded.width < natural.width);
                                 }
-                                containedBounds(nativeTextInk(renderer, *text), chipBounds);
                                 command.clear();
                                 InputDispatcher dispatcher;
                                 dispatcher.setSceneRoot(&view);
@@ -11442,8 +11393,22 @@ void friendAuthorIndicators(TranscriptTestRenderer &renderer) {
         assert(actorBounds.x + actorBounds.width <= badgeBounds.x + .02f);
         if (mode == 2)
             assert(badgeBounds.x + badgeBounds.width + 7.9f <= sceneBounds(rendered.body).x);
-        if (mode == 0)
+        if (mode == 0) {
             containedBounds(badgeBounds, sceneBounds(*bubbleSurface(rendered)));
+            for (const bool hovered : {false, true}) {
+                if (hovered) {
+                    dispatcher.pointerMotion(actorBounds.x + actorBounds.width * .5f,
+                                             actorBounds.y + actorBounds.height * .5f, 300);
+                    view.arrange(renderer, {17, 23, 700, 600});
+                }
+                const auto fill =
+                    blast::themeSurfaceFill(blast::themeMessageBackground(false, false, hovered));
+                const auto backdrop = lerpColor(blast::themeConversationBackdrop(), fill, fill.a);
+                assert(actor->color() == blast::nickTextColor(model, entry.nick, source.server,
+                                                              backdrop));
+                assert(glyph->color() == blast::themePairedForeground(backdrop, actor->color()));
+            }
+        }
         float x, y;
         Node::mapToScene(&rendered.fragment, 2, rendered.fragment.height() * .5f, x, y);
         dispatcher.pointerButton(x, y, BTN_LEFT, true, 301, 3010, false);
@@ -11467,18 +11432,28 @@ void friendAuthorIndicators(TranscriptTestRenderer &renderer) {
         arrange(); // Keep the following casemap-only refresh free of color-setting reflow.
         model.networks[source.server].caseMapping = "rfc1459";
         arrange(); // Friendship stays true, including in the source-backed aggregate.
-        const auto checkBadgeColor = [&] {
+        const auto checkBadgeColor = [&](Color nickInk) {
             auto *current = indicator();
             assert(current);
             const auto *nativeGlyph = find<GlyphNode>(*current);
-            auto *currentActor = plainText(body(view, "FriendBody").content, "[A]");
-            assert(nativeGlyph && currentActor && nativeGlyph->color() == currentActor->color());
+            const auto message = body(view, "FriendBody");
+            auto *currentActor = plainText(message.content, "[A]");
+            assert(nativeGlyph && currentActor && currentActor->color() == nickInk);
+            auto badgeInk = nickInk;
+            if (mode == 0) {
+                const auto *surface = dynamic_cast<blast::MaterialNode *>(bubbleSurface(message));
+                assert(surface);
+                const auto fill = renderer.materialFill(*surface);
+                const auto backdrop = lerpColor(blast::themeConversationBackdrop(), fill, fill.a);
+                badgeInk = blast::themePairedForeground(backdrop, nickInk);
+            }
+            assert(nativeGlyph->color() == badgeInk);
             assert(view.copySelection() && clipboard.clipboardText() == selected);
         };
-        checkBadgeColor();
+        checkBadgeColor(hex("#ffffff"));
         model.settings.nickColors["{a}"] = "#000000";
         arrange();
-        checkBadgeColor();
+        checkBadgeColor(hex("#000000"));
         if (mode == 4) {
             model.buffers.erase(source.id);
             model.mentionSources.clear();

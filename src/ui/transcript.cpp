@@ -918,11 +918,12 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     result.controlFont = 14 * result.scale;
     result.metadataFont = 14 * messageScale;
     if (result.bubbles) {
-        result.nickStyle = messagePrefixFont(false);
+        result.nickStyle = themeMessageFont();
+        result.nickStyle.weight = FontWeight::Bold;
         const auto nickStrut =
             renderer.measureText("Mg", result.metadataFont, result.nickStyle, 0, 1);
         result.nickLine = std::max(1.f, nickStrut.bottom - nickStrut.top);
-        result.nickHeader = result.nickLine + 2 * result.chipPaddingY() + 3 * result.scale;
+        result.nickHeader = result.nickLine + 5 * result.scale;
     }
     result.timeFont = 12 * messageScale;
     result.timeStyle = themeMessageFont();
@@ -1099,10 +1100,9 @@ struct TranscriptView::Impl {
         std::string previewUrl;
         float previewOffset = 0, previewHeight = 0;
         bool urlReplaced = false;
-        float authorWidth = 0, authorHeight = 0, authorHeader = 0, footerWidth = 0,
+        float authorWidth = 0, authorCenter = 0, authorHeader = 0, footerWidth = 0,
               footerOffset = 0, footerAscent = 0, footerHeight = 0, clockWidth = 0, clockHeight = 0,
               contentEnd = 0;
-        float authorOffset = 0;
         float prefixBaseline = 0, prefixAscent = 0, prefixHeight = 0;
         std::vector<Fragment> fragments;
         std::vector<VisualLine> lines;
@@ -1183,7 +1183,6 @@ struct TranscriptView::Impl {
         Label *nickChipText = nullptr;
         Glyph *friendBadge = nullptr;
         Image *actionMarker = nullptr;
-        bool ownNickChip = false;
         bool avatarSprite = false;
         TextNode *avatarInitial = nullptr;
         Spinner *statusSpinner = nullptr;
@@ -4442,28 +4441,23 @@ struct TranscriptView::Impl {
             row.quoteMarkup = ircMarkup(document);
         }
         row.contentWidth = bodyMax;
-        row.authorWidth = row.authorHeight = 0;
-        row.authorHeader = g.nickHeader;
-        row.authorOffset = 0;
-        if (g.bubbles && !row.grouped && !entry.presence) {
+        row.authorWidth = row.authorCenter = row.authorHeader = 0;
+        if (!collapsed && g.bubbles && g.nickVisible(row.grouped, entry.presence) && !emote) {
             const auto author =
                 renderer.measureText(entry.nick, g.metadataFont, g.nickStyle, 0, 1);
             // Match the native ink-centered Label's whole-pixel line box.
-            row.authorWidth = std::ceil(std::max(author.width, author.inkRight)) +
-                              2 * g.chipPadding() + friendExtent;
-            row.authorHeight = std::max(
+            row.authorWidth = std::ceil(std::max(author.width, author.inkRight));
+            const float authorHeight = std::max(
                 g.nickLine,
                 std::round(std::max(author.bottom - author.top, author.inkBottom - author.inkTop)));
-            row.authorHeader =
-                std::max(g.nickHeader, row.authorHeight + 2 * g.chipPaddingY() + 3 * g.scale);
-            if (g.avatars && !entry.action) {
+            row.authorCenter = authorHeight * .5f + g.scale;
+            if (g.avatars) {
                 const float size = g.metrics.avatarSize * g.scale;
-                const float chipHeight = row.authorHeight + 2 * g.chipPaddingY();
-                row.authorOffset =
-                    std::max(0.f, size * avatarBodyCenter(buffer, entry) - chipHeight * .5f);
-                row.authorHeader =
-                    std::max({row.authorHeader, size, row.authorOffset + chipHeight + 3 * g.scale});
+                row.authorCenter = std::max(row.authorCenter, size * avatarBodyCenter(buffer, entry));
+                row.authorHeader = size;
             }
+            row.authorHeader =
+                std::max(row.authorHeader, row.authorCenter + authorHeight * .5f + 4 * g.scale);
         }
         const bool footerClock = g.bubbles && !entry.presence && row.showClock;
         const bool status = g.bubbles && !entry.presence && sendIndicator(entry);
@@ -4502,7 +4496,7 @@ struct TranscriptView::Impl {
         else if (fitBubble) {
             float minimum = std::max(layout.width, naturalFooter);
             if (!row.grouped && !emote)
-                minimum = std::max(minimum, row.authorWidth + g.authorAvatarInset());
+                minimum = std::max(minimum, g.authorAvatarInset() + row.authorWidth + friendExtent);
             if (!row.quoteAuthor.empty()) {
                 auto authorFont = themeMessageFont();
                 authorFont.weight = FontWeight::Bold;
@@ -4946,7 +4940,6 @@ struct TranscriptView::Impl {
         slot.nickChipText = nullptr;
         slot.friendBadge = nullptr;
         slot.actionMarker = nullptr;
-        slot.ownNickChip = false;
         slot.avatarInitial = nullptr;
         slot.statusSpinner = nullptr;
         slot.statusCheck = nullptr;
@@ -5112,10 +5105,7 @@ struct TranscriptView::Impl {
                        ? c.width - metrics.inset * g.scale - metrics.avatarSize * g.scale
                        : g.leftInset(false),
                    entry.action ? top + (g.tight ? g.paddingY(false) : 0)
-                                : y + row.authorOffset +
-                                      (row.authorHeight + 2 * g.chipPaddingY() -
-                                       metrics.avatarSize * g.scale) *
-                                          .5f,
+                                : y + row.authorCenter - metrics.avatarSize * g.scale * .5f,
                    metrics.avatarSize * g.scale);
         if (!collapsed && ((g.channel && !entry.presence) || (entry.presence && row.showClock))) {
             const bool stacked = !notice && g.channel && !g.inlineChannel && !stackedEmote;
@@ -5165,7 +5155,6 @@ struct TranscriptView::Impl {
                         g.inlineChannel ? std::max(0.f, width - clusterWidth) : 0;
                     const float nameX = clusterX + avatarInset + marker;
                     if (ownPill) {
-                        slot.ownNickChip = true;
                         const float chipHeight =
                             std::min(row.prefixHeight, g.metadataHeader + 2 * g.chipPaddingY());
                         slot.nickChip = rectangle(
@@ -5188,17 +5177,17 @@ struct TranscriptView::Impl {
                                                                g.actionMarkerSize(), ink[0]);
                     auto *name = label(
                         *area, text, nameX + chipPadding, 0, textWidth, nickSize,
-                        slot.ownNickChip ? themeForegroundColor("on_primary") : ink[0], actorFont);
+                        ownPill ? themeForegroundColor("on_primary") : ink[0], actorFont);
                     name->setMinWidth(textWidth);
                     name->setTextAlign(g.inlineChannel ? TextAlign::End : TextAlign::Start);
                     name->measure(renderer);
-                    if (slot.ownNickChip) {
+                    if (ownPill) {
                         name->setBaselineMode(LabelBaselineMode::InkCentered);
                         name->measure(renderer);
                     }
                     name->setPosition(nameX + chipPadding,
-                                      slot.ownNickChip ? (row.prefixHeight - name->height()) * .5f
-                                                       : row.prefixAscent - name->baselineOffset());
+                                      ownPill ? (row.prefixHeight - name->height()) * .5f
+                                              : row.prefixAscent - name->baselineOffset());
                     if (avatarSize > 0 && stacked) {
                         avatar(renderer, slot, entry, left,
                                area->y() + g.stackedAvatarY(row.prefixHeight), avatarSize);
@@ -5206,9 +5195,8 @@ struct TranscriptView::Impl {
                         const auto ink =
                             renderer.measureText(text, nickSize, actorFont, textLimit, 1);
                         const float center =
-                            slot.ownNickChip
-                                ? row.prefixHeight * .5f
-                                : row.prefixAscent + (ink.inkTop + ink.inkBottom) * .5f;
+                            ownPill ? row.prefixHeight * .5f
+                                    : row.prefixAscent + (ink.inkTop + ink.inkBottom) * .5f;
                         avatar(renderer, slot, entry, left + clusterX,
                                area->y() + center - avatarSize * .5f, avatarSize);
                     }
@@ -5298,33 +5286,26 @@ struct TranscriptView::Impl {
         }
         if (!collapsed && !row.grouped && g.bubbles && !entry.presence && !entry.action) {
             const auto &author = entry.nick;
-            const auto color =
-                withAlpha(nickColor(model, entry.nick, sourceServer(buffer, entry)), 1.f);
-            const float chipWidth =
-                std::min(std::max(1.f, row.contentWidth - g.authorAvatarInset()), row.authorWidth);
-            const float authorX =
-                entry.own ? x + row.contentWidth - chipWidth : x + g.authorAvatarInset();
-            slot.nickChip =
-                rectangle(*slot.content, authorX, y + row.authorOffset, chipWidth,
-                          row.authorHeight + 2 * g.chipPaddingY(), color, g.cornerRadius);
-            auto *name =
-                label(*slot.content, author, authorX + g.chipPadding(), y + g.chipPaddingY(),
-                      std::max(1.f, chipWidth - 2 * g.chipPadding() - friendExtent), g.metadataFont,
-                      readableTextColorForBackground(color), g.nickStyle, author);
-            if (row.contentWidth >= row.authorWidth + g.authorAvatarInset())
+            const auto ink = senderInk(entry);
+            const float available = row.contentWidth - g.authorAvatarInset() - friendExtent;
+            const float nameWidth = std::max(1.f, std::min(std::floor(available), row.authorWidth));
+            const float authorX = entry.own ? x + row.contentWidth - nameWidth - friendExtent
+                                            : x + g.authorAvatarInset();
+            const float center = y + row.authorCenter;
+            auto *name = label(*slot.content, author, authorX, center, nameWidth, g.metadataFont,
+                               ink[0], g.nickStyle, author);
+            if (available >= row.authorWidth)
                 name->setMaxWidth(0);
+            name->setMinWidth(nameWidth);
             name->setBaselineMode(LabelBaselineMode::InkCentered);
             name->measure(renderer);
-            name->setPosition(authorX + g.chipPadding(),
-                              y + row.authorOffset +
-                                  (slot.nickChip->height() - name->height()) * .5f);
-            slot.nickChipText = name;
+            name->setPosition(authorX, center - name->height() * .5f);
+            rememberSender(name, ink);
             if (row.friendAuthor)
                 slot.friendBadge =
-                    friendGlyph(*slot.content, authorX + chipWidth - g.chipPadding() - 14 * g.scale,
-                                y + row.authorOffset +
-                                    (row.authorHeight + 2 * g.chipPaddingY() - 14 * g.scale) * .5f,
-                                14 * g.scale, readableTextColorForBackground(color));
+                    friendGlyph(*slot.content, authorX + nameWidth + 4 * g.scale,
+                                center - 7 * g.scale, 14 * g.scale,
+                                themePairedForeground(row.backdrop[0], ink[0]));
             name->setHitTestVisible(true);
             name->setFocusable(true);
             name->setTabFocusKey(slot.actionFocusKey("nick", entry.nick));
@@ -5887,24 +5868,19 @@ struct TranscriptView::Impl {
             if (slot.actionMarker)
                 slot.actionMarker->setTint(slot.leadingNick->color());
             if (slot.nickChip) {
-                const auto color =
-                    slot.ownNickChip
-                        ? themeForegroundColor("primary")
-                        : withAlpha(nickColor(model, entry.nick, sourceServer(*buffer, entry)),
-                                    1.f);
+                const auto color = themeForegroundColor("primary");
                 auto style = slot.nickChip->style();
                 style.fill = color;
                 slot.nickChip->setStyle(style);
-                const auto ink =
-                    slot.ownNickChip
-                        ? themePairedForeground(color, themeForegroundColor("on_primary"))
-                        : readableTextColorForBackground(color);
-                slot.nickChipText->setColor(ink);
-                if (slot.friendBadge)
-                    slot.friendBadge->setColor(ink);
-            } else if (slot.friendBadge)
+                slot.nickChipText->setColor(
+                    themePairedForeground(color, themeForegroundColor("on_primary")));
+            }
+            if (slot.friendBadge)
                 slot.friendBadge->setColor(
-                    nickColor(model, entry.nick, sourceServer(*buffer, entry)));
+                    slot.nickChip ? slot.nickChipText->color()
+                    : g.bubbles && !entry.action
+                        ? themePairedForeground(row.backdrop[highlighted], slot.leadingNick->color())
+                        : nickColor(model, entry.nick, sourceServer(*buffer, entry)));
             if (slot.avatarInitial)
                 slot.avatarInitial->setColor(
                     nickColor(model, entry.nick, sourceServer(*buffer, entry)));

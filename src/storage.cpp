@@ -660,6 +660,8 @@ string sendMotionName(SendMotion value) {
         return "pop";
     case SendMotion::Slide:
         return "slide";
+    case SendMotion::IonBreach:
+        return "ion_breach";
     }
     invalid("appearance.send_motion", "none, flight, rise, pop, or slide");
 }
@@ -676,10 +678,12 @@ SendMotion motionValue(const string &token, const char *key, bool incoming = fal
     if (token == "drift")
         return SendMotion::Rise;
     for (auto motion : {SendMotion::None, SendMotion::Flight, SendMotion::Rise, SendMotion::Pop,
-                        SendMotion::Slide})
-        if (token == sendMotionName(motion) && (!incoming || motion != SendMotion::Flight))
+                        SendMotion::Slide, SendMotion::IonBreach})
+        if (token == sendMotionName(motion) &&
+            motion != (incoming ? SendMotion::Flight : SendMotion::IonBreach))
             return motion;
-    invalid(key, incoming ? "none, rise, pop, or slide" : "none, flight, rise, pop, or slide");
+    invalid(key, incoming ? "none, rise, pop, slide, or ion_breach"
+                          : "none, flight, rise, pop, or slide");
 }
 SendReveal revealValue(const string &token, const char *key) {
     if (token == "pixels")
@@ -769,7 +773,7 @@ void validate(const Settings &settings) {
     if (settings.uploads.maxBytes % (1024 * 1024) != 0)
         invalid("uploads.size_limit_mib", "a whole number of MiB");
     fxName(settings.fx);
-    sendMotionName(settings.sendMotion);
+    motionValue(sendMotionName(settings.sendMotion), "appearance.send_motion");
     sendRevealName(settings.sendReveal);
     motionValue(sendMotionName(settings.incomingMotion), "appearance.incoming_motion", true);
     sendRevealName(settings.incomingReveal);

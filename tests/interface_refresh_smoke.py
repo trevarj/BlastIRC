@@ -2226,7 +2226,7 @@ def _policy_effects(ctx, *, motion='none', reveal='none', fx='full', reduced=Fal
     edits = [
         (1, 'select', ('off', 'subtle', 'full').index(fx), 'appearance', 'fx'),
         (2, 'toggle', reduced, 'appearance', 'reduced_motion'),
-        (5, 'select', ('none', 'rise', 'pop', 'slide').index(motion),
+        (5, 'select', ('none', 'rise', 'pop', 'slide', 'ion_breach').index(motion),
          'appearance', 'incoming_motion'),
         (6, 'select', ('none', 'fade').index(reveal), 'appearance', 'incoming_reveal'),
         (7, 'slider', (100, 10, 2000), 'appearance', 'incoming_duration_ms')]
@@ -3718,6 +3718,7 @@ def run_incoming(ctx):
     # durable storage waits so a fast machine cannot miss the whole timeline.
     cases = [('none', 'none', 'full', False)]
     cases += [(motion, 'none', 'full', False) for motion in ('rise', 'pop', 'slide')]
+    cases += [('ion_breach', 'none', level, False) for level in ('subtle', 'full')]
     cases += [('none', 'fade', 'full', False),
               ('slide', 'fade', 'off', False), ('slide', 'fade', 'full', True)]
     evidence = []
@@ -3727,6 +3728,8 @@ def run_incoming(ctx):
         color = (41 + index * 17, 173 - index * 9, 71 + index * 11)
         token = ''.join(f'{component:02X}' for component in color)
         text = f'\x04{token},{token}INCOMING{index}INCOMING\x0f live policy {index}'
+        if motion == 'ion_breach':
+            text = 'Wave ' + text  # Leave a transparent stretch before the opaque tracking swatch.
         _policy_send(ctx, text, durable=False)
         frames = []
         deadline = time.monotonic() + 2.6
@@ -3747,6 +3750,11 @@ def run_incoming(ctx):
         enabled = fx != 'off' and not reduced and (motion != 'none' or reveal != 'none')
         if enabled:
             assert len(set(observed)) >= 3, ('Configured incoming effect did not animate real row', motion, reveal)
+            if motion == 'ion_breach':
+                assert all(marker == settled for _, _, marker in visible), (
+                    'Ion Breach moved the opaque body marker', visible[0][2], settled)
+                assert len({_policy_crop(image, box) for _, image, _ in visible}) >= 3, (
+                    'Ion Breach did not animate behind the stationary body', fx)
             if motion in ('slide', 'rise'):
                 assert any(marker != settled for _, _, marker in visible), (
                     'Incoming movement did not move native marker geometry', motion, visible[0][2], settled)

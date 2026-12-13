@@ -1815,6 +1815,8 @@ bool Application::insert(Buffer &b, Message m, bool persist, const string &compl
             }
     if (firstAdmission)
         *firstAdmission = admissionKnown && !durableReplay && !m.deleted;
+    if (!admissionKnown || durableReplay || m.deleted)
+        m.liveChat = false;
     if (m.orderingTimestamp <= 0)
         m.orderingTimestamp = m.timestamp;
     const bool stored = anonymousReplay || !persist || store(b, m, false, completedSend, confirmed);
@@ -2243,6 +2245,8 @@ void Application::receive(Event e) {
     m.pending = pending;
     m.sendStatus = !m.own ? SendStatus::None : pending ? SendStatus::Queued : SendStatus::Confirmed;
     m.action = e.type == "action";
+    m.liveChat = !m.own && !m.history && !pending && !foolish &&
+                 (e.type == "message" || m.action) && (b.kind == "channel" || b.kind == "query");
     if (pending && m.own && !m.history && queued != queuedSends_.end() &&
         queued->second.buffer == b.id && !queued->second.recovered)
         m.handoff = std::exchange(queued->second.handoff, std::nullopt);

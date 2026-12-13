@@ -2637,9 +2637,11 @@ void runSettingsCheck() {
            model.settings.incomingReveal == SendReveal::None &&
            model.settings.incomingDurationMs == 280.f);
     constexpr std::array incomingMotions{SendMotion::None, SendMotion::Rise, SendMotion::Pop,
-                                         SendMotion::Slide};
+                                         SendMotion::Slide, SendMotion::IonBreach};
     for (std::size_t motion = 0; motion < incomingMotions.size(); ++motion) {
         incomingMovement->setSelectedIndex(motion);
+        if (incomingMotions[motion] == SendMotion::IonBreach)
+            assert(incomingMovement->selectedText() == "Ion Breach");
         for (std::size_t effect = 0; effect < reveals.size(); ++effect) {
             incomingReveal->setSelectedIndex(effect);
             assert(model.settings.incomingMotion == incomingMotions[motion] &&
@@ -2675,7 +2677,7 @@ void runSettingsCheck() {
     assert(model.settings.fx == FxLevel::Off && model.settings.reducedMotion);
     assert(model.settings.sendMotion == SendMotion::Slide &&
            model.settings.sendReveal == SendReveal::Fade &&
-           model.settings.incomingMotion == SendMotion::Slide &&
+           model.settings.incomingMotion == incomingMotions.back() &&
            model.settings.incomingReveal == SendReveal::Fade &&
            model.settings.incomingDurationMs == 900);
     assert(model.settings.gravity == 150 && model.settings.drag == 2 &&

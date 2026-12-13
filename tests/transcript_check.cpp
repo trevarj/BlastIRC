@@ -8018,6 +8018,160 @@ void independentSendEffects(TranscriptTestRenderer &renderer) {
     }
 }
 
+void ionBreachArrival(TranscriptTestRenderer &renderer) {
+    using namespace blast;
+    for (const auto &[layout, width] :
+         {std::pair{MessageLayout::Bubbles, 700.f}, std::pair{MessageLayout::Bubbles, 300.f},
+          std::pair{MessageLayout::Irc, 900.f}, std::pair{MessageLayout::Irc, 300.f},
+          std::pair{MessageLayout::Stacked, 700.f}}) {
+        Model model;
+        model.now = 12;
+        auto &settings = model.settings;
+        settings.fx = FxLevel::Full;
+        settings.incomingMotion = SendMotion::IonBreach;
+        settings.scale = width == 300 ? 1.25f : 1.f;
+        Theme theme;
+        theme.update(model);
+        auto &buffer = model.buffers["wave"];
+        buffer.id = buffer.target = "wave";
+        buffer.kind = layout == MessageLayout::Bubbles ? "query" : "channel";
+        settings.messageLayouts[buffer.id] = layout;
+        PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
+        PaneState duplicate{.id = 2, .buffer = buffer.id, .reply = {}};
+        Clipboard clipboard;
+        TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+        TranscriptView other(model, duplicate, clipboard, [](auto) {}, [](auto) {});
+        view.setReadEligible(true);
+        const auto arrange = [&] {
+            for (auto *transcript : {&view, &other}) {
+                transcript->sync();
+                transcript->arrange(renderer, {17, 23, width, 360});
+            }
+        };
+        const auto append = [&](std::string id) -> Message & {
+            auto &m = buffer.messages.emplace_back();
+            m.text = m.id = std::move(id);
+            m.nick = "Peer";
+            m.arrival = model.now;
+            m.liveChat = true;
+            m.timestamp = 1'700'000'000;
+            return m;
+        };
+        const auto wave = [](Node &root) {
+            auto *node = find<IonBreachNode>(root);
+            return node && node->visible() ? node : nullptr;
+        };
+        for (int i = 0; i < 20; ++i)
+            append("Baseline" + std::to_string(i));
+        arrange();
+        assert(!wave(view));
+        buffer.typing["Peer"] = model.now;
+        arrange();
+        buffer.typing.clear();
+        append("FirstBatch");
+        append("LastBatch").mention = true;
+        append("Notice").liveChat = false;
+        arrange();
+        const auto live = body(view, "LastBatch");
+        auto *patch = wave(live.body);
+        assert(patch && !patch->hitTestVisible() && live.row.hitTestVisible());
+        assert(!wave(body(view, "FirstBatch").body) && !wave(body(view, "Notice").body));
+        assert(!wave(other));
+        const auto start = sceneBounds(live.body);
+        const auto bounds = sceneBounds(*patch);
+        containedBounds(bounds, nativeHistoryClip(view));
+        containedBounds(bounds, sceneBounds(*find<MaterialNode>(live.content)));
+        near(bounds.y, start.y);
+        assert(bounds.x <= start.x && bounds.x + bounds.width > start.x);
+        near(live.content.opacity(), 1);
+        near(live.content.scaleX(), 1);
+        model.now += .14;
+        arrange();
+        const auto middle = body(view, "LastBatch");
+        assert(wave(middle.body) && middle.row.hitTestVisible());
+        near(sceneBounds(middle.body).x, start.x);
+        near(sceneBounds(middle.body).y, start.y);
+        append("NoRestart");
+        arrange();
+        assert(wave(body(view, "LastBatch").body) && !wave(body(view, "NoRestart").body));
+        model.now += .15;
+        arrange();
+        assert(!wave(body(view, "LastBatch").body) && !wave(body(view, "NoRestart").body));
+
+        settings.fx = FxLevel::Subtle;
+        settings.incomingReveal = SendReveal::Fade;
+        append("ActionWave").action = true;
+        arrange();
+        const auto action = body(view, "ActionWave");
+        auto *actionPatch = wave(action.body);
+        assert(actionPatch && action.row.hitTestVisible());
+        const auto actionBounds = sceneBounds(*actionPatch);
+        containedBounds(actionBounds, sceneBounds(*find<MaterialNode>(action.content)));
+        assert(actionBounds.x + actionBounds.width > sceneBounds(action.body).x);
+        model.now += .20;
+        arrange();
+        const auto fading = body(view, "ActionWave");
+        assert(!wave(fading.body) && fading.row.hitTestVisible());
+        near(fading.content.opacity(), .20f / .28f);
+        settings.incomingReveal = SendReveal::None;
+        if (layout != MessageLayout::Stacked)
+            continue;
+
+        InputDispatcher dispatcher;
+        dispatcher.setSceneRoot(&view);
+        view.setInputDispatcher(dispatcher);
+        append("FocusWave");
+        arrange();
+        assert(wave(body(view, "FocusWave").body));
+        dispatcher.setFocus(&body(view, "FocusWave").row);
+        arrange();
+        assert(!wave(body(view, "FocusWave").body));
+        dispatcher.setFocus(nullptr);
+        dispatcher.setSceneRoot(nullptr);
+        for (const bool reduced : {false, true}) {
+            model.now += .3;
+            const auto token = reduced ? "ReducedWave" : "DisabledWave";
+            append(token);
+            arrange();
+            assert(wave(body(view, token).body));
+            settings.reducedMotion = reduced;
+            settings.fx = reduced ? FxLevel::Full : FxLevel::Off;
+            arrange();
+            assert(!wave(body(view, token).body));
+            settings.reducedMotion = false;
+            settings.fx = FxLevel::Full;
+            arrange();
+            assert(!wave(body(view, token).body));
+        }
+        model.now += .3;
+        append("BeforeScroll");
+        arrange();
+        assert(wave(body(view, "BeforeScroll").body));
+        assert(view.scrollToBoundary(false));
+        append("WhileAway");
+        arrange();
+        assert(view.scrollToBoundary(true));
+        arrange();
+        assert(!wave(body(view, "BeforeScroll").body) && !wave(body(view, "WhileAway").body));
+        model.now += .3;
+        settings.foolRules.push_back({"Quiet", {}, FoolDisplay::Dimmed});
+        append("QuietWave").nick = "Quiet";
+        append("OldWave").history = true;
+        append("OwnWave").own = true;
+        append("PendingWave").pending = true;
+        arrange();
+        for (auto token : {"QuietWave", "OldWave", "OwnWave", "PendingWave"})
+            assert(!wave(body(view, token).body));
+        append("RedactedWave");
+        arrange();
+        assert(wave(body(view, "RedactedWave").body));
+        buffer.messages.back().deleted = true;
+        ++buffer.messagesContentRevision;
+        arrange();
+        assert(!wave(body(view, "Message deleted").body));
+    }
+}
+
 void composerSendHandoff(TranscriptTestRenderer &renderer) {
     using blast::MessageLayout;
     struct Case {
@@ -12206,6 +12360,7 @@ void runTranscriptCheck() {
     messageEntranceLifecycle(renderer);
     persistentMentions(renderer);
     independentSendEffects(renderer);
+    ionBreachArrival(renderer);
     composerSendHandoff(renderer);
     cappedTranscriptBodies(renderer);
     typingFooterGeometry(renderer);

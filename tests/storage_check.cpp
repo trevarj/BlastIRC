@@ -4041,8 +4041,8 @@ int main(int argc, char **argv) {
             }
         // New absent fields preserve defaults; all supported policies round-trip independently.
         for (int style = 0; style < 4; ++style) {
-            for (const auto motion :
-                 {SendMotion::None, SendMotion::Rise, SendMotion::Pop, SendMotion::Slide}) {
+            for (const auto motion : {SendMotion::None, SendMotion::Rise, SendMotion::Pop,
+                                      SendMotion::Slide, SendMotion::IonBreach}) {
                 Model configured = legacy;
                 auto &s = configured.settings;
                 s.linkPreviews = PreviewMode(style % 3);
@@ -4101,6 +4101,7 @@ int main(int argc, char **argv) {
                                     "clock_seconds = 'true'",
                                     "date_divider_format = '%n'",
                                     "date_divider_format = false",
+                                    "send_motion = 'ion_breach'",
                                     "incoming_motion = 'flight'",
                                     "incoming_motion = 'unknown'",
                                     "incoming_reveal = 'unknown'",

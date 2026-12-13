@@ -24,7 +24,7 @@ using std::set;
 using std::string;
 using std::vector;
 enum class FxLevel { Off, Subtle, Full };
-enum class SendMotion { None, Flight, Rise, Pop, Slide };
+enum class SendMotion { None, Flight, Rise, Pop, Slide, IonBreach };
 enum class SendReveal { None, Fade };
 enum class FoolDisplay { Minimized, Blurred, Dimmed, Hidden, Shown };
 struct FoolRule {
@@ -300,6 +300,7 @@ struct Message {
     ActivityKind activity = ActivityKind::None;
     bool own = false, history = false, pending = false, deleted = false, mention = false,
          action = false, presence = false, timestampFromHistory = false;
+    bool liveChat = false; // Runtime only: first admission of a peer PRIVMSG or /me, not NOTICE.
     map<string, vector<string>> reactions;
     std::optional<SendHandoff> handoff{};
     bool operator==(const Message &) const = default;

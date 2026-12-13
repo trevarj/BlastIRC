@@ -3697,6 +3697,7 @@ struct ApplicationRegression {
         chat.time = "2023-11-14T22:13:20.100000001Z";
         app.reduce(chat);
         assert(room.lastChatTimestamp == chat.timestamp && room.lastChatSequence > 0);
+        assert(room.messages.back().liveChat);
         const auto firstSequence = room.lastChatSequence;
         chat.target = query.target;
         chat.time = "2023-11-14T23:13:20.100000001+01:00";
@@ -3709,6 +3710,7 @@ struct ApplicationRegression {
         const auto storedRoom = app.storage_.message(room.id, chat.id);
         const auto storedQuery = app.storage_.message(query.id, chat.id);
         assert(storedRoom && storedRoom->storageSequence == firstSequence);
+        assert(!storedRoom->liveChat && !query.messages.back().liveChat);
         assert(storedQuery && storedQuery->action &&
                storedQuery->storageSequence == query.lastChatSequence &&
                storedQuery->storageSequence > firstSequence);
@@ -3755,6 +3757,7 @@ struct ApplicationRegression {
         chat.id = "shared-source-id";
         app.reduce(chat);
         assert(room.lastChatSequence == firstSequence && room.lastChatTimestamp == 1700000000);
+        assert(!room.messages.back().liveChat);
         const auto replayedRoom = app.storage_.message(room.id, chat.id);
         assert(replayedRoom && replayedRoom->storageSequence == firstSequence);
         room.archived = true;

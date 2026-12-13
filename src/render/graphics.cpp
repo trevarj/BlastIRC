@@ -52,6 +52,52 @@ void main() {
 }
 )glsl";
 
+constexpr const char *ionBreachShader = R"glsl(
+precision highp float;
+varying vec2 uv;
+uniform vec2 Extent;
+uniform vec4 Mask;   // surface center, half extent
+uniform vec4 Wave;   // source, corner radius, UI scale
+uniform vec3 Phase;  // progress, full, opacity
+void main() {
+    vec2 p = uv * Extent;
+    vec2 q = abs(p - Mask.xy) - Mask.zw + Wave.z;
+    float edge = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - Wave.z;
+    float clip = 1.0 - smoothstep(-1.0, 0.0, edge);
+    vec2 d = (p - Wave.xy) / Wave.w;
+    float t = Phase.x;
+    float full = Phase.y;
+    float reach = min(mix(70.0, 140.0, full), (Extent.x - Wave.x) / Wave.w);
+    float travel = smoothstep(0.04, 1.0, t);
+    float radius = reach * (1.0 - (1.0 - travel) * (1.0 - travel));
+    // Flatten the fronts into the line in a tight IRC gutter.
+    vec2 v = vec2(d.x, d.y * clamp(reach * Wave.w / Extent.y, 1.7, 5.0));
+    float r = length(v);
+    float arc = v.y / max(1.0, r);
+    float ripple = sin(arc * 13.0 + 5.0 * t) + 0.55 * sin(arc * 27.0 - 8.0 * t);
+    float front = r - radius + full * ripple * smoothstep(0.0, 0.3, t) * 2.2;
+    float echo = front + min(radius * 0.36, 20.0) - 1.7 * ripple;
+    float breakup = smoothstep(0.62, 0.96, t) * full;
+    float arcs = 1.0 - breakup * smoothstep(-0.7, 0.4, sin(35.0 * arc + ripple * 2.0));
+    float rim = (1.0 - smoothstep(0.55, 1.65, abs(front))) * arcs;
+    float wake = (1.0 - smoothstep(0.0, 11.0, abs(front + 3.0))) * arcs;
+    float inner = full * smoothstep(0.08, 0.28, t) * arcs *
+                  (1.0 - smoothstep(0.45, 2.1, abs(echo)));
+    float core = (1.0 - smoothstep(0.0, 5.0, length(d))) * (1.0 - smoothstep(0.09, 0.26, t));
+    float halo = (1.0 - smoothstep(0.0, 14.0, length(d))) * (1.0 - smoothstep(0.0, 0.4, t));
+    float fade = 1.0 - smoothstep(0.58, 1.0, t);
+    // Concentrate the hot core in the clear leading inset; keep ink contrast over the wake.
+    float gain = mix(0.18, 0.38, full) + 0.42 * (1.0 - smoothstep(0.0, 4.0, d.x));
+    float blue = (rim + 0.32 * wake + 0.45 * halo) * gain;
+    float violet = inner * gain * 0.85;
+    float white = core * mix(0.35, 0.95, full);
+    float sum = blue + violet + white;
+    vec3 rgb = vec3(0.08, 0.89, 1.0) * blue + vec3(0.62, 0.32, 1.0) * violet +
+               vec3(0.87, 0.99, 1.0) * white;
+    gl_FragColor = vec4(rgb, sum) * (clip * fade * Phase.z / max(1.0, sum));
+}
+)glsl";
+
 struct VisualState {
     std::uint64_t revision = 1;
     float split = 0, desaturate = 0, splitAge = 0;
@@ -145,20 +191,35 @@ struct Program {
 };
 class VisualPostprocess final : public RenderExtension {
   public:
-    Program postProgram;
+    Program postProgram, breachProgram;
+    GLint breachMask{}, breachWave{}, breachPhase{};
     GLuint buffer = 0;
     GLuint snapshot = 0;
     int snapshotWidth = 0, snapshotHeight = 0;
     GLint postImage{}, postLogical{}, postBackground{}, postBackgroundOpacity{}, postSplit{},
         postDesaturate{}, postAge{};
-    void initialize() {
+    void initializeQuad() {
         if (buffer)
             return;
-        postProgram.create(postShader);
         constexpr float quad[] = {0, 0, 1, 0, 0, 1, 1, 1};
         glGenBuffers(1, &buffer);
         glBindBuffer(GL_ARRAY_BUFFER, buffer);
         glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+    }
+    void initializeBreach() {
+        if (breachProgram.shader.isValid())
+            return;
+        initializeQuad();
+        breachProgram.create(ionBreachShader);
+        breachMask = breachProgram.location("Mask");
+        breachWave = breachProgram.location("Wave");
+        breachPhase = breachProgram.location("Phase");
+    }
+    void initialize() {
+        if (postProgram.shader.isValid())
+            return;
+        initializeQuad();
+        postProgram.create(postShader);
         postImage = postProgram.location("Image");
         postLogical = postProgram.location("Logical");
         postBackground = postProgram.location("Background");
@@ -175,11 +236,13 @@ class VisualPostprocess final : public RenderExtension {
         buffer = snapshot = 0;
         snapshotWidth = snapshotHeight = 0;
         postProgram.shader.destroy();
+        breachProgram.shader.destroy();
     }
     void abandon() noexcept override {
         buffer = snapshot = 0;
         snapshotWidth = snapshotHeight = 0;
         postProgram.shader.abandon();
+        breachProgram.shader.abandon();
     }
     void quad() const {
         glBindBuffer(GL_ARRAY_BUFFER, buffer);
@@ -286,6 +349,32 @@ void MaterialNode::draw(RenderBackend &backend, const CustomDrawContext &incomin
                        p.hovered ? .35f : .3f),
              radius, scale);
     }
+}
+
+void IonBreachNode::setWave(LayoutRect surface, float radius, float originX, float originY,
+                            float scale, float progress, bool full) {
+    surface_ = surface;
+    radius_ = radius;
+    originX_ = originX;
+    originY_ = originY;
+    scale_ = scale;
+    progress_ = progress;
+    full_ = full;
+    markPaintDirty();
+}
+void IonBreachNode::draw(RenderBackend &backend, const CustomDrawContext &context) const {
+    GlState saved;
+    auto &gpu = backend.extension<VisualPostprocess>();
+    gpu.initializeBreach();
+    gpu.breachProgram.use(context);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    const float w = surface_.width * .5f, h = surface_.height * .5f;
+    glUniform4f(gpu.breachMask, surface_.x + w, surface_.y + h, w, h);
+    glUniform4f(gpu.breachWave, originX_, originY_, std::min({radius_, w, h}), scale_);
+    glUniform3f(gpu.breachPhase, progress_, full_ ? 1.f : 0.f, context.opacity);
+    gpu.quad();
 }
 
 void setVisualImpulse(float distance, float desaturate, float age) {

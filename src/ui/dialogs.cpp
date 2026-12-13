@@ -2856,10 +2856,11 @@ struct Dialogs::Impl {
         label(*sending, "Composer handoff sends a dash of color to your message without moving "
                         "the row. Full adds a short trail. Fade works with or without movement.");
         auto *incoming = section("effects.receiving", "Receiving");
-        static constexpr SendMotion incomingValues[] = {SendMotion::None, SendMotion::Rise,
-                                                        SendMotion::Pop, SendMotion::Slide};
-        static constexpr const char *incomingNames[] = {"None", "Rise · upward", "Pop · short zoom",
-                                                        "Slide · from the side"};
+        static constexpr SendMotion incomingValues[] = {
+            SendMotion::None, SendMotion::Rise, SendMotion::Pop, SendMotion::Slide,
+            SendMotion::IonBreach};
+        static constexpr const char *incomingNames[] = {
+            "None", "Rise · upward", "Pop · short zoom", "Slide · from the side", "Ion Breach"};
         std::size_t incomingIndex = 0;
         for (std::size_t i = 0; i < std::size(incomingValues); ++i)
             if (model.settings.incomingMotion == incomingValues[i])
@@ -2880,8 +2881,8 @@ struct Dialogs::Impl {
                });
         slider(*incoming, "Incoming duration (100–2000 ms)", model.settings.incomingDurationMs, 100,
                2000, 10, [this](float value) { model.settings.incomingDurationMs = value; });
-        label(*incoming, "Pop zooms into place without bouncing. Fade is optional and can "
-                         "be used with or without movement.");
+        label(*incoming, "Ion Breach sends a wave of light behind stationary text. Full adds a "
+                         "second wave and a violet wake. Fade works with or without movement.");
         label(*incoming, "Incoming movement and reveal apply only to new live messages, never "
                          "restored history or fools.");
         auto *physics = section("effects.physics", "Physics");

@@ -60,6 +60,7 @@ inline double messageMotionDuration(SendMotion motion) {
     case SendMotion::Slide:
         return .55;
     case SendMotion::Flight:
+    case SendMotion::IonBreach:
     case SendMotion::None:
         return 0;
     }
@@ -68,6 +69,13 @@ inline double messageMotionDuration(SendMotion motion) {
 inline double messageIncomingDuration(float milliseconds) {
     return std::isfinite(milliseconds) ? std::clamp(double(milliseconds), 100., 2000.) / 1000.
                                        : incomingDuration;
+}
+inline float ionBreachProgress(double age, FxLevel level, float milliseconds) {
+    if (level == FxLevel::Off || !std::isfinite(age) || age < 0)
+        return 1;
+    const double duration = messageIncomingDuration(milliseconds) *
+                            (level == FxLevel::Full ? 1. : 180. / 280.);
+    return std::min(1.f, float(age / duration));
 }
 inline MessageEntrance messageEntrance(double age, bool own, bool enabled,
                                        SendMotion motion = SendMotion::Flight,
@@ -78,7 +86,10 @@ inline MessageEntrance messageEntrance(double age, bool own, bool enabled,
     if (!enabled || !std::isfinite(age) || age < 0)
         return {};
     if (!own) {
-        motion = incomingMotion == SendMotion::Flight ? SendMotion::None : incomingMotion;
+        // Ion Breach owns a paint clock, not a row transform. Fade stays independent.
+        motion = incomingMotion == SendMotion::Flight || incomingMotion == SendMotion::IonBreach
+                     ? SendMotion::None
+                     : incomingMotion;
         reveal = incomingReveal;
     }
     const double duration = own ? 0 : messageIncomingDuration(incomingDurationMs);
@@ -103,6 +114,7 @@ inline MessageEntrance messageEntrance(double age, bool own, bool enabled,
             result.x = 24 * (1 - smooth(t));
             break;
         case SendMotion::Flight:
+        case SendMotion::IonBreach:
         case SendMotion::None:
             break;
         }

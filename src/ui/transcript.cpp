@@ -1164,6 +1164,7 @@ struct TranscriptView::Impl {
     struct Slot {
         InputArea *area = nullptr;
         MaterialNode *material = nullptr;
+        IonBreachNode *breach = nullptr;
         RectNode *dense = nullptr, *focusRing = nullptr;
         Node *content = nullptr, *decorations = nullptr, *body = nullptr, *rowClip = nullptr;
         MediaPreviewCard *preview = nullptr;
@@ -1306,6 +1307,8 @@ struct TranscriptView::Impl {
         SendHandoff origin;
     };
     std::optional<Handoff> handoff;
+    uint64_t breachRow = 0;
+    double lastBreachArrival = -1, breachAfter = -1;
     std::array<RectNode *, 3> handoffStrokes{};
     Node *motionHost = nullptr;
     const Node *composer = nullptr;
@@ -4936,6 +4939,7 @@ struct TranscriptView::Impl {
         slot.sourceCaption = sourceCaption;
         slot.text.clear();
         slot.body = nullptr;
+        slot.breach = nullptr;
         slot.preview = nullptr;
         slot.selectionRects.clear();
         slot.leadingNick = nullptr;
@@ -5783,8 +5787,55 @@ struct TranscriptView::Impl {
         paint(2, 2 * s, trail * .4f, .15f);
         return true;
     }
+    bool drawBreach(Slot &slot, const Row &row, const Geometry &g, const LayoutRect &viewport,
+                    double age) {
+        const auto &settings = model.settings;
+        const float progress =
+            fx::ionBreachProgress(age, settings.fx, settings.incomingDurationMs);
+        if (progress >= 1 || !slot.body || row.lines.empty() || row.bodyHeight <= 0)
+            return false;
+        const auto &line = row.lines.front();
+        const float s = g.scale;
+        const bool full = settings.fx == FxLevel::Full;
+        const bool bubble = slot.material->visible();
+        const float left = slot.material->x(), top = slot.material->y();
+        // Bubble-layout actions paint a dense surface, but their actor prefix is part
+        // of the material width, not the text-only selection width.
+        const float width = g.bubbles ? slot.material->width() : row.selectionWidth;
+        const float height = slot.material->height();
+        const float x = std::max(left, slot.bodyX - (bubble ? 12 : 7) * s);
+        const float y = row.bodyOffset + line.top;
+        const float gutter = slot.bodyX - x;
+        const float originX = std::max(s, gutter * .5f), originY = line.height * .5f;
+        const float w = std::min(left + width - x, originX + (full ? 144 : 74) * s);
+        const float h = std::min({top + height - y, row.bodyHeight - line.top,
+                                  bubble ? 48 * s : line.height});
+        float sourceX, sourceY;
+        Node::mapToScene(slot.content, x + originX, y + originY, sourceX, sourceY);
+        if (w <= originX || h < originY || sourceX < viewport.x || sourceY < viewport.y ||
+            sourceX >= viewport.x + viewport.width || sourceY >= viewport.y + viewport.height)
+            return false;
+        if (!slot.breach) {
+            auto patch = std::make_unique<IonBreachNode>();
+            slot.breach = patch.get();
+            patch->setHitTestVisible(false);
+            patch->setParticipatesInLayout(false);
+            slot.body->insertChildAt(0, std::move(patch));
+        }
+        slot.breach->setPosition(x - slot.bodyX, line.top);
+        slot.breach->setSize(w, h);
+        slot.breach->setWave({left - x, top - y, width, height},
+                             bubble ? themeBubbleRadius() * .75f : g.cornerRadius, originX,
+                             originY, s, progress, full);
+        return true;
+    }
+
     void cancelEntrance(Slot &slot) {
         setEntranceHitTesting(slot, true);
+        if (slot.breach)
+            slot.breach->setVisible(false);
+        if (slot.focusIdentity == breachRow)
+            breachRow = 0;
         if (cache && slot.buffer == active && slot.index < cache->rows.size() &&
             cache->rows[slot.index].focusIdentity == slot.focusIdentity)
             cache->rows[slot.index].entranceStarted = -1;
@@ -5826,7 +5877,7 @@ struct TranscriptView::Impl {
         const float bottom = viewport->y + viewport->height;
         fxViewport(left, top, right - left, bottom - top);
         const auto textRange = orderedTextRange();
-        bool handoffVisible = false;
+        bool handoffVisible = false, breachVisible = false;
         for (auto &slot : slots) {
             if (!slot.area->visible() || slot.index >= buffer->messages.size() || !slot.material ||
                 slot.key != ui_logic::messageKey(buffer->messages[slot.index])) {
@@ -5878,7 +5929,17 @@ struct TranscriptView::Impl {
                             {finalLeft, finalTop, finalRight - finalLeft, finalBottom - finalTop},
                             age);
             handoffVisible |= drawsHandoff;
-            if (!entrance.active && !drawsHandoff)
+            const bool ion = !entry.own && model.settings.incomingMotion == SendMotion::IonBreach;
+            const bool drawsBreach =
+                ion && breachRow == row.focusIdentity && enabled && readEligible && pane.following &&
+                entry.liveChat && !entry.deleted && !entry.pending && !entry.history &&
+                !entry.presence && !slot.area->pressed() && !autoscrolling && !popupOwned &&
+                !(textRange && slot.index >= textRange->first && slot.index <= textRange->last) &&
+                drawBreach(slot, row, g, *viewport, age);
+            if (slot.breach)
+                slot.breach->setVisible(drawsBreach);
+            breachVisible |= drawsBreach;
+            if (!entrance.active && !drawsHandoff && !drawsBreach)
                 row.entranceStarted = -1;
 
             slot.content->setPosition(entrance.x, entrance.y);
@@ -5895,7 +5956,7 @@ struct TranscriptView::Impl {
             slot.content->setOpacity(opacity * entrance.reveal);
             const bool interactiveEntrance =
                 entry.own ? sendMotion == SendMotion::None || sendMotion == SendMotion::Flight
-                          : g.bubbles;
+                          : g.bubbles || ion;
             setEntranceHitTesting(slot, interactiveEntrance || !entrance.active);
             const bool hovered =
                 dispatcher ? owns(dispatcher->hoveredArea()) : slot.area->hovered();
@@ -6042,6 +6103,8 @@ struct TranscriptView::Impl {
         }
         if (!handoffVisible)
             stopHandoff();
+        if (!breachVisible)
+            breachRow = 0;
     }
 
     void beforeBufferRename(std::string_view oldId, std::string_view newId) {
@@ -6250,6 +6313,8 @@ struct TranscriptView::Impl {
         auto *buffer = current();
         if (active != pane.buffer || !cache) {
             stopHandoff();
+            breachRow = 0;
+            lastBreachArrival = -1;
             resetScrollbar();
             resetTypingMotion();
             typingParticipants.clear();
@@ -7266,6 +7331,9 @@ struct TranscriptView::Impl {
         if (!scrollbarCanShow())
             resetScrollbar();
         c.scroll = scroll->scrollOffset();
+        // Choose once after the final scroll and typing-footer adjustment. Further packets in
+        // a burst refresh only the quiet-gap clock, never the active wave or a deferred queue.
+        uint64_t newestBreach = 0;
         for (const auto index : c.arrivals)
             if (index < c.rows.size()) {
                 auto &arrival = c.rows[index];
@@ -7274,8 +7342,25 @@ struct TranscriptView::Impl {
                 if (arrival.hiddenActivity || top >= c.scroll + height ||
                     top + arrival.bodyHeight <= c.scroll) {
                     arrival.entranceStarted = -1;
+                } else if (model.settings.incomingMotion == SendMotion::IonBreach &&
+                           readEligible && pane.following && !switched && !revealingFocus &&
+                           (buffer->kind == "channel" || buffer->kind == "query")) {
+                    const auto &entry = buffer->messages[index];
+                    if (entry.liveChat && !entry.own && !entry.pending && !entry.deleted &&
+                        entry.arrival > breachAfter && !arrival.lines.empty() &&
+                        arrival.bodyHeight > 0) {
+                        const auto &line = arrival.lines.front();
+                        const double source = top + line.top + line.height * .5f;
+                        if (source >= c.scroll && source < c.scroll + height)
+                            newestBreach = arrival.focusIdentity;
+                    }
                 }
             }
+        if (newestBreach) {
+            if (!breachRow && model.now - lastBreachArrival >= .12)
+                breachRow = newestBreach;
+            lastBreachArrival = model.now;
+        }
         c.arrivals.clear();
         bool settledReveal = revealingFocus;
         unseen->setPadding(0);
@@ -7456,6 +7541,11 @@ void TranscriptView::remapBuffer(std::string_view oldId, std::string_view newId)
     impl->remapBuffer(oldId, newId);
 }
 void TranscriptView::setReadEligible(bool eligible) {
+    // A hidden pane can resume with recent arrivals still in its unobserved tail.
+    if (eligible && !impl->readEligible && impl->cache)
+        impl->breachAfter = impl->model.now;
+    if (!eligible)
+        impl->breachRow = 0;
     impl->readEligible = eligible;
     if (!eligible)
         for (const Node *node = this; node; node = node->parent())

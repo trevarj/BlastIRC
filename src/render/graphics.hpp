@@ -28,6 +28,19 @@ class MaterialNode : public CustomDrawNode {
     std::unique_ptr<Impl> impl;
 };
 
+// A bounded patch under the first line. The rounded surface is in patch-local coordinates.
+class IonBreachNode final : public CustomDrawNode {
+  public:
+    void setWave(LayoutRect surface, float radius, float originX, float originY, float scale,
+                 float progress, bool full);
+    void draw(RenderBackend &, const CustomDrawContext &) const override;
+
+  private:
+    LayoutRect surface_{};
+    float radius_ = 0, originX_ = 0, originY_ = 0, scale_ = 1, progress_ = 1;
+    bool full_ = false;
+};
+
 // Native SVG decoding; the Image child owns its renderer-bound texture.
 class LucideIcon : public Node {
   public:

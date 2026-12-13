@@ -463,6 +463,22 @@ int main() {
         assert(!invalid.active && invalid.opacity == 0);
         assertSettled(messageEntrance(age, true, true, SendMotion::Pop, SendReveal::Fade));
     }
+    for (float milliseconds : {100.f, 280.f, 2000.f}) {
+        const double duration = messageIncomingDuration(milliseconds);
+        const double subtle = duration * (180. / 280.);
+        using blast::FxLevel;
+        assert(ionBreachProgress(0, FxLevel::Full, milliseconds) == 0);
+        assert(ionBreachProgress(subtle, FxLevel::Subtle, milliseconds) == 1);
+        assert(ionBreachProgress(subtle, FxLevel::Full, milliseconds) < 1);
+        assert(ionBreachProgress(duration, FxLevel::Full, milliseconds) == 1);
+        assert(ionBreachProgress(0, FxLevel::Off, milliseconds) == 1);
+        assertSettled(messageEntrance(0, false, true, SendMotion::Flight, SendReveal::Fade,
+                                      SendMotion::IonBreach, SendReveal::None, milliseconds));
+        const auto fade = messageEntrance(duration / 2, false, true, SendMotion::Flight,
+                                          SendReveal::None, SendMotion::IonBreach,
+                                          SendReveal::Fade, milliseconds);
+        assert(fade.active && fade.reveal == .5f && fade.scale == 1 && fade.x == 0 && fade.y == 0);
+    }
     // Incoming choices are independent of the composer choices and of each other.
     for (auto motion : {SendMotion::None, SendMotion::Rise, SendMotion::Pop, SendMotion::Slide})
         for (auto reveal : {SendReveal::None, SendReveal::Fade}) {

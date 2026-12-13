@@ -218,7 +218,6 @@ class CaretTrailNode final : public CustomDrawNode {
         #endif
         uniform vec4 u_caret;
         uniform vec2 u_viewport;
-        uniform vec4 u_color;
         uniform mediump float u_opacity;
         #ifdef GL_FRAGMENT_PRECISION_HIGH
         varying highp vec2 v_point;
@@ -232,12 +231,8 @@ class CaretTrailNode final : public CustomDrawNode {
               any(greaterThanEqual(v_point, u_viewport))) discard;
           if (all(greaterThanEqual(v_point, u_caret.xy)) &&
               all(lessThan(v_point, u_caret.zw))) discard;
-          if (u_opacity > 0.0) {
-            float coverage = 1.0 - smoothstep(0.0, 1.0, dot(v_uv, v_uv));
-            gl_FragColor = v_tint * (u_opacity * coverage);
-          } else {
-            gl_FragColor = u_color;
-          }
+          float coverage = 1.0 - smoothstep(0.0, 1.0, dot(v_uv, v_uv));
+          gl_FragColor = v_tint * (u_opacity * coverage);
         }
       )"
       );
@@ -248,13 +243,12 @@ class CaretTrailNode final : public CustomDrawNode {
       surface = glGetUniformLocation(id, "u_surface");
       caret = glGetUniformLocation(id, "u_caret");
       viewport = glGetUniformLocation(id, "u_viewport");
-      color = glGetUniformLocation(id, "u_color");
       opacity = glGetUniformLocation(id, "u_opacity");
     }
 
     ShaderProgram shader;
     GLuint point = 0, tint = 0;
-    GLint transform = -1, surface = -1, caret = -1, viewport = -1, color = -1, opacity = -1;
+    GLint transform = -1, surface = -1, caret = -1, viewport = -1, opacity = -1;
   };
 
 public:
@@ -279,7 +273,6 @@ public:
   void draw(RenderBackend& backend, const CustomDrawContext& context) const override {
     if (!visible() || context.opacity <= 0.0F || !MotionService::instance().enabled())
       return;
-    const bool effect = m_effects && !m_effects->mesh.vertices.empty();
     auto& program = backend.extension<Program>();
     program.initialize();
     // Custom draws share the native renderer's program and vertex array state.
@@ -288,6 +281,7 @@ public:
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &previousBuffer);
     {
       const AttributeState position(program.point);
+      const AttributeState tint(program.tint);
       glUseProgram(program.shader.id());
       glUniformMatrix3fv(program.transform, 1, GL_FALSE, context.transform.m.data());
       glUniform2f(program.surface, context.surfaceWidth, context.surfaceHeight);
@@ -295,28 +289,18 @@ public:
       glUniform2f(program.viewport, context.width, context.height);
       glBindBuffer(GL_ARRAY_BUFFER, 0);
       glEnableVertexAttribArray(program.point);
-      if (effect) {
-        const AttributeState tint(program.tint);
-        const auto& vertices = m_effects->mesh.vertices;
+      glEnableVertexAttribArray(program.tint);
+      glUniform1f(program.opacity, context.opacity);
+      const auto draw = [&](GLenum mode, const auto& vertices) {
         constexpr GLsizei stride = sizeof(input_caret_trail::Vertex);
-        glUniform1f(program.opacity, context.opacity);
         glVertexAttribPointer(program.point, 4, GL_FLOAT, GL_FALSE, stride, vertices.front().xyUv.data());
         glVertexAttribPointer(program.tint, 4, GL_FLOAT, GL_FALSE, stride, vertices.front().color.data());
-        glEnableVertexAttribArray(program.tint);
-        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size()));
-      } else {
-        GLint tintEnabled = 0;
-        glGetVertexAttribiv(program.tint, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &tintEnabled);
-        if (tintEnabled)
-          glDisableVertexAttribArray(program.tint);
-        const float alpha = color.a * context.opacity;
-        glUniform1f(program.opacity, 0.0F);
-        glUniform4f(program.color, color.r * alpha, color.g * alpha, color.b * alpha, alpha);
-        glVertexAttribPointer(program.point, 2, GL_FLOAT, GL_FALSE, sizeof(Vec2), m_corners.data());
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        if (tintEnabled)
-          glEnableVertexAttribArray(program.tint);
-      }
+        glDrawArrays(mode, 0, static_cast<GLsizei>(vertices.size()));
+      };
+      if (m_effects && !m_effects->mesh.vertices.empty())
+        draw(GL_TRIANGLES, m_effects->mesh.vertices);
+      else
+        draw(GL_TRIANGLE_STRIP, input_caret_trail::Mesh::classic(m_corners, mask, color, em));
     }
     glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(previousBuffer));
     glUseProgram(static_cast<GLuint>(previousProgram));
@@ -324,6 +308,8 @@ public:
 
   Color color{};
   LayoutRect mask{};
+  float em = 0.0F;
+  std::optional<int> lineIndex;
 
 private:
   const input_caret::Corners& m_corners;
@@ -2269,6 +2255,8 @@ void Input::handleKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modi
       m_onChange(m_value);
     }
   } else {
+    if (verticalNav && m_caretTrailEnabled)
+      m_caretTrailNode->lineIndex.reset();
     requestCaretUpdate();
     revealCursor();
     notifyTextInputStateChanged(TextInputChangeCause::Other);
@@ -2591,8 +2579,14 @@ void Input::updateCaretPaint(float cellX, float cellWidth, int lineIndex, bool l
       !input_caret::equal(viewport, m_caretTrailViewport) || m_caretTrailScale != m_cursorRenderScale;
   const float scrollX = m_caretTrailScrollX - m_scrollOffset;
   const float scrollY = m_caretTrailScrollY - m_scrollOffsetY;
-  if (viewportChanged || scrollX != 0.0F || scrollY != 0.0F ||
-      (!moved && !input_caret::equal(rect, m_trailPending))) {
+  const float dx = m_trailPending.x + scrollX - rect.x;
+  const auto previousLine = std::exchange(m_caretTrailNode->lineIndex, lineIndex);
+  const bool wrap = moved && previousLine && lineIndex != *previousLine && std::abs(dx) > m_fontSize;
+  if (viewportChanged
+      || wrap
+      || scrollX != 0.0F
+      || scrollY != 0.0F
+      || (!moved && !input_caret::equal(rect, m_trailPending))) {
     auto from = m_trailPending;
     resetCaretTrail();
     m_caretTrailViewport = viewport;
@@ -2601,8 +2595,13 @@ void Input::updateCaretPaint(float cellX, float cellWidth, int lineIndex, bool l
     m_caretTrailScrollY = m_scrollOffsetY;
     m_caretTrailNode->setFrameSize(viewport.width, viewport.height);
     if (moved && !viewportChanged) {
-      from.x = std::clamp(from.x + scrollX, -from.width, viewport.width);
-      from.y = std::clamp(from.y + scrollY, -from.height, viewport.height);
+      if (wrap) {
+        from = rect;
+        from.x += std::copysign(m_fontSize * 0.85F, dx);
+      } else {
+        from.x = std::clamp(from.x + scrollX, -from.width, viewport.width);
+        from.y = std::clamp(from.y + scrollY, -from.height, viewport.height);
+      }
       m_trailTarget = m_trailPending = from;
       m_trailCorners = input_caret::corners(from);
     }
@@ -2803,8 +2802,13 @@ void Input::updateCaretTrail() {
   if (adopt) {
     const auto old = *m_trailTarget;
     m_trailTarget = m_trailPending;
-    if (!classic && !blur)
-      m_caretTrailNode->effects().emit(old, m_trailPending, m_fontSize, pixel, m_trailMovedAt);
+    const float em = std::clamp(std::max({m_fontSize, old.height, m_trailPending.height}), 9.0F, 48.0F);
+    if (classic || blur) {
+      m_caretTrailNode->em = em;
+      input_caret_trail::retarget(m_trailCorners, old, m_trailPending, em);
+    } else {
+      m_caretTrailNode->effects().emit(old, m_trailPending, em, pixel, m_trailMovedAt);
+    }
   }
   const float elapsedMs = std::chrono::duration<float, std::milli>(now - m_trailSampledAt).count();
   m_trailSampledAt = now;
@@ -2819,7 +2823,7 @@ void Input::updateCaretTrail() {
       const auto previous = m_trailCorners;
       if (now - m_trailMovedAt < std::chrono::milliseconds(450)
           && input_caret::advance(m_trailCorners, *m_trailTarget, elapsedMs, m_cursorRenderScale)) {
-        mesh.blur(previous, m_trailCorners, m_caretTrailNode->color, pixel, elapsedMs);
+        mesh.blur(previous, m_trailCorners, m_caretTrailNode->color, m_caretTrailNode->em, pixel, elapsedMs);
       } else {
         m_trailCorners = input_caret::corners(*m_trailTarget);
       }

@@ -26,6 +26,7 @@
 #include <thread>
 #include <ui/controls/input.h>
 #include <ui/controls/input_caret.h>
+#include <ui/controls/input_caret_trail.h>
 #include <ui/controls/label.h>
 #include <vector>
 #include <wayland-client.h>
@@ -44,6 +45,90 @@ void tickCursorTimers(std::chrono::milliseconds elapsed) {
 bool sameImeRect(const TextInputState &a, const TextInputState &b) {
     return a.cursorRectX == b.cursorRectX && a.cursorRectY == b.cursorRectY &&
            a.cursorRectWidth == b.cursorRectWidth && a.cursorRectHeight == b.cursorRectHeight;
+}
+
+void trailGestureCheck() {
+    namespace trail = input_caret_trail;
+    using Trail = Input::CaretTrailStyle;
+    const trail::Clock::time_point start{};
+    const LayoutRect origin{0, 0, 2, 16}, tap{8, 0, 2, 16}, jump{80, 0, 2, 16};
+    const auto weight = [](const auto &vertices) {
+        float sum = 0;
+        for (const auto &v : vertices) {
+            for (int i = 0; i < 3; ++i)
+                assert(v.color[i] >= 0 && v.color[i] <= v.color[3]);
+            sum += v.color[3];
+        }
+        return sum;
+    };
+    for (auto style :
+         {Trail::Blaze, Trail::Lightning, Trail::Railgun, Trail::Torpedo, Trail::Pixiedust}) {
+        trail::Effects shortMove, longMove;
+        shortMove.emit(origin, tap, 16, .8F, start);
+        longMove.emit(origin, jump, 16, .8F, start);
+        shortMove.sample(style, start + 12ms, .8F);
+        longMove.sample(style, start + 12ms, .8F);
+        const auto &small = shortMove.mesh.vertices, &large = longMove.mesh.vertices;
+        assert(weight(small) > 0 && weight(small) < weight(large));
+        assert(small.size() < large.size() && large.size() <= 408);
+        if (style == Trail::Lightning) {
+            const auto bolt = large;
+            longMove.sample(style, start + 75ms, .8F);
+            assert(weight(large) < weight(bolt));
+            assert(std::ranges::equal(large, bolt, {}, &trail::Vertex::xyUv, &trail::Vertex::xyUv));
+        }
+        longMove.reset();
+        longMove.sample(style, start + 90ms, .8F);
+        assert(large.empty());
+    }
+
+    trail::Effects repeat;
+    const LayoutRect next{88, 0, 2, 16};
+    repeat.emit(origin, jump, 16, 1, start);
+    repeat.emit(jump, next, 16, 1, start + 12ms);
+    repeat.sample(Trail::Lightning, start + 16ms, 1);
+    float oldPeak = 0, newPeak = 0;
+    for (const auto &v : repeat.mesh.vertices) {
+        auto &peak = v.xyUv[0] < 76 ? oldPeak : newPeak;
+        peak = std::max(peak, v.color[3]);
+    }
+    assert(oldPeak < newPeak * .6F && newPeak > 0);
+    repeat.emit(next, jump, 16, 1, start + 24ms);
+    repeat.sample(Trail::Lightning, start + 28ms, 1);
+    assert(weight(repeat.mesh.vertices) > 0);
+    for (const auto &v : repeat.mesh.vertices)
+        assert(v.xyUv[0] >= jump.x);
+
+    const auto color = rgba(.9F, .3F, .5F, .7F);
+    const auto from = input_caret::corners(origin);
+    auto current = from;
+    assert(input_caret::advance(current, jump, 16, 1.25F));
+    const auto strip = trail::Mesh::classic(current, jump, color, 16);
+    assert(strip[0].color[3] < strip[1].color[3] && weight(strip) > 0);
+    assert(strip[2].xyUv[1] - strip[0].xyUv[1] < strip[3].xyUv[1] - strip[1].xyUv[1]);
+    trail::retarget(current, jump, tap, 16);
+    for (const auto &p : current)
+        assert(p.x >= jump.x);
+
+    const auto exposure = [&](float em) {
+        trail::Mesh blur;
+        blur.blur(from, current, color, em, .8F, 16);
+        const auto &v = blur.vertices;
+        assert(!v.empty() && v.size() <= 8 * 30);
+        const float left = std::ranges::min_element(v, {}, &trail::Vertex::xyUv)->xyUv[0];
+        const auto peak = [](const auto &vertices) {
+            float alpha = 0;
+            for (const auto &p : vertices)
+                alpha = std::max(alpha, p.color[3]);
+            return alpha;
+        };
+        const float moving = peak(v);
+        blur.vertices.clear();
+        blur.blur(input_caret::corners({79, 0, 2, 16}), current, color, em, .8F, 16);
+        assert(peak(v) < moving * .5F);
+        return jump.x - left;
+    };
+    assert(exposure(32) > exposure(16));
 }
 
 void caretGlideCheck(RenderTarget &target, const auto &capture) {
@@ -622,6 +707,9 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
                                           baseline.begin() + pixel));
                     translucentTrailPixel |=
                         baseline[pixel + 3] == 0 && frame[pixel + 3] > 0 && frame[pixel + 3] < 255;
+                    if (baseline[pixel + 3] == 0)
+                        for (int channel = 0; channel < 3; ++channel)
+                            assert(frame[pixel + channel] <= frame[pixel + 3]);
                     if (baseline[pixel + 3] == 0 && frame[pixel + 3] >= 36) {
                         const float a = frame[pixel + 3];
                         const float r = frame[pixel] / a, g = frame[pixel + 1] / a,
@@ -884,6 +972,61 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
         assert(wheeled.current == beforeWheel.current && wheeled.scrollY < beforeWheel.scrollY);
         tickCursorTimers(15ms);
         assert(!trail->visible());
+
+        const auto checkRows = [&](Shape shape, Trail style, float scale) {
+            target.setLogicalSize(96, 72);
+            target.resize(int(96 * scale), int(72 * scale));
+            target.setContentScale(scale);
+            auto &scaled = target.renderer();
+            input.setCaretStyle(shape, Blink::Off, true, style);
+            input.setValue(longLine);
+            auto start = input.editingState();
+            start.current.cursorPos = start.current.selectionAnchor = 0;
+            start.scrollX = start.scrollY = 0;
+            input.restoreEditingState(start);
+            input.measure(scaled, LayoutConstraints::exact(96, 72));
+            input.layout(scaled);
+            key(XKB_KEY_End);
+            key(XKB_KEY_Left);
+            input.restoreEditingState(input.editingState());
+            input.layout(scaled);
+            const auto last = input.textInputState();
+            key(XKB_KEY_Right);
+            const auto first = input.textInputState();
+            assert(first.cursorRectY > last.cursorRectY &&
+                   last.cursorRectX - first.cursorRectX > 36);
+            const auto still = capture(input);
+            tickCursorTimers(5ms);
+            const auto wrapped = capture(input);
+            assert(wrapped != still);
+            for (std::size_t i = 0; i < still.size(); ++i)
+                if (wrapped[i] != still[i])
+                    assert((i / 4 % target.bufferWidth()) / scale < first.cursorRectX + 24);
+
+            MotionService::instance().setEnabled(false);
+            assert(capture(input) == still);
+            tickCursorTimers(12ms);
+            MotionService::instance().setEnabled(true);
+            assert(!trail->visible() && capture(input) == still);
+            input.restoreEditingState(input.editingState());
+            input.layout(scaled);
+            key(XKB_KEY_Up);
+            const auto up = input.textInputState();
+            assert(up.cursorRectY < first.cursorRectY && up.cursorRectX == first.cursorRectX);
+            const auto arrived = capture(input);
+            tickCursorTimers(5ms);
+            const auto vertical = capture(input);
+            bool priorRow = false;
+            for (std::size_t i = 0; i < arrived.size(); ++i)
+                if (vertical[i] != arrived[i]) {
+                    const auto y = target.bufferHeight() - 1 - int(i / 4 / target.bufferWidth());
+                    priorRow |= y / scale >= first.cursorRectY;
+                }
+            assert(priorRow);
+        };
+        checkRows(Shape::Line, Trail::Classic, 1.F);
+        checkRows(Shape::Box, Trail::MotionBlur, 1.5F);
+        checkRows(Shape::Underline, Trail::Lightning, 2.F);
         focus.setFocus(nullptr);
         focus.setSceneRoot(nullptr);
         MotionService::instance().setEnabled(motion);
@@ -1960,6 +2103,7 @@ void nativeCheck(bool pixelsOnly) {
 
 int main(int argc, char **argv) {
     setApplicationIdentity({.name = "blastirc", .envPrefix = "BLASTIRC"});
+    trailGestureCheck();
     // Verify production snap/clip geometry without a Wayland surface.
     for (float scale : {1.F, 1.25F, 1.5F, 2.F}) {
         const LayoutRect viewport{10.2F, 20.3F, 100.1F, 40.2F};

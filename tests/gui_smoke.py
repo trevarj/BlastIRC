@@ -2446,6 +2446,14 @@ def settings_category(window, zoom, index, destination=None):
         framed_keys(window, "Tab", "Home", "Left", *(["Down", "Left"] * index))
 
 
+def focus_named_setting(window, caption):
+    framed_keys(window, "ctrl+f")
+    type_text(caption)
+    end = len(caption.encode("utf-8"))
+    _composer_native(window, caption, end, end)
+    framed_keys(window, "Return")
+
+
 def settings_select(window, index):
     """Activate the focused real Select, including its own popup-buffer barrier."""
     popup = open_native_popup(window, lambda: key("Return"))
@@ -2496,16 +2504,17 @@ def save_settings_footer(window, *, saved_path, destination=None, label="setting
 
 
 
-def set_native_cursor_preferences(proc, window, prefs, db, args, dest, *,
+CURSOR_TRAIL_STYLES = ("classic", "motion-blur", "blaze", "lightning", "railgun", "torpedo", "pixiedust")
+
+
+def set_native_cursor_preferences(window, prefs, args, dest, *,
                                   shape, blink, trail, style=None):
     assert shape in ("line", "box", "underline") and blink in ("off", "step", "smooth")
-    styles = ("classic", "motion-blur", "blaze", "lightning", "railgun", "torpedo", "pixiedust")
-    assert style is None or style in styles
+    assert style is None or style in CURSOR_TRAIL_STYLES
     baseline = tomllib.loads(prefs.read_text())
+    draft = native_input_state(window)
     open_settings(window, prefs)
-    settings_category(window, args.zoom, 0)
-    shape_stop = 12
-    framed_keys(window, *(["Tab"] * shape_stop))
+    focus_named_setting(window, "Cursor shape")
     settings_select(window, ("line", "box", "underline").index(shape))
     label = f"settings-cursor-{shape}-{blink}-trail-{'on' if trail else 'off'}"
     capture_window(window, dest, label + "-shape")
@@ -2518,9 +2527,9 @@ def set_native_cursor_preferences(proc, window, prefs, db, args, dest, *,
     capture_window(window, dest, label + "-trail")
     framed_keys(window, "Tab")
     if style is not None:
-        settings_select(window, styles.index(style))
+        settings_select(window, CURSOR_TRAIL_STYLES.index(style))
         capture_window(window, dest, label + "-" + style)
-    framed_keys(window, *(["shift+Tab"] * (shape_stop + 3)))
+    focus_settings_navigation(window, args.zoom)
     saved = save_settings_footer(window, saved_path=prefs, destination=dest, label=label + "-saved")
     cursor = saved["cursor"]
     assert cursor == {"shape": shape, "blink": blink, "trail": trail,
@@ -2528,10 +2537,8 @@ def set_native_cursor_preferences(proc, window, prefs, db, args, dest, *,
                       "smooth_blink_ms": baseline["cursor"]["smooth_blink_ms"]}, cursor
     for section in ("appearance", "audio"):
         assert saved[section] == baseline[section], f"Cursor controls changed {section} suppression preferences"
-    framed_keys(window, *(["Tab"] * (shape_stop + 5)), "Return")  # Try in conversation.
-    SETTINGS_OPEN[window] = False
-    save_state(proc, prefs, db)
-    wait_layout(proc, prefs, predicate=lambda layout: "settings" not in layout)
+    close_settings_navigation(window)
+    _composer_native(window, draft["text"], draft["cursor"], draft["anchor"])
     capture_window(window, dest, label + "-conversation")
     actual = tomllib.loads(prefs.read_text())
     assert actual["cursor"] == cursor, (cursor, actual["cursor"])
@@ -5095,6 +5102,7 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
 
     def policy(fx, reduced, label):
         current = tomllib.loads(prefs.read_text())
+        draft = native_input_state(window)
         open_settings(window, prefs)
         settings_category(window, args.zoom, 3)
         framed_keys(window, 'Tab')
@@ -5109,10 +5117,8 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
         expected_cursor = report['selectedCursorPrefs'] or before_cursor
         assert saved['cursor'] == expected_cursor, (saved['cursor'], expected_cursor)
         saved, settings_path = disk(label, saved['cursor'])
-        framed_keys(window, 'shift+Tab', 'Return')  # Real sticky Close from navigation.
-        SETTINGS_OPEN[window] = False
-        save_state(proc, prefs, db)
-        wait_layout(proc, prefs, predicate=lambda layout: 'settings' not in layout)
+        close_settings_navigation(window)
+        _composer_native(window, draft['text'], draft['cursor'], draft['anchor'])
         return {'fx': fx, 'reduced_motion': reduced, 'saved_settings': settings_path,
                 'cursor_preferences': saved['cursor'], 'capture': photo(label + '-editor')}
 
@@ -5177,17 +5183,16 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
                   'native_state_observed_ns': native_state_observed, 'samples': []}
         if sample:
             report['timed_movements'].append(result)
-            early_ns = 120_000_000
+            early_bound = root_paint_observed + 120_000_000
             late_bound = root_paint_observed + 750_000_000
             result.update(source_dwell_ns=started - dwell_started,
-                          expected_visible_trail=expect_trail, early_window_ms=early_ns // 1_000_000,
-                          late_frame_bound_ns=late_bound,
+                          expected_visible_trail=expect_trail,
+                          early_frame_bound_ns=early_bound, late_frame_bound_ns=late_bound,
                           capture_clock='CLOCK_MONOTONIC: verified private wlroots 0.20.2 or EXT protocol')
             first, last = before['caret'], immediate['caret']
-            # Jump across the full mixed-Unicode draft, comfortably above Kitty's
-            # >2-cell threshold even with proportional glyphs.
+            # Jump across the full mixed-Unicode draft to sample a long, single-row wake.
             assert first[1] == last[1] and abs(first[0] - last[0]) > 3 * max(first[3], last[3]), (
-                'The native line jump did not travel far enough to trigger a Kitty trail', first, last)
+                'The native line jump did not travel far enough to exercise a full trail', first, last)
             margin = max(first[3], last[3])
             left = max(0, min(first[0], last[0]) - margin)
             top = max(0, first[1] - 1)
@@ -5205,7 +5210,7 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
             # The early frames are unmodified screencopies. Leave the compositor
             # idle afterwards: a settled caret may not request another root frame.
             while settled < 2:
-                if time.monotonic_ns() >= started + early_ns:
+                if time.monotonic_ns() >= early_bound:
                     time.sleep(max(0, (late_bound - time.monotonic_ns()) / 1_000_000_000))
                 shot_started = time.monotonic_ns()
                 image = native_rgb_capture(window, geometry=geometry, capture_timing=True)
@@ -5227,7 +5232,7 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
                 # Process completion includes readback/encoding/IO after the
                 # image was captured. Bound the image by its real presentation
                 # timestamp; missing/stale metadata cannot certify this window.
-                in_window = frame_time - started < early_ns
+                in_window = frame_time < early_bound
                 after_settling = frame_time >= late_bound
                 settled += int(after_settling)
                 observed = native_input_state(window, offset=offset, initial=before)
@@ -5265,7 +5270,7 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
                 crops.append(crop)
             early = [index for index, item in enumerate(result['samples']) if item['early_after_input']]
             settled_indices = [index for index, item in enumerate(result['samples']) if item['after_settling_bound']]
-            assert early, ('No actual native frame captured in the early post-jump window', result)
+            assert early, ('No actual native frame captured after the first post-jump paint', result)
             assert len(settled_indices) == 2, result
             settled_crop = crops[settled_indices[-1]]
             result['settled_crops_equal'] = all(crops[index] == settled_crop for index in settled_indices)
@@ -5341,7 +5346,7 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
         return response
 
     def cursor_control(shape, blink, trail, style=None):
-        saved = set_native_cursor_preferences(proc, window, prefs, db, args, dest,
+        saved = set_native_cursor_preferences(window, prefs, args, dest,
                                               shape=shape, blink=blink, trail=trail, style=style)
         selected = saved['cursor'].copy()
         report['selectedCursorPrefs'] = selected
@@ -5391,18 +5396,16 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
             policy(enabled_fx, False, 'cursor-motion-reenabled')
             label, box = cursor_control('box', 'off', False)
             box['movement'] = movement(label, sample=True)
-            label, trail_box = cursor_control('box', 'off', True, 'classic')
-            trail_box['movement'] = movement(label, sample=True, expect_trail=True)
-            for direction in ('backward', 'forward'):
-                steady, animated = box['movement'][direction], trail_box['movement'][direction]
-                assert (steady['crop_bounds'], steady['settled_crop_sha256']) == (
-                    animated['crop_bounds'], animated['settled_crop_sha256']), (
-                    'The animated caret did not return to its trail-disabled appearance', direction)
-            cursor_control('box', 'off', True, 'pixiedust')
+            for style in CURSOR_TRAIL_STYLES:
+                label, trail_box = cursor_control('box', 'off', True, style)
+                trail_box['movement'] = movement(label, sample=True, expect_trail=True)
+                for direction in ('backward', 'forward'):
+                    steady, animated = box['movement'][direction], trail_box['movement'][direction]
+                    assert (steady['crop_bounds'], steady['settled_crop_sha256']) == (
+                        animated['crop_bounds'], animated['settled_crop_sha256']), (
+                        'The animated caret did not return to its trail-disabled appearance', style, direction)
             selected = report['selectedCursorPrefs']
         finally:
-            # The ordinary success path closes every modal through its sticky
-            # Close control. Do not inject Escape into a composer (reply cancel).
             policy(appearance['fx'], appearance['reduced_motion'], 'cursor-original-fx-restored')
         assert tomllib.loads(prefs.read_text())['appearance'] == appearance
         restore_selection()
@@ -6388,9 +6391,7 @@ def run_advanced_scope(*, proc, window, binary, env, screenshot, logs, preferenc
             open_settings(window, preferences)
             focus_settings_navigation(window, args.zoom)
             save_settings_footer(window, saved_path=preferences)
-            framed_keys(window, "shift+Tab", "Return")  # Sticky Close from navigation.
-            SETTINGS_OPEN[window] = False
-            save_state(proc, preferences, database_path)
+            close_settings_navigation(window)
             wait_layout(proc, preferences, predicate=lambda layout: "settings" not in layout)
         baseline = save_state(proc, preferences, database_path)
         baseline_settings = tomllib.loads(preferences.read_text())
@@ -6510,9 +6511,7 @@ def run_advanced_scope(*, proc, window, binary, env, screenshot, logs, preferenc
             editor = observe_native_input(
                 window, destination, "cursor-restart-actual-editor", draft, end, end)
             open_settings(window, preferences)
-            settings_category(window, args.zoom, 0)
-            shape_stop = 12
-            framed_keys(window, *(["Tab"] * shape_stop))
+            focus_named_setting(window, "Cursor shape")
             controls = []
             # The restarted Selects initialize from disk; inspect their native
             # highlights without choosing/re-saving them.
@@ -6526,14 +6525,13 @@ def run_advanced_scope(*, proc, window, binary, env, screenshot, logs, preferenc
                 framed_keys(window, "Tab")
             focused = capture_window(window, destination, "cursor-restart-selected-trail")
             controls.append({"control": "trail", "captures": [str(focused)]})
-            framed_keys(window, "Tab", "Return")  # Try in conversation.
-            SETTINGS_OPEN[window] = False
+            close_settings_navigation(window)
+            _composer_native(window, draft, end, end)
             saved_controls = save_state(proc, preferences, database_path)
             assert_same_state("Restarted selected cursor controls inspection", restarted, saved_controls)
             assert tomllib.loads(preferences.read_text())["cursor"] == selected_cursor
             restored = set_native_cursor_preferences(
-                proc, window, preferences, database_path, args, destination,
-                **before_cursor)
+                window, preferences, args, destination, **before_cursor)
             assert restored["cursor"] == before_cursor, restored["cursor"]
             evidence = {"beforeCursorPrefs": before_cursor,
                         "selectedCursorPrefs": selected_cursor,

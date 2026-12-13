@@ -37,7 +37,7 @@ struct Picker::Impl {
     InputDispatcher *dispatcher = nullptr;
     InputArea *blocker, *panel;
     Box *background;
-    Label *title, *empty;
+    Label *title, *heading, *empty;
     Input *query;
     CompletionView *results;
     Search search;
@@ -79,19 +79,25 @@ struct Picker::Impl {
         });
         results = child<CompletionView>(*panel);
         results->setOnChoose([this](std::size_t index) { choose(index); });
+        heading = child<Label>(*panel);
         empty = child<Label>(*panel);
-        empty->setUseMarkup(false);
-        empty->setMaxLines(1);
-        empty->setHitTestVisible(false);
+        for (auto *label : {heading, empty}) {
+            label->setUseMarkup(false);
+            label->setMaxLines(1);
+            label->setHitTestVisible(false);
+        }
     }
 
     void refresh() {
         if (!owner.active())
             return;
-        const auto found = search ? search(query->value()) : catalog.matches(query->value());
-        count = std::min(found.size(), maxResults);
+        const auto found =
+            search ? search(query->value()) : SearchResults{catalog.matches(query->value()), {}};
+        count = std::min(found.matches.size(), maxResults);
         selected = 0;
-        results->setMatches(found, selected);
+        heading->setText(found.heading);
+        heading->setVisible(!found.heading.empty());
+        results->setMatches(found.matches, selected);
         results->setVisible(count != 0);
         empty->setVisible(!count);
         owner.markLayoutDirty();
@@ -137,6 +143,11 @@ struct Picker::Impl {
             label->setFontSize(14 * scale);
             label->setColor(themePairedForeground(fill, themeForegroundColor("on_surface")));
         }
+        heading->setFontFamily(font.family);
+        heading->setFontFeatures(font.features);
+        heading->setFontWeight(font.weight);
+        heading->setFontSize(12 * scale);
+        heading->setColor(themePairedForeground(fill, themeForegroundColor("on_surface_variant")));
         query->setFontFamily(font.family);
         query->setFontFeatures(font.features);
         query->setFontWeight(font.weight);
@@ -149,7 +160,9 @@ struct Picker::Impl {
         title->setMaxWidth(inner);
         query->setPosition(pad, 36 * scale);
         query->setSize(inner, 36 * scale);
-        const float top = 80 * scale;
+        heading->setPosition(pad, 79 * scale);
+        heading->setMaxWidth(inner);
+        const float top = (heading->visible() ? 100 : 80) * scale;
         const LayoutRect viewport{pad, top, inner, std::max(0.f, h - top - pad)};
         results->setAnchor({pad, top, 0, 0}, viewport, scale, font);
         results->setVisible(owner.active() && count);
@@ -180,7 +193,8 @@ void Picker::show(std::string_view title, LayoutRect anchor,
     state.onCancel = std::move(cancel);
     state.search = std::move(search);
     state.title->setText(title);
-    state.query->setPlaceholder(state.search ? "Search names, faces or U+…" : "Search emoji…");
+    state.query->setPlaceholder(state.search ? "Search names, Lenny, ASCII art or U+…"
+                                             : "Search emoji…");
     state.query->inputArea()->setTooltip(
         state.search ? "Search text · Up/Down select · Enter insert · Escape cancel"
                      : "Search reactions · Up/Down select · Enter react · Escape cancel");

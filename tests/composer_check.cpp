@@ -2928,8 +2928,15 @@ void checkDesktopProjection() {
     assert(presentation.effects.size() == 1 && presentation.effects.front().type == "notify" &&
            presentation.effects.front().id == "incoming");
     presentation.effects.clear();
+    const vector<string> recent{":shrug:", "U+2605"};
+    core.settings.recentInsertText = recent;
     frontend.apply(presentation, projection.publish(core, newerAck));
-    assert(presentation.effects.empty());
+    assert(presentation.effects.empty() && presentation.settings.recentInsertText == recent);
+    presentation.settings.recentInsertText.clear();
+    presentation.settings.spellcheckLanguage = "de_DE";
+    projection.apply(core, frontend.collect(presentation));
+    assert(core.settings.recentInsertText == recent &&
+           core.settings.spellcheckLanguage == "de_DE");
 }
 } // namespace
 

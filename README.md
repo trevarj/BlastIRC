@@ -67,7 +67,7 @@ Use `nix build` to get `./result/bin/blastirc`. Run `nix run .#install-dev` to a
 - IRCv3 replies, reactions, typing, read markers, and server history where supported.
 - Search across networks, bookmark messages, and jump to a message from a desktop notification. Closing the window keeps you connected on desktops with a compatible system tray.
 - Emacs-style editing, configurable keys, and command, nick, and emoji completion. Press `Alt+X` to find buffers, settings, or commands. Use `messages:` to search history, or `Ctrl+X B` to switch chats.
-- Choose **Insert text…** from the composer menu or `Alt+X` to search Unicode by name or code point. Type `:shrug:`, `:lenny:`, or `:tableflip:` for inline face completion.
+- Choose **Insert text…** from the composer menu or `Alt+X` to search Unicode by name or code point. Search `lenny` for variants or `ascii` for one-line art. The empty search shows your recently inserted characters and faces. Type `:shrug:`, `:lenny:`, or `:tableflip:` for inline face completion.
 - Bubble or traditional IRC layouts, separate interface and message fonts, and optional transparency and blur.
 - Per-chat notification rules, highlight words, and cross-network chat categories.
 - Review files before uploading, with metadata removal for supported images. Direct transfers support DCC and Secure DCC; both expose your IP and do not authenticate the peer.

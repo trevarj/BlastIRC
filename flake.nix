@@ -161,6 +161,7 @@
         ./meson.options
         ./LICENSE
         ./assets/action-star.svg
+        ./assets/asciilib-LICENSE.txt
         ./assets/face-font
         ./assets/foundry/atlas.png
         ./assets/icon.png

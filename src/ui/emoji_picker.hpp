@@ -15,7 +15,11 @@ namespace blast::emoji {
 // and return-focus policy in callbacks; this component never touches drafts.
 class Picker final : public Node {
   public:
-    using Search = std::function<std::span<const Match>(std::string_view)>;
+    struct SearchResults {
+        std::span<const Match> matches;
+        std::string_view heading;
+    };
+    using Search = std::function<SearchResults(std::string_view)>;
     explicit Picker(Catalog &);
     ~Picker() override;
     void setInputDispatcher(InputDispatcher &);

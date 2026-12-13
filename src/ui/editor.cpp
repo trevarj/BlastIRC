@@ -12,6 +12,7 @@
 #include "logic.hpp"
 #include "message_selection.hpp"
 #include "presentation.hpp"
+#include "symbols.hpp"
 #include "transcript.hpp"
 #include "ui.hpp"
 #include <algorithm>
@@ -2980,9 +2981,9 @@ bool EditorStore::Impl::Composer::acceptCompletion(size_t index) {
         updateCompletion(true);
         return false;
     }
-    const auto glyph = owner.emojiMatches[index].glyph;
+    const auto match = owner.emojiMatches[index];
     auto editor = owner.editor(draft);
-    editor.replace(emojiStart, emojiEnd, glyph);
+    editor.replace(emojiStart, emojiEnd, match.glyph);
     Input::EditSnapshot candidate{std::move(editor.text), editor.cursor, editor.anchor};
     preserveIrcSuffix(committed(draft.state), candidate, projectionForeground,
                       projectionBackground);
@@ -2993,6 +2994,9 @@ bool EditorStore::Impl::Composer::acceptCompletion(size_t index) {
     editor.anchor = candidate.selectionAnchor;
     hideCompletion();
     owner.apply(buffer, draft, std::move(editor), pane.id, TypingSound::Space);
+    if (match.kind == emoji::MatchKind::Face)
+        owner.model.actions.push_back(
+            {"remember-insert-text", {}, symbols::recentKey(match.glyph), {}});
     pane.focusComposer = true;
     updateCompletion(true);
     return true;

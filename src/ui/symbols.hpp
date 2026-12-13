@@ -2,9 +2,11 @@
 
 #include "emoji.hpp"
 #include <array>
+#include <string>
 
 namespace blast::symbols {
 std::span<const emoji::Match> faces();
+std::string recentKey(std::string_view glyph);
 
 class Catalog {
   public:
@@ -12,7 +14,9 @@ class Catalog {
     Catalog(const Catalog &) = delete;
     Catalog &operator=(const Catalog &) = delete;
 
+    // Both methods reuse the same result storage.
     std::span<const emoji::Match> matches(std::string_view query);
+    std::span<const emoji::Match> recents(std::span<const std::string> keys);
 
   private:
     struct Character {

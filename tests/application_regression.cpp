@@ -9006,6 +9006,48 @@ struct ApplicationRegression {
         assert(!fs::exists(profile));
     }
 
+    static void recentInsertTextActions() {
+        namespace fs = std::filesystem;
+        const auto file = fs::path(std::getenv("XDG_CONFIG_HOME")) / "blastirc" / "settings.toml";
+        {
+            Application app;
+            const auto remember = [&](string id) {
+                app.model.actions.push_back({"remember-insert-text", {}, std::move(id), {}});
+                app.dispatchActions();
+            };
+            for (const auto *invalid : {"a private draft", "★", ":Shrug:", "U+26a5", "U+02605"})
+                remember(invalid);
+            remember(":" + string(80, 'a') + ":");
+            assert(app.model.settings.recentInsertText.empty() && !fs::exists(file));
+
+            for (const auto *id : {":one:", ":two:", ":three:", ":four:", ":five:", ":six:",
+                                   ":seven:", ":eight:", "U+2605", ":four:"})
+                remember(id);
+            const vector<string> expected{":four:", "U+2605", ":eight:", ":seven:", ":six:",
+                                          ":five:", ":three:", ":two:"};
+            assert(app.model.settings.recentInsertText == expected);
+            Model restored;
+            app.storage_.load(restored);
+            assert(restored.settings.recentInsertText == expected);
+
+            fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::hours(1));
+            const auto previous = fs::last_write_time(file);
+            remember(":four:");
+            assert(fs::last_write_time(file) == previous);
+        }
+        const string badConfig = "[presentation";
+        std::ofstream(file) << badConfig;
+        {
+            Application app;
+            app.model.actions.push_back({"remember-insert-text", {}, ":shrug:", {}});
+            app.dispatchActions();
+            assert(app.model.settings.recentInsertText == vector<string>{":shrug:"});
+        }
+        std::ifstream input(file);
+        assert(string(std::istreambuf_iterator<char>(input), {}) == badConfig);
+        fs::remove(file);
+    }
+
     static void desktopLinkAndAway() {
         RenameDrainPeer peer;
         peer.context = "desktopLinkAndAway";
@@ -9788,7 +9830,9 @@ int main() {
     const bool hadConfig = config, hadData = data;
     setenv("XDG_CONFIG_HOME", path.c_str(), 1);
     setenv("XDG_DATA_HOME", path.c_str(), 1);
-    if (std::getenv("BLAST_TEST_DCC"))
+    if (std::getenv("BLAST_TEST_INSERT_TEXT"))
+        blast::ApplicationRegression::recentInsertTextActions();
+    else if (std::getenv("BLAST_TEST_DCC"))
         blast::ApplicationRegression::directTransferLifecycle();
     else if (std::getenv("BLAST_TEST_SIDEBAR"))
         blast::ApplicationRegression::sidebarPreferences();
@@ -9815,6 +9859,7 @@ int main() {
     } else if (std::getenv("BLAST_TEST_COLLECTIONS"))
         blast::ApplicationRegression::collections();
     else {
+        blast::ApplicationRegression::recentInsertTextActions();
         blast::ApplicationRegression::collections();
         blast::ApplicationRegression::run();
         blast::ApplicationRegression::directTransferLifecycle();

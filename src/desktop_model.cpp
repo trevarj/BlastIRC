@@ -157,7 +157,8 @@ template <class T> bool same(const std::optional<T> &a, const std::optional<T> &
     return a.has_value() == b.has_value() && (!a || same(*a, *b));
 }
 bool same(const Settings &a, const Settings &b) {
-    return a.sidebar == b.sidebar && same(a, b, settingsFields) &&
+    return a.sidebar == b.sidebar && a.recentInsertText == b.recentInsertText &&
+           same(a, b, settingsFields) &&
            std::tie(a.workspace, a.messageLayouts, a.channelPresence, a.bufferFools) ==
                std::tie(b.workspace, b.messageLayouts, b.channelPresence, b.bufferFools);
 }
@@ -609,8 +610,12 @@ void DesktopFrontend::apply(Model &model, DesktopUpdate &&update) {
     const bool settingsChanged = sharedSettings_ != update.settings;
     sharedSettings_ = std::move(update.settings);
     const auto &coreSettings = *sharedSettings_;
-    if (settingsChanged && model.settings.sidebar != coreSettings.sidebar)
-        model.settings.sidebar = coreSettings.sidebar;
+    if (settingsChanged) {
+        if (model.settings.sidebar != coreSettings.sidebar)
+            model.settings.sidebar = coreSettings.sidebar;
+        if (model.settings.recentInsertText != coreSettings.recentInsertText)
+            model.settings.recentInsertText = coreSettings.recentInsertText;
+    }
     forSettings([&](size_t i, auto member) {
         auto &revision = settingsRevisions_[i];
         if (revision > ack || (!settingsChanged && revision == 0))

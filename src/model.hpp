@@ -176,6 +176,27 @@ struct NotificationSettings {
     vector<HighlightRule> rules;
     bool operator==(const NotificationSettings &) const = default;
 };
+inline constexpr size_t recentInsertTextLimit = 8;
+inline bool validInsertTextId(std::string_view id) {
+    if (id.starts_with("U+")) {
+        id.remove_prefix(2);
+        if (id.size() < 4 || id.size() > 6 || (id.size() > 4 && id.front() == '0'))
+            return false;
+        constexpr std::string_view hex = "0123456789ABCDEF";
+        uint32_t codepoint = 0;
+        for (char c : id) {
+            const auto digit = hex.find(c);
+            if (digit == hex.npos)
+                return false;
+            codepoint = codepoint * 16 + static_cast<uint32_t>(digit);
+        }
+        return codepoint <= 0x10FFFF && (codepoint < 0xD800 || codepoint > 0xDFFF);
+    }
+    return id.size() >= 3 && id.size() <= 64 && id.front() == ':' && id.back() == ':' &&
+           std::ranges::all_of(id.substr(1, id.size() - 2), [](char c) {
+               return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+           });
+}
 struct Settings {
     UploadConfig uploads;
     NotificationSettings notifications;
@@ -224,6 +245,7 @@ struct Settings {
     MessageLayout directMessageLayout = MessageLayout::Bubbles;
     map<string, MessageLayout> messageLayouts;
     vector<string> pinnedBuffers; // Full buffer IDs, newest pin first.
+    vector<string> recentInsertText; // Stable IDs, newest first.
     SidebarSettings sidebar;
     map<string, PresenceMode> channelPresence;
     map<string, bool> bufferFools;

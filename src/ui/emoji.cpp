@@ -363,12 +363,16 @@ struct Catalog::Impl {
                 rank({score, &entry});
         }
         if (includeFaces)
-            for (const auto &face : symbols::faces())
-                if (face.shortcode.starts_with(query)) {
-                    const int score = face.shortcode == query ? std::numeric_limits<int>::max()
-                                                              : exactTermScore - 1;
-                    rank({score, nullptr, &face});
-                }
+            for (const auto &face : symbols::faces()) {
+                if (!face.shortcode.starts_with(query))
+                    continue;
+                const auto family = face.shortcode.find('_');
+                if (family != face.shortcode.npos && query.size() < family)
+                    continue;
+                const int score = face.shortcode == query ? std::numeric_limits<int>::max()
+                                                          : exactTermScore - 1;
+                rank({score, nullptr, &face});
+            }
         for (std::size_t i = 0; i < count; ++i)
             results[i] = best[i].face ? *best[i].face : best[i].entry->match();
         return {results.data(), count};

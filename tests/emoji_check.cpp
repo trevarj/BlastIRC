@@ -66,6 +66,19 @@ void checkEmojiCompletion() {
     assert(faces.front().kind == MatchKind::Face && faces.front().shortcode == "shrug");
     const auto prefix = catalog.composerMatches("shru");
     assert(!prefix.empty() && prefix.front().shortcode == "shrug");
+    for (const auto &[alias, glyph] :
+         {std::pair{"lenny_wink", "( ͡° ͜ʖ ^)"}, std::pair{"ascii_robot", "d[o_0]b"}}) {
+        const auto suggestions = catalog.composerMatches(alias);
+        assert(!suggestions.empty() && suggestions.front().kind == MatchKind::Face &&
+               suggestions.front().glyph == glyph);
+        const auto emoji = catalog.matches(alias);
+        assert(std::ranges::none_of(
+            emoji, [&](const Match &reaction) { return reaction.glyph == glyph; }));
+    }
+    const auto partialArt = catalog.composerMatches("a");
+    assert(!partialArt.empty() && partialArt.front().kind == MatchKind::Emoji);
+    const auto ascii = catalog.composerMatches("ascii");
+    assert(!ascii.empty() && ascii.front().shortcode == "ascii_robot");
     const auto composerBare = catalog.composerMatches("");
     assert(!composerBare.empty() && std::ranges::all_of(composerBare, [](const Match &match) {
                return match.kind == MatchKind::Emoji;
@@ -119,7 +132,9 @@ void checkEmojiCompletion() {
     std::array symbols{Match{"Ω", "U+03A9", "GREEK CAPITAL LETTER OMEGA", MatchKind::Character},
                        Match{face, "happy", "Happy", MatchKind::Face}};
     const auto choose = [&](std::string glyph) { choice = std::move(glyph); };
-    const auto search = [&](std::string_view) -> std::span<const Match> { return symbols; };
+    const auto search = [&](std::string_view) -> Picker::SearchResults {
+        return {symbols, "Recently used"};
+    };
     Picker picker(catalog);
     picker.sync(800, 600, 1, false);
     picker.show("Insert text", {}, choose, {}, search);

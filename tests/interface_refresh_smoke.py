@@ -7821,7 +7821,7 @@ def _native_word_ink(ctx, box, *, padding=2):
 
 
 def run_insert_text(ctx):
-    """Use both native picker entry points, then accept an inline face."""
+    """Insert Unicode, faces and ASCII art, then reuse them from recent history."""
     p, w, prefs, db = (ctx[key] for key in ('proc', 'window', 'preferences', 'database_path'))
     observer = ctx['observer']
     frontier = len(observer.frames)
@@ -7862,6 +7862,17 @@ def run_insert_text(ctx):
     table_end = len(table_flip.encode())
     gui._composer_native(w, table_flip, table_end, table_end)
     gui.clear_draft()
+    gui.command('insert-text', window=w)
+    wink_capture = choose('lenny wink', 'insert-lenny-wink')
+    wink = '( ͡° ͜ʖ ^)'
+    wink_end = len(wink.encode())
+    gui._composer_native(w, wink, wink_end, wink_end)
+    gui.clear_draft()
+    gui.command('insert-text', window=w)
+    art_capture = choose('ascii robot', 'insert-ascii-robot')
+    robot = 'd[o_0]b'
+    gui._composer_native(w, robot, len(robot), len(robot))
+    gui.clear_draft()
     alias, face = ':shrug:', '¯\\_(ツ)_/¯'
     gui.type_text(alias)
     gui._composer_native(w, alias, len(alias), len(alias))
@@ -7871,8 +7882,16 @@ def run_insert_text(ctx):
     gui._composer_native(w, face, end, end)
     gui.framed_keys(w, 'ctrl+slash')
     gui._composer_native(w, alias, len(alias), len(alias))
+    gui.clear_draft()
+    gui.command('insert-text', window=w)
+    gui._composer_native(w, '', 0, 0)
+    recent_capture = str(_policy_capture(ctx, 'insert-recent-characters-and-faces'))
+    gui.framed_keys(w, 'Down', 'Return')
+    gui._composer_native(w, robot, len(robot), len(robot))
     gui.save_state(p, prefs, db)
-    gui.wait_rows(p, db, 'SELECT draft FROM buffers WHERE id=?', (ctx['channel_id'],), [(alias,)])
+    gui.wait_rows(p, db, 'SELECT draft FROM buffers WHERE id=?', (ctx['channel_id'],), [(robot,)])
+    recent = tomllib.loads(Path(prefs).read_text())['presentation']['recent_insert_text']
+    assert recent == [':ascii_robot:', ':shrug:', ':lenny_wink:', ':tableflip:', 'U+1D11E', 'U+00DF'], recent
     token = f'insert-text-{time.monotonic_ns()}'
     observer.send(f'PING :{token}')
     observer.wait(lambda command, params, prefix: command == 'PONG' and token in params)
@@ -7880,7 +7899,8 @@ def run_insert_text(ctx):
                    frame['prefix'].split('!', 1)[0] == ctx['own_nick']
                    for frame in observer.frames[frontier:]), 'Inserting into a draft sent a message'
     return _refresh_return(ctx, 'insert-text',
-                           {'name': named, 'codepoint': scalars, 'face': table_capture, 'alias': inline})
+                           {'name': named, 'codepoint': scalars, 'face': table_capture, 'alias': inline,
+                            'lenny': wink_capture, 'art': art_capture, 'recent': recent_capture})
 
 
 def run_composer_affordances(ctx):

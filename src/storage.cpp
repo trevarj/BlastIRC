@@ -792,6 +792,13 @@ void validate(const Settings &settings) {
         invalid("previews.media_max_mib", "an integer from 1 through 512");
     if (settings.previewMediaMaxSeconds < 1 || settings.previewMediaMaxSeconds > 7200)
         invalid("previews.media_max_seconds", "an integer from 1 through 7200");
+    const auto &recent = settings.recentInsertText;
+    if (recent.size() > recentInsertTextLimit ||
+        !std::ranges::all_of(recent, validInsertTextId))
+        invalid("presentation.recent_insert_text", "at most eight stable insert text IDs");
+    for (auto it = recent.begin(); it != recent.end(); ++it)
+        if (std::find(recent.begin(), it, *it) != it)
+            invalid("presentation.recent_insert_text", "unique insert text IDs");
     peopleModeName(settings.peopleMode);
     if (settings.presence == PresenceMode::Global)
         invalid("presence.mode", "all, smart, or hidden");
@@ -1270,6 +1277,20 @@ void parseSettings(const toml::table &document, Settings &settings, bool &migrat
                     settings.pinnedBuffers.end())
                     settings.pinnedBuffers.push_back(id);
         }
+        if (const auto *node = row->get("recent_insert_text")) {
+            const auto *ids = node->as_array();
+            if (!ids)
+                invalid("presentation.recent_insert_text", "an array of stable insert text IDs");
+            auto &recent = settings.recentInsertText;
+            for (const auto &entry : *ids) {
+                if (const auto *id = entry.as_string(); id && validInsertTextId(id->get()) &&
+                    std::ranges::find(recent, id->get()) == recent.end()) {
+                    recent.push_back(id->get());
+                    if (recent.size() == recentInsertTextLimit)
+                        break;
+                }
+            }
+        }
     }
     if (const auto *row = table(document, "sidebar")) {
         auto &sidebar = settings.sidebar;
@@ -1695,7 +1716,8 @@ toml::table settingsDocument(Settings &settings, PasswordWrites &passwords) {
              {"direct_message_layout", messageLayoutName(settings.directMessageLayout,
                                                          "presentation.direct_message_layout")},
              {"message_layouts", std::move(messageLayouts)},
-             {"pinned_buffers", array(settings.pinnedBuffers)}}},
+             {"pinned_buffers", array(settings.pinnedBuffers)},
+             {"recent_insert_text", array(settings.recentInsertText)}}},
         {"sidebar", toml::table{{"manual_order", sidebar.manualOrder},
                                 {"hide_muted", array(sidebar.hideMuted)},
                                 {"networks", array(sidebar.networks)},

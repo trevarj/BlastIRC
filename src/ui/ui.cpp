@@ -2347,7 +2347,14 @@ void Ui::Impl::showInsertText(std::uint64_t id, const std::string &buffer) {
     textInsertion.emplace(TextInsertion{id, buffer, std::move(insert)});
     if (scene->popupContext())
         scene->popupContext()->closeSelectDropdown();
-    showPicker("Insert text", [this](std::string_view query) { return symbolCatalog.matches(query); });
+    showPicker("Insert text", [this](std::string_view query) -> emoji::Picker::SearchResults {
+        if (query.find_first_not_of(" \t\n\r\f\v") == query.npos) {
+            const auto recent = symbolCatalog.recents(model.settings.recentInsertText);
+            if (!recent.empty())
+                return {recent, "Recently used"};
+        }
+        return {symbolCatalog.matches(query), {}};
+    });
 }
 void Ui::Impl::validateTextInsertion() {
     if (!textInsertion)
@@ -2379,6 +2386,9 @@ void Ui::Impl::finishPicker(std::string glyph, bool restoreFocus) {
             return;
         }
         if (insertion->insert(glyph)) {
+            auto key = symbols::recentKey(glyph);
+            if (!key.empty())
+                queue(model, "remember-insert-text", {}, std::move(key));
             jumpFocus = {.index = std::nullopt,
                          .key = "composer:" + std::to_string(insertion->pane) + ":input",
                          .fallbackKey = std::nullopt};

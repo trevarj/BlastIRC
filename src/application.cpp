@@ -4889,6 +4889,23 @@ void Application::action(const Action &a) {
     }
     if (localResetInProgress_)
         return;
+    if (a.type == "remember-insert-text") {
+        if (!validInsertTextId(a.text))
+            return;
+        auto &recent = model.settings.recentInsertText;
+        if (auto found = std::ranges::find(recent, a.text); found != recent.end()) {
+            if (found == recent.begin())
+                return;
+            std::rotate(recent.begin(), found, found + 1);
+        } else {
+            if (recent.size() == recentInsertTextLimit)
+                recent.pop_back();
+            recent.insert(recent.begin(), a.text);
+        }
+        if (savingAllowed_)
+            storage_.saveSettings(model.settings);
+        return;
+    }
     if (a.type == "desktop-idle") {
         if (desktopIdle_ != (a.text == "idle")) {
             desktopIdle_ = a.text == "idle";

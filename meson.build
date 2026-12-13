@@ -415,6 +415,7 @@ install_data('packaging/io.github.trevarj.blastirc.metainfo.xml',
 
 license_dir = get_option('datadir') / 'licenses' / 'blastirc'
 install_data('LICENSE', install_dir: license_dir)
+install_data('assets/asciilib-LICENSE.txt', install_dir: license_dir)
 install_data('assets/face-font/OFL.txt', install_dir: license_dir, rename: 'blastirc-faces-OFL.txt')
 install_data('assets/lucide/LICENSE', install_dir: license_dir, rename: 'lucide-LICENSE')
 install_data('assets/sfx/LICENSE', install_dir: license_dir, rename: 'sfx-LICENSE')

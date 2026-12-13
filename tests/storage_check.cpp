@@ -3193,6 +3193,41 @@ static void foolRulesPersistence(const fs::path &config, int64_t now) {
     storage.clearHistory(visible.id);
 }
 
+static void recentInsertTextPersistence(const fs::path &config) {
+    Storage storage;
+    const auto file = config / "settings.toml";
+    std::ofstream(file) << R"toml(
+[presentation]
+recent_insert_text = [
+    ":shrug:", "private draft", "★", ":shrug:", 42, "U+2605",
+    ":Bad:", "U+1f642", "U+02605", "U+D800", "U+110000", ":a-:",
+    ":abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnop:",
+    ":face_2:", "U+1F642", ":art3:", ":art4:", ":art5:", "U+10FFFF", ":discarded:",
+]
+)toml";
+    const vector<string> expected{":shrug:", "U+2605", ":face_2:", "U+1F642",
+                                  ":art3:", ":art4:", ":art5:", "U+10FFFF"};
+    Model loaded;
+    storage.load(loaded);
+    assert(loaded.settings.recentInsertText == expected);
+    storage.saveSettings(loaded.settings);
+    const auto persisted = toml::parse_file(file.string());
+    const auto *ids = persisted["presentation"]["recent_insert_text"].as_array();
+    assert(ids && ids->size() == expected.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        assert((*ids)[i].value<string>() == expected[i]);
+
+    loaded.settings.recentInsertText.front() = "private draft";
+    const auto saved = contents(file);
+    try {
+        storage.saveSettings(loaded.settings);
+        assert(false && "an invalid insert text ID must not be written");
+    } catch (const std::runtime_error &error) {
+        assert(string(error.what()).find("presentation.recent_insert_text") != string::npos);
+    }
+    assert(contents(file) == saved);
+}
+
 int main(int argc, char **argv) {
     char temporary[] = "/tmp/blastirc-storage-XXXXXX";
     const char *directory = ::mkdtemp(temporary);
@@ -3207,15 +3242,19 @@ int main(int argc, char **argv) {
     try {
         if (argc == 2) {
             const std::string_view check(argv[1]);
-            if (check == "--keyring" || check == "--fool-rules") {
+            if (check == "--keyring" || check == "--fool-rules" || check == "--recent-insert-text") {
                 if (check == "--keyring")
                     keyringMigration(root / "credentials");
-                else
+                else if (check == "--fool-rules")
                     foolRulesPersistence(config, now);
+                else
+                    recentInsertTextPersistence(config);
                 fs::remove_all(root);
                 return 0;
             }
         }
+        recentInsertTextPersistence(config);
+        fs::remove(config / "settings.toml");
         Model expected;
         {
             Storage storage;

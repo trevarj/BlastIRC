@@ -143,7 +143,7 @@ namespace input_caret_trail {
 
   struct Burst {
     Vec2 head, direction, side;
-    float distance = 0.0F, em = 0.0F, energy = 0.0F, opacity = 0.0F;
+    float distance = 0.0F, rearExtent = 0.0F, em = 0.0F, energy = 0.0F, opacity = 0.0F;
     Clock::time_point born;
     std::uint32_t seed = 0;
 
@@ -254,16 +254,16 @@ namespace input_caret_trail {
     const float fade = b.opacity * (1.0F - age) * (1.0F - age);
     const float spread = b.spread();
     const float drift = spread * age * 0.48F;
-    const auto nose = b.at(0.0F, 0.0F, drift);
-    const auto shoulder = b.at(0.15F, 0.0F, drift);
-    const auto keel = b.at(0.60F, 0.0F, drift);
-    const auto tail = b.at(1.0F, 0.0F, drift);
+    const float shoulder = std::max(0.15F * b.distance, b.rearExtent + std::max(pixel, 0.28F * b.em));
+    const float length = std::max(b.distance, shoulder + 0.60F * b.em);
+    const float keel = std::max(0.60F * length, shoulder + 0.28F * b.em);
+    const auto at = [&](float offset) { return b.at(0.0F, 0.0F, offset + drift); };
     const auto broad = b.side * std::max(1.4F * pixel, spread * (0.24F + age * 0.12F));
     const Color aqua{0.10F, 0.91F, 0.97F, fade * 0.94F};
     const Color blue{0.07F, 0.39F, 0.96F, fade * 0.53F};
-    mesh.ribbon(nose, shoulder, {}, broad, {0.56F, 1.0F, 0.92F, fade}, aqua);
-    mesh.ribbon(shoulder, keel, broad, broad * 0.45F, aqua, blue);
-    mesh.ribbon(keel, tail, broad * 0.45F, {}, blue, {0, 0, 0, 0});
+    mesh.ribbon(at(0.0F), at(shoulder), {}, broad, {0.56F, 1.0F, 0.92F, fade}, aqua);
+    mesh.ribbon(at(shoulder), at(keel), broad, broad * 0.45F, aqua, blue);
+    mesh.ribbon(at(keel), at(length), broad * 0.45F, {}, blue, {0, 0, 0, 0});
     const auto count = 2U + static_cast<std::uint32_t>(14.0F * b.energy);
     for (std::uint32_t i = 0; i < count; ++i) {
       const auto seed = b.seed + 5U * i;
@@ -334,6 +334,7 @@ namespace input_caret_trail {
           direction,
           normal(direction),
           std::min(distance, em * 24.0F),
+          0.5F * (std::abs(direction.x) * target.width + std::abs(direction.y) * target.height),
           em,
           energy,
           std::lerp(0.68F, 1.0F, energy),

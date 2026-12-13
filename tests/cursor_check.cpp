@@ -774,6 +774,34 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
             assert(capture(editor) == plain);
         }
 
+        editor.setCaretStyle(Shape::Box, Blink::Off, true, Trail::Torpedo);
+        for (const auto &[from, arrow] :
+             {std::pair{1U, XKB_KEY_Right}, std::pair{3U, XKB_KEY_Left}}) {
+            placeAt(from);
+            focus.keyEvent(arrow, 0, 0, true);
+            focus.keyEvent(arrow, 0, 0, false);
+            assert(editor.cursorPosition() == 2 && capture(editor) == shortPlain);
+            tickCursorTimers(5ms);
+            tickCursorTimers(26ms);
+            const auto frame = capture(editor);
+            assert(checkPixels(frame, shortPlain) & Aqua);
+            float caretX = 0, caretY = 0;
+            Node::absolutePosition(caret, caretX, caretY);
+            float reach = 0;
+            for (std::size_t p = 0; p < frame.size(); p += 4) {
+                if (shortPlain[p + 3] != 0 || frame[p + 3] < 64 || 2 * frame[p] >= frame[p + 1] ||
+                    frame[p + 1] < .75F * frame[p + 3])
+                    continue;
+                const float x = ((p / 4 % 101) + .5F) * 64.F / 101.F;
+                const float behind = from < 2 ? caretX - x : x - (caretX + caret->width());
+                reach = std::max(reach, behind);
+            }
+            assert(reach >= 4.F);
+            tickCursorTimers(300ms);
+            assert(capture(editor) == shortPlain);
+        }
+        placeAt(4);
+
         using TrailStyle = Input::CaretTrailStyle;
         editor.setCaretStyle(Shape::Box, Blink::Step, false, TrailStyle::Classic, 200ms);
         assert(capture(editor) == plain);

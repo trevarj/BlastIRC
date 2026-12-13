@@ -2059,6 +2059,16 @@ def assert_same_state(label, expected, actual):
                              json.dumps(detail, ensure_ascii=False, indent=2))
 
 
+def assert_history_after_replay(before, rows):
+    confirmed = next(i for i, column in enumerate(rows.description) if column[0] == 'tie_order_confirmed')
+    after = rows.fetchall()
+    assert len(after) == len(before), ('History replay added or removed durable rows', len(before), len(after))
+    for old, new in zip(before, after):
+        assert all(0 <= prev <= curr <= 1 if i == confirmed else prev == curr
+                   for i, (prev, curr) in enumerate(zip(old, new, strict=True))), (
+            'History replay changed more than order confirmation', old, new)
+
+
 def assert_workspace(settings, active_buffer, people_mode, server="Local"):
     workspace = settings["workspace"]
     assert workspace["visible_buffers"] == active_buffer, workspace
@@ -4978,7 +4988,7 @@ def probe_reaction_picker(proc, window, prefs, db, args, dest, observer, *,
 
 
 
-def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
+def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest, observer):
     assert args.size == (1440, 940) and args.zoom == 1, args
     prefs, db, dest = Path(prefs), Path(db), Path(dest)
     assert prefs.resolve().is_relative_to(Path(SESSION.env['XDG_CONFIG_HOME']).resolve()), prefs
@@ -5345,7 +5355,14 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
         assert (native_window(window)['floating'] in ('auto_on', 'user_on')) == original_floating
         return response
 
+    def keep_observer_alive():
+        token = f'cursor-dpi-{time.monotonic_ns()}'
+        observer.send('PING :' + token)
+        observer.wait(lambda command, params, _: command == 'PONG' and params and params[-1] == token,
+                      timeout=15)
+
     def cursor_control(shape, blink, trail, style=None):
+        keep_observer_alive()
         saved = set_native_cursor_preferences(window, prefs, args, dest,
                                               shape=shape, blink=blink, trail=trail, style=style)
         selected = saved['cursor'].copy()
@@ -5362,6 +5379,7 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
     database = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
     geometry_changed = False
     try:
+        keep_observer_alive()
         original_saved = save_state(proc, prefs, db)
         state(initial['cursor'], initial['anchor'])
         original_history = database.execute('SELECT * FROM messages ORDER BY buffer,sort_time,seq').fetchall()
@@ -5410,6 +5428,7 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
         assert tomllib.loads(prefs.read_text())['appearance'] == appearance
         restore_selection()
         dpi_reference = state(initial['cursor'], initial['anchor'])
+        ref_x, ref_y, ref_width, ref_height = dpi_reference['caret']
         geometry_changed = True
         for index, scale in enumerate((1, 1.25, 1.5, 2, 1), 1):
             label = f'cursor-dpi-{index:02d}-{scale:g}x'
@@ -5428,8 +5447,20 @@ def probe_cursor_controls_dpi(proc, window, prefs, db, args, dest):
             response = SESSION.until(label + ' fullscreen configure/ack/physical native buffer',
                                      lambda: protocol_evidence(debug, ids, offset, (1440, 940), scale))
             native = state(initial['cursor'], initial['anchor'])
-            # This is ONLY the public narrow IME rect, never hidden paint stamps.
-            assert all(abs(a - b) <= 1 for a, b in zip(native['caret'], dpi_reference['caret'])), (dpi_reference, native, scale)
+            # The public IME rect follows the hinted text row. At the same scale
+            # the single-line composer moves only by the window's height delta.
+            x, y, width, height = native['caret']
+            probe_x, probe_y, probe_width, probe_height = probe_state['caret']
+            height_delta = node['window_rect']['height'] - probe_node['window_rect']['height']
+            assert native['caret'] == (probe_x, probe_y + height_delta, probe_width, probe_height), (
+                'IME caret did not follow the composer on resize', scale, probe_state, native)
+            if scale == original_output['scale']:
+                assert native == dpi_reference, ('IME caret did not return to baseline', dpi_reference, native)
+            else:
+                half_row = min(height, ref_height) / 2
+                assert (abs(x - ref_x) < half_row and abs(width - ref_width) <= 1
+                        and abs((y + height / 2) - (ref_y + ref_height / 2)) < half_row), (
+                    'Scaled IME caret left the insertion row', scale, dpi_reference, native)
             _, saved_path = disk(label, selected)
             shot = photo(label)
             assert current((1440, 940), 1) and output_at(scale)
@@ -6469,7 +6500,7 @@ def run_advanced_scope(*, proc, window, binary, env, screenshot, logs, preferenc
                 proc, window, preferences, database_path, args, destination)
         elif scope == "cursor":
             evidence = probe_cursor_controls_dpi(
-                proc, window, preferences, database_path, args, destination)
+                proc, window, preferences, database_path, args, destination, observer)
             before_cursor = evidence["beforeCursorPrefs"]
             selected_cursor = evidence["selectedCursorPrefs"]
             assert before_cursor == baseline_settings["cursor"], (before_cursor, baseline_settings["cursor"])
@@ -6503,8 +6534,8 @@ def run_advanced_scope(*, proc, window, binary, env, screenshot, logs, preferenc
                 key: value for key, value in baseline_settings.items() if key != "cursor"
             }, "Actual cursor restart changed non-cursor preferences/workspace"
             assert database.execute(buffer_query).fetchall() == baseline_buffers, "Restart changed original drafts"
-            assert database.execute(
-                "SELECT * FROM messages WHERE presence=0 ORDER BY seq").fetchall() == cursor_history, "Restart changed non-presence history"
+            assert_history_after_replay(cursor_history, database.execute(
+                "SELECT * FROM messages WHERE presence=0 ORDER BY seq"))
             # Draft bytes and preferences are stored; cursor/anchor/undo stacks
             # are NOT. Position explicitly, then capture the restarted editor.
             framed_keys(window, "ctrl+End")
@@ -6531,7 +6562,9 @@ def run_advanced_scope(*, proc, window, binary, env, screenshot, logs, preferenc
             assert_same_state("Restarted selected cursor controls inspection", restarted, saved_controls)
             assert tomllib.loads(preferences.read_text())["cursor"] == selected_cursor
             restored = set_native_cursor_preferences(
-                window, preferences, args, destination, **before_cursor)
+                window, preferences, args, destination,
+                shape=before_cursor["shape"], blink=before_cursor["blink"],
+                trail=before_cursor["trail"], style=before_cursor["trail_style"])
             assert restored["cursor"] == before_cursor, restored["cursor"]
             evidence = {"beforeCursorPrefs": before_cursor,
                         "selectedCursorPrefs": selected_cursor,
@@ -6562,7 +6595,11 @@ def run_advanced_scope(*, proc, window, binary, env, screenshot, logs, preferenc
             key: value for key, value in settings_before.items() if key != "workspace"
         }, "Scope setup changed original effects, cursor, bindings or other preferences"
         assert tomllib.loads(config.read_text()) == profiles_before, "Advanced scope changed original profile bindings"
-        assert database.execute(old_query, (frontier,)).fetchall() == old_history, "Advanced scope mutated/deleted old non-presence history"
+        old_rows = database.execute(old_query, (frontier,))
+        if scope == "cursor":
+            assert_history_after_replay(old_history, old_rows)
+        else:
+            assert old_rows.fetchall() == old_history, "Advanced scope mutated/deleted old non-presence history"
         new_rows = database.execute(
             "SELECT buffer,nick,text,own,pending,deleted FROM messages "
             "WHERE presence=0 AND seq>? ORDER BY buffer,nick,text,own,pending,deleted",

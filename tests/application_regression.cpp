@@ -4149,17 +4149,18 @@ struct ApplicationRegression {
         incoming.id = "archived-history"; // A replayed ID is not a new arrival.
         app.reduce(incoming);
         assert(room.archived);
-        app.model.settings.foolRules.push_back({"Speaker", room.server, FoolDisplay::Hidden});
+        setFoolRule(app.model, {incoming.nick, room.server, FoolDisplay::Hidden});
         app.model.settings.bufferFools[room.id] = true;
         app.model.settings.foolUnread = true;
-        const auto beforeFool = room.unread;
+        app.tick(app.model.now);
+        assert(room.unread == 0);
         incoming.id = "archived-fool";
         app.reduce(incoming);
-        assert(room.archived && room.unread == beforeFool &&
-               room.messages.back().id == incoming.id);
+        assert(room.archived && room.unread == 0 && room.messages.back().id == incoming.id);
         app.model.settings.foolRules.clear();
         app.model.settings.bufferFools.erase(room.id);
         app.model.settings.foolUnread = false;
+        app.tick(app.model.now);
         // Retained replay outside the in-memory window must not count as new activity.
         Message older;
         older.id = "durable-only";

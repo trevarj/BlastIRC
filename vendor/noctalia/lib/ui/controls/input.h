@@ -199,7 +199,7 @@ private:
     Typing = 1,
     Discrete = 2,
   };
-  enum class CaretEdit : std::uint8_t { None, Append, Erase };
+  enum class CaretEdit : std::uint8_t { None, Append, Erase, Trail };
 
   bool insertionAllowed(std::string_view text, bool preedit = false) const;
   bool replaceTextRange(
@@ -299,7 +299,7 @@ private:
   void syncSelectionLineRects(std::size_t count);
   void updateProjectedSelection();
 
-  void markTextContentChanged(bool glide = false);
+  void markTextContentChanged(CaretEdit edit = CaretEdit::None);
   void rebuildCursorStops(Renderer& renderer);
   void rebuildCursorStopsFull(Renderer& renderer);
   void recomputeContentLeadSlack(Renderer& renderer, float width, bool showClearButton);

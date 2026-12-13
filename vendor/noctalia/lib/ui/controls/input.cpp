@@ -267,6 +267,7 @@ public:
   void reset() {
     if (m_effects)
       m_effects->reset();
+    typing = false;
     setVisible(false);
   }
 
@@ -310,6 +311,7 @@ public:
   LayoutRect mask{};
   float em = 0.0F;
   std::optional<int> lineIndex;
+  bool typing = false;
 
 private:
   const input_caret::Corners& m_corners;
@@ -1376,7 +1378,8 @@ TextInputState Input::textInputState() const {
 }
 
 void Input::textInputApplyEdit(const TextInputEdit& edit) {
-  const bool glideCandidate = caretGlideEligible() && edit.hasCommitText && !edit.commitText.empty() &&
+  const bool commit = edit.hasCommitText && !edit.commitText.empty();
+  const bool glideCandidate = commit && !m_caretTrailEnabled && caretGlideEligible() &&
       !edit.hasDelete && (!edit.hasPreedit || edit.preeditText.empty()) && m_cursorPos == m_value.size() &&
       g_utf8_validate(edit.commitText.data(), static_cast<gssize>(edit.commitText.size()), nullptr) &&
       edit.commitText.size() == static_cast<std::size_t>(g_utf8_skip[static_cast<unsigned char>(edit.commitText[0])]) &&
@@ -1429,7 +1432,8 @@ void Input::textInputApplyEdit(const TextInputEdit& edit) {
       m_selectionAnchor != display.selectionAnchor ||
       m_preeditCaretHidden != (showPreedit && edit.preeditCursorBegin < 0);
   if (changed) pushUndoSnapshot(EditCoalesceKind::Discrete);
-  if (showPreedit || composing()) resetCaretEffects();
+  const bool trail = commit && changed && !showPreedit && m_caretTrailEnabled && !m_passwordMode;
+  if (showPreedit || (composing() && !trail)) resetCaretEffects();
   m_preeditBase = showPreedit ? std::optional<EditSnapshot>(permanent) : std::nullopt;
   m_preeditCaretHidden = showPreedit && edit.preeditCursorBegin < 0;
   m_preeditStart = showPreedit ? start : 0;
@@ -1440,8 +1444,9 @@ void Input::textInputApplyEdit(const TextInputEdit& edit) {
   m_selectionAnchor = display.selectionAnchor;
   if (showPreedit && m_editRewriter) trackPreeditRange(permanent, start, end);
   if (displayChanged) {
-    updateDisplayText(glide ? CaretEdit::Append : CaretEdit::None);
-    markTextContentChanged(glide);
+    const auto caretEdit = trail ? CaretEdit::Trail : glide ? CaretEdit::Append : CaretEdit::None;
+    updateDisplayText(caretEdit);
+    markTextContentChanged(caretEdit);
   } else if (caretChanged) {
     m_revealCursorYPending = true;
     if (m_multiline) ensureCursorVisibleY();
@@ -1487,9 +1492,10 @@ void Input::textInputDeactivated(TextInputService& service) {
   }
 }
 
-void Input::markTextContentChanged(bool glide) {
-  resetCaretTrail();
-  if (!glide) resetCaretGlide();
+void Input::markTextContentChanged(CaretEdit edit) {
+  if (edit == CaretEdit::Trail) m_caretTrailNode->typing = true;
+  else resetCaretTrail();
+  if (edit == CaretEdit::None) resetCaretGlide();
   m_textMetricsDirty = true;
   m_revealCursorYPending = true;
   markLayoutDirty();
@@ -1964,22 +1970,29 @@ void Input::handleKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modi
   auto previousPreedit = m_editValidator && m_preeditBase
       ? std::optional<EditingState>(editingState()) : std::nullopt;
   std::optional<KeyEdit> keyEdit;
-  CaretEdit glideEdit = CaretEdit::None;
+  CaretEdit caretEdit = CaretEdit::None;
   const bool reportDeletion = !composing();
+  const bool preeditOrigin = composing() && m_trailTarget.has_value();
   bool rejected = false;
   auto replace = [&](std::size_t start, std::size_t end, std::string_view text, EditCoalesceKind kind,
                      std::optional<KeyEdit> sound, bool isPreedit = false) {
     const bool report = sound && m_onKeyEdit && !preedit;
-    const bool glide = glideKey && !hasSelection() && end == m_value.size() && m_cursorPos == end && sound &&
+    const bool trail = m_caretTrailEnabled && !m_passwordMode && !isPreedit && !text.empty();
+    const bool glide = !trail && glideKey && !hasSelection() && end == m_value.size() && m_cursorPos == end && sound &&
         *sound != KeyEdit::DeleteWord && text != "\n";
     bool textChanged = false;
     bool exactEdit = false;
     const bool accepted = replaceTextRange(start, end, text, kind, isPreedit,
-        report || glide ? &textChanged : nullptr, glide ? &exactEdit : nullptr);
+        report || glide || trail ? &textChanged : nullptr, glide ? &exactEdit : nullptr);
     rejected = !accepted;
     if (accepted) {
       displayTextCurrent = false;
-      if (glide && textChanged && exactEdit) glideEdit = text.empty() ? CaretEdit::Erase : CaretEdit::Append;
+      if (trail && textChanged) {
+        if (preeditOrigin) m_trailTarget = m_trailPending;
+        caretEdit = CaretEdit::Trail;
+      } else if (glide && textChanged && exactEdit) {
+        caretEdit = text.empty() ? CaretEdit::Erase : CaretEdit::Append;
+      }
       if (report && textChanged) keyEdit = sound;
     }
     return accepted;
@@ -2246,8 +2259,8 @@ void Input::handleKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modi
   }
   if (changed) {
     if (!displayTextCurrent) {
-      updateDisplayText(glideEdit);
-      markTextContentChanged(glideEdit != CaretEdit::None);
+      updateDisplayText(caretEdit);
+      markTextContentChanged(caretEdit);
     }
     revealCursor();
     notifyTextInputStateChanged(TextInputChangeCause::Other);
@@ -2437,7 +2450,7 @@ void Input::updateDisplayText(CaretEdit edit) {
           !m_displayProjection.text.starts_with(projection.text)))) edit = CaretEdit::None;
     m_displayProjection = std::move(projection);
   }
-  if (edit != CaretEdit::None) queueCaretGlide(edit);
+  if (edit == CaretEdit::Append || edit == CaretEdit::Erase) queueCaretGlide(edit);
   else resetCaretGlide();
   m_label->setUseMarkup(displayProjected());
   const bool showingPlaceholder = m_value.empty() && !m_placeholder.empty();
@@ -2561,7 +2574,7 @@ void Input::updateCaretPaint(float cellX, float cellWidth, int lineIndex, bool l
   } else {
     paintCaretRect(rect);
   }
-  if (!m_caretTrailEnabled) return;
+  if (!m_caretTrailEnabled || m_textMetricsDirty || (m_caretTrailNode->typing && !laidOut)) return;
   if (!caretTrailEligible() || rect.width <= 0.0F || rect.height <= 0.0F) {
     resetCaretTrail();
     return;
@@ -2571,10 +2584,9 @@ void Input::updateCaretPaint(float cellX, float cellWidth, int lineIndex, bool l
     if (m_caretTrailNode->visible())
       m_caretTrailNode->markPaintDirty();
   }
-  if (m_textMetricsDirty)
-    return;
-
-  const bool moved = m_trailTarget && m_trailCursorPos != m_cursorPos;
+  if (composing()) resetCaretTrail();
+  const bool typing = std::exchange(m_caretTrailNode->typing, false);
+  const bool moved = m_trailTarget && (typing || m_trailCursorPos != m_cursorPos);
   const bool viewportChanged =
       !input_caret::equal(viewport, m_caretTrailViewport) || m_caretTrailScale != m_cursorRenderScale;
   const float scrollX = m_caretTrailScrollX - m_scrollOffset;
@@ -2785,11 +2797,12 @@ void Input::updateCaretGlide(const LayoutRect& rect, const LayoutRect& viewport,
 }
 
 bool Input::caretTrailEligible() const {
-  return m_caretTrailEnabled && MotionService::instance().enabled() && caretPaintEligible() && !composing();
+  return m_caretTrailEnabled && MotionService::instance().enabled() && caretPaintEligible();
 }
 
 void Input::updateCaretTrail() {
-  if (!m_trailTarget || !caretTrailEligible() || !input_caret::equal(caretViewport(), m_caretTrailViewport)) {
+  if (!m_trailTarget || composing() || !caretTrailEligible() ||
+      !input_caret::equal(caretViewport(), m_caretTrailViewport)) {
     resetCaretTrail();
     return;
   }

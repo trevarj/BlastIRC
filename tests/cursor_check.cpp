@@ -152,7 +152,7 @@ void caretGlideCheck(RenderTarget &target, const auto &capture) {
     input.setFrameVisible(false);
     input.setFontFamily("monospace");
     input.setFontSize(24);
-    input.setCaretStyle(Input::CaretShape::Box, Input::CaretBlink::Off, true);
+    input.setCaretStyle(Input::CaretShape::Box, Input::CaretBlink::Off);
     InputDispatcher dispatcher;
     dispatcher.setSceneRoot(&input);
     dispatcher.setFocus(input.inputArea());
@@ -418,6 +418,79 @@ void caretGlideCheck(RenderTarget &target, const auto &capture) {
     assert(!revealedAfterErase && hiddenAfterErase);
     finish(inkEnd.x, inkStart);
     assert(capture(input) == beforeFrame);
+
+    using Trail = Input::CaretTrailStyle;
+    for (const auto style : {Trail::Classic, Trail::MotionBlur, Trail::Blaze, Trail::Lightning,
+                             Trail::Railgun, Trail::Torpedo, Trail::Pixiedust}) {
+        input.setCaretStyle(Input::CaretShape::Line, Input::CaretBlink::Off, true, style);
+        rest(wrapped);
+        edit(inkEnd, XKB_KEY_W, U'W');
+        atRest(inkEnd);
+        assert(capture(input) == afterFrame);
+        tickCursorTimers(10ms);
+        assert(capture(input) != afterFrame);
+        input.setCaretStyle(Input::CaretShape::Line, Input::CaretBlink::Off);
+        assert(capture(input) == afterFrame);
+    }
+
+    input.setCaretStyle(Input::CaretShape::Line, Input::CaretBlink::Off, true, Trail::Torpedo);
+    rest(wrapped);
+    input.textInputApplyEdit({.commitText = "W", .preeditText = {}, .hasCommitText = true});
+    input.layout(renderer);
+    expectIme(inkEnd);
+    atRest(inkEnd);
+    tickCursorTimers(10ms);
+    assert(capture(input) != afterFrame);
+    dispatcher.keyEvent(XKB_KEY_z, 0, KeyMod::Ctrl, true);
+    dispatcher.keyEvent(XKB_KEY_z, 0, KeyMod::Ctrl, false);
+    input.layout(renderer);
+    tickCursorTimers(10ms);
+    assert(capture(input) == beforeFrame);
+
+    input.textInputApplyEdit({.commitText = {},
+                              .preeditText = "W",
+                              .preeditCursorBegin = 0,
+                              .preeditCursorEnd = 0,
+                              .hasPreedit = true});
+    input.layout(renderer);
+    const auto composingFrame = capture(input);
+    tickCursorTimers(10ms);
+    assert(input.composing() && capture(input) == composingFrame);
+    input.textInputApplyEdit({.commitText = "W", .preeditText = {}, .hasCommitText = true});
+    input.layout(renderer);
+    expectIme(inkEnd);
+    assert(!input.composing() && capture(input) == afterFrame);
+    tickCursorTimers(10ms);
+    assert(capture(input) != afterFrame);
+
+    rest(wrapped);
+    key(XKB_KEY_W, U'W');
+    key(XKB_KEY_W, U'W');
+    input.layout(renderer);
+    assert(input.value() == wrapped + "WW" && !animations.hasActive());
+    const auto repeated = capture(input);
+    tickCursorTimers(10ms);
+    assert(capture(input) != repeated);
+    input.refreshDisplayProjection(true);
+    input.layout(renderer);
+    assert(capture(input) != repeated);
+    motion.setEnabled(false);
+    assert(capture(input) == repeated);
+    rest(wrapped);
+    edit(inkEnd, XKB_KEY_W, U'W');
+    tickCursorTimers(10ms);
+    assert(capture(input) == afterFrame);
+    motion.setEnabled(true);
+    rest(wrapped);
+    assert(input.insertText("W"));
+    input.layout(renderer);
+    tickCursorTimers(10ms);
+    assert(capture(input) == afterFrame);
+    input.setEditValidator([](auto, auto, bool) { return false; });
+    key(XKB_KEY_W, U'W');
+    input.layout(renderer);
+    tickCursorTimers(10ms);
+    assert(capture(input) == afterFrame);
 
     dispatcher.setFocus(nullptr);
     dispatcher.setSceneRoot(nullptr);
@@ -964,17 +1037,21 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
             tickCursorTimers(2ms);
             assert(trail->visible() && caret->visible());
         };
+        target.setLogicalSize(96, 54);
+        target.resize(96, 54);
         const std::string longLine(60, 'i');
         scrollFixture(false, longLine);
         verifyNavigationScroll(XKB_KEY_Right, &Input::EditingState::scrollX);
+        input.restoreEditingState(input.editingState());
+        input.layout(renderer);
         const auto insertion = input.cursorPosition();
         const auto editedLine = longLine.substr(0, insertion) + 'x' + longLine.substr(insertion);
         key(XKB_KEY_x, 'x');
-        assert(!trail->visible());
         input.layout(renderer);
         assert(input.cursorPosition() == insertion + 1 && input.value() == editedLine);
+        const auto inserted = capture(input);
         tickCursorTimers(15ms);
-        assert(!trail->visible());
+        assert(trail->visible() && capture(input) != inserted);
 
         key(XKB_KEY_Right);
         tickCursorTimers(2ms);

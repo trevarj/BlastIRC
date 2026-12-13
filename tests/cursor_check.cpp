@@ -431,6 +431,14 @@ void caretGlideCheck(RenderTarget &target, const auto &capture) {
         assert(capture(input) != afterFrame);
         input.setCaretStyle(Input::CaretShape::Line, Input::CaretBlink::Off);
         assert(capture(input) == afterFrame);
+        input.setCaretStyle(Input::CaretShape::Line, Input::CaretBlink::Off, true, style);
+        edit(inkStart, XKB_KEY_BackSpace);
+        atRest(inkStart);
+        assert(capture(input) == beforeFrame);
+        tickCursorTimers(10ms);
+        assert(capture(input) != beforeFrame);
+        input.setCaretStyle(Input::CaretShape::Line, Input::CaretBlink::Off);
+        assert(capture(input) == beforeFrame);
     }
 
     input.setCaretStyle(Input::CaretShape::Line, Input::CaretBlink::Off, true, Trail::Torpedo);
@@ -444,8 +452,9 @@ void caretGlideCheck(RenderTarget &target, const auto &capture) {
     dispatcher.keyEvent(XKB_KEY_z, 0, KeyMod::Ctrl, true);
     dispatcher.keyEvent(XKB_KEY_z, 0, KeyMod::Ctrl, false);
     input.layout(renderer);
+    expectIme(inkStart);
     tickCursorTimers(10ms);
-    assert(capture(input) == beforeFrame);
+    assert(capture(input) != beforeFrame);
 
     input.textInputApplyEdit({.commitText = {},
                               .preeditText = "W",
@@ -474,8 +483,14 @@ void caretGlideCheck(RenderTarget &target, const auto &capture) {
     input.refreshDisplayProjection(true);
     input.layout(renderer);
     assert(capture(input) != repeated);
+    key(XKB_KEY_BackSpace);
+    key(XKB_KEY_BackSpace);
+    input.layout(renderer);
+    expectIme(inkStart);
+    tickCursorTimers(10ms);
+    assert(capture(input) != beforeFrame);
     motion.setEnabled(false);
-    assert(capture(input) == repeated);
+    assert(capture(input) == beforeFrame);
     rest(wrapped);
     edit(inkEnd, XKB_KEY_W, U'W');
     tickCursorTimers(10ms);
@@ -485,12 +500,79 @@ void caretGlideCheck(RenderTarget &target, const auto &capture) {
     assert(input.insertText("W"));
     input.layout(renderer);
     tickCursorTimers(10ms);
+    assert(capture(input) != afterFrame);
+
+    rest(wrapped + 'W');
+    input.textInputApplyEdit(
+        {.commitText = {}, .preeditText = {}, .deleteBeforeLength = 1, .hasDelete = true});
+    input.layout(renderer);
+    expectIme(inkStart);
+    tickCursorTimers(10ms);
+    assert(capture(input) != beforeFrame);
+
+    rest(wrapped + 'W');
+    auto middle = input.editingState();
+    middle.current.cursorPos = middle.current.selectionAnchor = wrapped.size();
+    input.restoreEditingState(middle);
+    input.layout(renderer);
+    assert(sameImeRect(input.textInputState(), inkStart.ime));
+    edit(inkStart, XKB_KEY_Delete);
+    assert(capture(input) == beforeFrame);
+    tickCursorTimers(10ms);
+    assert(capture(input) != beforeFrame);
+
+    rest(wrapped + 'M');
+    assert(input.replaceRange(wrapped.size(), wrapped.size() + 1, "W"));
+    input.layout(renderer);
+    expectIme(inkEnd);
+    tickCursorTimers(10ms);
+    assert(capture(input) != afterFrame);
+
+    rest(wrapped + 'W');
+    key(XKB_KEY_Delete);
+    assert(input.replaceRange(wrapped.size(), wrapped.size() + 1, "W"));
+    input.layout(renderer);
+    tickCursorTimers(10ms);
     assert(capture(input) == afterFrame);
     input.setEditValidator([](auto, auto, bool) { return false; });
     key(XKB_KEY_W, U'W');
     input.layout(renderer);
     tickCursorTimers(10ms);
     assert(capture(input) == afterFrame);
+
+    // Reproduce the tiny leftward kerning of "ow" independent of the installed font.
+    // After Delete the insertion edge shifts right inside its own stroke, but the
+    // trail should still extend into the removed w, not just into the previous o.
+    input.setEditValidator({});
+    input.setCaretStyle(Input::CaretShape::Line, Input::CaretBlink::Off, true);
+    input.setFontSize(16);
+    const std::string prefix = "Here we go no";
+    input.setValue(prefix);
+    input.setDisplayProjector([](std::string_view raw) {
+        auto doc = blast::parseIrcFormatting(raw, rgbHex(0x00ff00), rgbHex(0x111111));
+        auto markup = doc.text;
+        if (markup.ends_with("ow"))
+            markup.replace(markup.size() - 2, 2, "<span letter_spacing=\"-1024\">ow</span>");
+        return Input::DisplayProjection{doc.text, markup, markup, doc.rawToDisplay};
+    });
+    const auto final = rest(prefix);
+    const auto settled = capture(input);
+    rest(prefix + 'w');
+    input.moveCaretLeft();
+    input.restoreEditingState(input.editingState());
+    input.layout(renderer);
+    const float drift = final.x - caret->x();
+    assert(drift > 0 && drift <= caret->width());
+    edit(final, XKB_KEY_Delete);
+    tickCursorTimers(10ms);
+    const auto deleted = capture(input);
+    float left, topEdge;
+    Node::absolutePosition(caret, left, topEdge);
+    bool reachesRemovedCell = false;
+    for (std::size_t p = 0; p < deleted.size(); ++p)
+        if (deleted[p] != settled[p] && (p / 4 % bufferWidth) > (left + caret->width()) * scale)
+            reachesRemovedCell = true;
+    assert(reachesRemovedCell);
 
     dispatcher.setFocus(nullptr);
     dispatcher.setSceneRoot(nullptr);
@@ -1057,12 +1139,11 @@ void pixelPartitionCheck(wl_display *display, RenderContext &context) {
         tickCursorTimers(2ms);
         assert(trail->visible());
         key(XKB_KEY_BackSpace);
-        assert(!trail->visible());
         input.layout(renderer);
         assert(input.cursorPosition() == insertion + 1 &&
                input.value() == editedLine.substr(0, insertion + 1) + editedLine.substr(insertion + 2));
         tickCursorTimers(15ms);
-        assert(!trail->visible());
+        assert(trail->visible());
 
         scrollFixture(true, "ii\nii\nii\nii\nii\nii");
         verifyNavigationScroll(XKB_KEY_Down, &Input::EditingState::scrollY);
@@ -2123,13 +2204,13 @@ void nativeCheck(bool pixelsOnly) {
         assert(!trail->visible()); // Stationary caret never restarts the trail.
 
         placeAtStart();
-        input.restoreEditingState(movedState, true); // Same-document model command.
+        input.restoreEditingState(movedState, Input::RestoreMode::Command);
         input.layout(renderer);
         tickCursorTimers(2ms);
         assert(trail->visible());
         auto selected = movedState;
         --selected.current.selectionAnchor;
-        input.restoreEditingState(selected, true);
+        input.restoreEditingState(selected, Input::RestoreMode::Command);
         assert(!trail->visible() && !caret->visible());
 
         placeAtStart();
@@ -2159,7 +2240,7 @@ void nativeCheck(bool pixelsOnly) {
         assert(input.editingStateMatches(hiddenState));
 
         beginTrail();
-        input.restoreEditingState(hiddenState, true);
+        input.restoreEditingState(hiddenState, Input::RestoreMode::Sync);
         assert(!trail->visible() && !caret->visible()); // Same history never overrides IME hiding.
         beginTrail();
         input.restoreEditingState(movedState); // Full restore must clear even the same history.
@@ -2444,7 +2525,7 @@ int main(int argc, char **argv) {
     remote.scrollY = 30;
     remote.history = std::make_shared<Input::EditHistory>();
     const auto composingIme = input.textInputState();
-    input.restoreEditingState(remote, true);
+    input.restoreEditingState(remote, Input::RestoreMode::Sync);
     const auto retained = input.editingState();
     assert(retained.scrollX == local.scrollX && retained.scrollY == local.scrollY);
     assert(retained.current == remote.current && retained.history == remote.history);

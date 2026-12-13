@@ -377,7 +377,6 @@ struct EditorStore::Impl {
         bool readingLayout = false;
         std::string lineHeightMarkup;
         TextFont font;
-        LayoutRect arrangedInput;
         std::shared_ptr<int> menuAlive = std::make_shared<int>(0);
         std::uint64_t menuGeneration = 0;
         bool menuOpen = false;
@@ -505,11 +504,14 @@ struct EditorStore::Impl {
     Draft &draft(const std::string &id);
     ui_logic::Editor editor(const Draft &) const;
     void publish(const std::string &, Draft &);
+    enum class Change { Edit, UndoRedo, Reset };
     void apply(const std::string &, Draft &, ui_logic::Editor,
                std::optional<std::uint64_t> sourcePane,
-               std::optional<TypingSound> sound = std::nullopt, bool remember = true);
+               std::optional<TypingSound> sound = std::nullopt, Change change = Change::Edit);
     void capture(Composer &, bool publishChange = true);
-    void refresh(const std::string &);
+    void refresh(const std::string &, std::optional<std::uint64_t> sourcePane = {});
+    UploadInsertResult insertAtOrigin(const UploadOrigin &, std::string_view, bool recovery,
+                                      std::optional<std::uint64_t> sourcePane);
     void recover(const std::string &, Draft &);
     void remapBuffer(std::string_view oldId, std::string_view newId, std::uint64_t activePane);
     bool valid(std::string_view, std::string_view);
@@ -562,7 +564,7 @@ void EditorStore::Impl::publish(const std::string &id, Draft &d) {
 }
 void EditorStore::Impl::apply(const std::string &id, Draft &d, ui_logic::Editor e,
                               std::optional<std::uint64_t> sourcePane,
-                              std::optional<TypingSound> sound, bool remember) {
+                              std::optional<TypingSound> sound, Change change) {
     const auto &before = committed(d.state);
     const bool changed = before.value != e.text;
     const bool edited =
@@ -570,7 +572,7 @@ void EditorStore::Impl::apply(const std::string &id, Draft &d, ui_logic::Editor 
         (changed || before.cursorPos != e.cursor ||
          before.selectionAnchor != (e.mark ? e.anchor : e.cursor) || d.state.preeditBase ||
          d.state.preeditStart || d.state.preeditLength || d.state.preeditCaretHidden);
-    if (changed && remember) {
+    if (changed && change != Change::UndoRedo) {
         auto &undo = d.state.history->undo;
         if (undo.empty() || undo.back() != before)
             undo.push_back(before);
@@ -587,7 +589,7 @@ void EditorStore::Impl::apply(const std::string &id, Draft &d, ui_logic::Editor 
         d.edited = model.now;
     ++d.revision;
     publish(id, d);
-    refresh(id);
+    refresh(id, change == Change::Reset ? std::nullopt : sourcePane);
     if (changed && sound && sourcePane && model.settings.typingSounds) {
         const auto view = std::find_if(views.begin(), views.end(), [&](const Composer *composer) {
             return composer->pane.id == *sourcePane && composer->buffer == id;
@@ -645,14 +647,16 @@ void EditorStore::Impl::capture(Composer &view, bool publishChange) {
     if (publishChange && edited && onEditingStateChanged)
         onEditingStateChanged(view.pane.id);
 }
-void EditorStore::Impl::refresh(const std::string &id) {
+void EditorStore::Impl::refresh(const std::string &id, std::optional<std::uint64_t> sourcePane) {
     auto &d = draft(id);
     const bool previous = restoring;
     restoring = true;
     for (auto *view : views)
         if (view->buffer == id && view->revision != d.revision) {
             if (view->revision)
-                view->input->restoreEditingState(d.state, true);
+                view->input->restoreEditingState(d.state, sourcePane == view->pane.id
+                                                             ? Input::RestoreMode::Command
+                                                             : Input::RestoreMode::Sync);
             else {
                 const auto sharedScroll = std::pair{d.state.scrollX, d.state.scrollY};
                 if (auto saved = view->scrollPositions.find(id);
@@ -941,7 +945,7 @@ void EditorStore::Impl::send(PaneState &pane, Draft &d, const Composer *composer
     e.text.clear();
     e.cursor = e.anchor = 0;
     e.mark = false;
-    apply(pane.buffer, d, std::move(e), pane.id);
+    apply(pane.buffer, d, std::move(e), pane.id, {}, Change::Reset);
     pane.reply.clear();
     pane.following = pane.focusComposer = true;
     if (d.typingActive && model.settings.typingSend && permitted(b, "+typing"))
@@ -1192,7 +1196,7 @@ bool EditorStore::Impl::execute(std::string_view op, PaneState &pane) {
             e.cursor = state.cursorPos;
             e.anchor = state.selectionAnchor;
             e.mark = e.cursor != e.anchor;
-            apply(pane.buffer, d, std::move(e), pane.id, TypingSound::Space, false);
+            apply(pane.buffer, d, std::move(e), pane.id, TypingSound::Space, Change::UndoRedo);
         }
         pane.focusComposer = true;
         return true;
@@ -1462,7 +1466,7 @@ bool EditorStore::Impl::execute(std::string_view op, PaneState &pane) {
         sound = TypingSound::Space;
     else if (op == "transpose-chars")
         sound = TypingSound::Character;
-    apply(pane.buffer, d, std::move(e), pane.id, sound);
+    apply(pane.buffer, d, std::move(e), pane.id, sound, history ? Change::Reset : Change::Edit);
     pane.focusComposer = true;
     return true;
 }
@@ -3523,11 +3527,6 @@ void EditorStore::Impl::Composer::doArrange(Renderer &renderer, const LayoutRect
                                          input->y() + std::max(0.f, input->height() - target) * .5f,
                                          std::min(target, input->width()), target});
     }
-    float x = 0, y = 0;
-    Node::absolutePosition(input, x, y);
-    if (arrangedInput.width > 0 && (arrangedInput.x != x || arrangedInput.y != y))
-        input->resetCaretEffects();
-    arrangedInput = {x, y, input->width(), input->height()};
     Button *focused = nullptr;
     if (formattingOpen && owner.dispatcher)
         for (const auto &[button, command] : formatButtons)
@@ -4074,20 +4073,24 @@ std::string EditorStore::uploadOriginBuffer(const UploadOrigin &origin) const {
 }
 EditorStore::UploadInsertResult EditorStore::insertUpload(const UploadOrigin &origin,
                                                           std::string_view text, bool recovery) {
+    return impl_->insertAtOrigin(origin, text, recovery, {});
+}
+EditorStore::UploadInsertResult
+EditorStore::Impl::insertAtOrigin(const UploadOrigin &origin, std::string_view text, bool recovery,
+                                  std::optional<std::uint64_t> sourcePane) {
     if (!origin.state)
         return UploadInsertResult::Missing;
-    auto &store = *impl_;
-    for (auto *view : store.views)
-        store.capture(*view);
+    for (auto *view : views)
+        capture(*view);
     const auto identity = origin.state->identity.lock();
     if (!identity)
         return UploadInsertResult::Missing;
-    for (auto &[id, draft] : store.drafts) {
+    for (auto &[id, draft] : drafts) {
         if (draft.identity != identity)
             continue;
-        if (!composerWritable(store.model, id))
+        if (!composerWritable(model, id))
             return UploadInsertResult::Missing;
-        store.recover(id, draft);
+        recover(id, draft);
         if (draft.state.preeditBase || draft.state.preeditLength || draft.state.preeditCaretHidden)
             return UploadInsertResult::Composing;
         const auto &before = committed(draft.state);
@@ -4099,17 +4102,17 @@ EditorStore::UploadInsertResult EditorStore::insertUpload(const UploadOrigin &or
         // Recovery must never replace text the user selected after starting the upload.
         if (recovery && before.cursorPos != before.selectionAnchor)
             return UploadInsertResult::Changed;
-        auto edit = store.editor(draft);
+        auto edit = editor(draft);
         edit.insert(text);
         Input::EditSnapshot candidate{std::move(edit.text), edit.cursor, edit.anchor};
         preserveIrcSuffix(before, candidate, composerAuthoredForeground(),
                           themeSurfaceColor("surface_container_high"));
-        if (!store.valid(before.value, candidate.value))
+        if (!valid(before.value, candidate.value))
             return UploadInsertResult::Invalid;
         edit.text = std::move(candidate.value);
         edit.cursor = candidate.cursorPos;
         edit.anchor = candidate.selectionAnchor;
-        store.apply(id, draft, std::move(edit), std::nullopt);
+        apply(id, draft, std::move(edit), sourcePane);
         return UploadInsertResult::Inserted;
     }
     return UploadInsertResult::Missing;
@@ -4123,8 +4126,8 @@ std::function<bool(std::string_view)> EditorStore::beginTextInsertion(PaneState 
             return {};
         }
         if (auto origin = captureUploadOrigin(pane.id))
-            return [this, origin = std::move(*origin)](std::string_view text) {
-                return insertUpload(origin, text) == UploadInsertResult::Inserted;
+            return [this, origin = std::move(*origin), id = pane.id](std::string_view text) {
+                return impl_->insertAtOrigin(origin, text, false, id) == UploadInsertResult::Inserted;
             };
         break;
     }

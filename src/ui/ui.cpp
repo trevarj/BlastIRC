@@ -5486,7 +5486,7 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
                 const auto end = focusedInput->value().find('\n', focusedInput->cursorPosition());
                 state.current.cursorPos = state.current.selectionAnchor =
                     end == std::string::npos ? focusedInput->value().size() : end;
-                focusedInput->restoreEditingState(state, true);
+                focusedInput->restoreEditingState(state, Input::RestoreMode::Command);
             }
             return consume();
         }

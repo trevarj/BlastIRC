@@ -78,8 +78,9 @@ public:
   EditingState editingState() const;
   // Committed composition state can change while displayed text/caret remain identical.
   bool editingStateMatches(const EditingState& state) const noexcept;
-  // Same-document peers can restore shared text/history while retaining their own viewport.
-  void restoreEditingState(const EditingState& state, bool preserveScroll = false);
+  // Sync and Command retain the pane's viewport; only the initiating command animates.
+  enum class RestoreMode : std::uint8_t { Document, Sync, Command };
+  void restoreEditingState(const EditingState& state, RestoreMode mode = RestoreMode::Document);
   bool insertText(std::string_view text);
   // Raw committed UTF-8 byte under an actual visible shaped cell, never a nearest caret.
   std::optional<std::size_t> textByteAtPoint(float localX, float localY) const;
@@ -203,8 +204,8 @@ private:
 
   bool insertionAllowed(std::string_view text, bool preedit = false) const;
   bool replaceTextRange(
-      std::size_t start, std::size_t end, std::string_view text, EditCoalesceKind kind, bool preedit = false,
-      bool* textChanged = nullptr, bool* exactEdit = nullptr
+      std::size_t start, std::size_t end, std::string_view text, EditCoalesceKind kind, CaretEdit& edit,
+      bool preedit = false, bool* textChanged = nullptr, bool* exactEdit = nullptr
   );
   bool rewriteEdit(const EditSnapshot& before, EditSnapshot& after, bool preedit) const;
   void trackPreeditRange(const EditSnapshot& before, std::size_t replacedStart, std::size_t replacedEnd);
@@ -219,7 +220,7 @@ private:
   void updateDisplayText(CaretEdit edit = CaretEdit::None);
   void requestCaretUpdate(bool snapGlide = true);
   void updateInteractiveGeometry(bool laidOut = false);
-  bool caretPaintEligible() const;
+  bool caretPaintEligible(bool allowSelection = false) const;
   LayoutRect caretViewport() const;
   void updateCaretPaint(float cellX, float cellWidth, int lineIndex, bool laidOut);
   void paintCaretRect(const LayoutRect& rect);
@@ -229,6 +230,9 @@ private:
   void queueCaretGlide(CaretEdit edit);
   void paintCaretGlide(float offset);
   void updateCaretGlide(const LayoutRect& rect, const LayoutRect& viewport, int lineIndex);
+  CaretEdit queueEditTrail(std::size_t start, std::size_t end);
+  CaretEdit queueEditTrail(const EditSnapshot& after);
+  Vec2 trailSpan(std::size_t start, std::size_t end) const;
   bool caretTrailEligible() const;
   void resetCaretTrail();
   void updateCaretTrail();

@@ -21,6 +21,7 @@
 #include <cmath>
 #include <core/input/key_modifiers.h>
 #include <core/text_clipboard.h>
+#include <core/timer_manager.h>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -1191,6 +1192,76 @@ void checkComposerEditingCommands(Renderer &renderer) {
         input->inputArea()->dispatchKey(sym, 0, modifiers, false);
         frame();
     };
+    {
+        auto &motion = MotionService::instance();
+        const bool enabled = motion.enabled();
+        motion.setEnabled(true);
+        model.settings.cursorTrail = true;
+        reset("abc", 2, 2);
+        const auto wake = [&](bool expected = true) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            TimerManager::instance().tick();
+            for (const auto &viewport : input->children())
+                if (viewport->clipChildren())
+                    for (const auto &layer : viewport->children())
+                        if (layer->type() == NodeType::CustomDraw) {
+                            assert(layer->visible() == expected);
+                            return;
+                        }
+            assert(false && "composer trail missing");
+        };
+        execute("backward-delete");
+        assert(input->value() == "ac");
+        wake();
+        reset("aaaa", 1, 1);
+        execute("delete-char");
+        assert(input->value() == "aaa" && input->cursorPosition() == 1);
+        wake();
+        reset("alpha beta", 10, 10);
+        key(XKB_KEY_BackSpace, 0, KeyMod::Ctrl);
+        assert(input->value() == "alpha ");
+        wake();
+        reset("alpha beta", 6, 10);
+        execute("cut");
+        assert(input->value() == "alpha ");
+        wake();
+        execute("undo");
+        assert(input->value() == "alpha beta" && input->selectionAnchor() == 10);
+        wake();
+        reset("abc", 3, 0);
+        execute("format:bold");
+        assert(input->displayProjection()->text == "abc");
+        wake();
+        reset("abc", 3, 3);
+        execute("paste");
+        wake(false);
+        clipboard.deliver("def");
+        frame();
+        assert(input->value() == "abcdef");
+        wake();
+        reset("abc", 3, 3);
+        auto insert = editors.beginTextInsertion(pane);
+        dispatcher.setFocus(nullptr);
+        assert(insert && insert("!"));
+        dispatcher.setFocus(input->inputArea());
+        frame();
+        assert(input->value() == "abc!");
+        wake();
+        execute("send");
+        assert(input->value().empty());
+        wake(false);
+        execute("history-previous");
+        assert(input->value() == "abc!");
+        wake(false);
+        const auto upload = editors.captureUploadOrigin(pane.id);
+        assert(upload && editors.insertUpload(*upload, "url") ==
+                             EditorStore::UploadInsertResult::Inserted);
+        frame();
+        assert(input->value() == "abc!url");
+        wake(false);
+        model.settings.cursorTrail = false;
+        motion.setEnabled(enabled);
+    }
     reset("", 0, 0);
     key(XKB_KEY_a, 'a');
     assert(input->value() == "a" && !model.typingSoundPending);

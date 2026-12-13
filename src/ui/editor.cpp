@@ -2264,6 +2264,8 @@ std::optional<SendHandoff> EditorStore::Impl::Composer::sendHandoff() const {
         width() <= 0 || height() <= 0)
         return {};
     SendHandoff handoff{pane.id};
+    // The reply strip disappears even when the server only gets a plain-text prefix.
+    handoff.landingOnly = !pane.reply.empty();
     float bottom;
     Node::transformedBounds(this, handoff.left, handoff.top, handoff.right, bottom);
     return handoff;

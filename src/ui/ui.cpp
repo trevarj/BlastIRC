@@ -1739,11 +1739,11 @@ struct Ui::Impl::PaneView final : Node {
         motionHost->setHitTestVisible(false);
         motionHost->setExcludeSubtreeFromTabOrder(true);
         motionHost->setClipChildren(true);
-        transcript->setMotionHost(motionHost);
+        transcript->setMotionHost(motionHost, composer);
     }
     ~PaneView() override {
         ui.editors.setReplyHost(pane.id, nullptr);
-        transcript->setMotionHost(nullptr);
+        transcript->setMotionHost(nullptr, nullptr);
     }
     const ServerConfig *onboardingProfile() const {
         const auto &model = ui.model;

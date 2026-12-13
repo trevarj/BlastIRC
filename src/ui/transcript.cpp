@@ -26,7 +26,6 @@
 #include <cstdio>
 #include <ctime>
 #include <limits>
-#include <numbers>
 #include <optional>
 #include <render/animation/animation_manager.h>
 #include <render/animation/motion_service.h>
@@ -1307,8 +1306,9 @@ struct TranscriptView::Impl {
         SendHandoff origin;
     };
     std::optional<Handoff> handoff;
-    RectNode *handoffMarker = nullptr;
+    std::array<RectNode *, 3> handoffStrokes{};
     Node *motionHost = nullptr;
+    const Node *composer = nullptr;
     float replyInset = 0;
     AnimationManager::Id typingAnimation = 0;
     float typingExpansion = 0, typingTarget = 0, typingSpeed = 0;
@@ -4028,8 +4028,11 @@ struct TranscriptView::Impl {
                     !foolish(buffer, entry)) {
                     row.entranceStarted = model.now;
                     c.arrivals.push_back(index);
+                    // Core gives only the first admitted part a source. The transport may
+                    // already have written or confirmed it before the first layout.
                     if (entry.own && entry.handoff && entry.handoff->pane == pane.id &&
-                        g.conversation && model.settings.sendMotion == SendMotion::Flight)
+                        readEligible && g.conversation &&
+                        model.settings.sendMotion == SendMotion::Flight)
                         handoff = Handoff{row.focusIdentity, *entry.handoff};
                 }
             }
@@ -5673,75 +5676,111 @@ struct TranscriptView::Impl {
 
     void stopHandoff() {
         handoff.reset();
-        if (handoffMarker)
-            handoffMarker->setVisible(false);
+        for (auto *stroke : handoffStrokes)
+            if (stroke)
+                stroke->setVisible(false);
     }
 
     bool drawHandoff(const Slot &slot, const Geometry &g, const LayoutRect &viewport,
                      const LayoutRect &material, double age) {
-        const auto cue = fx::composerHandoff(age);
-        if (!cue.active || !motionHost)
+        if (!motionHost || !composer || !composer->visible() || composer->height() <= 0 ||
+            composer->width() <= 0)
             return false;
-        const bool stacked = g.reading && !g.bubbles;
-        const float thickness = (g.bubbles ? 5.f : 3.f) * g.scale;
-        const float initialLength = g.bubbles ? 18.f : (stacked ? 14.f : 7.f);
-        const float finalLength = stacked ? 9 * g.scale : thickness;
-        const float length = std::lerp(initialLength * g.scale, finalLength, cue.progress);
-        const float halfWidth = (length + (stacked ? thickness : 0)) * .5f;
-        const float halfHeight = stacked ? halfWidth : thickness * .5f;
-        const float viewportRight = viewport.x + viewport.width;
-        const float viewportBottom = viewport.y + viewport.height;
-        float startX, startY, endX, endY;
+        const float s = g.scale;
+        const bool full = model.settings.fx == FxLevel::Full;
+        const float head = (full ? 4 : 3) * s;
+        const float launchWidth = (g.bubbles ? 9 : 6) * s;
+        const float bottom = viewport.y + viewport.height;
+        float x, edge, length;
         if (g.bubbles) {
-            const auto &origin = handoff->origin;
-            const float edgeLeft = std::max(viewport.x, material.x) + thickness;
-            const float edgeRight =
-                std::min(viewportRight, material.x + material.width) - thickness;
-            if (edgeRight < edgeLeft || origin.right - origin.left < length)
+            x = material.x + material.width * .5f;
+            length = std::min((full ? 26 : 15) * s, material.width - 4 * s);
+            // Stay below the footer even when a short pane has surrendered its padding.
+            edge = material.y + material.height - std::min(2 * s, g.paddingY(false));
+            if (length < head || edge < viewport.y ||
+                edge + 2 * s > std::min(bottom, material.y + material.height + g.rowGap(false)))
                 return false;
-            endX = std::clamp(std::lerp(origin.left, origin.right, .5f), edgeLeft, edgeRight);
-            endY = material.y + material.height - thickness * .5f;
-            startX = std::clamp(endX - 10 * g.scale, origin.left + length * .5f,
-                                origin.right - length * .5f);
-            startY = origin.top;
         } else {
             if (!slot.body || slot.body->height() <= 0)
                 return false;
-            Node::mapToScene(slot.body, 0, std::min(slot.body->height(), g.bodyLine) * .5f, endX,
-                             endY);
-            endX -= (stacked ? 8.f : 4.f) * g.scale;
-            startX = endX;
-            startY = viewportBottom - halfHeight;
-            if (stacked)
-                startY = std::min(startY, endY + 28 * g.scale);
+            const float line = std::min(g.bodyLine, slot.body->height());
+            Node::mapToScene(slot.body, 0, line * .5f, x, edge);
+            // The inline nick pill leaves 8px; the same lane is clear below stacked
+            // headers (including narrow adaptive IRC) and after action prefixes.
+            x -= 4 * s;
+            length = std::min((full ? 24 : 15) * s, line);
+            if (edge - length * .5f < viewport.y || edge + length * .5f > bottom)
+                return false;
         }
-        if (endX < viewport.x + halfWidth || endX > viewportRight - halfWidth ||
-            endY < viewport.y + halfHeight || endY > viewportBottom - halfHeight || startY <= endY)
+        const float halfWidth = g.bubbles ? std::max(length, launchWidth) * .5f : launchWidth * .5f;
+        if (x - halfWidth < viewport.x || x + halfWidth > viewport.x + viewport.width)
             return false;
 
-        float x, y;
-        Node::mapFromScene(motionHost, std::lerp(startX, endX, cue.progress),
-                           std::lerp(startY, endY, cue.progress), x, y);
-        if (!std::isfinite(x) || !std::isfinite(y) || x < halfWidth ||
-            x > motionHost->width() - halfWidth || y < halfHeight ||
-            y > motionHost->height() - halfHeight)
-            return false;
-        if (!handoffMarker) {
-            auto marker = std::make_unique<RectNode>();
-            marker->setHitTestVisible(false);
-            handoffMarker = marker.get();
-            motionHost->addChild(std::move(marker));
+        // Only a clear, straight lane from the live lip can travel. A collapsed draft,
+        // new row or typing tray must never turn a landing back into a launch.
+        auto &origin = handoff->origin;
+        const float target = g.bubbles ? edge : edge - 3 * s;
+        if (!origin.landingOnly) {
+            float left, top, right, base;
+            Node::transformedBounds(composer, left, top, right, base);
+            float localX, localY;
+            Node::mapFromScene(motionHost, x, top, localX, localY);
+            origin.landingOnly = slot.index + 1 != cache->rows.size() || typing->visible() ||
+                                 localY > motionHost->height() || localX < halfWidth ||
+                                 localX + halfWidth > motionHost->width() ||
+                                 !pane.reply.empty() || std::abs(top - origin.top) > .5f ||
+                                 x - halfWidth < std::max(left, origin.left) ||
+                                 x + halfWidth > std::min(right, origin.right) ||
+                                 top < bottom || top - target > 40 * s || top - target <= head;
+            origin.top = top;
         }
-        RoundedRectStyle style{};
-        style.fill = withAlpha(themeForegroundColor("secondary"), .82f * cue.opacity);
-        style.radius = thickness * .5f;
-        handoffMarker->setStyle(style);
-        handoffMarker->setPosition(x - length * .5f, y - thickness * .5f);
-        handoffMarker->setSize(length, thickness);
-        handoffMarker->setTransformOrigin(length * .5f, thickness * .5f);
-        const float angle = stacked ? (cue.progress - 1) * (std::numbers::pi_v<float> / 2) : 0;
-        handoffMarker->setRotation(angle);
-        handoffMarker->setVisible(true);
+        const auto cue = fx::composerHandoff(age, model.settings.fx, origin.landingOnly);
+        if (!cue.active)
+            return false;
+        const float p = cue.progress;
+        const float stretch = 4 * p * (1 - p);
+        const float width = std::lerp(std::lerp(launchWidth, head, fx::smooth(3 * p)),
+                                      g.bubbles ? length : 2 * s, cue.spread);
+        const float landingHeight = g.bubbles ? 2 * s : std::lerp(6 * s, length, cue.spread);
+        const float y =
+            std::lerp(origin.top - head, g.bubbles ? edge : edge - landingHeight * .5f, p);
+        const float streak = std::lerp(head, landingHeight, p) + 6 * s * stretch;
+        const float available = origin.landingOnly ? streak : origin.top - y;
+        const float h = std::min(streak, available);
+        const float trail = full ? std::min(9 * s * stretch, available - h) : 0;
+        float localX, localY;
+        Node::mapFromScene(motionHost, x, y, localX, localY);
+        if (!std::isfinite(localX) || !std::isfinite(localY) || localX < width * .5f ||
+            localX + width * .5f > motionHost->width() || localY < 0 ||
+            localY + h + trail > motionHost->height())
+            return false;
+
+        const auto accent = themeForegroundColor("secondary");
+        const auto paint = [&](size_t i, float w, float height, float alpha) {
+            auto *&stroke = handoffStrokes[i];
+            if (height <= 0) {
+                if (stroke)
+                    stroke->setVisible(false);
+                return;
+            }
+            if (!stroke) {
+                auto rect = std::make_unique<RectNode>();
+                rect->setHitTestVisible(false);
+                stroke = rect.get();
+                motionHost->addChild(std::move(rect));
+            }
+            RoundedRectStyle style{};
+            style.fill = withAlpha(accent, alpha * cue.opacity);
+            style.radius = std::min(w, height) * .5f;
+            stroke->setStyle(style);
+            stroke->setPosition(localX - w * .5f, localY);
+            stroke->setSize(w, height);
+            stroke->setVisible(true);
+            localY += height;
+        };
+        paint(0, width, h, full ? .95f : .75f);
+        paint(1, 3 * s, trail * .6f, .35f);
+        paint(2, 2 * s, trail * .4f, .15f);
         return true;
     }
     void cancelEntrance(Slot &slot) {
@@ -5833,7 +5872,8 @@ struct TranscriptView::Impl {
                                     model.settings.incomingDurationMs);
             const bool drawsHandoff =
                 enabled && handoff && handoff->row == row.focusIdentity && pane.following &&
-                effectivelyVisible() && sendMotion == SendMotion::Flight &&
+                readEligible && !entry.deleted && effectivelyVisible() &&
+                sendMotion == SendMotion::Flight &&
                 drawHandoff(slot, g, *viewport,
                             {finalLeft, finalTop, finalRight - finalLeft, finalBottom - finalTop},
                             age);
@@ -7443,15 +7483,17 @@ void TranscriptView::setContextInset(float replyInset) {
     impl->replyInset = replyInset;
     markLayoutDirty();
 }
-void TranscriptView::setMotionHost(Node *host) {
-    if (impl->motionHost == host)
+void TranscriptView::setMotionHost(Node *host, const Node *composer) {
+    if (impl->motionHost == host && impl->composer == composer)
         return;
     impl->stopHandoff();
-    if (impl->handoffMarker) {
-        impl->motionHost->removeChild(impl->handoffMarker);
-        impl->handoffMarker = nullptr;
-    }
+    for (auto *&stroke : impl->handoffStrokes)
+        if (stroke) {
+            impl->motionHost->removeChild(stroke);
+            stroke = nullptr;
+        }
     impl->motionHost = host;
+    impl->composer = composer;
     markLayoutDirty();
 }
 void TranscriptView::doLayout(Renderer &renderer) { impl->layout(renderer); }

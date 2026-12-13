@@ -2853,9 +2853,8 @@ struct Dialogs::Impl {
                    if (index < std::size(reveals))
                        model.settings.sendReveal = SendReveal(index);
                });
-        label(*sending, "Composer handoff moves a brief marker from the composer to the sent "
-                        "message without moving the row. Fade can reveal the row with or without "
-                        "movement.");
+        label(*sending, "Composer handoff sends a dash of color to your message without moving "
+                        "the row. Full adds a short trail. Fade works with or without movement.");
         auto *incoming = section("effects.receiving", "Receiving");
         static constexpr SendMotion incomingValues[] = {SendMotion::None, SendMotion::Rise,
                                                         SendMotion::Pop, SendMotion::Slide};

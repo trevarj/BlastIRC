@@ -282,6 +282,7 @@ enum class ActivityKind { None, Join, Part, Quit, Nick };
 struct SendHandoff {
     uint64_t pane = 0;
     float left = 0, right = 0, top = 0;
+    bool landingOnly = false;
     bool operator==(const SendHandoff &) const = default;
 };
 struct Message {

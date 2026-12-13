@@ -8055,10 +8055,15 @@ void composerSendHandoff(TranscriptTestRenderer &renderer) {
         otherHost.setSize(width + 40, 410);
         blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
         blast::TranscriptView other(model, otherPane, clipboard, [](auto) {}, [](auto) {});
-        view.setMotionHost(&host);
-        other.setMotionHost(&otherHost);
         const LayoutRect viewport{17, 23, width, 300};
         const blast::SendHandoff origin{pane.id, 17, 17 + width, 340};
+        Node composer;
+        composer.setPosition(origin.left, origin.top);
+        composer.setSize(width, 48);
+        view.setMotionHost(&host, &composer);
+        other.setMotionHost(&otherHost, &composer);
+        view.setReadEligible(true);
+        other.setReadEligible(true);
         const auto arrange = [&] {
             view.sync();
             view.arrange(renderer, viewport);
@@ -8085,65 +8090,156 @@ void composerSendHandoff(TranscriptTestRenderer &renderer) {
             buffer.messages.push_back(std::move(message));
             ++buffer.messagesRevision;
         };
-        arrange();
-        append("HandoffPayload", origin);
-        auto &local = buffer.messages.back();
-        local.reply = "21";
-        local.text += "\nA second line in this reply.";
-        arrange();
+        const auto visibleStrokes = [&] {
+            return std::ranges::count_if(host.children(), [](const auto &node) {
+                return node->visible();
+            });
+        };
         const bool bubbles = layout == MessageLayout::Bubbles;
-        const bool stacked = layout == MessageLayout::Stacked;
+        const auto landing = [&](const Body &row) {
+            assert(marker(host) && visibleStrokes() == 1 && !marker(otherHost));
+            const auto line = sceneBounds(*marker(host));
+            containedBounds(line, nativeHistoryClip(view));
+            if (bubbles) {
+                const auto edge = sceneBounds(*bubbleSurface(row));
+                near(line.y + line.height, edge.y + edge.height);
+                const auto status = sceneBounds(*bubbleStatus(row.content));
+                assert(status.y + status.height <= line.y);
+            } else {
+                const auto text = sceneBounds(row.body);
+                assert(line.x + line.width < text.x && line.x >= text.x - 8 * zoom);
+                assert(line.y >= text.y - .02f && line.y < text.y + 16 * zoom);
+            }
+            return bubbles ? line.width : line.height;
+        };
+
+        // Hydrating a recently queued row is not a new local admission.
+        append("Restored", origin);
+        arrange();
+        assert(!marker(host));
+        append("Lift", origin);
+        arrange();
+        auto &local = buffer.messages.back();
         const auto *launch = marker(host);
         assert(launch && !launch->hitTestVisible() && !marker(otherHost));
         const auto start = sceneBounds(*launch);
-        const auto first = body(view, "HandoffPayload");
+        near(start.y + start.height, origin.top);
+        near(start.height, 4 * zoom);
+        const auto first = body(view, "Lift");
         const auto initialBody = sceneBounds(first.body);
-        if (stacked) {
-            assert(start.height > 3 * start.width);
-            assert(start.y > initialBody.y && start.y < initialBody.y + 42 * zoom);
-        } else {
-            const auto clip = nativeHistoryClip(view);
-            near(start.y + start.height * .5f,
-                 bubbles ? origin.top : clip.y + clip.height - start.height * .5f);
-        }
         const auto initialRow = sceneBounds(first.row);
         near(first.content.opacity(), bubbles ? 1.f : .52f);
         assert(first.row.hitTestVisible());
+        if (bubbles)
+            bubbleDelivery(first, local, zoom);
+
         model.now += .08;
+        local.sendStatus = blast::SendStatus::Sent;
+        ++buffer.messagesContentRevision;
+        arrange();
+        assert(marker(host) && visibleStrokes() == 3 && !marker(otherHost));
+        const auto middle = sceneBounds(*marker(host));
+        assert(middle.y < start.y && middle.height > start.height);
+        near(middle.width, 4 * zoom);
+        near(middle.x + middle.width * .5f, start.x + start.width * .5f);
+        float previousBottom = middle.y;
+        for (const auto &stroke : host.children()) {
+            const auto bounds = sceneBounds(*stroke);
+            containedBounds(bounds, sceneBounds(host));
+            near(bounds.y, previousBottom);
+            previousBottom = bounds.y + bounds.height;
+            assert(!stroke->hitTestVisible() && previousBottom <= origin.top + .02f);
+            if (!bubbles)
+                assert(bounds.x + bounds.width < initialBody.x);
+        }
+        const auto sent = body(view, "Lift");
+        near(sent.content.opacity(), bubbles ? 1.f : .52f);
+        if (bubbles)
+            bubbleDelivery(sent, local, zoom);
+
+        model.now += .115;
         local.id = "server-echo";
         local.pending = false;
         local.sendStatus = blast::SendStatus::Confirmed;
         local.handoff.reset();
         ++buffer.messagesRevision;
         arrange();
-        assert(marker(host) && !marker(otherHost));
-        const auto middle = sceneBounds(*marker(host));
-        assert(middle.y < start.y);
-        assert(stacked ? middle.width > start.width : middle.width < start.width);
-        const auto confirmed = body(view, "HandoffPayload");
+        const auto confirmed = body(view, "Lift");
         const auto confirmedBody = sceneBounds(confirmed.body);
         near(confirmedBody.x, initialBody.x);
         near(confirmedBody.y, initialBody.y);
         near(sceneBounds(confirmed.row).height, initialRow.height);
+        near(confirmed.content.opacity(), 1);
         assert(confirmed.row.hitTestVisible());
-        model.now += .13;
+        if (bubbles)
+            bubbleDelivery(confirmed, local, zoom);
+        assert(landing(confirmed) > (bubbles ? 20 : 10) * zoom);
+        near(marker(host)->style().fill.a, .475f);
+        model.now += .04;
         arrange();
-        assert(marker(host));
-        const auto landing = sceneBounds(*marker(host));
-        if (bubbles) {
-            const auto edge = sceneBounds(*bubbleSurface(body(view, "HandoffPayload")));
-            assert(std::abs(landing.y + landing.height - edge.y - edge.height) < .6f);
-        } else {
-            assert(landing.x + landing.width <= confirmedBody.x && landing.y >= confirmedBody.y &&
-                   landing.y < confirmedBody.y + 24 * zoom);
-            if (stacked)
-                assert(landing.width > 2 * landing.height);
+        assert(!marker(host) && !visibleStrokes());
+
+        model.settings.fx = blast::FxLevel::Subtle;
+        append("Dash", origin);
+        arrange();
+        assert(marker(host) && visibleStrokes() == 1);
+        near(marker(host)->height(), 3 * zoom);
+        near(marker(host)->style().fill.a, .75f);
+        model.now += .06;
+        arrange();
+        assert(marker(host) && visibleStrokes() == 1);
+        near(marker(host)->width(), 3 * zoom);
+        assert(marker(host)->height() > 3 * zoom);
+        model.now += .09;
+        arrange();
+        assert(landing(body(view, "Dash")) <= 15 * zoom);
+        model.now += .035;
+        arrange();
+        assert(!marker(host));
+        model.settings.fx = blast::FxLevel::Full;
+
+        // A pre-clear lip inside the new viewport, a distant source and an active
+        // typing tray all rule out travel, not the in-place finish.
+        for (const char *id : {"Tall", "Far", "Tray", "Reply"}) {
+            auto source = origin;
+            if (std::string_view(id) == "Tall")
+                source.top -= 60;
+            else if (std::string_view(id) == "Far") {
+                source.top += 50;
+                composer.setPosition(origin.left, source.top);
+            } else if (std::string_view(id) == "Tray") {
+                model.settings.typingReceive = true;
+                buffer.typing["Peer"] = model.now;
+            } else
+                source.landingOnly = true;
+            append(id, source);
+            if (source.landingOnly) {
+                auto &reply = buffer.messages.back();
+                reply.reply = "21";
+                reply.text += "\nA second line in this reply.";
+            }
+            arrange();
+            const float edge = landing(body(view, id));
+            model.now += .035;
+            arrange();
+            assert(landing(body(view, id)) > edge);
+            model.now += .04;
+            arrange();
+            assert(!marker(host));
+            composer.setPosition(origin.left, origin.top);
+            buffer.typing.clear();
         }
 
-        model.now += .01;
-        append("NewestHandoff", origin);
+        // A second wire part cannot steal the first part's cue or invite travel
+        // across the new row. The next local submission replaces it outright.
+        append("Part", origin);
+        append("Next", std::nullopt);
         arrange();
-        assert(marker(host) && sceneBounds(*marker(host)).y > landing.y && !marker(otherHost));
+        landing(body(view, "Part"));
+        append("Newest", origin);
+        arrange();
+        assert(marker(host) && visibleStrokes() == 1 && !marker(otherHost));
+        near(sceneBounds(*marker(host)).y + marker(host)->height(), origin.top);
         assert(view.scrollToBoundary(false));
         arrange();
         assert(!marker(host));
@@ -8167,6 +8263,32 @@ void composerSendHandoff(TranscriptTestRenderer &renderer) {
             arrange();
             assert(!marker(host));
         }
+        InputDispatcher dispatcher;
+        dispatcher.setSceneRoot(&view);
+        view.setInputDispatcher(dispatcher);
+        append("Select", origin);
+        arrange();
+        assert(marker(host));
+        dispatcher.setFocus(&body(view, "Select").row);
+        arrange();
+        assert(!marker(host));
+        dispatcher.setFocus(nullptr);
+        append("Hidden", origin);
+        arrange();
+        assert(marker(host));
+        composer.setVisible(false);
+        arrange();
+        assert(!marker(host));
+        composer.setVisible(true);
+        arrange();
+        assert(!marker(host));
+        append("Removed", origin);
+        arrange();
+        assert(marker(host));
+        buffer.messages.pop_back();
+        ++buffer.messagesRevision;
+        arrange();
+        assert(!marker(host));
         append("OwnFromAnotherClient", std::nullopt);
         arrange();
         assert(!marker(host) && body(view, "OwnFromAnotherClient").row.hitTestVisible());
@@ -8181,8 +8303,9 @@ void composerSendHandoff(TranscriptTestRenderer &renderer) {
         pane.buffer = buffer.id;
         arrange();
         assert(!marker(host));
-        view.setMotionHost(nullptr);
-        other.setMotionHost(nullptr);
+        view.setMotionHost(nullptr, nullptr);
+        other.setMotionHost(nullptr, nullptr);
+        assert(host.children().empty());
     }
 }
 

@@ -382,29 +382,41 @@ int main() {
         previous = cubicOut(t);
         assert(bounceOut(t) >= 0 && bounceOut(t) <= 1.00001f);
     }
-    const auto handoffStart = composerHandoff(0);
-    const auto handoffMiddle = composerHandoff(handoffDuration / 2);
-    assert(handoffStart.active && handoffStart.progress == 0 && handoffStart.opacity == 1);
-    assert(handoffMiddle.active && handoffMiddle.progress == .875f && handoffMiddle.opacity == 1);
-    assert(composerHandoff(handoffDuration - .06).opacity == 1);
-    assert(std::abs(composerHandoff(handoffDuration - .03).opacity - .5f) < .00001f);
-    auto previousHandoff = handoffStart;
-    for (int step = 1; step <= 100; ++step) {
-        const auto handoff = composerHandoff(handoffDuration * (step / 100.));
-        assert(handoff.active == (step < 100));
-        assert(handoff.progress >= previousHandoff.progress && handoff.progress <= 1);
-        assert(handoff.opacity <= previousHandoff.opacity && handoff.opacity >= 0);
-        previousHandoff = handoff;
+    for (auto level : {blast::FxLevel::Subtle, blast::FxLevel::Full}) {
+        const double travel = level == blast::FxLevel::Full ? .16 : .12;
+        const double finish = level == blast::FxLevel::Full ? .07 : .06;
+        const auto lift = composerHandoff(0, level, false);
+        assert(lift.active && lift.progress == 0 && lift.spread == 0 && lift.opacity == 1);
+        const auto middle = composerHandoff(travel / 2, level, false);
+        assert(middle.progress == .5f && middle.spread == 0 && middle.opacity == 1);
+        auto last = lift;
+        for (int step = 0; step < 100; ++step) {
+            const auto cue = composerHandoff((travel + finish) * step / 100, level, false);
+            assert(cue.active && cue.progress >= last.progress && cue.progress <= 1);
+            assert(cue.spread >= last.spread && cue.spread <= 1);
+            assert(cue.opacity <= last.opacity && cue.opacity >= 0);
+            if (cue.progress < 1)
+                assert(cue.spread == 0 && cue.opacity == 1);
+            last = cue;
+        }
+        for (bool landingOnly : {true, false}) {
+            const double start = landingOnly ? 0 : travel;
+            const auto edge = composerHandoff(start, level, landingOnly);
+            const auto line = composerHandoff(start + finish / 2, level, landingOnly);
+            assert(edge.active && edge.progress == 1 && edge.opacity == 1 && edge.spread == 0);
+            assert(line.progress == 1 && line.spread > .8f && line.opacity == .5f);
+            const auto end = composerHandoff(start + finish, level, landingOnly);
+            assert(!end.active && end.opacity == 0);
+        }
     }
-    assert(previousHandoff.progress == 1 && previousHandoff.opacity == 0);
-    assert(!composerHandoff(handoffDuration + .1).active);
+    assert(!composerHandoff(0, blast::FxLevel::Off, false).active);
     const auto assertSettled = [](const MessageEntrance &value) {
         assert(!value.active && value.x == 0 && value.y == 0 && value.scale == 1 &&
                value.reveal == 1);
     };
     assertSettled(messageEntrance(0, true, true));
     const auto handoffFade =
-        messageEntrance(handoffDuration, true, true, SendMotion::Flight, SendReveal::Fade);
+        messageEntrance(.23, true, true, SendMotion::Flight, SendReveal::Fade);
     assert(handoffFade.active && handoffFade.x == 0 && handoffFade.y == 0 &&
            handoffFade.scale == 1 && handoffFade.reveal > 0 && handoffFade.reveal < 1);
     float previousScale = .94f;
@@ -447,7 +459,7 @@ int main() {
         }
     for (double age : {-1., std::numeric_limits<double>::infinity(),
                        std::numeric_limits<double>::quiet_NaN()}) {
-        const auto invalid = composerHandoff(age);
+        const auto invalid = composerHandoff(age, blast::FxLevel::Full, false);
         assert(!invalid.active && invalid.opacity == 0);
         assertSettled(messageEntrance(age, true, true, SendMotion::Pop, SendReveal::Fade));
     }

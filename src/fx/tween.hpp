@@ -31,16 +31,19 @@ inline float smooth(float t) {
     return t * t * (3 - 2 * t);
 }
 inline constexpr double outgoingArrivalWindow = .44;
-inline constexpr double handoffDuration = .23;
 struct ComposerHandoff {
-    float progress = 1, opacity = 0;
+    float progress = 1, spread = 1, opacity = 0;
     bool active = false;
 };
-inline ComposerHandoff composerHandoff(double age) {
-    if (!std::isfinite(age) || age < 0 || age >= handoffDuration)
+inline ComposerHandoff composerHandoff(double age, FxLevel level, bool landingOnly) {
+    const bool full = level == FxLevel::Full;
+    const double travel = landingOnly ? 0 : full ? .16 : .12;
+    const double landing = full ? .07 : .06;
+    if (level == FxLevel::Off || !std::isfinite(age) || age < 0 || age >= travel + landing)
         return {};
-    return {cubicOut(float(age / handoffDuration)),
-            float(std::min(1., (handoffDuration - age) / .06)), true};
+    const float finish = float((age - travel) / landing);
+    return {landingOnly ? 1.f : smooth(float(age / travel)), cubicOut(finish),
+            1 - smooth(finish), true};
 }
 struct MessageEntrance {
     float x = 0, y = 0, reveal = 1, scale = 1;

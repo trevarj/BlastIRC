@@ -78,7 +78,7 @@ Add `https://github.com/trevarj/BlastIRC` as a Noctalia plugin source, enable **
 
 Blast Activity stays visible while BlastIRC is running, even in the background; when it is hidden because BlastIRC has quit, start BlastIRC with your usual launcher. Hover to see active chats. Click an avatar to open that conversation, or click the badge to bring BlastIRC forward. Right-click the badge or click **+N** for the chat list, next mention and Quit. For keyboard access, bind `noctalia msg panel-toggle trev/blast-activity:panel`. Hovering does not mark messages read. Whether the compositor grants focus depends on its activation policy; the bar does not supply a Wayland activation token.
 
-Under **Settings → Data & Storage → Desktop integration**, you can hide the separate system tray icon. Channel previews are off by default. When enabled, the widget can show up to three recent unread channel messages while logind reports the session active and unlocked. Direct messages share chat metadata and counts, never message text. If the last widget or tray host disappears while BlastIRC is hidden, the window reopens.
+Under **Settings → Data & Storage → Desktop integration**, you can hide the separate system tray icon. Channel previews are off by default. When enabled, the widget can show up to three recent unread channel messages while logind reports the session active and unlocked. Click a preview message to jump directly to it in BlastIRC. Direct messages share chat metadata and counts, never message text. If the last widget or tray host disappears while BlastIRC is hidden, the window reopens.
 
 ## Screenshots
 

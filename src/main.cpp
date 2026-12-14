@@ -518,9 +518,12 @@ int main(int argc, char **argv) {
                         return;
                 } else if (action != "open") {
                     const auto id = activity.target(model, action);
-                    if (id.empty())
+                    if (!id.empty())
+                        view->execute("buffer:" + id);
+                    else if (!activity.jumpToPreview(model, profile.activitySession(), action,
+                                                     model.settings.activityPreviews &&
+                                                         blast::desktopUnlocked()))
                         return;
-                    view->execute("buffer:" + id);
                 }
             }
             for (auto &link : activation.links)

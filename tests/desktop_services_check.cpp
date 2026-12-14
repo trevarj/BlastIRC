@@ -140,17 +140,22 @@ void activityChecks() {
         return nlohmann::json::parse(raw);
     };
     const auto disabled = snapshot(true)["chats"][0];
-    assert(disabled["lines"].empty() && !disabled.contains("lineTimes"));
+    assert(disabled["lines"].empty() && !disabled.contains("lineTimes") &&
+           !disabled.contains("lineTargets"));
     model.settings.activityPreviews = true;
     const auto locked = snapshot(false)["chats"][0];
-    assert(locked["lines"].empty() && !locked.contains("lineTimes"));
+    assert(locked["lines"].empty() && !locked.contains("lineTimes") &&
+           !locked.contains("lineTargets"));
     const auto data = snapshot(true);
     assert(data["total"] == 2 && data["mentions"] == 2);
     const auto &rows = data["chats"];
     assert(rows[0]["title"] == "#room" && rows[1]["title"] == "Mara");
     assert(rows[0]["lines"] == nlohmann::json::array({"Mara: one", "Mara: two"}));
     assert(rows[0]["lineTimes"] == nlohmann::json::array({2, 1704067200}));
-    assert(rows[1]["lines"].empty() && !rows[1].contains("lineTimes"));
+    assert(rows[1]["lines"].empty() && !rows[1].contains("lineTimes") &&
+           !rows[1].contains("lineTargets"));
+    const auto oneTarget = rows[0]["lineTargets"][0].get<std::string>();
+    const auto twoTarget = rows[0]["lineTargets"][1].get<std::string>();
     const auto id = rows[0]["id"].get<std::string>();
     assert(activity.target(model, id) == room.id);
     auto &three = append(room, "three");
@@ -162,6 +167,28 @@ void activityChecks() {
     assert(next["chats"][0]["lines"] ==
            nlohmann::json::array({"Mara: two", "Mara: three", "Mara: four"}));
     assert(next["chats"][0]["lineTimes"] == nlohmann::json::array({1704067200, 0, 10}));
+    const auto &targets = next["chats"][0]["lineTargets"];
+    const auto middle = targets[1].get<std::string>();
+    assert(targets.size() == 3 && targets[0] == twoTarget && targets[2] != middle);
+    assert(!activity.jumpToPreview(model, "test", oneTarget, true));
+    assert(!activity.jumpToPreview(model, "other session", middle, true));
+    assert(!activity.jumpToPreview(model, "test", middle, false));
+    assert(!activity.jumpToPreview(model, "test", id, true));
+    model.settings.activityPreviews = false;
+    assert(!activity.jumpToPreview(model, "test", middle, true));
+    model.settings.activityPreviews = true;
+    room.archived = true;
+    assert(!activity.jumpToPreview(model, "test", middle, true));
+    room.archived = false;
+    three.deleted = true;
+    assert(!activity.jumpToPreview(model, "test", middle, true));
+    three.deleted = false;
+    assert(model.activeBuffer == dm.id && model.actions.empty());
+    assert(activity.jumpToPreview(model, "test", middle, true));
+    assert(model.actions.size() == 1 && model.actions.back().type == "source-jump" &&
+           model.actions.back().buffer == room.id && model.actions.back().text == three.id);
+    assert(!snapshot(false)["chats"][0].contains("lineTargets"));
+    assert(!activity.jumpToPreview(model, "test", middle, true));
     assert(activity.jumpToNextMention(model) && model.actions.back().buffer == muted.id);
     assert(activity.jumpToNextMention(model) && model.actions.back().buffer == room.id);
     room.muted = true;

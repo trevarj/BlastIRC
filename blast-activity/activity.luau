@@ -27,10 +27,9 @@ end
 
 function activity.run(data, action)
     if not data then
-        if action == "open" then noctalia.runAsync({ "blastirc" }) end
-        return
+        return action == "open" and noctalia.runAsync({ "blastirc" })
     end
-    noctalia.runAsync({ "blastirc", "--activity-action", data.session, action })
+    return noctalia.runAsync({ "blastirc", "--activity-action", data.session, action })
 end
 
 return activity

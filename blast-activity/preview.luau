@@ -1,5 +1,5 @@
 local activity = require("./activity.luau")
-local request
+local request, hovered
 
 local function channel()
     local active = noctalia.state.get("preview")
@@ -12,6 +12,13 @@ local function channel()
         if chat.id == request.id and not chat.direct then return chat end
     end
     return nil
+end
+
+local function openLine(target)
+    local chat = request and channel()
+    if chat and chat.lineTargets and table.find(chat.lineTargets, target) and activity.run(request, target) then
+        panel.close()
+    end
 end
 
 local function render()
@@ -58,21 +65,33 @@ local function render()
                     maxWidth = if clock then 254 else 304, maxLines = 3 })
                 table.insert(message, if clock then ui.row({ gap = 8 }, { action, clock }) else action)
             end
-            table.insert(children, ui.column({ key = tostring(i), gap = 2, paddingH = 8, paddingV = 4,
-                fill = "surface_container", radius = 6 }, message))
+            local target = chat.lineTargets and chat.lineTargets[i]
+            table.insert(children, ui.column({ key = target or tostring(i), gap = 2, paddingH = 8, paddingV = 4,
+                fill = if target and target == hovered then "surface_container_high" else "surface_container",
+                radius = 6, onHover = if target then "onPreviewHover" else nil,
+                onClick = if target then function() openLine(target) end else nil }, message))
         end
     end
-    panel.render(ui.column({ gap = 6, align = "stretch", onHover = "onPreviewHover" }, children))
+    panel.render(ui.column({ key = "preview", gap = 6, align = "stretch",
+        onHover = "onPreviewHover" }, children))
 end
 
-function onPreviewHover(state)
+function onPreviewHover(state, key)
     if not request then return end
     local active = noctalia.state.get("preview")
     if not active or active.token ~= request.token then return end
+    local before = hovered
     if state == true or state == "true" then
+        hovered = key
         noctalia.state.set("previewPointer", request.token)
-    elseif noctalia.state.get("previewPointer") == request.token then
-        noctalia.state.set("previewPointer", false)
+    elseif hovered == key then
+        hovered = nil
+        if noctalia.state.get("previewPointer") == request.token then
+            noctalia.state.set("previewPointer", false)
+        end
+    end
+    if before ~= hovered and ((before and before ~= "preview") or (hovered and hovered ~= "preview")) then
+        render()
     end
 end
 
@@ -91,7 +110,7 @@ function onClose()
     local active = noctalia.state.get("preview")
     if active and active.token == request.token then noctalia.state.set("preview", false) end
     if noctalia.state.get("previewPointer") == request.token then noctalia.state.set("previewPointer", false) end
-    request = nil
+    request, hovered = nil, nil
 end
 
 function update()

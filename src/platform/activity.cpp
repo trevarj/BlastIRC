@@ -3,6 +3,7 @@
 #include "ui/logic.hpp"
 
 #include <algorithm>
+#include <array>
 #include <gio/gio.h>
 #include <nlohmann/json.hpp>
 #include <unistd.h>
@@ -65,10 +66,12 @@ std::string plain(std::string_view value, size_t limit) {
     return text;
 }
 
-struct Excerpts {
-    std::vector<std::string> lines;
-    std::vector<int64_t> times;
-};
+std::string targetToken() {
+    auto *uuid = g_uuid_string_random();
+    std::string token(uuid);
+    g_free(uuid);
+    return token;
+}
 
 int64_t excerptTime(const Message &message) {
     // Match the transcript: the normalized message timestamp takes precedence.
@@ -79,8 +82,11 @@ int64_t excerptTime(const Message &message) {
     return parsed && parsed->seconds > 0 && parsed->seconds <= lastSecond ? parsed->seconds : 0;
 }
 
-Excerpts excerpts(const Model &model, const Buffer &buffer) {
-    Excerpts preview;
+using PreviewRows = std::array<const Message *, 3>;
+
+PreviewRows previewRows(const Model &model, const Buffer &buffer) {
+    PreviewRows rows{};
+    auto slot = rows.end();
     int remaining = buffer.unread;
     for (auto it = buffer.messages.rbegin(); it != buffer.messages.rend() && remaining > 0; ++it) {
         const auto &m = *it;
@@ -93,17 +99,14 @@ Excerpts excerpts(const Model &model, const Buffer &buffer) {
         if (m.own || m.presence || !countsFoolUnread(model, buffer, m.nick))
             continue;
         --remaining;
-        if (!m.liveChat || m.deleted || m.history || m.pending || m.nick.empty() ||
+        if (!m.liveChat || m.deleted || m.history || m.pending || m.nick.empty() || m.id.empty() ||
             !m.sourceBuffer.empty() || isFool(model, buffer.server, m.nick))
             continue;
-        preview.lines.push_back(plain(m.nick, 36) + (m.action ? " " : ": ") + plain(m.text, 120));
-        preview.times.push_back(excerptTime(m));
-        if (preview.lines.size() == 3)
+        *--slot = &m;
+        if (slot == rows.begin())
             break;
     }
-    std::ranges::reverse(preview.lines);
-    std::ranges::reverse(preview.times);
-    return preview;
+    return rows;
 }
 } // namespace
 
@@ -173,18 +176,31 @@ std::string DesktopActivity::snapshot(const Model &model, const std::string &ses
     result.pop_back();
     result += ",\"chats\":[";
     decltype(targets) next;
+    decltype(lineTargets) nextLineTargets;
+    if (previewSession != session) {
+        previewSession = session;
+        lineTargets.clear();
+    }
     for (const auto &[buffer, count] : chats) {
         auto &id = targets[buffer->id];
-        if (id.empty()) {
-            auto *key = g_uuid_string_random();
-            id = key;
-            g_free(key);
-        }
+        if (id.empty())
+            id = targetToken();
         const bool direct = buffer->kind == "query";
         const auto name = serverDisplayName(model, buffer->server);
-        auto preview = !direct && model.settings.activityPreviews && unlocked
-                           ? excerpts(model, *buffer)
-                           : Excerpts{};
+        const auto preview = !direct && model.settings.activityPreviews && unlocked
+                                 ? previewRows(model, *buffer)
+                                 : PreviewRows{};
+        std::vector<std::string> lines, tokens;
+        std::vector<int64_t> times;
+        for (const auto *message : preview) {
+            if (!message)
+                continue;
+            lines.push_back(plain(message->nick, 36) + (message->action ? " " : ": ") +
+                            plain(message->text, 120));
+            times.push_back(excerptTime(*message));
+            const auto prior = lineTargets.find({buffer->id, message->id});
+            tokens.push_back(prior != lineTargets.end() ? prior->second : targetToken());
+        }
         const auto &path = buffer->avatarPath;
         const bool cached = model.settings.avatars && path.starts_with('/') &&
                             path.size() <= 1024 &&
@@ -195,10 +211,12 @@ std::string DesktopActivity::snapshot(const Model &model, const std::string &ses
                            {"direct", direct},
                            {"unread", buffer->unread},
                            {"mentions", count},
-                           {"lines", std::move(preview.lines)},
+                           {"lines", std::move(lines)},
                            {"avatar", cached ? path : ""}};
-        if (!preview.times.empty())
-            row["lineTimes"] = std::move(preview.times);
+        if (!tokens.empty()) {
+            row["lineTimes"] = std::move(times);
+            row["lineTargets"] = tokens;
+        }
         const auto chat = row.dump();
         if (result.size() + chat.size() + 3 > 60 * 1024 || next.size() >= 128)
             break;
@@ -206,8 +224,13 @@ std::string DesktopActivity::snapshot(const Model &model, const std::string &ses
             result += ',';
         result += chat;
         next.insert(targets.extract(buffer->id));
+        auto token = tokens.begin();
+        for (const auto *message : preview)
+            if (message)
+                nextLineTargets.emplace(std::pair{buffer->id, message->id}, std::move(*token++));
     }
     targets.swap(next);
+    lineTargets.swap(nextLineTargets);
     result += "]}";
     return result;
 }
@@ -222,6 +245,28 @@ std::string DesktopActivity::target(const Model &model, const std::string &id) c
             return key;
     }
     return {};
+}
+
+bool DesktopActivity::jumpToPreview(Model &model, const std::string &session, const std::string &id,
+                                    bool unlocked) const {
+    if (!unlocked || !model.settings.activityPreviews || session != previewSession)
+        return false;
+    for (const auto &[source, token] : lineTargets) {
+        if (token != id)
+            continue;
+        const auto &[buffer, message] = source;
+        const auto found = model.buffers.find(buffer);
+        if (found == model.buffers.end() || found->second.kind != "channel" ||
+            !eligible(model, found->second))
+            return false;
+        for (const auto *row : previewRows(model, found->second))
+            if (row && row->id == message) {
+                model.actions.push_back({"source-jump", buffer, message, {}});
+                return true;
+            }
+        return false;
+    }
+    return false;
 }
 
 bool desktopUnlocked() {

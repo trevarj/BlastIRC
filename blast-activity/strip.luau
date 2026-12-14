@@ -211,6 +211,12 @@ local function clear()
     noctalia.state.set("activity", {})
 end
 
+local function uuid(value)
+    if type(value) ~= "string" or #value ~= 36 then return false end
+    local a, b, c, d, e = string.match(value, "^(%x+)%-(%x+)%-(%x+)%-(%x+)%-(%x+)$")
+    return a ~= nil and #a == 8 and #b == 4 and #c == 4 and #d == 4 and #e == 12
+end
+
 local function valid(frame)
     if type(frame.session) ~= "string" or #frame.session ~= 36 or type(frame.chats) ~= "table"
         or #frame.chats > 128 or type(frame.total) ~= "number" or frame.total < #frame.chats
@@ -222,6 +228,14 @@ local function valid(frame)
             or type(chat.avatar) ~= "string" or (chat.avatar ~= "" and string.sub(chat.avatar, 1, 1) ~= "/")
             or type(chat.lines) ~= "table" or #chat.lines > (if chat.direct then 0 else 3) then return false end
         for _, line in ipairs(chat.lines) do if type(line) ~= "string" then return false end end
+        if chat.lineTargets ~= nil then
+            if #chat.lines == 0 or type(chat.lineTargets) ~= "table" or #chat.lineTargets ~= #chat.lines then
+                return false
+            end
+            for i = 1, #chat.lines do
+                if not uuid(chat.lineTargets[i]) then return false end
+            end
+        end
         if chat.lineTimes ~= nil then
             if type(chat.lineTimes) ~= "table" or #chat.lineTimes ~= #chat.lines then return false end
             for i = 1, #chat.lines do

@@ -6010,11 +6010,11 @@ struct TranscriptView::Impl {
                 return false;
             };
             const bool selected = keys->focused() && selectedIdentity == slot.focusIdentity;
-            const bool sourceJump = selected && sourceJumpIdentity == slot.focusIdentity;
+            const bool sourceJump = sourceJumpIdentity && sourceJumpIdentity == slot.focusIdentity;
             const bool interacting = (dispatcher && (owns(dispatcher->capturedArea()) ||
                                                      owns(dispatcher->pendingTouchPressArea()) ||
                                                      owns(dispatcher->focusedArea()))) ||
-                                     selected ||
+                                     selected || sourceJump ||
                                      (textDrag.armed && textDrag.owner == slot.focusIdentity);
             float finalLeft, finalTop, finalRight, finalBottom;
             Node::transformedBounds(slot.material, finalLeft, finalTop, finalRight, finalBottom);

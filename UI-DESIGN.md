@@ -134,7 +134,9 @@ Observe arrivals before Core renames while the source is intact, then baseline i
 | Direct message | Incoming left / own right bubbles | Either traditional layout |
 | Server log / search | Dense utility/result rows | Preserve result context and actions |
 
-Bubbles keep separate surfaces for every message, with tighter spacing within a group. Outgoing bubbles use a softer accent tint. Show the author on the first message of a run and keep footer metadata separate from message text. Fit bubbles to their content and wrap limit, preserving enough room for author, clock, quote, and reactions. Send indicators stay in the footer even without a clock: show a spinner for Queued and a check only after the complete transport write. A server echo confirms. Startup recovers unconfirmed sends as drafts without claiming delivery.
+Bubbles keep separate surfaces for every message, with tighter spacing within a group. Outgoing bubbles use a softer accent tint. Show the author on the first message of a run and keep footer metadata separate from message text. Fit bubbles to their content and wrap limit, preserving enough room for author, clock, quote, and reactions.
+
+**Fuse Check** keeps outgoing text at normal brightness while sending. Each message has a small mark in the bubble footer, even without a clock, or in the left margin beside the first body line in Traditional layouts. An open arc means queued locally. A single check appears only after the complete write to the connection; an IRC server echo closes a ring around it. Without an echo the check stays plain. Neither means the recipient received or read the message. Hover the mark or open the message menu to see the status in words. Reduced motion and Effects Off keep the marks static. Startup recovers unconfirmed sends as drafts without claiming delivery.
 
 Two-line messages align the nickname, body, wraps, and continuations on one text column. The avatar sits beside the author, and the optional time follows the name. Consecutive messages have less space between them than different speaker groups. Keep the sender, clock, and body readable as line heights and text scale increase.
 

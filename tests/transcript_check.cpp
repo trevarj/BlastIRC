@@ -45,7 +45,6 @@
 #include <ui/controls/scroll_view.h>
 #include <ui/controls/scrollbar.h>
 #include <ui/controls/select_popup_context.h>
-#include <ui/controls/spinner.h>
 #include <ui/style.h>
 #include <unistd.h>
 #include <wayland-client-protocol.h>
@@ -1677,32 +1676,38 @@ Node *bubbleSurface(const Body &b) {
     return nullptr;
 }
 
-InputArea *bubbleStatus(Node &content) {
+InputArea *sendMark(Node &content) {
+    InputArea *mark = nullptr;
     for (const auto &child : content.children())
         if (auto *area = dynamic_cast<InputArea *>(child.get());
             area && area->visible() && area->acceptedButtons() == 0 && !area->focusable() &&
-            (find<Spinner>(*area) || find<GlyphNode>(*area)))
-            return area;
-    return nullptr;
+            !area->children().empty() && area->children().front()->clipChildren() &&
+            find<RectNode>(*area->children().front())) {
+            assert(!mark);
+            mark = area;
+        }
+    return mark;
 }
 
 void bubbleDelivery(const Body &b, const blast::Message &message, float zoom) {
     const bool queued = message.own && message.sendStatus == blast::SendStatus::Queued;
     const bool sent = message.own && (message.sendStatus == blast::SendStatus::Sent ||
                                       message.sendStatus == blast::SendStatus::Confirmed);
-    auto *status = bubbleStatus(b.content);
+    auto *status = sendMark(b.content);
     assert(bool(status) == (queued || sent));
-    assert(bool(find<Spinner>(b.content)) == queued);
-    auto *check = status ? find<GlyphNode>(*status) : nullptr;
-    assert(bool(check) == sent);
-    if (check) {
-        assert(GlyphRegistry::contains("check"));
-        assert(check->codepoint() == GlyphRegistry::lookup("check"));
-        near(check->fontSize(), 12 * zoom);
-    }
     if (!status)
         return;
-    assert(status->children().size() == 1);
+    const auto &arc = *status->children().front();
+    const auto *ring = find<RectNode>(*status);
+    assert(ring && ring->style().borderWidth > 0 && ring->style().border.a > 0);
+    if (queued)
+        assert(arc.opacity() == 1 && arc.width() > 0 && arc.width() < status->width());
+    if (message.sendStatus == blast::SendStatus::Sent)
+        near(arc.opacity(), 0);
+    assert(status->children().size() == 3);
+    near(status->children()[1]->opacity(), sent ? 1 : 0);
+    if (queued)
+        near(status->children()[2]->opacity(), 0);
     assert(status->acceptedButtons() == 0 && !status->focusable());
     near(status->width(), 12 * zoom);
     near(status->height(), 12 * zoom);
@@ -1727,10 +1732,10 @@ void bubbleDelivery(const Body &b, const blast::Message &message, float zoom) {
     assert(b.body.y() + b.body.height() <= status->y() + .02f);
     const auto tooltip = status->tooltipContent();
     const auto *text = std::get_if<std::string>(&tooltip);
-    assert(text &&
-           *text == (queued                                               ? "Sending to server"
-                     : message.sendStatus == blast::SendStatus::Confirmed ? "Confirmed by server"
-                                                                          : "Sent to server"));
+    assert(text && *text == (queued ? "Queued locally"
+                             : message.sendStatus == blast::SendStatus::Confirmed
+                                 ? "Confirmed by IRC server"
+                                 : "Written to connection"));
 }
 
 void bubbleGeometry(TranscriptTestRenderer &renderer, const Body &b, float zoom,
@@ -1758,7 +1763,7 @@ void bubbleGeometry(TranscriptTestRenderer &renderer, const Body &b, float zoom,
         footerTop = footerY + measured.top;
         const float footerBottom = footerY + measured.bottom;
         assert(measured.width <= footer->maxWidth() + .02f);
-        auto *status = bubbleStatus(b.content);
+        auto *status = sendMark(b.content);
         const float footerRight =
             status ? status->x() + status->width() : footerX + footer->width();
         near(footerRight, surface->x() + surface->width() - inset);
@@ -2389,7 +2394,7 @@ void tightBubbleViewport(TranscriptTestRenderer &renderer, const char *kind) {
     auto footerBounds = [&] {
         auto *footer = bubbleFooter(retainedBody().content, 2);
         if (!footer) {
-            auto *status = bubbleStatus(retainedBody().content);
+            auto *status = sendMark(retainedBody().content);
             assert(status);
             float x, y;
             Node::absolutePosition(status, x, y);
@@ -2477,8 +2482,7 @@ void tightBubbleViewport(TranscriptTestRenderer &renderer, const char *kind) {
         view.arrange(renderer, narrow);
         const auto remaining = retainedBody();
         assert(!bubbleFooter(remaining.content, 2));
-        assert(!find<Spinner>(remaining.content));
-        assert(!bubbleStatus(remaining.content));
+        assert(!sendMark(remaining.content));
         float reactionBottom = -std::numeric_limits<float>::infinity();
         for (const auto &child : remaining.content.children())
             if (dynamic_cast<Button *>(child.get())) {
@@ -2784,15 +2788,9 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
         const auto rendered = messageBody(i);
         near(rendered.text.fontSize(), 16 * zoom);
         assert(!bubbleFooter(rendered.content, zoom));
-        auto *pending = find<Spinner>(rendered.content);
         bubbleDelivery(rendered, buffer.messages[i], zoom);
-        if (pending) {
-            assert(!pending->spinning());
-            near(pending->width(), 12 * zoom);
-            near(pending->height(), 12 * zoom);
-            auto *status = bubbleStatus(rendered.content);
-            assert(status && status->y() >= rendered.y() + rendered.fragment.height() - .02f);
-        }
+        if (auto *status = sendMark(rendered.content))
+            assert(status->y() >= rendered.y() + rendered.fragment.height() - .02f);
     }
     model.settings.timestamps = true;
     view.sync();
@@ -2806,7 +2804,7 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
         view.sync();
         view.arrange(renderer, wide);
         geometry();
-        assert(!bubbleStatus(body(view, "IncomingOne").content));
+        assert(!sendMark(body(view, "IncomingOne").content));
     }
     buffer.messages.front().pending = false;
     buffer.messages.front().sendStatus = blast::SendStatus::None;
@@ -2828,13 +2826,16 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
     model.settings.fx = blast::FxLevel::Subtle;
     view.sync();
     view.arrange(renderer, wide);
-    auto *animatedPending = find<Spinner>(body(view, "PendingBubble").content);
-    assert(animatedPending && animatedPending->spinning());
+    auto *queued = sendMark(body(view, "PendingBubble").content);
+    assert(queued);
+    const float arcWidth = queued->children().front()->width();
+    model.now += 2;
+    view.sync();
+    near(sendMark(body(view, "PendingBubble").content)->children().front()->width(), arcWidth);
     model.settings.fx = blast::FxLevel::Off;
     view.sync();
     view.arrange(renderer, wide);
-    auto *staticPending = find<Spinner>(body(view, "PendingBubble").content);
-    assert(staticPending && !staticPending->spinning());
+    near(sendMark(body(view, "PendingBubble").content)->children().front()->width(), arcWidth);
     model.settings.reducedMotion = true;
     view.sync();
     view.arrange(renderer, wide);
@@ -2846,8 +2847,13 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
     assert(!find<blast::MaterialNode>(body(view, "IncomingOne").content)->visible());
     assert(body(view, "IncomingOne").row.height() < bubbleHeight);
     near(body(view, "IncomingOne").x(), body(view, "OutgoingOne").x());
-    assert(!bubbleStatus(body(view, "PendingBubble").content));
-    assert(!bubbleStatus(body(view, "OutgoingOne").content));
+    for (const auto token : {"PendingBubble", "OutgoingOne", "OutgoingGrouped"}) {
+        const auto row = body(view, token);
+        auto *mark = sendMark(row.content);
+        assert(mark && mark->x() >= 0 && mark->x() + mark->width() <= 18 * zoom);
+        near(mark->y() + mark->height() * .5f, row.y() + row.fragment.height() * .5f);
+        near(row.content.opacity(), 1);
+    }
     model.settings.messageLayouts.erase(buffer.id);
     view.sync();
     view.arrange(renderer, wide);
@@ -6261,6 +6267,7 @@ void keyboardMenus(TranscriptTestRenderer &renderer, bool traditional = false,
         message.nick = i == 1 ? "Peer" : "Me";
         message.own = i != 1;
         message.pending = i == 3;
+        message.sendStatus = i == 3 ? blast::SendStatus::Queued : blast::SendStatus::None;
         message.text = i == 0   ? "KeyboardOriginal"
                        : i == 1 ? "KeyboardWrapped native fragments and "
                                   "https://example.org/keyboard/menu wrap without hiding their "
@@ -6513,6 +6520,7 @@ void keyboardMenus(TranscriptTestRenderer &renderer, bool traditional = false,
            model.actions.back().extra == buffer.messages[1].id);
     model.actions.clear();
     open("KeyboardPendingBody", XKB_KEY_F10);
+    assert(host.request.menu.front().header && host.request.menu.front().label == "Queued locally");
     assert(host.contains("Reply") && !host.contains("React/👍") &&
            !host.contains("Delete message"));
     host.select("Copy text");
@@ -7826,7 +7834,7 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
         model.now += .3;
         arrange();
         if (traditional && own)
-            near(body(view, message.text).content.opacity(), .52f * (.3f / .45f));
+            near(body(view, message.text).content.opacity(), .3f / .45f);
         date = plainText(view, "Undated history");
         float stillX, stillY;
         Node::absolutePosition(date, stillX, stillY);
@@ -7900,12 +7908,11 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
             const auto cancelled = body(view, message.text);
             near(cancelled.content.x(), 0);
             near(cancelled.content.y(), 0);
-            const float settledOpacity = traditional && own ? .52f : 1.f;
-            near(cancelled.content.opacity(), settledOpacity);
+            near(cancelled.content.opacity(), 1);
             model.settings.reducedMotion = false;
             model.settings.fx = blast::FxLevel::Full;
             arrange();
-            near(body(view, message.text).content.opacity(), settledOpacity);
+            near(body(view, message.text).content.opacity(), 1);
         }
         assert(model.actions.empty());
         {
@@ -8172,6 +8179,150 @@ void ionBreachArrival(TranscriptTestRenderer &renderer) {
     }
 }
 
+void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
+    using namespace blast;
+    for (const auto &[layout, width] :
+         {std::pair{MessageLayout::Bubbles, 300.f}, std::pair{MessageLayout::Irc, 900.f},
+          std::pair{MessageLayout::Irc, 300.f}, std::pair{MessageLayout::Stacked, 700.f}}) {
+        Model model;
+        model.now = 12;
+        auto &settings = model.settings;
+        settings.fx = FxLevel::Full;
+        settings.avatars = settings.timestamps = false;
+        Theme theme;
+        theme.update(model);
+        auto &buffer = model.buffers["checks"];
+        buffer.id = buffer.target = "checks";
+        buffer.kind = "channel";
+        settings.messageLayouts[buffer.id] = layout;
+        PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
+        Clipboard clipboard;
+        TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+        const auto arrange = [&] {
+            view.sync();
+            view.arrange(renderer, {17, 23, width, 460});
+        };
+        auto &earlier = buffer.messages.emplace_back();
+        earlier.id = earlier.text = "Earlier";
+        earlier.nick = "Me";
+        earlier.own = earlier.history = true;
+        earlier.sendStatus = SendStatus::Confirmed;
+        earlier.timestamp = 1'700'000'000;
+        arrange();
+        const auto inspect = [&](const char *token) -> InputArea & {
+            const auto row = body(view, token);
+            near(row.content.opacity(), 1);
+            auto *mark = sendMark(row.content);
+            assert(mark && !mark->focusable() && !mark->acceptedButtons());
+            const auto bounds = sceneBounds(*mark);
+            containedBounds(bounds, sceneBounds(row.row));
+            if (layout == MessageLayout::Bubbles)
+                assert(mark->y() >= row.body.y() + row.body.height() - .02f);
+            else {
+                assert(mark->x() + mark->width() <= std::min(18.f, row.body.x() - 8));
+                near(mark->y() + mark->height() * .5f, row.y() + row.fragment.height() * .5f);
+            }
+            return *mark;
+        };
+        auto &historic = inspect("Earlier");
+        near(historic.children().front()->width(), historic.width());
+        auto &live = buffer.messages.emplace_back(earlier);
+        live.id = live.label = live.text = "Outgoing";
+        live.history = false;
+        live.arrival = model.now;
+        live.pending = true;
+        live.sendStatus = SendStatus::Queued;
+        arrange();
+        const auto first = sceneBounds(body(view, "Outgoing").body);
+        const auto &queued = inspect("Outgoing");
+        const auto origin = sceneBounds(queued);
+        assert(queued.children().front()->width() < origin.width);
+        const auto check = [&](double elapsed) -> InputArea & {
+            model.now += elapsed;
+            arrange();
+            const auto text = sceneBounds(body(view, "Outgoing").body);
+            near(text.x, first.x);
+            near(text.y, first.y);
+            near(text.width, first.width);
+            auto &mark = inspect("Outgoing");
+            near(sceneBounds(mark).x, origin.x);
+            near(sceneBounds(mark).y, origin.y);
+            return mark;
+        };
+        live.pending = false;
+        near(check(1.1).children()[1]->opacity(), 0);
+        live.sendStatus = SendStatus::Sent;
+        near(check(0).children()[2]->opacity(), 0);
+        auto &drawing = check(.06);
+        const float partial = drawing.children()[2]->width();
+        assert(drawing.children()[2]->opacity() == 1 &&
+               static_cast<RectNode &>(*drawing.children()[2]).style().fillMode ==
+                   FillMode::LinearGradient);
+        near(check(0).children()[2]->width(), partial);
+        auto &written = check(.05);
+        assert(written.children()[2]->width() > partial);
+        near(written.children().front()->opacity(), 0);
+        const auto finalArm = written.children()[2]->width();
+        near(check(2).children().front()->opacity(), 0);
+        live.id = "server-echo";
+        live.sendStatus = SendStatus::Confirmed;
+        ++buffer.messagesRevision;
+        near(check(0).children()[2]->width(), finalArm);
+        auto &closing = check(.06);
+        assert(closing.children().front()->width() > 0 &&
+               closing.children().front()->width() < origin.width);
+        near(check(.07).children().front()->width(), origin.width);
+        for (auto level : {FxLevel::Subtle, FxLevel::Off, FxLevel::Full}) {
+            settings.fx = level;
+            settings.reducedMotion = level == FxLevel::Full;
+            auto &action = buffer.messages.emplace_back(live);
+            action.action = true;
+            action.text = action.id = action.label = level == FxLevel::Subtle ? "Fast"
+                                                     : level == FxLevel::Off  ? "Off"
+                                                                              : "Reduced";
+            action.sendStatus = SendStatus::Queued;
+            action.arrival = model.now;
+            arrange();
+            action.sendStatus = SendStatus::Confirmed;
+            arrange();
+            const auto &mark = inspect(action.text.c_str());
+            const auto &arc = *mark.children().front();
+            near(mark.children()[2]->opacity(), 1);
+            if (level == FxLevel::Subtle) {
+                assert(arc.width() < mark.width());
+                model.now += .09;
+                arrange();
+            }
+            const auto &settled = inspect(action.text.c_str());
+            near(settled.children().front()->width(), settled.width());
+        }
+        if (layout == MessageLayout::Stacked) {
+            settings.reducedMotion = false;
+            settings.sendMotion = SendMotion::Slide;
+            for (int i = 0; i < 50; ++i) {
+                auto &past = buffer.messages.emplace_back(earlier);
+                past.text = past.id = "Past" + std::to_string(i);
+            }
+            auto &fast = buffer.messages.emplace_back(live);
+            fast.text = fast.id = fast.label = "FastEcho";
+            fast.arrival = model.now;
+            const LayoutRect tail{17, 23, width, 180};
+            view.sync();
+            view.arrange(renderer, tail);
+            near(inspect("FastEcho").children().front()->width(), 0);
+            model.now += .13;
+            view.sync();
+            near(inspect("FastEcho").children().front()->width(), origin.width);
+            assert(view.scrollToBoundary(false));
+            view.arrange(renderer, {17, 23, width, 720});
+            assert(!bodyText(view, "FastEcho"));
+            assert(view.scrollToBoundary(true));
+            view.arrange(renderer, tail);
+            near(inspect("FastEcho").children().front()->width(), origin.width);
+        }
+    }
+}
+
 void composerSendHandoff(TranscriptTestRenderer &renderer) {
     using blast::MessageLayout;
     struct Case {
@@ -8257,7 +8408,7 @@ void composerSendHandoff(TranscriptTestRenderer &renderer) {
             if (bubbles) {
                 const auto edge = sceneBounds(*bubbleSurface(row));
                 near(line.y + line.height, edge.y + edge.height);
-                const auto status = sceneBounds(*bubbleStatus(row.content));
+                const auto status = sceneBounds(*sendMark(row.content));
                 assert(status.y + status.height <= line.y);
             } else {
                 const auto text = sceneBounds(row.body);
@@ -8282,7 +8433,7 @@ void composerSendHandoff(TranscriptTestRenderer &renderer) {
         const auto first = body(view, "Lift");
         const auto initialBody = sceneBounds(first.body);
         const auto initialRow = sceneBounds(first.row);
-        near(first.content.opacity(), bubbles ? 1.f : .52f);
+        near(first.content.opacity(), 1);
         assert(first.row.hitTestVisible());
         if (bubbles)
             bubbleDelivery(first, local, zoom);
@@ -8307,7 +8458,7 @@ void composerSendHandoff(TranscriptTestRenderer &renderer) {
                 assert(bounds.x + bounds.width < initialBody.x);
         }
         const auto sent = body(view, "Lift");
-        near(sent.content.opacity(), bubbles ? 1.f : .52f);
+        near(sent.content.opacity(), 1);
         if (bubbles)
             bubbleDelivery(sent, local, zoom);
 
@@ -12361,6 +12512,7 @@ void runTranscriptCheck() {
     persistentMentions(renderer);
     independentSendEffects(renderer);
     ionBreachArrival(renderer);
+    fuseCheckTransitions(renderer);
     composerSendHandoff(renderer);
     cappedTranscriptBodies(renderer);
     typingFooterGeometry(renderer);

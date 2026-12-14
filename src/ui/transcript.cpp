@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <ctime>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <render/animation/animation_manager.h>
 #include <render/animation/motion_service.h>
@@ -43,7 +44,6 @@
 #include <ui/controls/scroll_view.h>
 #include <ui/controls/scrollbar.h>
 #include <ui/controls/select_popup_context.h>
-#include <ui/controls/spinner.h>
 #include <ui/style.h>
 #include <unordered_map>
 #include <utility>
@@ -244,10 +244,19 @@ bool sameDisplayMinute(const Message &left, const Message &right) {
     const auto value = displayMinute(left);
     return value >= 0 && value == displayMinute(right);
 }
-bool sendIndicator(const Message &message) {
-    return message.own &&
-           (message.sendStatus == SendStatus::Queued || message.sendStatus == SendStatus::Sent ||
-            message.sendStatus == SendStatus::Confirmed);
+const char *sendIndicator(const Message &message) {
+    if (!message.own || message.presence || message.deleted)
+        return nullptr;
+    switch (message.sendStatus) {
+    case SendStatus::Queued:
+        return "Queued locally";
+    case SendStatus::Sent:
+        return "Written to connection";
+    case SendStatus::Confirmed:
+        return "Confirmed by IRC server";
+    default:
+        return nullptr;
+    }
 }
 unsigned char nickByte(unsigned char c, std::string_view mapping) {
     if (c >= 'A' && c <= 'Z')
@@ -342,7 +351,7 @@ size_t signature(const Message &message, const Message *previous) {
         unsigned(message.action) << 2 | unsigned(message.pending) << 3 |
         unsigned(message.own) << 4 | unsigned(message.mention) << 5);
     mix(static_cast<size_t>(message.activity));
-    mix(static_cast<size_t>(message.sendStatus));
+    mix(sendIndicator(message) != nullptr);
     for (const auto &[emoji, nicks] : message.reactions) {
         mix(std::hash<std::string>{}(emoji));
         for (const auto &nick : nicks)
@@ -1185,8 +1194,13 @@ struct TranscriptView::Impl {
         Image *actionMarker = nullptr;
         bool avatarSprite = false;
         TextNode *avatarInitial = nullptr;
-        Spinner *statusSpinner = nullptr;
-        Glyph *statusCheck = nullptr;
+        struct FuseCheck {
+            InputArea *area = nullptr;
+            Node *clip = nullptr;
+            RectNode *ring = nullptr, *shortArm = nullptr, *longArm = nullptr;
+            SendStatus status = SendStatus::None;
+            double started = -1;
+        } mark;
         RectNode *avatarBackground = nullptr;
         std::vector<std::pair<RectNode *, std::string_view>> roleRects;
         struct ReactionControl {
@@ -3376,6 +3390,12 @@ struct TranscriptView::Impl {
                 entries.emplace_back().separator = true;
         };
         std::optional<ContextMenuEntry> deletion;
+        if (const auto *description = sendIndicator(*entry);
+            description && cache->geometry.conversation) {
+            auto &heading = entries.emplace_back();
+            heading.header = true;
+            heading.label = description;
+        }
         actions.emplace_back("Copy text", [this, bufferId, key] {
             const auto found = model.buffers.find(bufferId);
             if (bufferId != active || pane.buffer != active || found == model.buffers.end() ||
@@ -4951,8 +4971,9 @@ struct TranscriptView::Impl {
         slot.friendBadge = nullptr;
         slot.actionMarker = nullptr;
         slot.avatarInitial = nullptr;
-        slot.statusSpinner = nullptr;
-        slot.statusCheck = nullptr;
+        if (focusRebound || !sendIndicator(entry))
+            slot.mark = {};
+        slot.mark.area = nullptr;
         slot.avatarBackground = nullptr;
         slot.roleRects.clear();
         slot.reactions.clear();
@@ -5625,32 +5646,41 @@ struct TranscriptView::Impl {
             time->setHitTestVisible(false);
             addRowPaint(*slot.content, std::move(time));
         }
-        if (g.bubbles && !entry.presence && sendIndicator(entry)) {
+        if (const auto *description = sendIndicator(entry); description && g.conversation) {
+            auto &mark = slot.mark;
             auto area = std::make_unique<InputArea>();
-            const float statusTop = row.footerStacked ? row.clockHeight + g.statusGap()
-                                                      : (row.footerHeight - g.statusSize()) * .5f;
-            area->setPosition(x + row.contentWidth - g.statusSize(), row.footerOffset + statusTop);
-            area->setSize(g.statusSize(), g.statusSize());
+            mark.area = area.get();
+            const float size =
+                g.bubbles ? g.statusSize() : std::min(g.statusSize(), x - 9 * g.scale);
+            if (g.bubbles) {
+                const float statusTop = row.footerStacked ? row.clockHeight + g.statusGap()
+                                                          : (row.footerHeight - size) * .5f;
+                area->setPosition(x + row.contentWidth - size, row.footerOffset + statusTop);
+            } else {
+                const float line = row.lines.empty() ? g.bodyLine : row.lines.front().height;
+                area->setPosition(std::min(3 * g.scale, x - 8 * g.scale - size),
+                                  row.bodyOffset + (line - size) * .5f);
+            }
+            area->setSize(size, size);
             area->setAcceptedButtons(0);
             area->setFocusOnPointerPress(false);
-            area->setTooltip(entry.sendStatus == SendStatus::Queued      ? "Sending to server"
-                             : entry.sendStatus == SendStatus::Confirmed ? "Confirmed by server"
-                                                                         : "Sent to server");
-            if (entry.sendStatus == SendStatus::Queued) {
-                auto spinner = std::make_unique<Spinner>();
-                slot.statusSpinner = spinner.get();
-                spinner->setSpinnerSize(g.statusSize());
-                spinner->setThickness(1.5f * g.scale);
-                spinner->setHitTestVisible(false);
-                area->addChild(std::move(spinner));
-            } else {
-                auto check = std::make_unique<Glyph>();
-                slot.statusCheck = check.get();
-                check->setGlyph("check");
-                check->setGlyphSize(g.statusSize());
-                check->setHitTestVisible(false);
-                area->addChild(std::move(check));
-            }
+            area->setTooltip(description);
+            mark.clip = area->addChild(std::make_unique<Node>());
+            mark.clip->setClipChildren(true);
+            mark.clip->setHitTestVisible(false);
+            mark.ring = rectangle(*mark.clip, 0, 0, size, size, {}, size * .5f);
+            const float s = size / 12;
+            const auto arm = [&](float x, float y, float angle) {
+                auto *stroke = rectangle(*area, (x - .8f) * s, (y - .8f) * s, 0, 1.6f * s, {});
+                stroke->setTransformOrigin(.8f * s, .8f * s);
+                stroke->setRotation(angle);
+                return stroke;
+            };
+            mark.shortArm = arm(3, 6, std::numbers::pi_v<float> / 4);
+            mark.longArm = arm(5, 8, -std::numbers::pi_v<float> / 4);
+            if (focusRebound && !entry.label.empty() && row.entranceStarted >= 0 &&
+                std::ranges::binary_search(c.arrivals, index))
+                mark.status = SendStatus::Queued;
             addRowPaint(*slot.content, std::move(area));
         }
         if (!readable(buffer, index)) {
@@ -5830,8 +5860,67 @@ struct TranscriptView::Impl {
         return true;
     }
 
+    void paintFuseCheck(Slot::FuseCheck &mark, const Message &entry, Color ink, Color backdrop,
+                        bool inViewport) {
+        const auto status = entry.sendStatus;
+        const auto *description = sendIndicator(entry);
+        if (!description)
+            return;
+        const auto &settings = model.settings;
+        const bool full = settings.fx == FxLevel::Full;
+        if (status != mark.status) {
+            const bool advance =
+                mark.status == SendStatus::Queued ||
+                (mark.status == SendStatus::Sent && status == SendStatus::Confirmed);
+            mark.started = advance && !entry.history ? model.now : -1;
+            mark.status = status;
+            mark.area->setTooltip(description);
+        }
+        if (!inViewport || settings.reducedMotion || settings.fx == FxLevel::Off)
+            mark.started = -1;
+        const bool queued = status == SendStatus::Queued;
+        const bool confirmed = status == SendStatus::Confirmed;
+        const double duration = !full ? .08 : confirmed ? .12 : .10;
+        const float t = mark.started < 0 ? 1.f : float((model.now - mark.started) / duration);
+        if (t >= 1)
+            mark.started = -1;
+        const float size = mark.area->width(), s = size / 12;
+        const float rim = queued ? .73f : confirmed ? fx::smooth(t) : 0;
+        mark.clip->setFrameSize(size * rim, size);
+        mark.clip->setOpacity(rim > 0 ? 1 : 0);
+        const auto accent = themePairedForeground(backdrop, themeForegroundColor("secondary"));
+        RoundedRectStyle ring{};
+        ring.fillMode = FillMode::None;
+        ring.radius = size * .5f;
+        ring.border = queued ? ink : accent;
+        ring.borderWidth = (queued ? 1.6f : 1.1f) * s;
+        mark.ring->setStyle(ring);
+        const float progress = queued ? 0 : confirmed ? 1 : .08f + .92f * fx::smooth(t);
+        const auto arm = [&](RectNode *stroke, float length, float amount, bool glint) {
+            const float visible = std::clamp(amount, 0.f, 1.f);
+            stroke->setFrameSize((1.6f + length * visible) * s, 1.6f * s);
+            stroke->setOpacity(visible > 0 ? 1 : 0);
+            RoundedRectStyle style{};
+            style.radius = .8f * s;
+            style.fill = ink;
+            if (glint && full && t < 1) {
+                const float p = fx::smooth(t);
+                style.fillMode = FillMode::LinearGradient;
+                style.gradientStops = {{{0, ink},
+                                        {p * .8f, ink},
+                                        {p, lerpColor(ink, accent, 4 * p * (1 - p))},
+                                        {1, ink}}};
+            }
+            stroke->setStyle(style);
+        };
+        arm(mark.shortArm, 2 * std::numbers::sqrt2_v<float>, progress * 3, false);
+        arm(mark.longArm, 4 * std::numbers::sqrt2_v<float>, (progress * 3 - 1) * .5f, true);
+    }
+
     void cancelEntrance(Slot &slot) {
         setEntranceHitTesting(slot, true);
+        slot.mark.status = SendStatus::None;
+        slot.mark.started = -1;
         if (slot.breach)
             slot.breach->setVisible(false);
         if (slot.focusIdentity == breachRow)
@@ -5850,8 +5939,6 @@ struct TranscriptView::Impl {
         for (auto &slot : slots) {
             if (!slot.area->excludeSubtreeFromTabOrder() || slot.area->pressed() || slot.clickArmed)
                 cancelMessagePresses(*slot.area);
-            if (slot.statusSpinner)
-                slot.statusSpinner->stop();
             cancelEntrance(slot);
             slot.area->setExcludeSubtreeFromTabOrder(true);
             slot.focusRing->setVisible(false);
@@ -5881,8 +5968,6 @@ struct TranscriptView::Impl {
         for (auto &slot : slots) {
             if (!slot.area->visible() || slot.index >= buffer->messages.size() || !slot.material ||
                 slot.key != ui_logic::messageKey(buffer->messages[slot.index])) {
-                if (slot.statusSpinner)
-                    slot.statusSpinner->stop();
                 cancelEntrance(slot);
                 continue;
             }
@@ -5890,9 +5975,7 @@ struct TranscriptView::Impl {
             const auto &g = cache->geometry;
             auto &row = cache->rows[slot.index];
             const bool folded = row.foolFold && !row.activityExpanded;
-            const float opacity = !foolish(*buffer, entry) && entry.pending && g.dense() ? .52f
-                                  : row.display == FoolDisplay::Dimmed                   ? .38f
-                                                                                         : 1.f;
+            const float opacity = row.display == FoolDisplay::Dimmed ? .38f : 1.f;
             slot.content->setPosition(0, 0);
             slot.content->setScale(1);
             const auto owns = [&](const Node *node) {
@@ -5992,14 +6075,6 @@ struct TranscriptView::Impl {
                 slot.channelTime->setColor(row.metadataInk[highlighted]);
             if (slot.bubbleTime)
                 slot.bubbleTime->setColor(row.metadataInk[highlighted]);
-            const auto statusColor =
-                entry.action ? themePairedForeground(row.backdrop[highlighted],
-                                                     themeForegroundColor("on_tertiary_container"))
-                             : normal;
-            if (slot.statusSpinner)
-                slot.statusSpinner->setColor(statusColor);
-            if (slot.statusCheck)
-                slot.statusCheck->setColor(statusColor);
             float bounce = 0;
             const auto reactionAt = cache->reactionTimes.find(entry.id);
             if (!model.settings.reducedMotion && model.settings.fx != FxLevel::Off &&
@@ -6074,17 +6149,11 @@ struct TranscriptView::Impl {
                 !(textDrag.armed && textDrag.owner == slot.focusIdentity))
                 cancelMessagePresses(*slot.area);
             slot.area->setExcludeSubtreeFromTabOrder(!inViewport || !slot.area->hitTestVisible());
-            if (slot.statusSpinner) {
-                float statusLeft, statusTop, statusRight, statusBottom;
-                Node::transformedBounds(slot.statusSpinner, statusLeft, statusTop, statusRight,
-                                        statusBottom);
-                const bool statusVisible = inViewport && statusRight > left && statusLeft < right &&
-                                           statusBottom > top && statusTop < bottom;
-                if (statusVisible && !model.settings.reducedMotion &&
-                    model.settings.fx != FxLevel::Off)
-                    slot.statusSpinner->start();
-                else
-                    slot.statusSpinner->stop();
+            if (slot.mark.area) {
+                const auto backdrop =
+                    g.bubbles ? row.backdrop[highlighted] : themeConversationBackdrop();
+                const auto ink = g.bubbles ? normal : themePairedForeground(backdrop, normal);
+                paintFuseCheck(slot.mark, entry, ink, backdrop, inViewport);
             }
             const bool focused = inViewport && (nativeFocus(*slot.area) || sourceJump);
             slot.focusRing->setVisible(focused);
@@ -6351,8 +6420,6 @@ struct TranscriptView::Impl {
             for (auto &slot : slots) {
                 if (slot.area->visible() || slot.area->pressed() || slot.clickArmed)
                     cancelMessagePresses(*slot.area);
-                if (slot.statusSpinner)
-                    slot.statusSpinner->stop();
                 slot.area->setVisible(false);
             }
         }
@@ -6365,8 +6432,6 @@ struct TranscriptView::Impl {
                 cancelEntrance(slot);
                 if (slot.area->visible() || slot.area->pressed() || slot.clickArmed)
                     cancelMessagePresses(*slot.area);
-                if (slot.statusSpinner)
-                    slot.statusSpinner->stop();
                 slot.area->setVisible(false);
             }
             history->setVisible(false);
@@ -7425,7 +7490,7 @@ struct TranscriptView::Impl {
         visuals();
         markRead(*buffer);
         if (!visible.empty() && std::ranges::none_of(slots, [&](const Slot &slot) {
-                return slot.area->visible() && (slot.preview || slot.statusSpinner ||
+                return slot.area->visible() && (slot.preview || slot.mark.started >= 0 ||
                                                 c.rows[slot.index].entranceStarted >= 0);
             })) {
             const double start = c.heights.prefix(visible.front());

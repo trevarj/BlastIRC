@@ -2851,7 +2851,7 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
     assert(!find<blast::MaterialNode>(body(view, "IncomingOne").content)->visible());
     assert(body(view, "IncomingOne").row.height() < bubbleHeight);
     near(body(view, "IncomingOne").x(), body(view, "OutgoingOne").x());
-    for (const auto token : {"PendingBubble", "OutgoingOne", "OutgoingGrouped"}) {
+    for (const auto token : {"PendingBubble", "OutgoingOne"}) {
         const auto row = body(view, token);
         auto *mark = sendMark(row.content);
         assert(mark);
@@ -2867,6 +2867,32 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
         }
         near(row.content.opacity(), 1);
     }
+    for (const auto layout : {blast::MessageLayout::Irc, blast::MessageLayout::Stacked})
+        for (const float width : {240 * zoom, 800 * zoom}) {
+            model.settings.messageLayouts[buffer.id] = layout;
+            LayoutRect previous{};
+            for (const auto status : {blast::SendStatus::Queued, blast::SendStatus::Sent,
+                                      blast::SendStatus::Confirmed, blast::SendStatus::Unknown}) {
+                buffer.messages[3].sendStatus = status;
+                view.sync();
+                view.arrange(renderer, {17, 23, width, wide.height});
+                const auto first = body(view, "OutgoingOne");
+                const auto continuation = body(view, "OutgoingGrouped");
+                assert(sendMark(first.content));
+                assert(bool(sendMark(continuation.content)) ==
+                       (status != blast::SendStatus::Unknown &&
+                        layout == blast::MessageLayout::Irc && width == 800 * zoom));
+                const auto bounds = sceneBounds(continuation.body);
+                if (status != blast::SendStatus::Queued) {
+                    near(bounds.x, previous.x);
+                    near(bounds.y, previous.y);
+                    near(bounds.width, previous.width);
+                    near(bounds.height, previous.height);
+                }
+                previous = bounds;
+            }
+        }
+    buffer.messages[3].sendStatus = blast::SendStatus::Confirmed;
     model.settings.messageLayouts.erase(buffer.id);
     view.sync();
     view.arrange(renderer, wide);
@@ -8334,6 +8360,7 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
         auto &live = buffer.messages.emplace_back(earlier);
         live.id = live.label = live.text = "Outgoing";
         live.history = false;
+        live.timestamp += 60;
         live.arrival = model.now;
         live.pending = true;
         live.sendStatus = SendStatus::Queued;

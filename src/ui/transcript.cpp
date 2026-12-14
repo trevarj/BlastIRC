@@ -5644,7 +5644,8 @@ struct TranscriptView::Impl {
             time->setHitTestVisible(false);
             addRowPaint(*slot.content, std::move(time));
         }
-        if (const auto *description = sendIndicator(entry); description && g.conversation) {
+        if (const auto *description = sendIndicator(entry);
+            description && g.conversation && (g.bubbles || !row.grouped)) {
             auto &mark = slot.mark;
             auto area = std::make_unique<InputArea>();
             mark.area = area.get();

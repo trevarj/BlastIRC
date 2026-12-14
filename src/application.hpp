@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stop_token>
@@ -29,8 +30,10 @@ string sojuSessionKey(const ServerConfig &, const Identity &);
 class Application {
   public:
     Model model;
-    explicit Application(bool exclusiveWriter = false, std::stop_token credentialStop = {});
-    static std::unique_ptr<Application> restoreDesktopSession(std::stop_token credentialStop = {});
+    explicit Application(bool exclusiveWriter = false, std::stop_token credentialStop = {},
+                         std::function<void()> sendReady = {});
+    static std::unique_ptr<Application> restoreDesktopSession(std::stop_token credentialStop = {},
+                                                              std::function<void()> sendReady = {});
     ~Application() noexcept;
     // Frame order: tick, Theme::update, Ui::update, Effects::draw.
     void tick(double now);
@@ -118,6 +121,7 @@ class Application {
         uint64_t request = 0;
     };
     std::stop_token credentialStop_;
+    const std::function<void()> sendReady_;
     Storage storage_;
     bool localResetInProgress_ = false;
     map<string, std::unique_ptr<NetworkClient>> clients_;

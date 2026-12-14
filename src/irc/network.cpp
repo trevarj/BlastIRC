@@ -334,6 +334,7 @@ struct NetworkClient::Impl {
     ServerConfig config;
     const int configuredTlsPort;
     Identity identity;
+    const std::function<void()> sendReady;
     std::atomic<bool> stopping{false};
     std::thread worker;
     std::mutex lifecycle, queueMutex, eventMutex;
@@ -406,8 +407,9 @@ struct NetworkClient::Impl {
     std::deque<std::shared_ptr<Delivery>> ordered;
     std::shared_ptr<Delivery> capture;
     size_t orderedBytes = 0, orderedCount = 0;
-    explicit Impl(const ServerConfig &c, const Identity &i)
-        : config(c), configuredTlsPort(c.tls ? c.port : 0), identity(i), nick(i.nick) {
+    Impl(const ServerConfig &c, const Identity &i, std::function<void()> onSendReady)
+        : config(c), configuredTlsPort(c.tls ? c.port : 0), identity(i),
+          sendReady(std::move(onSendReady)), nick(i.nick) {
         if (upper(config.sasl) == "NONE")
             config.sasl.clear();
         if (config.bouncer.starts_with("soju:"))
@@ -622,6 +624,8 @@ struct NetworkClient::Impl {
         }
         forgetSend(l);
         emit(std::move(e));
+        if (sendReady && !l.empty())
+            sendReady();
     }
     void failAttempt(string l, const string &reason, bool connectionLost = false) {
         auto it = pendingSends.find(l);
@@ -3876,6 +3880,8 @@ struct NetworkClient::Impl {
         } else
             for (size_t i = 0; i < parts.size(); ++i)
                 ghost(parts[i].text, labels[i], i + 1 == parts.size());
+        if (sendReady && submitted)
+            sendReady();
         typed.erase(fold(target));
         typingTargets.erase(fold(target));
     }
@@ -4468,8 +4474,9 @@ struct NetworkClient::Impl {
             state("Disconnected");
     }
 };
-NetworkClient::NetworkClient(const ServerConfig &c, const Identity &i)
-    : impl_(std::make_unique<Impl>(c, i)) {}
+NetworkClient::NetworkClient(const ServerConfig &c, const Identity &i,
+                             std::function<void()> sendReady)
+    : impl_(std::make_unique<Impl>(c, i, std::move(sendReady))) {}
 NetworkClient::~NetworkClient() = default;
 void NetworkClient::start() { impl_->start(); }
 void NetworkClient::stop() { impl_->stop(); }

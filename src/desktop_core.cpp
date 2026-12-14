@@ -19,6 +19,7 @@ struct DesktopCore::Impl {
     static constexpr auto tickInterval = std::chrono::microseconds(16'667);
 
     const Clock::time_point start = Clock::now();
+    const std::function<void()> wakeFrontend;
     DesktopFrontend frontend;
     bool ready = false;
     std::mutex mutex;
@@ -28,10 +29,21 @@ struct DesktopCore::Impl {
     std::exception_ptr failure;
     bool preload = false;
     bool reconcileRequested = false;
+    bool foregroundPending = false;
     std::stop_source credentialStop;
     std::jthread worker{[this](std::stop_token stop) { run(stop); }};
 
+    explicit Impl(std::function<void()> wakeFrontend) : wakeFrontend(std::move(wakeFrontend)) {}
+
     double now() const { return std::chrono::duration<double>(Clock::now() - start).count(); }
+
+    void sendReady() {
+        {
+            std::lock_guard lock(mutex);
+            foregroundPending = true;
+        }
+        wake.notify_one();
+    }
 
     void publish(DesktopProjection &projection, Model &model, uint64_t acknowledged) {
         auto next = projection.publish(model, acknowledged);
@@ -44,7 +56,8 @@ struct DesktopCore::Impl {
     void run(std::stop_token stop) {
         try {
             DesktopProjection projection;
-            auto app = Application::restoreDesktopSession(credentialStop.get_token());
+            auto app = Application::restoreDesktopSession(credentialStop.get_token(),
+                                                          [this] { sendReady(); });
             auto &model = app->model;
             projection.bind(model);
             uint64_t acknowledged = 0;
@@ -53,7 +66,7 @@ struct DesktopCore::Impl {
 
             std::vector<DesktopInput> batch;
             std::vector<Event> deferredEffects;
-            bool unpublished = false;
+            bool unpublished = false, foreground = false;
             auto nextTick = Clock::now();
             const auto stashEffects = [&] {
                 if (deferredEffects.empty()) {
@@ -71,22 +84,26 @@ struct DesktopCore::Impl {
                 app->tick(now());
             };
             for (;;) {
-                bool finishing, reconciling, shouldPreload;
+                bool finishing, reconciling, shouldPreload, foregroundWork;
                 {
                     std::unique_lock lock(mutex);
                     wake.wait_until(lock, nextTick, [&] {
-                        return (stop.stop_requested() || reconcileRequested) && pending.empty();
+                        return stop.stop_requested() || reconcileRequested || foregroundPending ||
+                               (foreground && !update);
                     });
                     finishing = stop.stop_requested();
                     reconciling = reconcileRequested && !finishing;
                     batch.swap(pending);
                     shouldPreload = preload;
+                    foregroundWork = std::exchange(foregroundPending, false);
                 }
                 if (finishing && batch.empty())
                     break;
 
                 const bool running = !finishing && !reconciling;
-                if (running || !batch.empty()) {
+                const bool tickDue = Clock::now() >= nextTick;
+                foreground |= foregroundWork;
+                if ((running && (tickDue || foregroundWork)) || !batch.empty()) {
                     for (auto &input : batch) {
                         acknowledged = input.revision;
                         projection.apply(model, std::move(input));
@@ -100,7 +117,7 @@ struct DesktopCore::Impl {
                 }
                 if (finishing)
                     break;
-                if (shouldPreload && !reconciling)
+                if (shouldPreload && !reconciling && !foreground)
                     app->preloadScrollback();
 
                 if (unpublished) {
@@ -121,6 +138,10 @@ struct DesktopCore::Impl {
                         publish(projection, model, acknowledged);
                         unpublished = false;
                     }
+                    if (foreground)
+                        wakeFrontend();
+                    if (slotFree)
+                        foreground = false;
                 }
                 if (reconciling) {
                     std::unique_lock lock(mutex);
@@ -171,12 +192,13 @@ struct DesktopCore::Impl {
     }
 };
 
-DesktopCore::DesktopCore() : impl_(std::make_unique<Impl>()) {}
+DesktopCore::DesktopCore(std::function<void()> wakeFrontend)
+    : impl_(std::make_unique<Impl>(std::move(wakeFrontend))) {}
 DesktopCore::~DesktopCore() { impl_->stop(); }
 
 double DesktopCore::now() const { return impl_->now(); }
 
-bool DesktopCore::exchange(Model &model, bool preload) {
+bool DesktopCore::exchange(Model &model, bool preload, bool foreground) {
     auto &core = *impl_;
     auto input = core.ready ? core.frontend.collect(model) : DesktopInput{};
     std::optional<DesktopUpdate> update;
@@ -184,11 +206,15 @@ bool DesktopCore::exchange(Model &model, bool preload) {
         std::lock_guard lock(core.mutex);
         if (core.failure)
             std::rethrow_exception(core.failure);
-        if (!input.empty())
+        if (!input.empty()) {
             core.pending.push_back(std::move(input));
+            core.foregroundPending |= foreground;
+        }
         core.preload = core.ready && preload;
         update.swap(core.update);
     }
+    if (foreground || update)
+        core.wake.notify_one();
     if (update) {
         core.frontend.apply(model, std::move(*update));
         core.ready = true;

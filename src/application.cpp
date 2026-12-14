@@ -283,8 +283,10 @@ bool sojuFileHostContextCurrent(const Model &model, const SojuFileHostContext &c
     return current && *current == context;
 }
 
-Application::Application(bool exclusiveWriter, std::stop_token credentialStop)
-    : credentialStop_(credentialStop), storage_(exclusiveWriter, std::move(credentialStop)) {
+Application::Application(bool exclusiveWriter, std::stop_token credentialStop,
+                         std::function<void()> sendReady)
+    : credentialStop_(credentialStop), sendReady_(std::move(sendReady)),
+      storage_(exclusiveWriter, std::move(credentialStop)) {
     const auto serial = std::chrono::high_resolution_clock::now().time_since_epoch().count();
     idPrefix_ = "local:" + std::to_string(serial) + ":" + std::to_string(getpid()) + ":";
     try {
@@ -362,8 +364,9 @@ Application::Application(bool exclusiveWriter, std::stop_token credentialStop)
             connect(name);
     }
 }
-std::unique_ptr<Application> Application::restoreDesktopSession(std::stop_token credentialStop) {
-    auto app = std::make_unique<Application>(true, std::move(credentialStop));
+std::unique_ptr<Application> Application::restoreDesktopSession(std::stop_token credentialStop,
+                                                                std::function<void()> sendReady) {
+    auto app = std::make_unique<Application>(true, std::move(credentialStop), std::move(sendReady));
     app->refreshMentions();
     return app;
 }
@@ -1288,7 +1291,7 @@ void Application::connect(string name, string origin) {
         auto credentials = *identity;
         if (resolved.sasl == "PLAIN" && !credentials.passwordRef.empty())
             credentials.password = Storage::identityPassword(credentials, credentialStop_);
-        auto c = std::make_unique<NetworkClient>(std::move(resolved), std::move(credentials));
+        auto c = std::make_unique<NetworkClient>(resolved, credentials, sendReady_);
         c->start();
         clients_[name] = std::move(c);
     } catch (const std::exception &e) {

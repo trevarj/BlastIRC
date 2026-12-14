@@ -7,11 +7,11 @@ struct Model;
 
 class DesktopCore {
   public:
-    DesktopCore();
+    explicit DesktopCore(std::function<void()> wakeFrontend);
     ~DesktopCore();
 
     double now() const;
-    bool exchange(Model &, bool preload = false);
+    bool exchange(Model &, bool preload = false, bool foreground = false);
     void finish(Model &, std::function<void()> reconcile = {});
 
   private:

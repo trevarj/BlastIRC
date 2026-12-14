@@ -1,6 +1,7 @@
 #pragma once
 #include "../model.hpp"
 #include "dcc.hpp"
+#include <functional>
 #include <memory>
 
 namespace blast {
@@ -146,7 +147,7 @@ struct HistoryRequest {
 // last positive duration is renewed on connection close.
 class NetworkClient {
   public:
-    NetworkClient(const ServerConfig &, const Identity &);
+    NetworkClient(const ServerConfig &, const Identity &, std::function<void()> sendReady = {});
     ~NetworkClient();
     NetworkClient(const NetworkClient &) = delete;
     NetworkClient &operator=(const NetworkClient &) = delete;

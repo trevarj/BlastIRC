@@ -36,6 +36,7 @@
 #include <wayland/wayland_seat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -407,8 +408,17 @@ int main(int argc, char **argv) {
         registerFonts();
         RenderContext render;
         render.initialize(shared);
-        blast::DesktopCore core;
+        std::atomic<bool> coreUpdated = false;
+        blast::DesktopCore core([&] {
+            if (!coreUpdated.exchange(true))
+                DeferredCall::callLater([] {});
+        });
         blast::Model model;
+        const auto foregroundInput = [&] {
+            return std::ranges::any_of(model.actions, [](const auto &action) {
+                return action.type == "send" || action.type == "command";
+            });
+        };
         blast::Theme theme;
         std::string fontFamily = blast::themeUiFont().family;
         auto uiFontWeight = blast::themeUiFont().weight;
@@ -805,7 +815,8 @@ int main(int argc, char **argv) {
                      {connection.repeatPollTimeoutMs(), TimerManager::instance().pollTimeoutMs()})
                     if (deadline >= 0)
                         timeout = std::min(timeout, deadline);
-                if (Surface::hasPendingFrameWork() || Surface::hasPendingRenders())
+                if (coreUpdated.load() || foregroundInput() || Surface::hasPendingFrameWork() ||
+                    Surface::hasPendingRenders())
                     timeout = 0;
                 const int polled = poll(fds.data(), fds.size(), timeout);
                 if (polled < 0) {
@@ -844,18 +855,21 @@ int main(int argc, char **argv) {
                 TimerManager::instance().tick();
                 const auto now = Clock::now();
                 const bool tickDue = now >= nextTick;
-                if (tickDue) {
+                if (tickDue)
                     nextTick = now + std::chrono::milliseconds(16);
+                const bool foreground = foregroundInput();
+                const bool updateDue = coreUpdated.exchange(false) || foreground || tickDue;
+                if (updateDue) {
                     model.now = core.now();
                     bool ready = false;
                     if (!quitting()) {
                         UiPhaseScope phase(UiPhase::Update);
-                        ready = core.exchange(model, active && windowRendered);
+                        ready = core.exchange(model, active && windowRendered, foreground);
                     }
                     if (ready && !view)
                         startView(active);
                 }
-                if (tickDue && view && !quitting()) {
+                if (updateDue && view && !quitting()) {
                     UiPhaseScope phase(UiPhase::Update);
                     const auto idle = window.desktopIdle(model.settings.idleAwayMinutes * 60'000u);
                     if (const bool next = idle.value_or(false); next != desktopIdle) {

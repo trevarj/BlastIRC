@@ -502,7 +502,7 @@ int main(int argc, char **argv) {
         };
         blast::DesktopActivity activity;
         double nextActivity = 0;
-        bool sharing = false;
+        bool previewsEnabled = false, sharing = false;
         bool quitRequested = false;
         const auto admitActivation = [&](blast::DesktopActivation activation) {
             const auto &action = activation.activity;
@@ -944,7 +944,9 @@ int main(int argc, char **argv) {
                             const bool unlocked =
                                 model.settings.activityPreviews && blast::desktopUnlocked();
                             if (model.desktopActivityChanged || sharing != unlocked ||
+                                previewsEnabled != model.settings.activityPreviews ||
                                 profile.needsActivity()) {
+                                previewsEnabled = model.settings.activityPreviews;
                                 sharing = unlocked;
                                 model.desktopActivityChanged = false;
                                 profile.publishActivity(

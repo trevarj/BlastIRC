@@ -9,7 +9,7 @@ local function channel()
     local data = noctalia.state.get("activity")
     if not data or data.session ~= request.session then return nil end
     for _, chat in ipairs(data.chats) do
-        if chat.id == request.id and not chat.direct then return chat end
+        if chat.id == request.id and not chat.direct then return chat, data.previewAvailability end
     end
     return nil
 end
@@ -23,7 +23,7 @@ end
 
 local function render()
     if not request then return end
-    local chat = channel()
+    local chat, availability = channel()
     if not chat then
         panel.close()
         return
@@ -41,11 +41,19 @@ local function render()
         ui.separator({ color = "outline_variant" }),
     }
     if #chat.lines == 0 then
-        table.insert(children, ui.label({ text = "No message previews available", fontWeight = "semibold" }))
-        table.insert(children, ui.label({
-            text = "To show unread channel messages while unlocked, enable channel previews in BlastIRC → Settings → Data & Storage → Desktop integration.",
-            fontSize = 12, color = "on_surface_variant", maxWidth = 320, maxLines = 4,
-        }))
+        local text = if availability == "available" then "No recent unread messages to preview"
+            elseif availability == "disabled" then "Channel previews are off"
+            else "No message previews available"
+        local detail = if availability == "disabled"
+            then "Enable channel previews in BlastIRC → Settings → Data & Storage → Desktop integration."
+            elseif availability == "unavailable" then "Previews require a verified active, unlocked session."
+            else nil
+        table.insert(children, ui.label({ text = text, fontWeight = "semibold" }))
+        if detail then
+            table.insert(children, ui.label({
+                text = detail, fontSize = 12, color = "on_surface_variant", maxWidth = 320, maxLines = 4,
+            }))
+        end
     else
         for i, line in ipairs(chat.lines) do
             -- Ordinary excerpts use "nick: text". Keep /me excerpts intact.

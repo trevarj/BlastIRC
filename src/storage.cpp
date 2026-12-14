@@ -471,7 +471,7 @@ std::optional<Storage::ReadPosition> timestampReadPosition(std::string_view mark
     }
     return {};
 }
-Message storedMessage(sqlite3 *db, const Statement &query) {
+Message storedMessage(sqlite3 *db, const Statement &query, bool sourceRow = true) {
     Message message;
     message.storageSequence = query.integer(0);
     message.orderingTimestamp = query.integer(17);
@@ -488,6 +488,8 @@ Message storedMessage(sqlite3 *db, const Statement &query) {
     message.deleted = query.integer(10) != 0;
     message.mention = query.integer(11) != 0;
     message.mentionNick = query.text(19);
+    if (sourceRow)
+        message.previewOrigin = static_cast<PreviewOrigin>(query.integer(20));
     message.action = query.integer(12) != 0;
     message.presence = query.integer(13) != 0;
     message.activity = static_cast<ActivityKind>(query.integer(15));
@@ -1916,7 +1918,7 @@ struct Storage::Impl {
                 if (query.step())
                     version = query.integer(0);
             }
-            if (version > 13)
+            if (version > 14)
                 fail("database schema " + std::to_string(version) +
                      " is newer than this BlastIRC supports; schema was not modified");
             if (version < 1)
@@ -2057,6 +2059,10 @@ struct Storage::Impl {
                     seed.step();
                 }
             }
+            if (version < 14)
+                execute(db, "ALTER TABLE messages ADD COLUMN preview_origin INTEGER NOT NULL "
+                            "DEFAULT 0 CHECK(preview_origin IN (0,1,2));"
+                            "PRAGMA user_version=14;");
             migration.commit();
         } catch (...) {
             sqlite3_close(db);
@@ -2297,12 +2303,14 @@ struct Storage::Impl {
                       "received_at=?,sort_time=?,own=?,pending=?,deleted=?,mention=MAX(mention,?),"
                       "action=?,presence=?,local_echo=?,activity=?,activity_target=?,"
                       "tie_order=?,tie_order_confirmed=?,"
-                      "mention_nick=CASE WHEN ?<>'' THEN ? ELSE mention_nick END WHERE seq=?"
+                      "preview_origin=?,mention_nick=CASE WHEN ?<>'' THEN ? ELSE mention_nick END "
+                      "WHERE seq=?"
                     : "INSERT INTO "
                       "messages(buffer,id,nick,text,time,reply,label,timestamp,"
                       "received_at,sort_time,own,pending,deleted,mention,action,"
                       "presence,local_echo,activity,activity_target,tie_order,tie_order_confirmed,"
-                      "mention_nick) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+                      "preview_origin,mention_nick) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         write.bind(1, buffer);
         if (message.id.empty())
             write.null(2);
@@ -2327,10 +2335,11 @@ struct Storage::Impl {
         write.bind(19, message.activityTarget);
         write.bind(20, order);
         write.bind(21, orderConfirmed);
-        write.bind(22, message.mentionNick);
+        write.bind(22, static_cast<int64_t>(message.previewOrigin));
+        write.bind(23, message.mentionNick);
         if (sequence) {
-            write.bind(23, message.mentionNick);
-            write.bind(24, sequence);
+            write.bind(24, message.mentionNick);
+            write.bind(25, sequence);
         }
         write.step();
         if (!sequence)
@@ -2822,7 +2831,7 @@ vector<Message> Storage::collection(
             (reactions && !sourceBodyVisible(model, source, sender)) ||
             (unredacted && !unredacted(source.id, query.textView(1))))
             continue;
-        auto row = storedMessage(impl->db, query);
+        auto row = storedMessage(impl->db, query, false);
         row.sourceId = std::move(row.id);
         row.sourceBuffer = source.id;
         row.sourceServer = source.server;
@@ -2971,7 +2980,8 @@ map<string, Buffer> Storage::mentionSources(const map<string, Network> &networks
         Statement rows(impl->db,
                        "SELECT seq,COALESCE(id,'local:' || seq),nick,text,time,reply,label,"
                        "timestamp,own,pending,deleted,mention,action,presence,local_echo,"
-                       "activity,activity_target,sort_time,tie_order,mention_nick FROM messages "
+                       "activity,activity_target,sort_time,tie_order,mention_nick,preview_origin "
+                       "FROM messages "
                        "WHERE buffer=? AND own=0 "
                        "AND presence=0 AND deleted=0 AND (mention<>0 OR (?=1 AND seq>?)) "
                        "ORDER BY sort_time,server_nanoseconds(time),tie_order,seq");
@@ -3168,7 +3178,8 @@ void Storage::load(Model &model) {
             impl->db,
             "SELECT seq,COALESCE(id,'local:' || seq),nick,text,time,reply,label,"
             "timestamp,own,(pending OR (own=1 AND local_echo=1)),deleted,mention,"
-            "action,presence,local_echo,activity,activity_target,sort_time,tie_order,mention_nick "
+            "action,presence,local_echo,activity,activity_target,sort_time,tie_order,mention_nick,"
+            "preview_origin "
             "FROM "
             "messages WHERE seq IN "
             "(SELECT seq FROM (SELECT seq FROM messages WHERE buffer=?1 "
@@ -3347,7 +3358,7 @@ std::optional<Message> Storage::message(const string &buffer, const string &id) 
     Statement query(impl->db, "SELECT seq,COALESCE(id,'local:' || "
                               "seq),nick,text,time,reply,label,timestamp,own,pending,deleted,"
                               "mention,action,presence,local_echo,activity,activity_target,sort_"
-                              "time,tie_order,mention_nick FROM messages WHERE "
+                              "time,tie_order,mention_nick,preview_origin FROM messages WHERE "
                               "buffer=? AND id=?");
     query.bind(1, buffer);
     query.bind(2, id);
@@ -3358,7 +3369,7 @@ std::optional<Message> Storage::message(const string &buffer, const string &id) 
                             "SELECT seq,COALESCE(id,'local:' || "
                             "seq),nick,text,time,reply,label,timestamp,own,pending,deleted,mention,"
                             "action,presence,local_echo,activity,activity_target,sort_time,tie_"
-                            "order,mention_nick FROM messages "
+                            "order,mention_nick,preview_origin FROM messages "
                             "WHERE seq=? AND buffer=? "
                             "AND id IS NULL");
         anonymous.bind(1, *local);
@@ -3376,14 +3387,15 @@ std::optional<Message> Storage::historyReplay(const string &buffer, const Messag
     if (!time || time->seconds != message.timestamp)
         return {};
     Statement query(
-        impl->db, "SELECT seq,id,nick,text,time,reply,label,timestamp,own,pending,deleted,mention,"
-                  "action,presence,local_echo,activity,activity_target,sort_time,tie_order,"
-                  "mention_nick FROM messages WHERE seq=(SELECT CASE WHEN COUNT(*)=1 THEN "
-                  "MIN(seq) END FROM (SELECT seq FROM messages WHERE buffer=? AND sort_time=? "
-                  "AND time=? AND nick=? AND text=? AND reply=? AND own=? AND action=? "
-                  "AND timestamp=sort_time AND pending=0 AND deleted=0 AND presence=0 AND "
-                  "local_echo=0 AND activity=0 AND id<>'' AND "
-                  "(own=1 OR substr(id,1,6) NOT IN ('local:','local-')) LIMIT 2))");
+        impl->db,
+        "SELECT seq,id,nick,text,time,reply,label,timestamp,own,pending,deleted,mention,"
+        "action,presence,local_echo,activity,activity_target,sort_time,tie_order,"
+        "mention_nick,preview_origin FROM messages WHERE seq=(SELECT CASE WHEN COUNT(*)=1 THEN "
+        "MIN(seq) END FROM (SELECT seq FROM messages WHERE buffer=? AND sort_time=? "
+        "AND time=? AND nick=? AND text=? AND reply=? AND own=? AND action=? "
+        "AND timestamp=sort_time AND pending=0 AND deleted=0 AND presence=0 AND "
+        "local_echo=0 AND activity=0 AND id<>'' AND "
+        "(own=1 OR substr(id,1,6) NOT IN ('local:','local-')) LIMIT 2))");
     query.bind(1, buffer);
     query.bind(2, time->seconds);
     query.bind(3, message.time);
@@ -3604,6 +3616,7 @@ string Storage::renameBuffer(const string &oldId, const string &newId) {
             "pending,s.pending),"
             "deleted=MAX(d.deleted,s.deleted),mention=MAX(d.mention,s.mention),"
             "mention_nick=COALESCE(NULLIF(d.mention_nick,''),s.mention_nick),"
+            "preview_origin=MAX(d.preview_origin,s.preview_origin),"
             "action=MAX(d.action,s.action),presence=MAX(d.presence,s.presence),"
             "local_echo=CASE WHEN d.local_echo=0 OR s.local_echo=0 THEN 0 "
             "WHEN d.local_echo=2 OR s.local_echo=2 THEN 2 ELSE 1 END,"
@@ -3842,7 +3855,7 @@ vector<Message> Storage::history(const string &buffer, int limit, const string &
                     "SELECT seq,COALESCE(id,'local:' || "
                     "seq),nick,text,time,reply,label,timestamp,own,pending,deleted,"
                     "mention,action,presence,local_echo,activity,activity_target,sort_time,"
-                    "tie_order,mention_nick FROM messages WHERE seq IN "
+                    "tie_order,mention_nick,preview_origin FROM messages WHERE seq IN "
                     "(SELECT seq FROM (SELECT seq FROM messages WHERE buffer=?1 "
                     "AND (?7=0 OR (presence=0 AND NOT(own=1 AND local_echo=1))) AND "
                     "sort_time=?2 AND server_nanoseconds(time)=?3 AND tie_order=?4 "
@@ -3878,12 +3891,14 @@ vector<Message> Storage::historyAround(const string &buffer, const Message &anch
         return {};
     auto rows = history(buffer, 100, anchor.id);
     Statement query(
-        impl->db, "SELECT seq,COALESCE(id,'local:' || seq),nick,text,time,reply,label,timestamp,"
-                  "own,pending,deleted,mention,action,presence,local_echo,activity,activity_target,"
-                  "sort_time,tie_order,mention_nick FROM messages WHERE buffer=? AND presence=0 "
-                  "AND (sort_time,server_nanoseconds(time),tie_order,seq) > "
-                  "(SELECT sort_time,server_nanoseconds(time),tie_order,seq FROM messages "
-                  "WHERE seq=?) ORDER BY sort_time,server_nanoseconds(time),tie_order,seq LIMIT 100");
+        impl->db,
+        "SELECT seq,COALESCE(id,'local:' || seq),nick,text,time,reply,label,timestamp,"
+        "own,pending,deleted,mention,action,presence,local_echo,activity,activity_target,"
+        "sort_time,tie_order,mention_nick,preview_origin FROM messages WHERE buffer=? AND "
+        "presence=0 "
+        "AND (sort_time,server_nanoseconds(time),tie_order,seq) > "
+        "(SELECT sort_time,server_nanoseconds(time),tie_order,seq FROM messages "
+        "WHERE seq=?) ORDER BY sort_time,server_nanoseconds(time),tie_order,seq LIMIT 100");
     query.bind(1, buffer);
     query.bind(2, anchor.storageSequence);
     while (query.step())

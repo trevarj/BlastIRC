@@ -257,7 +257,7 @@ class Application {
     // Draining client events may erase the Buffer that supplied the server name.
     void connect(string server, string origin = "");
     void stopClient(string server);
-    void reduce(const Event &);
+    void reduce(const Event &, bool previewCatchup = false);
     void setupConnection(const Action &);
     void clearLocalData(const Action &);
     void firstJoin(const Action &);
@@ -283,7 +283,7 @@ class Application {
     bool recoverQueuedSends(const Event &, const string &reason);
     string confirmQueuedSend(const Buffer &, const string &label);
     bool failedSubmission(const string &label) const;
-    void receive(Event);
+    void receive(Event, bool previewCatchup = false);
     bool insert(Buffer &, Message, bool persist = true, const string &completedSend = "",
                 bool confirmed = false, bool *firstAdmission = nullptr);
     bool store(Buffer &, Message &, bool update = false, const string &completedSend = "",

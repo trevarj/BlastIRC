@@ -286,6 +286,8 @@ struct SendHandoff {
     bool landingOnly = false;
     bool operator==(const SendHandoff &) const = default;
 };
+enum class PreviewOrigin { Legacy, Excluded, Chat };
+
 struct Message {
     string id, nick, text, time, reply, label, activityTarget;
     string sourceBuffer, sourceId, sourceServer, sourceTarget;
@@ -302,11 +304,13 @@ struct Message {
     bool own = false, history = false, pending = false, deleted = false, mention = false,
          action = false, presence = false, timestampFromHistory = false;
     bool liveChat = false; // Runtime only: first admission of a peer PRIVMSG or /me, not NOTICE.
+    PreviewOrigin previewOrigin = PreviewOrigin::Excluded;
     map<string, vector<string>> reactions;
     std::optional<SendHandoff> handoff{};
     bool operator==(const Message &) const = default;
 };
 using MessageReadKey = std::tuple<int64_t, int64_t, int64_t, int64_t>;
+using MessageReadPosition = std::pair<MessageReadKey, size_t>;
 inline MessageReadKey messageReadKey(const Message &row) {
     constexpr auto last = std::numeric_limits<int64_t>::max();
     const auto time = irc::parseTimestampParts(row.time);
@@ -385,6 +389,28 @@ struct Buffer {
         notificationOverride = muted ? NotificationLevel::Inherit : level;
     }
 };
+inline std::optional<MessageReadPosition> loadedMessageReadPosition(const Buffer &buffer,
+                                                                    std::string_view marker) {
+    constexpr auto last = std::numeric_limits<int64_t>::max();
+    if (const auto time = irc::parseTimestampParts(marker))
+        return MessageReadPosition{{time->seconds, time->nanoseconds, last, last},
+                                   std::numeric_limits<size_t>::max()};
+    if (marker.empty())
+        return {};
+    auto row = std::ranges::find(buffer.messages, marker, &Message::id);
+    if (row == buffer.messages.end() && marker.starts_with("local:"))
+        row = std::ranges::find(buffer.messages, marker.substr(6), &Message::id);
+    if (row == buffer.messages.end())
+        return {};
+    return MessageReadPosition{messageReadKey(*row),
+                               static_cast<size_t>(row - buffer.messages.begin())};
+}
+
+inline bool afterMessageReadPosition(const Message &row, size_t index,
+                                     const MessageReadPosition &position) {
+    return MessageReadPosition{messageReadKey(row), index} > position;
+}
+
 inline NotificationLevel networkNotificationLevel(const Settings &settings, const string &server) {
     const auto found = settings.notifications.networks.find(server);
     return found == settings.notifications.networks.end() ? NotificationLevel::Direct : found->second;
@@ -945,6 +971,9 @@ inline bool countsFoolUnread(const Model &model, const Buffer &source, std::stri
     const auto *rule = findFoolRule(model, source.server, nick);
     return !rule || (model.settings.foolUnread &&
                      resolvedFoolDisplay(model.settings, source, rule) != FoolDisplay::Hidden);
+}
+inline bool countsMessageUnread(const Model &model, const Buffer &source, const Message &message) {
+    return !message.own && !message.presence && countsFoolUnread(model, source, message.nick);
 }
 inline bool sourceBodyVisible(const Model &model, const Buffer &source, std::string_view nick,
                               bool own = false) {

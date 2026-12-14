@@ -6906,6 +6906,57 @@ struct ApplicationRegression {
         app.reduce(end);
         assert(!app.historyPages_.contains(owner));
     }
+    static void previewCatchupProvenance() {
+        Application app;
+        app.model.settings.retentionDays = 0;
+        app.storage_.prune(app.model.settings);
+        auto &room = app.buffer("preview-history", "#room");
+        room.readMarker = "2026-11-01T00:00:00Z";
+        const auto make = [&](std::string id, std::string time, std::string type, bool history) {
+            Event row;
+            row.server = room.server;
+            row.target = room.target;
+            row.nick = "Peer";
+            row.text = id;
+            row.id = std::move(id);
+            row.type = std::move(type);
+            row.time = std::move(time);
+            row.timestamp = irc::parseTimestampParts(row.time)->seconds;
+            row.history = history;
+            return row;
+        };
+        auto live = make("live", "2026-11-01T00:00:01Z", "message", false);
+        app.reduce(live);
+        Application::HistoryPage page;
+        page.server = room.server;
+        page.buffer = room.id;
+        page.request.target = room.target;
+        page.request.initial = true;
+        page.request.direction = HistoryDirection::Latest;
+        page.events = {make("read", room.readMarker, "message", true),
+                       make("caught-up", "2026-11-01T00:00:02Z", "message", true),
+                       make("notice", "2026-11-01T00:00:03Z", "notice", true),
+                       make("action", "2026-11-01T00:00:04Z", "action", true),
+                       make("notice-action", "2026-11-01T00:00:05Z", "action", true),
+                       make("context", "2026-11-01T00:00:06Z", "message", true)};
+        page.events[4].tags["command"] = "NOTICE";
+        page.events[5].tags["draft/chathistory-context"] = "1";
+        Event end;
+        end.tags = {{"direction", "latest"}, {"count", "5"}};
+        app.applyHistoryPage(page, end);
+        page.request.initial = false;
+        page.request.direction = HistoryDirection::Before;
+        page.events = {make("scrollback", "2026-11-01T00:00:07Z", "message", true)};
+        end.tags["count"] = "1";
+        app.applyHistoryPage(page, end);
+        const auto rows = app.storage_.history(room.id, -1);
+        assert(rows.size() == 8);
+        for (const auto &row : rows) {
+            const bool preview = row.id == "live" || row.id == "caught-up" || row.id == "action";
+            assert(row.previewOrigin == (preview ? PreviewOrigin::Chat : PreviewOrigin::Excluded));
+        }
+    }
+
     static void startupHistoryEcho() {
         const string config = std::getenv("XDG_CONFIG_HOME");
         const string data = std::getenv("XDG_DATA_HOME");
@@ -9942,6 +9993,7 @@ int main() {
         blast::ApplicationRegression::unlabeledChannelToolsLifecycle("closed-mid-ban-with-mode-reopen");
     } else if (std::getenv("BLAST_TEST_HISTORY_ECHO")) {
         blast::ApplicationRegression::startupHistoryEcho();
+        blast::ApplicationRegression::previewCatchupProvenance();
         blast::ApplicationRegression::idlessReplayReusesUnloadedServerRow();
         blast::ApplicationRegression::sendStatuses();
     } else if (std::getenv("BLAST_TEST_COLLECTIONS"))

@@ -131,25 +131,6 @@ ReadPosition timestampReadPosition(irc::Timestamp time) {
 ReadPosition readRowPosition(const Message &row, size_t index) {
     return {messageReadKey(row), index};
 }
-bool afterReadPosition(const Message &row, size_t index, const ReadPosition &position) {
-    const auto at = orderingTime(row);
-    const auto time = at > 0 ? at : markerTime(row.time);
-    const auto boundary = std::get<0>(position.first);
-    return time != boundary ? time > boundary : readRowPosition(row, index) > position;
-}
-std::optional<ReadPosition> loadedReadPosition(const Buffer &b, std::string_view marker) {
-    if (const auto time = irc::parseTimestampParts(marker))
-        return timestampReadPosition(*time);
-    auto find = [&](std::string_view id) {
-        return std::ranges::find(b.messages, id, &Message::id);
-    };
-    auto row = find(marker);
-    if (row == b.messages.end() && marker.starts_with("local:"))
-        row = find(marker.substr(6));
-    if (row == b.messages.end())
-        return {};
-    return readRowPosition(*row, static_cast<size_t>(row - b.messages.begin()));
-}
 string eventBody(const Event &e) {
     if (tag(e, "command") == "324" &&
         (e.params.size() < 3 || e.params[2].find('k') != string::npos)) {
@@ -793,6 +774,7 @@ void Application::renameBuffer(string oldId, string target) {
                 if (duplicate != seen.end()) {
                     auto &keep = *duplicate->second;
                     keep.own = keep.own || m.own;
+                    keep.previewOrigin = std::max(keep.previewOrigin, m.previewOrigin);
                     keep.mention |= m.mention;
                     if (keep.mentionNick.empty())
                         keep.mentionNick = std::move(m.mentionNick);
@@ -853,8 +835,8 @@ void Application::renameBuffer(string oldId, string target) {
         } else if (b.readMarker.empty()) {
             b.readMarker = std::move(source.readMarker);
         } else if (!source.readMarker.empty() && b.readMarker != source.readMarker) {
-            const auto current = loadedReadPosition(b, b.readMarker);
-            const auto candidate = loadedReadPosition(b, source.readMarker);
+            const auto current = loadedMessageReadPosition(b, b.readMarker);
+            const auto candidate = loadedMessageReadPosition(b, source.readMarker);
             if (candidate && (!current || *candidate > *current))
                 b.readMarker = std::move(source.readMarker);
         }
@@ -1793,6 +1775,8 @@ bool Application::insert(Buffer &b, Message m, bool persist, const string &compl
                 m.storageSequence = old->storageSequence;
                 m.orderingTimestamp = old->orderingTimestamp;
                 m.historyOrder = old->historyOrder;
+                if (m.previewOrigin != PreviewOrigin::Chat)
+                    m.previewOrigin = old->previewOrigin;
                 m.reactions = old->reactions;
                 if (old->deleted) {
                     m.deleted = true;
@@ -1878,7 +1862,7 @@ bool Application::insert(Buffer &b, Message m, bool persist, const string &compl
 std::optional<Application::ReadPosition> Application::readPosition(const Buffer &b) {
     if (b.readMarker.empty())
         return {};
-    if (auto loaded = loadedReadPosition(b, b.readMarker))
+    if (auto loaded = loadedMessageReadPosition(b, b.readMarker))
         return loaded;
     if (savingAllowed_)
         if (const auto stored = storage_.readPosition(b.id, b.readMarker))
@@ -1889,8 +1873,8 @@ int Application::unreadAfter(const Buffer &b, const std::optional<ReadPosition> 
     int unread = 0;
     for (size_t i = 0; i < b.messages.size(); ++i) {
         const auto &m = b.messages[i];
-        if (!m.own && !m.presence && (!position || afterReadPosition(m, i, *position)) &&
-            countsFoolUnread(model, b, m.nick))
+        if ((!position || afterMessageReadPosition(m, i, *position)) &&
+            countsMessageUnread(model, b, m))
             ++unread;
     }
     return unread;
@@ -1900,7 +1884,7 @@ void Application::recount(Buffer &b) {
     b.readKey = position ? std::optional(position->first) : std::nullopt;
     b.unread = b.kind == "search" ? 0 : unreadAfter(b, position);
 }
-void Application::receive(Event e) {
+void Application::receive(Event e, bool previewCatchup) {
     auto &network = model.networks[e.server];
     e.own =
         e.own || (!network.nick.empty() && fold(e.server, e.nick) == fold(e.server, network.nick));
@@ -2215,10 +2199,21 @@ void Application::receive(Event e) {
         }
         completedSend = confirmQueuedSend(b, e.label);
     }
+    const bool previewChat = b.kind == "channel" && !e.own && !pending && !foolish &&
+                             (!e.history || previewCatchup) && tag(e, "command") != "NOTICE" &&
+                             (e.type == "message" || e.type == "action");
     if (!e.id.empty()) {
         auto existing = std::find_if(b.messages.begin(), b.messages.end(),
                                      [&](const auto &message) { return message.id == e.id; });
         if (existing != b.messages.end()) {
+            if (existing->previewOrigin == PreviewOrigin::Legacy && !existing->deleted &&
+                existing->text == e.text && existing->nick == e.nick &&
+                existing->reply == e.reply && existing->action == (e.type == "action") &&
+                (previewChat || e.type == "notice" || tag(e, "command") == "NOTICE")) {
+                existing->previewOrigin =
+                    previewChat ? PreviewOrigin::Chat : PreviewOrigin::Excluded;
+                store(b, *existing, true);
+            }
             captureHistoryRow(b, *existing);
             return;
         }
@@ -2250,6 +2245,8 @@ void Application::receive(Event e) {
     m.pending = pending;
     m.sendStatus = !m.own ? SendStatus::None : pending ? SendStatus::Queued : SendStatus::Confirmed;
     m.action = e.type == "action";
+    if (previewChat)
+        m.previewOrigin = PreviewOrigin::Chat;
     m.liveChat = !m.own && !m.history && !pending && !foolish &&
                  (e.type == "message" || m.action) && (b.kind == "channel" || b.kind == "query");
     if (pending && m.own && !m.history && queued != queuedSends_.end() &&
@@ -2419,7 +2416,7 @@ void Application::flushPresence(PresenceGroup &group, bool aggregate) {
     group.emitted = true;
 }
 
-void Application::reduce(const Event &input) {
+void Application::reduce(const Event &input, bool previewCatchup) {
     if (sojuRetired_.contains(input.server))
         return;
     if (historyMutation(input) && flag(input, "search"))
@@ -2517,7 +2514,7 @@ void Application::reduce(const Event &input) {
                 e.target = b->target;
     }
     if (e.type == "message" || e.type == "action" || e.type == "notice") {
-        receive(std::move(e));
+        receive(std::move(e), previewCatchup);
         return;
     }
     if (e.type == "state") {
@@ -3651,7 +3648,7 @@ bool Application::markRead(Buffer &b, bool includeStored, std::string_view throu
                 continue;
             seen = true;
             if (!row.pending && !row.presence &&
-                (!position || afterReadPosition(row, n - 1, *position))) {
+                (!position || afterMessageReadPosition(row, n - 1, *position))) {
                 position = readRowPosition(row, n - 1);
                 newest = &row;
             }
@@ -3665,8 +3662,8 @@ bool Application::markRead(Buffer &b, bool includeStored, std::string_view throu
                 const bool unreadTie =
                     !through.empty() && std::ranges::any_of(b.messages, [&](const auto &row) {
                         return row.id != newest->id && !row.pending && !row.presence &&
-                               afterReadPosition(row, lastReadIndex, *position) &&
-                               !afterReadPosition(row, lastReadIndex, inclusive);
+                               afterMessageReadPosition(row, lastReadIndex, *position) &&
+                               !afterMessageReadPosition(row, lastReadIndex, inclusive);
                     });
                 if (!unreadTie) {
                     position = inclusive;

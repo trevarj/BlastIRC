@@ -361,6 +361,13 @@ bool Application::applyHistoryPage(HistoryPage &page, const Event &end) {
     bool committed = false;
     string oldestAnchor, newestAnchor;
     bool firstPrimary = true;
+    const bool forward = page.request.direction == HistoryDirection::Latest ||
+                         page.request.direction == HistoryDirection::After;
+    const bool catchupPage =
+        !page.backfillSeed && !page.unsolicited &&
+        (page.gapId || page.latestSeam || (forward && (page.request.initial || page.seed)));
+    const auto catchupRead = catchupPage ? readPosition(*b) : std::nullopt;
+    const bool catchupRowBoundary = catchupRead && !irc::parseTimestampParts(b->readMarker);
     vector<string> playbackOrder;
     set<string> existingCanonicalIds;
     playbackOrder.reserve(page.events.size());
@@ -373,7 +380,21 @@ bool Application::applyHistoryPage(HistoryPage &page, const Event &end) {
             event.target = b->target;
             historyCanonicalId_.clear();
             historyCanonicalExisting_ = false;
-            reduce(event);
+            bool previewCatchup = false;
+            if (catchupPage && historyPrimary(event)) {
+                if (const auto time = irc::parseTimestampParts(event.time)) {
+                    if (catchupRead) {
+                        const auto stamp = std::tie(time->seconds, time->nanoseconds);
+                        const auto boundary = std::tie(std::get<0>(catchupRead->first),
+                                                       std::get<1>(catchupRead->first));
+                        previewCatchup =
+                            stamp > boundary || (stamp == boundary && catchupRowBoundary);
+                    } else {
+                        previewCatchup = timeLess(previousNewest, {{}, event.time});
+                    }
+                }
+            }
+            reduce(event, previewCatchup);
             if (historyMutation(event))
                 historyCanonicalId_.clear();
             if (!historyCanonicalId_.empty()) {

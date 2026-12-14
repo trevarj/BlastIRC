@@ -96,6 +96,7 @@ static void dropHistoryOrderSchema(const fs::path &database) {
         "ALTER TABLE messages DROP COLUMN tie_order;"
         "ALTER TABLE messages DROP COLUMN tie_order_confirmed;"
         "ALTER TABLE messages DROP COLUMN mention_nick;"
+        "ALTER TABLE messages DROP COLUMN preview_origin;"
         "CREATE INDEX messages_buffer_order ON "
         "messages(buffer,sort_time,server_nanoseconds(time),seq);"
         "CREATE INDEX messages_order ON messages(sort_time,server_nanoseconds(time),seq);"
@@ -1789,7 +1790,7 @@ static void activitySchema6Migration(const fs::path &database, const fs::path &c
         scalar(database, "SELECT seq FROM messages WHERE id='migration-server-id'");
     {
         Storage storage;
-        assert(scalar(database, "PRAGMA user_version") == 13);
+        assert(scalar(database, "PRAGMA user_version") == 14);
         assert(scalar(database, "SELECT COUNT(*) FROM messages WHERE activity<>0") == 0);
         assert(scalar(database, "SELECT seq FROM messages WHERE id='migration-server-id'") ==
                sequence);
@@ -1828,7 +1829,7 @@ static void activitySchema6Migration(const fs::path &database, const fs::path &c
                   "ALTER TABLE buffers DROP COLUMN archived; PRAGMA user_version=7;");
     {
         Storage storage;
-        assert(scalar(database, "PRAGMA user_version") == 13);
+        assert(scalar(database, "PRAGMA user_version") == 14);
         const auto nick = storage.message(id, "schema7-nick");
         assert(nick && nick->activity == ActivityKind::Nick && nick->activityTarget.empty() &&
                nick->text == "opaque nick-change display text");
@@ -1865,7 +1866,7 @@ static void chatFlags(const fs::path &database, const fs::path &config, int64_t 
         Model model;
         storage.load(model);
         const auto &buffer = model.buffers.at(id);
-        assert(scalar(database, "PRAGMA user_version") == 13);
+        assert(scalar(database, "PRAGMA user_version") == 14);
         assert(!buffer.muted && !buffer.archived);
         assert(model.activeBuffer == id && buffer.draft == "retained flag migration draft" &&
                buffer.readMarker == "flag-read" && buffer.unread == 1 &&
@@ -1964,15 +1965,15 @@ static void chatFlags(const fs::path &database, const fs::path &config, int64_t 
                                renamed.archived == (sourceArchived && destinationArchived));
                     }
                 }
-    sql(database, "PRAGMA user_version=14;");
+    sql(database, "PRAGMA user_version=15;");
     bool rejected = false;
     try {
         Storage future;
     } catch (const std::runtime_error &) {
         rejected = true;
     }
-    assert(rejected && scalar(database, "PRAGMA user_version") == 14);
-    sql(database, "PRAGMA user_version=13;");
+    assert(rejected && scalar(database, "PRAGMA user_version") == 15);
+    sql(database, "PRAGMA user_version=14;");
 }
 static void retainedMentions(const fs::path &database, int64_t now) {
     Storage storage;
@@ -2190,7 +2191,7 @@ static void protocolHistoryStorage(const fs::path &database, int64_t now) {
     sql(database, "PRAGMA user_version=9;");
     {
         Storage migrated;
-        assert(scalar(database, "PRAGMA user_version") == 13);
+        assert(scalar(database, "PRAGMA user_version") == 14);
         assert(migrated.message(legacy.id, "legacy-row"));
         assert(migrated.sourceBuffer(legacy.id)->target == legacy.target);
         assert(migrated.historyDiscarded(legacy.id) == std::optional<string>(""));
@@ -2587,7 +2588,7 @@ static void historyPlaybackOrdering(const fs::path &database, int64_t now) {
     const vector<string> expected{"pre1", "pre2", "A", "D", "X", "C", "B", "tailY", "tailZ"};
     {
         Storage storage;
-        assert(scalar(database, "PRAGMA user_version") == 13);
+        assert(scalar(database, "PRAGMA user_version") == 14);
         storage.loadHistoryState(source);
         assert(source.historyState.newest == (HistoryCursor{"B", time}));
         assert(storage.message(source.id, "B")->historyOrder == originalSequence);

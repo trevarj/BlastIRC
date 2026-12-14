@@ -108,7 +108,7 @@ void activityChecks() {
         m.text = text;
         m.id = std::to_string(++b.unread);
         m.timestamp = b.unread;
-        m.liveChat = true;
+        m.previewOrigin = PreviewOrigin::Chat;
         return m;
     };
     auto &room = chat("#room");
@@ -120,8 +120,8 @@ void activityChecks() {
     two.timestamp = 0;
     two.time = "2024-01-01T01:30:00+01:30";
     append(room, "deleted").deleted = true;
-    append(room, "backfill").history = true;
-    append(room, "notice").liveChat = false;
+    append(room, "backfill").previewOrigin = PreviewOrigin::Excluded;
+    append(room, "notice").previewOrigin = PreviewOrigin::Excluded;
     append(room, "self").own = true;
     append(room, "ignored").nick = "fool";
     model.settings.foolRules.push_back({"fool"});
@@ -137,7 +137,11 @@ void activityChecks() {
     const auto snapshot = [&](bool unlocked) {
         const auto raw = activity.snapshot(model, "test", unlocked);
         assert(raw.find("private text") == std::string::npos);
-        return nlohmann::json::parse(raw);
+        const auto data = nlohmann::json::parse(raw);
+        assert(data["previewAvailability"] == (!model.settings.activityPreviews ? "disabled"
+                                               : unlocked                       ? "available"
+                                                                                : "unavailable"));
+        return data;
     };
     const auto disabled = snapshot(true)["chats"][0];
     assert(disabled["lines"].empty() && !disabled.contains("lineTimes") &&
@@ -159,6 +163,7 @@ void activityChecks() {
     const auto id = rows[0]["id"].get<std::string>();
     assert(activity.target(model, id) == room.id);
     auto &three = append(room, "three");
+    three.orderingTimestamp = three.timestamp;
     three.timestamp = 0;
     three.time = "invalid";
     append(room, "four");
@@ -197,6 +202,19 @@ void activityChecks() {
     room.muted = false;
     assert(snapshot(true)["chats"][0]["id"] != id);
     assert(model.activeBuffer == dm.id && room.readMarker == "1");
+    for (auto &row : room.messages) {
+        row.history = true;
+        row.storageSequence = 1;
+    }
+    const auto restored = snapshot(true)["chats"][0];
+    assert(restored["lines"] == nlohmann::json::array({"Mara: two", "Mara: three", "Mara: four"}));
+    assert(restored["lineTargets"].size() == 3);
+    for (auto &row : room.messages)
+        if (row.previewOrigin == PreviewOrigin::Chat)
+            row.previewOrigin = PreviewOrigin::Legacy;
+    const auto migrated = snapshot(true)["chats"][0];
+    assert(migrated["lines"] == restored["lines"] &&
+           migrated["lineTargets"] == restored["lineTargets"]);
 }
 
 void releaseChecks() {

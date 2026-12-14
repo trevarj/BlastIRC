@@ -1,8 +1,12 @@
 #include "platform/window.hpp"
 
 #include <algorithm>
+#include <gio/gio.h>
 #include <limits>
+#include <memory>
+#include <nlohmann/json.hpp>
 #include <string_view>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <wayland-client.h>
@@ -92,6 +96,78 @@ class DesktopIdle final : public WaylandExtension {
 #endif
 constexpr std::string_view appId = "io.github.trevarj.blastirc";
 
+std::string umbrielSocket() {
+    const auto *socketPath = g_getenv("UMBRIEL_SOCKET");
+    std::string path;
+    if (socketPath && *socketPath) {
+        path = socketPath;
+    } else {
+        const auto *wayland = g_getenv("WAYLAND_DISPLAY");
+        if (!wayland || std::string_view(wayland).contains('/'))
+            return {};
+        path = std::string(g_get_user_runtime_dir()) + "/umbriel-" + wayland + ".sock";
+    }
+    return g_file_test(path.c_str(), G_FILE_TEST_EXISTS) ? path : std::string{};
+}
+
+void focusUmbrielWindow(const std::string &path) {
+    const auto deadline = g_get_monotonic_time() + 40'000;
+    const auto request = [&](const nlohmann::json &message) {
+        std::unique_ptr<GSocket, decltype(&g_object_unref)> socket(
+            g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT,
+                         nullptr),
+            g_object_unref);
+        if (!socket)
+            return nlohmann::json{};
+        g_socket_set_blocking(socket.get(), false);
+        std::unique_ptr<GSocketAddress, decltype(&g_object_unref)> address(
+            g_unix_socket_address_new(path.c_str()), g_object_unref);
+        if (!g_socket_connect(socket.get(), address.get(), nullptr, nullptr))
+            return nlohmann::json{};
+        std::unique_ptr<GCredentials, decltype(&g_object_unref)> peer(
+            g_socket_get_credentials(socket.get(), nullptr), g_object_unref);
+        if (!peer || g_credentials_get_unix_user(peer.get(), nullptr) != getuid())
+            return nlohmann::json{};
+        const auto wire = message.dump() + '\n';
+        if (g_socket_send(socket.get(), wire.data(), wire.size(), nullptr, nullptr) !=
+            static_cast<gssize>(wire.size()))
+            return nlohmann::json{};
+        std::string reply;
+        char chunk[4096];
+        while (reply.size() < 1024 * 1024) {
+            const auto remaining = deadline - g_get_monotonic_time();
+            if (remaining <= 0 ||
+                !g_socket_condition_timed_wait(socket.get(), G_IO_IN, remaining, nullptr, nullptr))
+                break;
+            const auto size =
+                g_socket_receive(socket.get(), chunk, sizeof(chunk), nullptr, nullptr);
+            if (size <= 0)
+                break;
+            reply.append(chunk, size);
+            if (const auto end = reply.find('\n', reply.size() - size); end != reply.npos) {
+                reply.resize(end);
+                return nlohmann::json::parse(reply, nullptr, false);
+            }
+        }
+        return nlohmann::json{};
+    };
+    const auto windows = request({{"cmd", "windows"}});
+    if (!windows.contains("ok") || !windows["ok"].is_array())
+        return;
+    std::string id;
+    for (const auto &window : windows["ok"]) {
+        if (!window.is_object() || !window.contains("pid") || window["pid"] != getpid() ||
+            !window.contains("app_id") || window["app_id"] != appId || !window.contains("parent") ||
+            window["parent"] != "" || !window.contains("id") || !window["id"].is_string())
+            continue;
+        if (!id.empty() || window["id"] == "")
+            return;
+        id = window["id"].get<std::string>();
+    }
+    if (!id.empty())
+        request({{"cmd", "action"}, {"action", "window-focus"}, {"window", id}});
+}
+
 class WindowActivation final : public WaylandExtension {
   public:
     explicit WindowActivation(WaylandConnection &connection) : connection_(connection) {}
@@ -104,11 +180,16 @@ class WindowActivation final : public WaylandExtension {
             return;
         }
 
-        // Include announcements for the first buffer commit and any other newly mapped windows.
-        if (!manager_ || wl_display_roundtrip(connection_.display()) < 0 || !manager_)
+        const auto socket = umbrielSocket();
+        // Include announcements for the first buffer commit before identifying this window.
+        if ((!manager_ && socket.empty()) || wl_display_roundtrip(connection_.display()) < 0)
             return;
-        focusPending_ = true;
-        focusUniqueToplevel();
+        if (!socket.empty()) {
+            focusUmbrielWindow(socket);
+        } else if (manager_) {
+            focusPending_ = true;
+            focusUniqueToplevel();
+        }
     }
 
     void cancelFocus() { focusPending_ = false; }

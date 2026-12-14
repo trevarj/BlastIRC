@@ -88,19 +88,23 @@ PreviewRows previewRows(const Model &model, const Buffer &buffer) {
     PreviewRows rows{};
     auto slot = rows.end();
     int remaining = buffer.unread;
-    for (auto it = buffer.messages.rbegin(); it != buffer.messages.rend() && remaining > 0; ++it) {
-        const auto &m = *it;
-        if ((!buffer.readMarker.empty() &&
-             (m.id == buffer.readMarker || m.time == buffer.readMarker ||
-              (buffer.readMarker.starts_with("local:") &&
-               std::string_view(buffer.readMarker).substr(6) == m.id))) ||
-            (buffer.readKey && messageReadKey(m) <= *buffer.readKey))
-            break;
-        if (m.own || m.presence || !countsFoolUnread(model, buffer, m.nick))
+    if (remaining <= 0)
+        return rows;
+    auto read = loadedMessageReadPosition(buffer, buffer.readMarker);
+    if (!read && buffer.readKey)
+        read = MessageReadPosition{*buffer.readKey, std::numeric_limits<size_t>::max()};
+    for (size_t i = buffer.messages.size(); i > 0 && remaining > 0; --i) {
+        const auto &m = buffer.messages[i - 1];
+        if (read && !afterMessageReadPosition(m, i - 1, *read))
+            continue;
+        if (!countsMessageUnread(model, buffer, m))
             continue;
         --remaining;
-        if (!m.liveChat || m.deleted || m.history || m.pending || m.nick.empty() || m.id.empty() ||
-            !m.sourceBuffer.empty() || isFool(model, buffer.server, m.nick))
+        const bool legacyUnread = m.previewOrigin == PreviewOrigin::Legacy && read &&
+                                  m.storageSequence > 0 && m.activity == ActivityKind::None;
+        if ((m.previewOrigin != PreviewOrigin::Chat && !legacyUnread) || m.deleted || m.pending ||
+            m.nick.empty() || m.id.empty() || !m.sourceBuffer.empty() ||
+            isFool(model, buffer.server, m.nick))
             continue;
         *--slot = &m;
         if (slot == rows.begin())
@@ -167,11 +171,12 @@ std::string DesktopActivity::snapshot(const Model &model, const std::string &ses
             return a.buffer->kind == "query";
         return chatActivityBefore(*a.buffer, *b.buffer);
     });
-    const nlohmann::json summary{{"v", 1},
-                                 {"session", session},
-                                 {"total", chats.size()},
-                                 {"unread", unread},
-                                 {"mentions", highlights}};
+    const auto availability = !model.settings.activityPreviews ? "disabled"
+                              : unlocked                       ? "available"
+                                                               : "unavailable";
+    const nlohmann::json summary{
+        {"v", 1},           {"session", session},     {"total", chats.size()},
+        {"unread", unread}, {"mentions", highlights}, {"previewAvailability", availability}};
     auto result = summary.dump();
     result.pop_back();
     result += ",\"chats\":[";

@@ -813,6 +813,7 @@ struct Geometry {
     }
     float footerGap() const { return (tight ? 1 : 2) * scale; }
     float statusSize() const { return 12 * scale; }
+    float markSize() const { return 10 * scale; }
     float statusGap() const { return 4 * scale; }
     bool footerVisible(const Message &entry, bool showClock) const {
         return bubbles && !entry.presence && (showClock || sendIndicator(entry));
@@ -844,10 +845,6 @@ struct Geometry {
     }
     float stackedAvatarY(float prefixHeight) const {
         return std::max(0.f, (prefixHeight - compactAvatarSize()) * .5f);
-    }
-    float channelNickWidth(bool clockVisible) const {
-        return std::max(1.f, nickGutter -
-                                 (!inlineChannel && clockVisible ? clockWidth + 8 * scale : 0));
     }
     float prefixWidth(bool presence) const {
         return presence  ? timeGutter
@@ -1198,6 +1195,7 @@ struct TranscriptView::Impl {
             InputArea *area = nullptr;
             Node *clip = nullptr;
             RectNode *ring = nullptr, *shortArm = nullptr, *longArm = nullptr;
+            std::array<Color, 2> ink, rim;
             SendStatus status = SendStatus::None;
             double started = -1;
         } mark;
@@ -4586,6 +4584,9 @@ struct TranscriptView::Impl {
         row.bodyOffset = paddingY + (row.day ? g.day : 0) +
                          (row.unread ? g.unread : 0) + g.groupGap(entry.presence, row.grouped);
         row.prefixBaseline = row.prefixAscent = row.prefixHeight = 0;
+        const bool stackedHeader = !emote && g.stackedPrefix(row.grouped, entry.presence);
+        const float markExtent =
+            stackedHeader && sendIndicator(entry) ? g.statusGap() + g.markSize() : 0;
         if (!collapsed &&
             ((g.channel && !stackedEmote && g.nickVisible(row.grouped, entry.presence)) ||
              (g.channel && !entry.presence && row.showClock) ||
@@ -4602,25 +4603,32 @@ struct TranscriptView::Impl {
                 descent = std::max(descent, measured.bottom);
                 if (nick)
                     nickInkCenter = (measured.inkTop + measured.inkBottom) * .5f;
+                if (stackedHeader && (!nick || !row.showClock))
+                    row.authorCenter = (measured.inkTop + measured.inkBottom) * .5f;
+                return std::ceil(std::max(measured.width, measured.inkRight));
             };
+            const float adornments = g.compactAvatarInset() + friendExtent;
+            float nickWidth = g.nickGutter - adornments - markExtent -
+                              (g.ownNickPill(entry) ? 2 * g.chipPadding() : 0);
+            if (row.showClock) {
+                if (stackedHeader) {
+                    const float limit = std::max(1.f, nickWidth - 8 * g.scale - g.metadataFont);
+                    row.clockWidth =
+                        std::min(limit, include(row.clockLabel, limit, TextAlign::Start, false));
+                    nickWidth -= row.clockWidth + 8 * g.scale;
+                } else {
+                    include(row.clockLabel,
+                            notice ? g.activityClockWidth : g.timeGutter - 4 * g.scale,
+                            TextAlign::Start, false);
+                }
+            }
             if (!stackedEmote && g.nickVisible(row.grouped, entry.presence)) {
                 const auto align = g.inlineChannel ? TextAlign::End : TextAlign::Start;
-                const float nickWidth = std::max(
-                    1.f, g.channelNickWidth(row.showClock) - g.compactAvatarInset() - friendExtent -
-                             (g.ownNickPill(entry) ? 2 * g.chipPadding() : 0));
+                nickWidth = std::max(1.f, nickWidth);
                 const float marker = emote ? g.actionMarkerWidth(nickWidth) : 0;
-                include(entry.nick, nickWidth - marker, align, true);
-            }
-            if (row.showClock) {
-                const auto &clock = row.clockLabel;
-                if (notice)
-                    include(clock, g.activityClockWidth, TextAlign::Start, false);
-                else
-                    include(clock,
-                            g.channel && !g.inlineChannel && !stackedEmote && !entry.presence
-                                ? g.clockWidth
-                                : g.timeGutter - 4 * g.scale,
-                            TextAlign::Start, false);
+                const float measured = include(entry.nick, nickWidth - marker, align, true);
+                if (stackedHeader)
+                    row.authorWidth = adornments + std::min(nickWidth, measured);
             }
             const float textHeight = row.prefixAscent + descent;
             row.prefixHeight = std::max(entry.presence ? 0.f : g.metadataHeader, textHeight);
@@ -4669,18 +4677,9 @@ struct TranscriptView::Impl {
             if (row.quoteHeight > 0 || !row.previewUrl.empty() || !entry.reactions.empty())
                 row.selectionWidth = row.contentWidth;
             row.selectionWidth += row.prefixWidth;
-            if (g.channel && !g.inlineChannel && !stackedEmote) {
-                float metadataWidth = 0;
-                if (g.nickVisible(row.grouped, entry.presence)) {
-                    const float adornments = g.compactAvatarInset() + friendExtent;
-                    const float textLimit =
-                        std::max(1.f, g.channelNickWidth(row.showClock) - adornments);
-                    const auto actorFont = messagePrefixFont(false);
-                    const float nickWidth = std::ceil(
-                        renderer.measureText(entry.nick, g.metadataFont, actorFont).width);
-                    metadataWidth = adornments + std::min(textLimit, nickWidth) +
-                                    (row.showClock ? g.clockWidth + 8 * g.scale : 0);
-                }
+            if (stackedHeader) {
+                const float metadataWidth = row.authorWidth + markExtent +
+                                            (row.showClock ? row.clockWidth + 8 * g.scale : 0);
                 row.selectionWidth = std::max(row.selectionWidth, metadataWidth);
             }
             row.selectionWidth =
@@ -5129,6 +5128,8 @@ struct TranscriptView::Impl {
         float y = top + (notice ? g.activityPaddingY() : g.paddingY(entry.presence));
         const bool emote = entry.action && !entry.presence;
         const bool stackedEmote = emote && g.channel && !g.inlineChannel;
+        const bool stacked = !emote && g.stackedPrefix(row.grouped, entry.presence);
+        const float clusterEnd = surfaceX + padding + row.authorWidth;
         if (!collapsed && g.bubbles && g.avatars && !row.grouped && !entry.presence)
             avatar(renderer, slot, entry,
                    g.tight ? x - row.emotePrefix
@@ -5139,8 +5140,6 @@ struct TranscriptView::Impl {
                                 : y + row.authorCenter - metrics.avatarSize * g.scale * .5f,
                    metrics.avatarSize * g.scale);
         if (!collapsed && ((g.channel && !entry.presence) || (entry.presence && row.showClock))) {
-            const bool stacked = !notice && g.channel && !g.inlineChannel && !stackedEmote;
-            float clusterEnd = surfaceX + padding;
             auto prefix = [&](std::string text, float left, float width, bool nick) {
                 auto hit = std::make_unique<InputArea>();
                 auto *area = hit.get();
@@ -5173,15 +5172,14 @@ struct TranscriptView::Impl {
                     const float textLimit = std::max(1.f, available - marker);
                     const float nickSize = emote ? g.font : g.metadataFont;
                     const auto actorFont = messagePrefixFont(emote);
-                    const float textWidth = std::min(
-                        textLimit,
-                        std::ceil(renderer.measureText(text, nickSize, actorFont).width));
+                    const float textWidth =
+                        stacked
+                            ? textLimit
+                            : std::min(
+                                  textLimit,
+                                  std::ceil(renderer.measureText(text, nickSize, actorFont).width));
                     const float chipWidth = textWidth + 2 * chipPadding + friendExtent;
                     const float clusterWidth = avatarInset + marker + chipWidth;
-                    if (stacked) {
-                        clusterEnd = left + clusterWidth;
-                        area->setSize(clusterWidth, row.prefixHeight);
-                    }
                     const float clusterX =
                         g.inlineChannel ? std::max(0.f, width - clusterWidth) : 0;
                     const float nameX = clusterX + avatarInset + marker;
@@ -5266,10 +5264,10 @@ struct TranscriptView::Impl {
                 prefix(row.clockLabel, surfaceX + padding, g.timeGutter - 4 * g.scale, false);
             if (!stackedEmote && g.nickVisible(row.grouped, entry.presence))
                 prefix(entry.nick, surfaceX + padding + (stacked ? 0 : g.timeGutter),
-                       g.channelNickWidth(row.showClock), true);
+                       stacked ? row.authorWidth : g.nickGutter, true);
             if (row.showClock && stacked)
-                prefix(row.clockLabel, clusterEnd + 8 * g.scale, g.clockWidth, false);
-            if (stacked && g.nickVisible(row.grouped, entry.presence))
+                prefix(row.clockLabel, clusterEnd + 8 * g.scale, row.clockWidth, false);
+            if (stacked)
                 y += row.prefixHeight + g.stackedHeaderGap();
         }
         if (g.dense() && !g.channel && !entry.presence && row.showClock)
@@ -5650,29 +5648,60 @@ struct TranscriptView::Impl {
             auto &mark = slot.mark;
             auto area = std::make_unique<InputArea>();
             mark.area = area.get();
-            const float size =
-                g.bubbles ? g.statusSize() : std::min(g.statusSize(), x - 9 * g.scale);
+            const bool gutter = !g.bubbles && !stacked;
+            const float size = gutter ? std::min(g.markSize(), x - 9 * g.scale) : g.markSize();
+            const float extent = g.bubbles ? g.statusSize() : size;
+            const float inset = (extent - size) * .5f;
             if (g.bubbles) {
                 const float statusTop = row.footerStacked ? row.clockHeight + g.statusGap()
-                                                          : (row.footerHeight - size) * .5f;
-                area->setPosition(x + row.contentWidth - size, row.footerOffset + statusTop);
+                                                          : (row.footerHeight - extent) * .5f;
+                area->setPosition(x + row.contentWidth - extent, row.footerOffset + statusTop);
+            } else if (stacked) {
+                const float end = clusterEnd + (row.showClock ? row.clockWidth + 8 * g.scale : 0);
+                const float markTop = std::clamp(row.prefixAscent + row.authorCenter - size * .5f,
+                                                 0.f, row.prefixHeight - size);
+                area->setPosition(end + g.statusGap(),
+                                  row.prefixBaseline - row.prefixAscent + markTop);
             } else {
                 const float line = row.lines.empty() ? g.bodyLine : row.lines.front().height;
-                area->setPosition(std::min(3 * g.scale, x - 8 * g.scale - size),
+                area->setPosition(std::min(4 * g.scale, x - 8 * g.scale - size),
                                   row.bodyOffset + (line - size) * .5f);
             }
-            area->setSize(size, size);
+            area->setSize(extent, extent);
             area->setAcceptedButtons(0);
             area->setFocusOnPointerPress(false);
             area->setTooltip(description);
             mark.clip = area->addChild(std::make_unique<Node>());
+            mark.clip->setPosition(inset, inset);
             mark.clip->setClipChildren(true);
             mark.clip->setHitTestVisible(false);
             mark.ring = rectangle(*mark.clip, 0, 0, size, size, {}, size * .5f);
+            for (size_t i = 0; i < mark.ink.size(); ++i) {
+                if (i && (gutter || row.backdrop[0] == row.backdrop[1])) {
+                    mark.ink[i] = mark.ink[0];
+                    mark.rim[i] = mark.rim[0];
+                    continue;
+                }
+                const auto backdrop = row.backdrop[i];
+                const auto muted = row.metadataInk[i];
+                const float base = relativeLuminance(backdrop);
+                const auto dim = [&](float alpha) {
+                    for (; alpha < 1; alpha += .06f) {
+                        const float l = relativeLuminance(lerpColor(backdrop, muted, alpha));
+                        if (std::max(l, base) + .05f >= 3 * (std::min(l, base) + .05f))
+                            return withAlpha(muted, alpha);
+                    }
+                    return muted;
+                };
+                mark.ink[i] = dim(.78f);
+                mark.rim[i] = dim(.64f);
+            }
             const float s = size / 12;
+            const float radius = size * .065f;
             const auto arm = [&](float x, float y, float angle) {
-                auto *stroke = rectangle(*area, (x - .8f) * s, (y - .8f) * s, 0, 1.6f * s, {});
-                stroke->setTransformOrigin(.8f * s, .8f * s);
+                auto *stroke = rectangle(*area, inset + x * s - radius, inset + y * s - radius, 0,
+                                         2 * radius, {});
+                stroke->setTransformOrigin(radius, radius);
                 stroke->setRotation(angle);
                 return stroke;
             };
@@ -5860,7 +5889,7 @@ struct TranscriptView::Impl {
         return true;
     }
 
-    void paintFuseCheck(Slot::FuseCheck &mark, const Message &entry, Color ink, Color backdrop,
+    void paintFuseCheck(Slot::FuseCheck &mark, const Message &entry, bool highlighted,
                         bool inViewport) {
         const auto status = entry.sendStatus;
         const auto *description = sendIndicator(entry);
@@ -5884,31 +5913,31 @@ struct TranscriptView::Impl {
         const float t = mark.started < 0 ? 1.f : float((model.now - mark.started) / duration);
         if (t >= 1)
             mark.started = -1;
-        const float size = mark.area->width(), s = size / 12;
+        const float size = mark.ring->width(), s = size / 12;
+        const auto ink = mark.ink[highlighted];
         const float rim = queued ? .73f : confirmed ? fx::smooth(t) : 0;
         mark.clip->setFrameSize(size * rim, size);
         mark.clip->setOpacity(rim > 0 ? 1 : 0);
-        const auto accent = themePairedForeground(backdrop, themeForegroundColor("secondary"));
         RoundedRectStyle ring{};
         ring.fillMode = FillMode::None;
         ring.radius = size * .5f;
-        ring.border = queued ? ink : accent;
-        ring.borderWidth = (queued ? 1.6f : 1.1f) * s;
+        ring.border = queued ? ink : mark.rim[highlighted];
+        ring.borderWidth = (queued ? .13f : .10f) * size;
         mark.ring->setStyle(ring);
         const float progress = queued ? 0 : confirmed ? 1 : .08f + .92f * fx::smooth(t);
         const auto arm = [&](RectNode *stroke, float length, float amount, bool glint) {
             const float visible = std::clamp(amount, 0.f, 1.f);
-            stroke->setFrameSize((1.6f + length * visible) * s, 1.6f * s);
+            stroke->setFrameSize(stroke->height() + length * visible * s, stroke->height());
             stroke->setOpacity(visible > 0 ? 1 : 0);
             RoundedRectStyle style{};
-            style.radius = .8f * s;
+            style.radius = stroke->height() * .5f;
             style.fill = ink;
             if (glint && full && t < 1) {
                 const float p = fx::smooth(t);
                 style.fillMode = FillMode::LinearGradient;
                 style.gradientStops = {{{0, ink},
                                         {p * .8f, ink},
-                                        {p, lerpColor(ink, accent, 4 * p * (1 - p))},
+                                        {p, lerpColor(ink, withAlpha(ink, 1), 4 * p * (1 - p))},
                                         {1, ink}}};
             }
             stroke->setStyle(style);
@@ -6149,12 +6178,8 @@ struct TranscriptView::Impl {
                 !(textDrag.armed && textDrag.owner == slot.focusIdentity))
                 cancelMessagePresses(*slot.area);
             slot.area->setExcludeSubtreeFromTabOrder(!inViewport || !slot.area->hitTestVisible());
-            if (slot.mark.area) {
-                const auto backdrop =
-                    g.bubbles ? row.backdrop[highlighted] : themeConversationBackdrop();
-                const auto ink = g.bubbles ? normal : themePairedForeground(backdrop, normal);
-                paintFuseCheck(slot.mark, entry, ink, backdrop, inViewport);
-            }
+            if (slot.mark.area)
+                paintFuseCheck(slot.mark, entry, highlighted, inViewport);
             const bool focused = inViewport && (nativeFocus(*slot.area) || sourceJump);
             slot.focusRing->setVisible(focused);
             if (focused) {

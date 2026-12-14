@@ -1711,6 +1711,9 @@ void bubbleDelivery(const Body &b, const blast::Message &message, float zoom) {
     assert(status->acceptedButtons() == 0 && !status->focusable());
     near(status->width(), 12 * zoom);
     near(status->height(), 12 * zoom);
+    near(ring->width(), 10 * zoom);
+    near(arc.x() + ring->width() * .5f, status->width() * .5f);
+    near(arc.y() + ring->height() * .5f, status->height() * .5f);
     auto *surface = bubbleSurface(b);
     assert(surface && surface->visible());
     assert(status->x() >= surface->x() - .02f &&
@@ -2850,8 +2853,17 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
     for (const auto token : {"PendingBubble", "OutgoingOne", "OutgoingGrouped"}) {
         const auto row = body(view, token);
         auto *mark = sendMark(row.content);
-        assert(mark && mark->x() >= 0 && mark->x() + mark->width() <= 18 * zoom);
-        near(mark->y() + mark->height() * .5f, row.y() + row.fragment.height() * .5f);
+        assert(mark);
+        auto *sender = plainText(row.content, "Me");
+        const auto header = sender ? sceneBounds(*sender->parent()->parent()) : LayoutRect{};
+        if (sender && header.y + header.height <= sceneBounds(row.body).y + .02f) {
+            const auto bounds = sceneBounds(*mark);
+            assert(bounds.x > header.x + header.width &&
+                   bounds.y + bounds.height <= sceneBounds(row.body).y);
+        } else {
+            assert(mark->x() >= 0 && mark->x() + mark->width() <= 18 * zoom);
+            near(mark->y() + mark->height() * .5f, row.y() + row.fragment.height() * .5f);
+        }
         near(row.content.opacity(), 1);
     }
     model.settings.messageLayouts.erase(buffer.id);
@@ -8179,6 +8191,87 @@ void ionBreachArrival(TranscriptTestRenderer &renderer) {
     }
 }
 
+void fuseCheckHeaders(TranscriptTestRenderer &renderer) {
+    using namespace blast;
+    Model model;
+    auto &settings = model.settings;
+    settings.avatars = settings.reducedMotion = true;
+    settings.avatarStyle = "monogram";
+    settings.chatAppearance.seconds = settings.chatAppearance.twelveHour = true;
+    settings.messageFont = "serif";
+    settings.themeSource = "builtin";
+    Theme theme;
+    theme.update(model);
+    auto &buffer = model.buffers["network/#room"];
+    buffer.id = "network/#room";
+    buffer.server = "network";
+    buffer.target = "#room";
+    buffer.kind = "channel";
+    auto &entry = buffer.messages.emplace_back();
+    entry.id = "header";
+    entry.own = true;
+    entry.nick = "AReallyLongNicknameThatWillNeedEllipsis";
+    entry.text = "HeaderTest A line that wraps in a narrow pane.";
+    entry.time = "2026-11-07T08:15:12Z";
+    settings.friends.insert(entry.nick);
+    PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
+    Clipboard clipboard;
+    TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+    for (auto layout : {MessageLayout::Irc, MessageLayout::Stacked})
+        for (bool clock : {true, false}) {
+            settings.timestamps = clock;
+            settings.messageLayouts[buffer.id] = layout;
+            LayoutRect previous{};
+            for (auto status :
+                 {SendStatus::None, SendStatus::Queued, SendStatus::Sent, SendStatus::Confirmed}) {
+                entry.sendStatus = status;
+                view.sync();
+                view.arrange(renderer, {17, 23, layout == MessageLayout::Irc ? 240.f : 800.f, 400});
+                const auto row = body(view, "HeaderTest");
+                const auto text = sceneBounds(row.body);
+                if (status == SendStatus::None) {
+                    previous = text;
+                    continue;
+                }
+                near(text.x, previous.x);
+                near(text.y, previous.y);
+                near(text.width, previous.width);
+                near(text.height, previous.height);
+                auto *mark = sendMark(row.content);
+                auto *sender = plainText(row.content, entry.nick);
+                auto *time = plainText(row.content, "08:15:12 AM");
+                assert(mark && sender && bool(time) == clock);
+                const auto bounds = sceneBounds(*mark);
+                containedBounds(bounds, sceneBounds(row.row));
+                near(bounds.width, 10);
+                const auto *badge = find<GlyphNode>(*sender->parent()->parent());
+                assert(badge && badge->codepoint() == GlyphRegistry::lookup("star"));
+                const auto badgeBounds = sceneBounds(*badge->parent());
+                const auto end = badgeBounds.x + badgeBounds.width;
+                if (time) {
+                    const auto ink = nativeTextInk(renderer, *time);
+                    near(sceneBounds(*time->parent()).x, end + 8);
+                    assert(bounds.x >= ink.x + ink.width + 3 && bounds.x <= ink.x + ink.width + 7);
+                    near(bounds.y + 5, ink.y + ink.height * .5f);
+                } else
+                    near(bounds.x, end + 4);
+                assert(bounds.y + bounds.height < text.y);
+                const auto *ring = find<RectNode>(*mark);
+                const auto *arm = dynamic_cast<RectNode *>(mark->children()[1].get());
+                assert(ring && arm);
+                near(ring->style().borderWidth, status == SendStatus::Queued ? 1.3f : 1.f);
+                near(arm->height(), 1.3f);
+                const auto backdrop = themeConversationBackdrop();
+                for (auto color : {ring->style().border, arm->style().fill}) {
+                    assert(color.a < 1.f);
+                    const auto a = relativeLuminance(backdrop);
+                    const auto b = relativeLuminance(lerpColor(backdrop, color, color.a));
+                    assert((std::max(a, b) + .05f) / (std::min(a, b) + .05f) >= 3);
+                }
+            }
+        }
+}
+
 void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
     using namespace blast;
     for (const auto &[layout, width] :
@@ -8218,14 +8311,19 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
             containedBounds(bounds, sceneBounds(row.row));
             if (layout == MessageLayout::Bubbles)
                 assert(mark->y() >= row.body.y() + row.body.height() - .02f);
-            else {
+            else if ((layout == MessageLayout::Stacked || width == 300) &&
+                     plainText(row.content, "Me") && !findActionMarker(row.content)) {
+                const auto nick = sceneBounds(*plainText(row.content, "Me")->parent()->parent());
+                near(bounds.x, nick.x + nick.width + 4);
+                assert(bounds.y + bounds.height < sceneBounds(row.body).y);
+            } else {
                 assert(mark->x() + mark->width() <= std::min(18.f, row.body.x() - 8));
                 near(mark->y() + mark->height() * .5f, row.y() + row.fragment.height() * .5f);
             }
             return *mark;
         };
         auto &historic = inspect("Earlier");
-        near(historic.children().front()->width(), historic.width());
+        near(historic.children().front()->width(), 10);
         auto &live = buffer.messages.emplace_back(earlier);
         live.id = live.label = live.text = "Outgoing";
         live.history = false;
@@ -8234,9 +8332,11 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
         live.sendStatus = SendStatus::Queued;
         arrange();
         const auto first = sceneBounds(body(view, "Outgoing").body);
-        const auto &queued = inspect("Outgoing");
+        auto &queued = inspect("Outgoing");
         const auto origin = sceneBounds(queued);
-        assert(queued.children().front()->width() < origin.width);
+        const auto diameter = find<RectNode>(queued)->width();
+        assert(diameter >= 9 && diameter <= 10);
+        assert(queued.children().front()->width() < diameter);
         const auto check = [&](double elapsed) -> InputArea & {
             model.now += elapsed;
             arrange();
@@ -8270,8 +8370,8 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
         near(check(0).children()[2]->width(), finalArm);
         auto &closing = check(.06);
         assert(closing.children().front()->width() > 0 &&
-               closing.children().front()->width() < origin.width);
-        near(check(.07).children().front()->width(), origin.width);
+               closing.children().front()->width() < diameter);
+        near(check(.07).children().front()->width(), diameter);
         for (auto level : {FxLevel::Subtle, FxLevel::Off, FxLevel::Full}) {
             settings.fx = level;
             settings.reducedMotion = level == FxLevel::Full;
@@ -8285,16 +8385,16 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
             arrange();
             action.sendStatus = SendStatus::Confirmed;
             arrange();
-            const auto &mark = inspect(action.text.c_str());
+            auto &mark = inspect(action.text.c_str());
             const auto &arc = *mark.children().front();
             near(mark.children()[2]->opacity(), 1);
             if (level == FxLevel::Subtle) {
-                assert(arc.width() < mark.width());
+                assert(arc.width() < find<RectNode>(mark)->width());
                 model.now += .09;
                 arrange();
             }
-            const auto &settled = inspect(action.text.c_str());
-            near(settled.children().front()->width(), settled.width());
+            auto &settled = inspect(action.text.c_str());
+            near(settled.children().front()->width(), find<RectNode>(settled)->width());
         }
         if (layout == MessageLayout::Stacked) {
             settings.reducedMotion = false;
@@ -8312,13 +8412,13 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
             near(inspect("FastEcho").children().front()->width(), 0);
             model.now += .13;
             view.sync();
-            near(inspect("FastEcho").children().front()->width(), origin.width);
+            near(inspect("FastEcho").children().front()->width(), diameter);
             assert(view.scrollToBoundary(false));
             view.arrange(renderer, {17, 23, width, 720});
             assert(!bodyText(view, "FastEcho"));
             assert(view.scrollToBoundary(true));
             view.arrange(renderer, tail);
-            near(inspect("FastEcho").children().front()->width(), origin.width);
+            near(inspect("FastEcho").children().front()->width(), diameter);
         }
     }
 }
@@ -12512,6 +12612,7 @@ void runTranscriptCheck() {
     persistentMentions(renderer);
     independentSendEffects(renderer);
     ionBreachArrival(renderer);
+    fuseCheckHeaders(renderer);
     fuseCheckTransitions(renderer);
     composerSendHandoff(renderer);
     cappedTranscriptBodies(renderer);

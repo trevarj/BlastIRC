@@ -26,6 +26,8 @@ constexpr auto settingsFields = std::tuple{
     &Settings::presence,
     &Settings::idleAwayMinutes,
     &Settings::checkReleases,
+    &Settings::showTrayIcon,
+    &Settings::activityPreviews,
     &Settings::opacity,
     &Settings::scale,
     &Settings::messageScale,
@@ -608,6 +610,10 @@ void DesktopFrontend::apply(Model &model, DesktopUpdate &&update) {
         applyBufferPatch(model.mentionSources[patch.id], patch);
 
     const bool settingsChanged = sharedSettings_ != update.settings;
+    if (settingsChanged || !update.buffers.empty() || !update.removedBuffers.empty() ||
+        !update.renames.empty() || !update.mentionSources.empty() ||
+        !update.removedMentionSources.empty())
+        model.desktopActivityChanged = true;
     sharedSettings_ = std::move(update.settings);
     const auto &coreSettings = *sharedSettings_;
     if (settingsChanged) {

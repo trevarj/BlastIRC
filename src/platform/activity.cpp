@@ -1,0 +1,261 @@
+#include "activity.hpp"
+#include "model.hpp"
+#include "ui/logic.hpp"
+
+#include <algorithm>
+#include <gio/gio.h>
+#include <nlohmann/json.hpp>
+#include <unistd.h>
+
+namespace blast {
+namespace {
+bool eligible(const Model &model, const Buffer &buffer) {
+    return !buffer.archived && !buffer.server.empty() && !buffer.target.empty() &&
+           (buffer.kind == "channel" ||
+            (buffer.kind == "query" && !isFool(model, buffer.server, buffer.target))) &&
+           effectiveNotificationLevel(model.settings, buffer) != NotificationLevel::Muted;
+}
+
+template <typename Visit>
+void forEachTrayMention(const Model &model, const Buffer &buffer, Visit visit) {
+    if (buffer.kind != "channel" && buffer.kind != "query")
+        return;
+    ui_logic::forEachUnreadMention(
+        model, buffer, ui_logic::retainedMentionRows(model, buffer), [&](const Message &message) {
+            if (!message.deleted && !message.nick.empty() && !message.id.empty())
+                visit(message);
+            return true;
+        });
+}
+
+auto mentionOrder(std::string_view buffer, const Message &message) {
+    const auto time = irc::parseTimestampParts(message.time);
+    return std::tuple(message.orderingTimestamp > 0 ? message.orderingTimestamp : message.timestamp,
+                      time ? time->nanoseconds : 0, message.storageSequence, message.arrival,
+                      buffer, std::string_view(message.id));
+}
+
+std::string plain(std::string_view value, size_t limit) {
+    std::string text;
+    for (size_t i = 0; i < value.size() && text.size() < limit;) {
+        const auto c = g_utf8_get_char_validated(value.data() + i, value.size() - i);
+        if (c == gunichar(-1) || c == gunichar(-2)) {
+            ++i;
+            continue;
+        }
+        const auto end = ui_logic::next(value, i);
+        if (c == 3 || c == 4) {
+            i = end;
+            const auto code = c == 3 ? ui_logic::colorNumber : ui_logic::hexColor;
+            if (code(value, i) && i < value.size() && value[i] == ',') {
+                auto background = i + 1;
+                if (code(value, background))
+                    i = background;
+            }
+            continue;
+        }
+        if (g_unichar_isspace(c))
+            text += ' ';
+        else if (g_unichar_isprint(c) && g_unichar_type(c) != G_UNICODE_FORMAT)
+            text += value.substr(i, end - i);
+        i = end;
+        if (text.size() >= limit && i < value.size())
+            text += "…";
+    }
+    return text;
+}
+
+std::vector<std::string> excerpts(const Model &model, const Buffer &buffer) {
+    std::vector<std::string> lines;
+    int remaining = buffer.unread;
+    for (auto it = buffer.messages.rbegin(); it != buffer.messages.rend() && remaining > 0; ++it) {
+        const auto &m = *it;
+        if ((!buffer.readMarker.empty() &&
+             (m.id == buffer.readMarker || m.time == buffer.readMarker ||
+              (buffer.readMarker.starts_with("local:") &&
+               std::string_view(buffer.readMarker).substr(6) == m.id))) ||
+            (buffer.readKey && messageReadKey(m) <= *buffer.readKey))
+            break;
+        if (m.own || m.presence || !countsFoolUnread(model, buffer, m.nick))
+            continue;
+        --remaining;
+        if (!m.liveChat || m.deleted || m.history || m.pending || m.nick.empty() ||
+            !m.sourceBuffer.empty() || isFool(model, buffer.server, m.nick))
+            continue;
+        lines.push_back(plain(m.nick, 36) + (m.action ? " " : ": ") + plain(m.text, 120));
+        if (lines.size() == 3)
+            break;
+    }
+    std::ranges::reverse(lines);
+    return lines;
+}
+} // namespace
+
+int DesktopActivity::mentions(const Model &model, const Buffer &buffer) {
+    int count = 0;
+    forEachTrayMention(model, buffer, [&](const Message &) { ++count; });
+    return count;
+}
+
+bool DesktopActivity::jumpToNextMention(Model &model) {
+    using Order = decltype(mentionOrder({}, std::declval<const Message &>()));
+    struct Candidate {
+        Order order;
+        const Buffer *buffer;
+        const Message *message;
+    };
+    std::optional<Order> after;
+    if (const auto *last = sourceMessage(model, lastMentionBuffer, lastMentionMessage))
+        after = mentionOrder(lastMentionBuffer, *last);
+    std::optional<Candidate> first, next;
+    for (const auto &[id, buffer] : model.buffers)
+        forEachTrayMention(model, buffer, [&](const Message &message) {
+            const Candidate candidate{mentionOrder(id, message), &buffer, &message};
+            if (!first || candidate.order < first->order)
+                first = candidate;
+            if (after && *after < candidate.order && (!next || candidate.order < next->order))
+                next = candidate;
+        });
+    const auto &target = next ? next : first;
+    if (!target)
+        return false;
+    lastMentionBuffer = target->buffer->id;
+    lastMentionMessage = target->message->id;
+    model.actions.push_back({"source-jump", lastMentionBuffer, lastMentionMessage, {}});
+    return true;
+}
+
+std::string DesktopActivity::snapshot(const Model &model, const std::string &session,
+                                      bool unlocked) {
+    struct Chat {
+        const Buffer *buffer;
+        int mentions;
+    };
+    std::vector<Chat> chats;
+    int unread = 0, highlights = 0;
+    for (const auto &[id, buffer] : model.buffers) {
+        const int count = mentions(model, buffer);
+        highlights += count;
+        if (!eligible(model, buffer) || (buffer.unread <= 0 && !count))
+            continue;
+        unread += buffer.unread;
+        chats.push_back({&buffer, count});
+    }
+    std::ranges::sort(chats, [](const Chat &a, const Chat &b) {
+        if (bool(a.mentions) != bool(b.mentions))
+            return a.mentions > 0;
+        if (a.buffer->kind != b.buffer->kind)
+            return a.buffer->kind == "query";
+        return chatActivityBefore(*a.buffer, *b.buffer);
+    });
+    const nlohmann::json summary{{"v", 1},
+                                 {"session", session},
+                                 {"total", chats.size()},
+                                 {"unread", unread},
+                                 {"mentions", highlights}};
+    auto result = summary.dump();
+    result.pop_back();
+    result += ",\"chats\":[";
+    decltype(targets) next;
+    for (const auto &[buffer, count] : chats) {
+        auto &id = targets[buffer->id];
+        if (id.empty()) {
+            auto *key = g_uuid_string_random();
+            id = key;
+            g_free(key);
+        }
+        const bool direct = buffer->kind == "query";
+        const auto name = serverDisplayName(model, buffer->server);
+        auto lines = !direct && model.settings.activityPreviews && unlocked
+                         ? excerpts(model, *buffer)
+                         : std::vector<std::string>{};
+        const auto &path = buffer->avatarPath;
+        const bool cached = model.settings.avatars && path.starts_with('/') &&
+                            path.size() <= 1024 &&
+                            g_utf8_validate(path.c_str(), path.size(), nullptr);
+        const nlohmann::json row{{"id", id},
+                                 {"title", plain(buffer->target, 96)},
+                                 {"network", plain(name == "Network" ? buffer->server : name, 80)},
+                                 {"direct", direct},
+                                 {"unread", buffer->unread},
+                                 {"mentions", count},
+                                 {"lines", std::move(lines)},
+                                 {"avatar", cached ? path : ""}};
+        const auto chat = row.dump();
+        if (result.size() + chat.size() + 3 > 60 * 1024 || next.size() >= 128)
+            break;
+        if (!next.empty())
+            result += ',';
+        result += chat;
+        next.insert(targets.extract(buffer->id));
+    }
+    targets.swap(next);
+    result += "]}";
+    return result;
+}
+
+std::string DesktopActivity::target(const Model &model, const std::string &id) const {
+    for (const auto &[key, token] : targets) {
+        if (token != id)
+            continue;
+        const auto it = model.buffers.find(key);
+        if (it != model.buffers.end() && eligible(model, it->second) &&
+            (it->second.unread > 0 || mentions(model, it->second)))
+            return key;
+    }
+    return {};
+}
+
+bool desktopUnlocked() {
+    static std::unique_ptr<GDBusProxy, decltype(&g_object_unref)> session(nullptr, g_object_unref);
+    static bool requested = false;
+    if (!requested) {
+        requested = true;
+        static const auto resolved = [](GObject *source, GAsyncResult *result, gpointer) {
+            auto *bus = G_DBUS_CONNECTION(source);
+            auto *reply = g_dbus_connection_call_finish(bus, result, nullptr);
+            if (!reply)
+                return;
+            const char *path;
+            g_variant_get(reply, "(&o)", &path);
+            g_dbus_proxy_new(
+                bus, G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START, nullptr, "org.freedesktop.login1", path,
+                "org.freedesktop.login1.Session", nullptr,
+                [](GObject *, GAsyncResult *result, gpointer) {
+                    session.reset(g_dbus_proxy_new_finish(result, nullptr));
+                },
+                nullptr);
+            g_variant_unref(reply);
+        };
+        g_bus_get(
+            G_BUS_TYPE_SYSTEM, nullptr,
+            [](GObject *, GAsyncResult *result, gpointer) {
+                auto *bus = g_bus_get_finish(result, nullptr);
+                if (!bus)
+                    return;
+                g_dbus_connection_set_exit_on_close(bus, false);
+                const char *id = g_getenv("XDG_SESSION_ID");
+                g_dbus_connection_call(
+                    bus, "org.freedesktop.login1", "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager", id && *id ? "GetSession" : "GetSessionByPID",
+                    id && *id ? g_variant_new("(s)", id) : g_variant_new("(u)", guint32(getpid())),
+                    G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1500, nullptr, resolved,
+                    nullptr);
+                g_object_unref(bus);
+            },
+            nullptr);
+    }
+    if (!session || g_dbus_connection_is_closed(g_dbus_proxy_get_connection(session.get())))
+        return false;
+    const auto matches = [](const char *name, bool value) {
+        auto *property = g_dbus_proxy_get_cached_property(session.get(), name);
+        if (!property)
+            return false;
+        const bool match = g_variant_is_of_type(property, G_VARIANT_TYPE_BOOLEAN) &&
+                           bool(g_variant_get_boolean(property)) == value;
+        g_variant_unref(property);
+        return match;
+    };
+    return matches("Active", true) && matches("LockedHint", false);
+}
+} // namespace blast

@@ -1,7 +1,7 @@
 #include "platform/tray.hpp"
 #include "model.hpp"
+#include "platform/activity.hpp"
 #include "theme/theme.hpp"
-#include "ui/logic.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +13,6 @@
 #include <render/core/image_decoder.h>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <utility>
 
 namespace blast {
@@ -195,25 +194,6 @@ GVariant *menuLayout(gint32 id, gint32 depth, GVariant *names, bool hasMention) 
                          g_variant_builder_end(&children));
 }
 
-template <typename Visit>
-void forEachTrayMention(const Model &model, const Buffer &buffer, Visit visit) {
-    if (buffer.kind != "channel" && buffer.kind != "query")
-        return;
-    ui_logic::forEachUnreadMention(
-        model, buffer, ui_logic::retainedMentionRows(model, buffer), [&](const Message &message) {
-            if (!message.deleted && !message.nick.empty() && !message.id.empty())
-                visit(message);
-            return true;
-        });
-}
-
-auto mentionOrder(std::string_view buffer, const Message &message) {
-    const auto time = irc::parseTimestampParts(message.time);
-    return std::tuple(message.orderingTimestamp > 0 ? message.orderingTimestamp : message.timestamp,
-                      time ? time->nanoseconds : 0, message.storageSequence, message.arrival,
-                      buffer, std::string_view(message.id));
-}
-
 void appendCount(std::string &text, const Model &model, const Buffer &buffer, int count) {
     if (!text.empty())
         text += '\n';
@@ -297,6 +277,7 @@ struct Watcher : std::enable_shared_from_this<Watcher> {
 
 struct Tray::State {
     Model &model;
+    DesktopActivity &activity;
     std::function<void(std::string)> restore;
     std::function<void()> quit;
     GDBusConnection *bus = nullptr;
@@ -307,16 +288,25 @@ struct Tray::State {
     double nextUpdate = 0;
     std::shared_ptr<Watcher> watcher;
     std::string description = noUnread, escapedDescription = noUnread, nextDescription;
-    std::string mentionDescription, lastMentionBuffer, lastMentionMessage;
+    std::string mentionDescription;
     struct ActivationToken {
         std::string sender, value;
         gint64 expires;
     };
     std::optional<ActivationToken> activationToken;
 
-    State(Model &model, std::function<void(std::string)> restore, std::function<void()> quit)
-        : model(model), restore(std::move(restore)), quit(std::move(quit)) {
-        bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+    State(Model &model, DesktopActivity &activity, std::function<void(std::string)> restore,
+          std::function<void()> quit)
+        : model(model), activity(activity), restore(std::move(restore)), quit(std::move(quit)) {
+        auto *address = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+        if (!address)
+            return;
+        bus = g_dbus_connection_new_for_address_sync(
+            address,
+            GDBusConnectionFlags(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+                                 G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION),
+            nullptr, nullptr, nullptr);
+        g_free(address);
         if (!bus)
             return;
         g_dbus_connection_set_exit_on_close(bus, false);
@@ -368,6 +358,7 @@ struct Tray::State {
             g_dbus_connection_unregister_object(bus, itemObject);
         if (menuObject)
             g_dbus_connection_unregister_object(bus, menuObject);
+        g_dbus_connection_close(bus, nullptr, nullptr, nullptr);
         g_object_unref(bus);
     }
 
@@ -479,34 +470,6 @@ struct Tray::State {
         return emptyArray(G_VARIANT_TYPE_STRING);
     }
 
-    void jumpToNextMention(const char *sender) {
-        using Order = decltype(mentionOrder({}, std::declval<const Message &>()));
-        struct Candidate {
-            Order order;
-            const Buffer *buffer;
-            const Message *message;
-        };
-        std::optional<Order> after;
-        if (const auto *last = sourceMessage(model, lastMentionBuffer, lastMentionMessage))
-            after = mentionOrder(lastMentionBuffer, *last);
-        std::optional<Candidate> first, next;
-        for (const auto &[id, buffer] : model.buffers)
-            forEachTrayMention(model, buffer, [&](const Message &message) {
-                const Candidate candidate{mentionOrder(id, message), &buffer, &message};
-                if (!first || candidate.order < first->order)
-                    first = candidate;
-                if (after && *after < candidate.order && (!next || candidate.order < next->order))
-                    next = candidate;
-            });
-        const auto &target = next ? next : first;
-        if (!target)
-            return;
-        lastMentionBuffer = target->buffer->id;
-        lastMentionMessage = target->message->id;
-        model.actions.push_back({"source-jump", lastMentionBuffer, lastMentionMessage, {}});
-        restoreFrom(sender);
-    }
-
     void updateBadge(Badge nextBadge) {
         const auto previous = std::exchange(badge, nextBadge);
         const bool light = lightTrayGlyph();
@@ -538,8 +501,8 @@ struct Tray::State {
             return;
         if (id == openId)
             restoreFrom(sender);
-        else if (id == mentionId)
-            jumpToNextMention(sender);
+        else if (id == mentionId && activity.jumpToNextMention(model))
+            restoreFrom(sender);
         else if (id == quitId && quit)
             quit();
     }
@@ -636,8 +599,9 @@ struct Tray::State {
     }
 };
 
-Tray::Tray(Model &model, std::function<void(std::string)> restore, std::function<void()> quit)
-    : state_(std::make_unique<State>(model, std::move(restore), std::move(quit))) {}
+Tray::Tray(Model &model, DesktopActivity &activity, std::function<void(std::string)> restore,
+           std::function<void()> quit)
+    : state_(std::make_unique<State>(model, activity, std::move(restore), std::move(quit))) {}
 
 Tray::~Tray() = default;
 
@@ -655,8 +619,7 @@ void Tray::update() {
         const bool channel = buffer.kind == "channel";
         const int unread = visibleUnreadCount(model.settings, buffer);
         if (channel || buffer.kind == "query") {
-            int count = 0;
-            forEachTrayMention(model, buffer, [&](const Message &) { ++count; });
+            const int count = DesktopActivity::mentions(model, buffer);
             if (count) {
                 badge = MentionBadge;
                 appendCount(mentions, model, buffer, count);

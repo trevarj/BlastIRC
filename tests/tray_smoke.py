@@ -22,7 +22,7 @@ from PIL import Image
 
 from capture_readme import DemoIRC, NETWORK, NICK, CHANNEL
 from dpi_smoke import HeadlessSway, capture_png, main_surface_ids, require, stop_group, tree_windows
-from gui_smoke import native_library
+from gui_smoke import VirtualSeat, native_library
 from interface_refresh_smoke import _RefreshNotificationService, _notification_activation
 from upload_soju_smoke import DesktopServices
 
@@ -169,10 +169,80 @@ class TrayIRC(DemoIRC):
         self.server.joined.put((channel, self))
 
 
+def activity_smoke(binary, env, sway, watcher, server, client, windows, close, rendered_source):
+    def command(*args):
+        return subprocess.check_output([binary, *args], env=env, text=True, timeout=4).strip()
+
+    path = Path(command("--activity-path"))
+    lease = Path(str(path) + ".widget")
+    lease.write_text("blast-activity/1 ")
+    lease.chmod(0o600)
+    initial, = sway.until("initial window", windows)
+    joined = dict(server.joined.get(timeout=8) for _ in range(2))
+    sway.until("activity handshake", path.is_file)
+    handshake = path.stat().st_mtime_ns
+    session = json.loads(path.read_text())["session"]
+    lease.write_text("blast-activity/1 " + session)
+    sway.until("acknowledged activity lease", lambda: path.stat().st_mtime_ns != handshake)
+    require(not watcher.dispatch(), "tray icon registered despite disabled setting")
+    close(initial)
+    joined[CHANNEL].send(f"@msgid=activity-channel :nova!n@localhost PRIVMSG {CHANNEL} :{NICK}: channel body")
+    joined[CHANNEL].send(f"@msgid=activity-peer :mira!m@localhost PRIVMSG {NICK} :private body")
+
+    def snapshot():
+        raw = path.read_text()
+        require("private body" not in raw and "channel body" not in raw,
+                "message text escaped the private or unavailable lock guard")
+        return json.loads(raw)
+
+    sway.until("unread channel and private chat", lambda: snapshot()["total"] == 2)
+    data = snapshot()
+    require(data["mentions"] == 1 and not windows(), "activity restored the hidden window")
+    dm = next(chat for chat in data["chats"] if chat["direct"])
+    require(dm["title"] == "mira" and not dm["lines"], "missing direct chat metadata")
+    command("--activity-action", session, dm["id"])
+    shown, = sway.until("direct activation remaps the original process", windows)
+    sway.until("only the chosen DM became read",
+               lambda: [chat["title"] for chat in snapshot()["chats"]] == [CHANNEL])
+    rendered_source("activity-chat", "private body", "channel body")
+    require(server.joined.empty(), "opening a chat issued a new join")
+    lease.touch()
+    close(shown)
+    command("--activity-action", session, "mention")
+    jumped, = sway.until("next mention remaps the window", windows)
+    rendered_source("activity-mention", "channel body", "private body")
+    lease.touch()
+    close(jumped)
+    command("--activity-action", session, "open")
+    opened, = sway.until("open remaps the original process", windows)
+    close(opened)
+    lease.unlink()
+    recovered, = sway.until("expired widget restores the window", windows)
+    sway.until("retired activity feed", lambda: not path.exists())
+    sway.ipc("command", f'[con_id={recovered["id"]}] kill')
+    require(client.wait(timeout=6) == 0, "closing without a widget or tray did not quit")
+    lease.write_text("blast-activity/1 " + session)
+    lease.chmod(0o600)
+    restarted = subprocess.Popen([binary], env=env, start_new_session=True)
+    try:
+        sway.until("new activity session", path.is_file)
+        current = json.loads(path.read_text())["session"]
+        require(session != current, "restart reused a prior activity session")
+        lease.write_text("blast-activity/1 " + current)
+        command("--activity-action", session, "quit")
+        command("--activity-action", current, "quit")
+        require(restarted.wait(timeout=8) == 0 and not path.exists(),
+                "widget Quit did not exit and retire the snapshot")
+    finally:
+        stop_group(restarted)
+    print("Blast Activity: tray off, private metadata, direct activation, mention, Open, lease loss, close and Quit")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("build-native/blastirc"))
     parser.add_argument("--output-dir", type=Path, required=True, help="new directory for smoke artifacts")
+    parser.add_argument("--activity", action="store_true", help="exercise the stock widget bridge")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     artifacts = args.output_dir.resolve()
@@ -208,10 +278,16 @@ identity = "demo"
 channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
 ''')
         profile.chmod(0o600)
+        if args.activity:
+            (config / "settings.toml").write_text(
+                "schema_version = 1\n[desktop]\nshow_tray_icon = false\nactivity_previews = true\n")
         sway = cleanup.enter_context(HeadlessSway(tmp / "runtime", artifacts, env,
                                      outputs=(("HEADLESS-1", *SIZE, 0, 0, 1),)))
         env = sway.env
         cleanup.enter_context(DesktopServices(env, artifacts, None, None))
+        if args.activity:
+            env["DBUS_SYSTEM_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
+            cleanup.enter_context(VirtualSeat(Path(env["XDG_RUNTIME_DIR"]) / env["WAYLAND_DISPLAY"]))
         watcher = Watcher(env["DBUS_SESSION_BUS_ADDRESS"], cleanup)
         notifications = cleanup.enter_context(_RefreshNotificationService(env["DBUS_SESSION_BUS_ADDRESS"]))
         trace = artifacts / "client.log"
@@ -229,6 +305,26 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
         def close(window):
             sway.ipc("command", f'[con_id={window["id"]}] kill')
             sway.until("native close to unmap the window without exiting", lambda: not windows())
+
+        def rendered_source(name, expected, *outside):
+            screenshot = artifacts / f"{name}.png"
+            words = ""
+
+            def rendered():
+                nonlocal words
+                capture_png(env, screenshot, scale=1, expected_pixels=SIZE, output="HEADLESS-1")
+                text = subprocess.check_output(["tesseract", str(screenshot), "stdout", "--psm", "11"],
+                                               stderr=subprocess.DEVNULL, text=True, timeout=8)
+                words = " ".join(text.casefold().split())
+                return expected.casefold() in words and not any(probe.casefold() in words for probe in outside)
+
+            try:
+                sway.until(f"exact source text {expected!r} in the native transcript", rendered)
+            except RuntimeError as error:
+                raise RuntimeError(f"{error}; rendered text: {words}") from error
+
+        if args.activity:
+            return activity_smoke(binary, env, sway, watcher, server, client, windows, close, rendered_source)
 
         def call(path, method, *parameters):
             return subprocess.check_output(
@@ -471,23 +567,6 @@ error = '#ba1a1a'
             return None
 
         notice = sway.until("desktop notification for the first hidden mention", oldest_notification)
-
-        def rendered_source(name, expected, *outside):
-            screenshot = artifacts / f"{name}.png"
-            words = ""
-
-            def rendered():
-                nonlocal words
-                capture_png(env, screenshot, scale=1, expected_pixels=SIZE, output="HEADLESS-1")
-                text = subprocess.check_output(["tesseract", str(screenshot), "stdout", "--psm", "11"],
-                                               stderr=subprocess.DEVNULL, text=True, timeout=8)
-                words = " ".join(text.casefold().split())
-                return expected.casefold() in words and not any(probe.casefold() in words for probe in outside)
-
-            try:
-                sway.until(f"exact source text {expected!r} in the native transcript", rendered)
-            except RuntimeError as error:
-                raise RuntimeError(f"{error}; rendered text: {words}") from error
 
         click(JUMP)
         jumped, = sway.until("Jump to next mention to remap the original process", windows)

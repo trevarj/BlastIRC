@@ -1,0 +1,11 @@
+[[plugin]]
+id = "trev/blast-activity"
+name = "Blast Activity"
+version = "1.0.0"
+plugin_api = 43
+author = "trev"
+license = "MIT"
+icon = "messages"
+description = "Unread chats, mentions and optional channel previews from BlastIRC."
+tags = ["irc", "chat", "notifications"]
+dependencies = ["blastirc"]

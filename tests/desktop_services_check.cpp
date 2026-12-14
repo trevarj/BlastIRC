@@ -1,11 +1,16 @@
 #include "irc/protocol.hpp"
+#include "model.hpp"
+#include "platform/activity.hpp"
 #include "platform/desktop_services.hpp"
 #include <arpa/inet.h>
 #include <cassert>
 #include <cstdlib>
+#include <fstream>
+#include <nlohmann/json.hpp>
 #include <poll.h>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -31,6 +36,7 @@ void profileChecks() {
     char path[] = "/tmp/blastirc-profile-check-XXXXXX";
     assert(mkdtemp(path));
     const fs::path directory(path), root = directory / "one", other = directory / "two";
+    assert(setenv("XDG_RUNTIME_DIR", path, 1) == 0);
     fs::create_directory(root);
     fs::create_directory_symlink(root, directory / "alias");
     blast::ProfileActivation primary(root);
@@ -48,7 +54,112 @@ void profileChecks() {
     const auto delivered = primary.receive();
     assert(delivered.size() == 1 && delivered.front().token == request.token &&
            delivered.front().links == request.links);
+    const auto &snapshot = primary.activityPath();
+    assert(snapshot == secondary.activityPath() && snapshot != independent.activityPath());
+    const auto lease = snapshot + ".widget";
+    assert(!primary.refreshActivity() && !primary.widgetAvailable());
+    std::ofstream(lease) << "blast-activity/1 ";
+    assert(chmod(lease.c_str(), 0600) == 0);
+    assert(!primary.refreshActivity() && !primary.widgetAvailable());
+    const auto session =
+        nlohmann::json::parse(std::ifstream(snapshot)).at("session").get<std::string>();
+    assert((fs::status(snapshot).permissions() & fs::perms::all) ==
+           (fs::perms::owner_read | fs::perms::owner_write));
+    std::ofstream(lease) << "blast-activity/1 " << session << "extra";
+    assert(!primary.refreshActivity());
+    std::ofstream(lease) << "blast-activity/1 " << session;
+    fs::last_write_time(lease, fs::file_time_type::clock::now() - std::chrono::minutes(1));
+    assert(!primary.refreshActivity() && !primary.widgetAvailable());
+    std::ofstream(lease) << "blast-activity/1 ";
+    assert(!primary.refreshActivity());
+    const auto current = primary.activitySession();
+    assert(!current.empty() && current != session);
+    std::ofstream(lease) << "blast-activity/1 " << current;
+    assert(primary.refreshActivity() && primary.widgetAvailable());
+    assert(!secondary.sendActivity(current, {"", {}, "irc://host/#join"}));
+    assert(secondary.sendActivity(session, {"", {}, "quit"}));
+    assert(primary.receive().empty());
+    assert(secondary.sendActivity(current, {"wayland", {}, "mention"}));
+    const auto activated = primary.receive();
+    assert(activated.size() == 1 && activated.front().activity == "mention" &&
+           activated.front().token == "wayland" && activated.front().links.empty());
+    assert(independent.receive().empty());
+    primary.publishActivity(std::string(64 * 1024, 'x'));
+    assert(!primary.widgetAvailable() && !fs::exists(snapshot));
     fs::remove_all(directory);
+}
+
+void activityChecks() {
+    using namespace blast;
+    Model model;
+    DesktopActivity activity;
+    const auto chat = [&](std::string target, bool direct = false) -> Buffer & {
+        const auto id = "work/" + target;
+        auto &b = model.buffers[id];
+        b.id = id;
+        b.server = "work";
+        b.target = target;
+        b.kind = direct ? "query" : "channel";
+        return b;
+    };
+    const auto append = [](Buffer &b, std::string text) -> Message & {
+        auto &m = b.messages.emplace_back();
+        m.nick = "Mara";
+        m.text = text;
+        m.id = std::to_string(++b.unread);
+        m.timestamp = b.unread;
+        m.liveChat = true;
+        return m;
+    };
+    auto &room = chat("#room");
+    room.readMarker = append(room, "already read").id;
+    append(room, "one");
+    append(room, "two").mention = true;
+    append(room, "deleted").deleted = true;
+    append(room, "backfill").history = true;
+    append(room, "notice").liveChat = false;
+    append(room, "self").own = true;
+    append(room, "ignored").nick = "fool";
+    model.settings.foolRules.push_back({"fool"});
+    auto &dm = chat("Mara", true);
+    append(dm, "private text");
+    model.activeBuffer = dm.id;
+    auto &muted = chat("#muted");
+    append(muted, "quiet").mention = true;
+    muted.muted = true;
+    auto &archived = chat("#archived");
+    append(archived, "archived");
+    archived.archived = true;
+    const auto snapshot = [&](bool unlocked) {
+        const auto raw = activity.snapshot(model, "test", unlocked);
+        assert(raw.find("private text") == std::string::npos);
+        return nlohmann::json::parse(raw);
+    };
+    assert(snapshot(true)["chats"][0]["lines"].empty());
+    model.settings.activityPreviews = true;
+    assert(snapshot(false)["chats"][0]["lines"].empty());
+    const auto data = snapshot(true);
+    assert(data["total"] == 2 && data["mentions"] == 2);
+    const auto &rows = data["chats"];
+    assert(rows[0]["title"] == "#room" && rows[1]["title"] == "Mara");
+    assert(rows[0]["lines"] == nlohmann::json::array({"Mara: one", "Mara: two"}));
+    assert(rows[1]["lines"].empty());
+    const auto id = rows[0]["id"].get<std::string>();
+    assert(activity.target(model, id) == room.id);
+    append(room, "three");
+    append(room, "four");
+    const auto next = snapshot(true);
+    assert(next["chats"][0]["id"] == id);
+    assert(next["chats"][0]["lines"] ==
+           nlohmann::json::array({"Mara: two", "Mara: three", "Mara: four"}));
+    assert(activity.jumpToNextMention(model) && model.actions.back().buffer == muted.id);
+    assert(activity.jumpToNextMention(model) && model.actions.back().buffer == room.id);
+    room.muted = true;
+    assert(activity.target(model, id).empty());
+    assert(snapshot(true)["total"] == 1);
+    room.muted = false;
+    assert(snapshot(true)["chats"][0]["id"] != id);
+    assert(model.activeBuffer == dm.id && room.readMarker == "1");
 }
 
 void releaseChecks() {
@@ -104,5 +215,6 @@ void releaseChecks() {
 int main() {
     linkChecks();
     profileChecks();
+    activityChecks();
     releaseChecks();
 }

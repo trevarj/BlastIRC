@@ -5714,6 +5714,16 @@ struct Dialogs::Impl {
     };
 
     void dataStorage() {
+        auto *desktop = section("data.desktop", "Desktop integration");
+        toggle(*desktop, "Show system tray icon", model.settings.showTrayIcon,
+               [this](bool value) { model.settings.showTrayIcon = value; });
+        label(*desktop, "Closing the window keeps BlastIRC running only while a tray host or "
+                        "the Blast Activity bar widget is available.");
+        toggle(*desktop, "Preview channel messages in Blast Activity",
+               model.settings.activityPreviews,
+               [this](bool value) { model.settings.activityPreviews = value; });
+        label(*desktop, "Share up to three unread channel messages with the Noctalia widget "
+                        "while the session is unlocked. Direct messages show counts only.");
         auto *releases = section("data.releases", "Release checks");
         toggle(*releases, "Check GitHub for newer BlastIRC releases", model.settings.checkReleases,
                [this](bool value) { model.settings.checkReleases = value; });

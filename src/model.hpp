@@ -216,6 +216,7 @@ struct Settings {
     PresenceMode presence = PresenceMode::Smart;
     int idleAwayMinutes = 0;
     bool checkReleases = false;
+    bool showTrayIcon = true, activityPreviews = false;
     float opacity = 1.f, scale = 1.f, messageScale = 1.f, masterVolume = .5f, gravity = 80.f,
           drag = 1.f, shake = 1.f;
     bool reducedMotion = false, sound = true, typingSend = true, typingReceive = true;
@@ -657,6 +658,7 @@ struct Model {
     string credentialMigrationError;
     bool firstRun = true, quit = false;
     bool backgroundBlurSupported = false;
+    bool desktopActivityChanged = true;
     std::deque<string> incomingIrcLinks;
     string newerRelease;
     std::optional<ConnectionSetup> connectionSetup;

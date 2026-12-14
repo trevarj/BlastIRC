@@ -1,6 +1,7 @@
 #include "desktop_core.hpp"
 #include "fx/effects.hpp"
 #include "model.hpp"
+#include "platform/activity.hpp"
 #include "platform/capture.hpp"
 #include "platform/clipboard.hpp"
 #include "platform/desktop_services.hpp"
@@ -268,6 +269,8 @@ struct Options {
     std::string screenshot;
     std::optional<std::filesystem::path> profile;
     blast::DesktopActivation activation;
+    bool activityPath = false;
+    std::string activitySession;
 };
 
 Options options(int argc, char **argv) {
@@ -279,6 +282,8 @@ Options options(int argc, char **argv) {
                 << "BlastIRC\nUsage: blastirc [--profile-dir DIRECTORY] [--frames N] "
                    "[--size WIDTHxHEIGHT] [--screenshot FILE.bmp] [IRC-URL …]\n"
                    "--profile-dir keeps configuration, data, and cache under DIRECTORY.\n"
+                   "--activity-path prints the private Blast Activity snapshot location.\n"
+                   "--activity-action SESSION ACTION addresses an existing activity session.\n"
                    "Native Wayland IRCv3 client. C-x j jumps on the selected network; "
                    "C-x b switches buffers; M-x finds buffers, settings, and commands.\n"
                    "Defaults: C-p/C-n select messages; C-r replies; C-e opens reaction search. "
@@ -290,6 +295,13 @@ Options options(int argc, char **argv) {
             if (result.profile || !*argv[i + 1])
                 throw std::runtime_error("--profile-dir requires one directory");
             result.profile = argv[++i];
+        } else if (arg == "--activity-path") {
+            result.activityPath = true;
+        } else if (arg == "--activity-action" && i + 2 < argc) {
+            result.activitySession = argv[++i];
+            result.activation.activity = argv[++i];
+            if (result.activitySession.empty() || result.activation.activity.empty())
+                throw std::runtime_error("Activity commands require a session and action");
         } else if (arg == "--frames" && i + 1 < argc) {
             const std::string value = argv[++i];
             const auto [end, error] =
@@ -324,6 +336,10 @@ Options options(int argc, char **argv) {
             throw std::runtime_error("Unknown or incomplete argument; see --help");
         }
     }
+    if ((result.activityPath || !result.activitySession.empty()) &&
+        ((result.activityPath && !result.activitySession.empty()) ||
+         !result.activation.links.empty() || result.frames || !result.screenshot.empty()))
+        throw std::runtime_error("Activity commands cannot include windows or URLs");
     if (const auto *token = std::getenv("XDG_ACTIVATION_TOKEN"))
         result.activation.token = token;
     return result;
@@ -382,6 +398,14 @@ int main(int argc, char **argv) {
     try {
         auto opts = options(argc, argv);
         blast::ProfileActivation profile(opts.profile);
+        if (opts.activityPath) {
+            if (profile.activityPath().empty())
+                throw std::runtime_error("Blast Activity requires a private XDG_RUNTIME_DIR");
+            std::cout << profile.activityPath() << '\n';
+            return 0;
+        }
+        if (!opts.activitySession.empty())
+            return profile.sendActivity(opts.activitySession, opts.activation) ? 0 : 1;
         if (profile.forward(opts.activation))
             return 0;
         unsetenv("XDG_ACTIVATION_TOKEN");
@@ -476,7 +500,29 @@ int main(int argc, char **argv) {
             restoreRequested = true;
             nextTick = Clock::now();
         };
+        blast::DesktopActivity activity;
+        double nextActivity = 0;
+        bool sharing = false;
+        bool quitRequested = false;
         const auto admitActivation = [&](blast::DesktopActivation activation) {
+            const auto &action = activation.activity;
+            if (!action.empty()) {
+                if (!view)
+                    return;
+                if (action == "quit") {
+                    quitRequested = true;
+                    return;
+                }
+                if (action == "mention") {
+                    if (!activity.jumpToNextMention(model))
+                        return;
+                } else if (action != "open") {
+                    const auto id = activity.target(model, action);
+                    if (id.empty())
+                        return;
+                    view->execute("buffer:" + id);
+                }
+            }
             for (auto &link : activation.links)
                 if (model.incomingIrcLinks.size() < 32)
                     model.incomingIrcLinks.push_back(std::move(link));
@@ -488,7 +534,9 @@ int main(int argc, char **argv) {
         bool desktopIdle = false;
         Notifications notifications;
         std::optional<blast::Tray> tray;
-        bool quitRequested = false;
+        const auto canHide = [&] {
+            return (tray && tray->available()) || profile.widgetAvailable();
+        };
         const auto quitting = [&] { return stopping || quitRequested || model.quit; };
         window.setClosedCallback(closeWindow);
         window.setRenderedCallback([&] {
@@ -744,8 +792,6 @@ int main(int argc, char **argv) {
             input.setSceneRoot(root);
             Input::setTextClipboard(&clipboard);
             effects.attach(*root);
-            if (!opts.frames)
-                tray.emplace(model, activateWindow, [&] { quitRequested = true; });
             window.requestUpdate();
         };
         const auto persist = [&] {
@@ -774,7 +820,7 @@ int main(int argc, char **argv) {
                                              {}});
                     activateWindow(std::move(destination->token));
                 }
-                if (!window.isRunning() && (restoreRequested || (tray && !tray->available())))
+                if (!window.isRunning() && (restoreRequested || !canHide()))
                     showWindow();
                 restoreRequested = false;
                 if (windowRendered && activationToken) {
@@ -840,7 +886,7 @@ int main(int argc, char **argv) {
                 if (wakeFd >= 0 && fds[1].revents & POLLIN)
                     DeferredCall::drainWakeFd();
                 if (std::exchange(closeRequested, false)) {
-                    if (tray && tray->available())
+                    if (canHide())
                         hideWindow();
                     else
                         break;
@@ -881,8 +927,30 @@ int main(int argc, char **argv) {
                         model.newerRelease = std::move(release);
                     if (!model.settings.checkReleases)
                         model.newerRelease.clear();
+                    if (!model.settings.showTrayIcon)
+                        tray.reset();
+                    else if (!tray && !opts.frames)
+                        tray.emplace(model, activity, activateWindow,
+                                     [&] { quitRequested = true; });
                     if (tray)
                         tray->update();
+                    if (!opts.frames && model.now >= nextActivity) {
+                        const bool connected = profile.refreshActivity();
+                        nextActivity = model.now + (connected ? .2 : .8);
+                        if (connected) {
+                            const bool unlocked =
+                                model.settings.activityPreviews && blast::desktopUnlocked();
+                            if (model.desktopActivityChanged || sharing != unlocked ||
+                                profile.needsActivity()) {
+                                sharing = unlocked;
+                                model.desktopActivityChanged = false;
+                                profile.publishActivity(
+                                    activity.snapshot(model, profile.activitySession(), unlocked));
+                            } else {
+                                profile.publishActivity();
+                            }
+                        }
+                    }
                     notifications.update(model, active, now);
                     const auto revision = blast::themeRevision();
                     theme.update(model);

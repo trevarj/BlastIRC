@@ -1169,6 +1169,8 @@ void parseSettings(const toml::table &document, Settings &settings, bool &migrat
     if (const auto *row = table(document, "desktop")) {
         exactField(*row, "idle_away_minutes", settings.idleAwayMinutes);
         exactField(*row, "check_releases", settings.checkReleases);
+        exactField(*row, "show_tray_icon", settings.showTrayIcon);
+        exactField(*row, "activity_previews", settings.activityPreviews);
     }
     if (const auto *row = table(document, "uploads")) {
         auto &uploads = settings.uploads;
@@ -1674,7 +1676,9 @@ toml::table settingsDocument(Settings &settings, PasswordWrites &passwords) {
         {"notifications", toml::table{{"networks", std::move(notificationNetworks)},
                                       {"rules", std::move(highlightRules)}}},
         {"desktop", toml::table{{"idle_away_minutes", settings.idleAwayMinutes},
-                                {"check_releases", settings.checkReleases}}},
+                                {"check_releases", settings.checkReleases},
+                                {"show_tray_icon", settings.showTrayIcon},
+                                {"activity_previews", settings.activityPreviews}}},
         {"friends", array(settings.friends)},
         {"fools",
          toml::table{{"rules", std::move(foolRules)}, {"buffers", std::move(bufferFools)}}},

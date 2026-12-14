@@ -6,10 +6,12 @@
 
 namespace blast {
 struct Model;
+class DesktopActivity;
 
 class Tray {
   public:
-    Tray(Model &model, std::function<void(std::string)> restore, std::function<void()> quit);
+    Tray(Model &model, DesktopActivity &activity, std::function<void(std::string)> restore,
+         std::function<void()> quit);
     ~Tray();
     void update();
     bool available() const;

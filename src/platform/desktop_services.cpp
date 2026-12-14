@@ -10,10 +10,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <curl/curl.h>
+#include <fcntl.h>
 #include <glib.h>
 #include <nlohmann/json.hpp>
 #include <pwd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <system_error>
 #include <unistd.h>
@@ -26,6 +28,8 @@ using namespace std::chrono_literals;
 constexpr auto feed = "https://api.github.com/repos/trevarj/BlastIRC/releases/latest";
 constexpr std::size_t linkCountLimit = 16, activationTokenLimit = 1024;
 constexpr auto packetLimit = activationTokenLimit + 1 + linkCountLimit * (irc::ircLinkLimit + 1);
+constexpr std::string_view activityProtocol = "blast-activity/1 ";
+constexpr std::size_t activityLimit = 60 * 1024;
 
 std::optional<std::array<unsigned, 3>> version(std::string_view text) {
     if (text.starts_with('v'))
@@ -136,6 +140,56 @@ bool validActivationToken(std::string_view value) {
            });
 }
 
+bool validAction(const std::string &action) {
+    return action == "open" || action == "mention" || action == "quit" ||
+           (action.size() == 36 && g_uuid_string_is_valid(action.c_str()));
+}
+
+std::string runtimePath(const std::string &name) {
+    const auto *root = g_getenv("XDG_RUNTIME_DIR");
+    const auto owned = [](const char *path) {
+        struct stat info{};
+        return lstat(path, &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == geteuid() &&
+               (info.st_mode & 0777) == 0700;
+    };
+    if (!root || *root != '/' || !owned(root))
+        return {};
+    const auto dir = fs::path(root) / "blastirc";
+    if ((mkdir(dir.c_str(), 0700) && errno != EEXIST) || !owned(dir.c_str()))
+        return {};
+    return (dir / (name + ".json")).string();
+}
+
+struct ActivityLease {
+    std::string session;
+    gint64 expires;
+};
+
+std::optional<ActivityLease> readLease(const std::string &path) {
+    Fd file(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    struct stat info{};
+    if (file.value < 0 || fstat(file.value, &info) || !S_ISREG(info.st_mode) ||
+        info.st_uid != geteuid() || (info.st_mode & 0777) != 0600)
+        return {};
+    const auto now = g_get_real_time();
+    const auto stamp = info.st_mtim.tv_sec * G_TIME_SPAN_SECOND + info.st_mtim.tv_nsec / 1000;
+    const auto expires = stamp + 7 * G_TIME_SPAN_SECOND;
+    if (stamp > now || now >= expires)
+        return {};
+    std::array<char, activityProtocol.size() + 37> text{};
+    const auto length = read(file.value, text.data(), text.size());
+    if (length != ssize_t(activityProtocol.size()) &&
+        length != ssize_t(activityProtocol.size() + 36))
+        return {};
+    std::string_view value(text.data(), length);
+    if (!value.starts_with(activityProtocol))
+        return {};
+    value.remove_prefix(activityProtocol.size());
+    if (!value.empty() && !g_uuid_string_is_valid(value.data()))
+        return {};
+    return ActivityLease{std::string(value), expires};
+}
+
 std::optional<DesktopActivation> decode(std::string_view packet) {
     const auto separator = packet.find('\0');
     if (separator == packet.npos || !validActivationToken(packet.substr(0, separator)))
@@ -200,6 +254,29 @@ struct ProfileActivation::Impl {
     socklen_t length = 0;
     Fd listener = activationSocket();
     std::vector<std::pair<Fd, Clock::time_point>> peers;
+    std::string path, lease, session, previous;
+    Clock::time_point sent{};
+    gint64 readyUntil = 0;
+    bool owner = false;
+
+    void retire() {
+        if (owner && !path.empty())
+            unlink(path.c_str());
+        previous.clear();
+        session.clear();
+        readyUntil = 0;
+    }
+
+    ~Impl() { retire(); }
+
+    Fd connectProfile() const {
+        auto peer = activationSocket();
+        if (connect(peer.value, reinterpret_cast<const sockaddr *>(&address), length) != 0)
+            return Fd(-1);
+        if (!sameUser(peer.value))
+            throw std::runtime_error("Profile activation endpoint is owned by a different user");
+        return peer;
+    }
 
     explicit Impl(const std::optional<fs::path> &profile) {
         if (profile) {
@@ -216,6 +293,9 @@ struct ProfileActivation::Impl {
                                         reinterpret_cast<const guchar *>(key.data()), key.size()),
             g_free);
         const auto name = "blastirc-" + std::to_string(geteuid()) + "-" + hash.get();
+        path = runtimePath(name);
+        if (!path.empty())
+            lease = path + ".widget";
         address.sun_family = AF_UNIX;
         std::memcpy(address.sun_path + 1, name.data(), name.size());
         length = offsetof(sockaddr_un, sun_path) + 1 + name.size();
@@ -229,6 +309,8 @@ struct ProfileActivation::Impl {
         }
         if (listen(listener.value, 16) != 0)
             systemError("Listening for profile activations");
+        owner = true;
+        retire();
         return true;
     }
 };
@@ -242,10 +324,8 @@ bool ProfileActivation::forward(const DesktopActivation &activation) {
     for (int attempt = 0; attempt < 20; ++attempt) {
         if (state.claim())
             return false;
-        auto peer = activationSocket();
-        if (connect(peer.value, reinterpret_cast<sockaddr *>(&state.address), state.length) == 0) {
-            if (!sameUser(peer.value))
-                throw std::runtime_error("Profile activation endpoint is owned by a different user");
+        auto peer = state.connectProfile();
+        if (peer.value >= 0) {
             if (activation.links.size() > linkCountLimit)
                 throw std::runtime_error("Open at most 16 IRC links at once");
             std::string packet = validActivationToken(activation.token) ? activation.token : "";
@@ -282,11 +362,101 @@ std::vector<DesktopActivation> ProfileActivation::receive() {
         const auto length = recv(entry.first.value, buffer.data(), buffer.size(), MSG_TRUNC);
         if (length < 0 && (errno == EAGAIN || errno == EINTR))
             return now - entry.second >= 1s;
-        if (length > 0 && static_cast<std::size_t>(length) <= buffer.size())
-            if (auto activation = decode({buffer.data(), static_cast<std::size_t>(length)}))
-                result.push_back(std::move(*activation));
+        if (length <= 0 || static_cast<std::size_t>(length) > buffer.size())
+            return true;
+        std::string_view packet(buffer.data(), static_cast<std::size_t>(length));
+        if (packet.starts_with(activityProtocol)) {
+            packet.remove_prefix(activityProtocol.size());
+            if ((!widgetAvailable() && !refreshActivity()) ||
+                !packet.starts_with(state.session + " "))
+                return true;
+            packet.remove_prefix(state.session.size() + 1);
+            const auto separator = packet.find('\0');
+            if (separator == packet.npos || !validActivationToken(packet.substr(separator + 1)))
+                return true;
+            std::string action(packet.substr(0, separator));
+            if (validAction(action))
+                result.push_back(
+                    {std::string(packet.substr(separator + 1)), {}, std::move(action)});
+        } else if (auto activation = decode(packet))
+            result.push_back(std::move(*activation));
         return true;
     });
     return result;
 }
+
+const std::string &ProfileActivation::activityPath() const { return impl_->path; }
+
+bool ProfileActivation::refreshActivity() {
+    auto &state = *impl_;
+    if (!state.owner || state.path.empty())
+        return false;
+    const auto lease = readLease(state.lease);
+    if (!lease) {
+        if (!state.session.empty() && !widgetAvailable())
+            state.retire();
+        return false;
+    }
+    if (state.session.empty()) {
+        auto *id = g_uuid_string_random();
+        state.session = id;
+        g_free(id);
+    }
+    if (lease->session == state.session) {
+        if (!state.readyUntil)
+            state.previous.clear();
+        state.readyUntil = lease->expires;
+        return true;
+    }
+    if (widgetAvailable())
+        return true;
+    state.readyUntil = 0;
+    const nlohmann::json hello{{"v", 1},        {"session", state.session},
+                               {"total", 0},    {"unread", 0},
+                               {"mentions", 0}, {"chats", nlohmann::json::array()}};
+    publishActivity(hello.dump());
+    return false;
+}
+
+bool ProfileActivation::widgetAvailable() const { return impl_->readyUntil > g_get_real_time(); }
+
+const std::string &ProfileActivation::activitySession() const { return impl_->session; }
+
+bool ProfileActivation::needsActivity() const { return impl_->previous.empty(); }
+
+void ProfileActivation::publishActivity(std::string snapshot) {
+    auto &state = *impl_;
+    const auto now = Impl::Clock::now();
+    if (!state.owner || state.session.empty())
+        return;
+    if (!snapshot.empty() && state.previous != snapshot) {
+        if (snapshot.size() > activityLimit ||
+            !g_file_set_contents_full(state.path.c_str(), snapshot.data(), snapshot.size(),
+                                      G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr))
+            return state.retire();
+        state.previous = std::move(snapshot);
+    } else {
+        if (now - state.sent < 2s)
+            return;
+        if (utimensat(AT_FDCWD, state.path.c_str(), nullptr, AT_SYMLINK_NOFOLLOW) != 0)
+            return state.retire();
+    }
+    state.sent = now;
+}
+
+bool ProfileActivation::sendActivity(const std::string &session,
+                                     const DesktopActivation &activation) {
+    if (!g_uuid_string_is_valid(session.c_str()) || !validAction(activation.activity))
+        return false;
+    auto peer = impl_->connectProfile();
+    if (peer.value < 0)
+        return false;
+    std::string packet = std::string(activityProtocol) + session + " " + activation.activity;
+    packet += '\0';
+    if (validActivationToken(activation.token))
+        packet += activation.token;
+    return send(peer.value, packet.data(), packet.size(), MSG_NOSIGNAL) ==
+           static_cast<ssize_t>(packet.size());
+}
+
 } // namespace blast

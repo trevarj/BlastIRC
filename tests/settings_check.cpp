@@ -861,7 +861,7 @@ void settingsTreeControls() {
          "networks.authentication", "networks.identity", "networks.channels", "networks.actions",
          "networks.profile"},
         {"identities.saved", "identities.profile"},
-        {"data.releases", "data.local", "data.reset"},
+        {"data.desktop", "data.releases", "data.local", "data.reset"},
     }};
     const auto click = [&](Button &choice) {
         float x, y;

@@ -26,6 +26,7 @@ class ReleaseCheck {
 struct DesktopActivation {
     std::string token;
     std::vector<std::string> links;
+    std::string activity{};
 };
 
 class ProfileActivation {
@@ -34,6 +35,13 @@ class ProfileActivation {
     ~ProfileActivation();
     bool forward(const DesktopActivation &);
     std::vector<DesktopActivation> receive();
+    const std::string &activityPath() const;
+    bool sendActivity(const std::string &session, const DesktopActivation &);
+    bool refreshActivity();
+    bool widgetAvailable() const;
+    const std::string &activitySession() const;
+    bool needsActivity() const;
+    void publishActivity(std::string snapshot = {});
 
   private:
     struct Impl;

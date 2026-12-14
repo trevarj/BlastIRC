@@ -9148,10 +9148,13 @@ struct ApplicationRegression {
         app.model.servers = {server};
         app.model.settings.idleAwayMinutes = 1;
         app.model.settings.checkReleases = true;
+        app.model.settings.showTrayIcon = false;
+        app.model.settings.activityPreviews = true;
         app.storage_.saveSettings(app.model.settings);
         Model loaded;
         app.storage_.load(loaded);
         assert(loaded.settings.idleAwayMinutes == 1 && loaded.settings.checkReleases);
+        assert(!loaded.settings.showTrayIcon && loaded.settings.activityPreviews);
 
         app.action({"open-irc-link", server.name,
                     "irc://127.0.0.1:" + std::to_string(peer.port) + "/%23dock,#other", {}});

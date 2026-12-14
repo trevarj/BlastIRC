@@ -65,12 +65,20 @@ Use `nix build` to get `./result/bin/blastirc`. Run `nix run .#install-dev` to a
 ## Features
 
 - IRCv3 replies, reactions, typing, read markers, and server history where supported.
-- Search across networks, bookmark messages, and jump to a message from a desktop notification. Closing the window keeps you connected on desktops with a compatible system tray.
+- Search across networks, bookmark messages, and jump to a message from a desktop notification. Closing the window keeps you connected while a system tray or Blast Activity widget is available.
 - Emacs-style editing, configurable keys, and command, nick, and emoji completion. Press `Alt+X` to find buffers, settings, or commands. Use `messages:` to search history, or `Ctrl+X B` to switch chats.
 - Choose **Insert text…** from the composer menu or `Alt+X` to search Unicode by name or code point. Search `lenny` for variants or `ascii` for one-line art. The empty search shows your recently inserted characters and faces. Type `:shrug:`, `:lenny:`, or `:tableflip:` for inline face completion.
 - Bubble or traditional IRC layouts, separate interface and message fonts, and optional transparency and blur.
 - Per-chat notification rules, highlight words, and cross-network chat categories.
 - Review files before uploading, with metadata removal for supported images. Direct transfers support DCC and Secure DCC; both expose your IP and do not authenticate the peer.
+
+## Blast Activity for Noctalia
+
+Add `https://github.com/trevarj/BlastIRC` as a Noctalia plugin source, enable **Blast Activity**, and add `trev/blast-activity:strip` to the end of a bar. The widget needs `blastirc` on Noctalia’s `PATH` and uses the same XDG profile as a normal launch. It does not read the chat database.
+
+Hover to see active chats. Click an avatar to open that conversation, or click the badge to open BlastIRC. Right-click the badge or click **+N** for the chat list, next mention and Quit. For keyboard access, bind `noctalia msg panel-toggle trev/blast-activity:panel`. Hovering does not mark messages read. Whether the compositor grants focus depends on its activation policy; the bar does not supply a Wayland activation token.
+
+Under **Settings → Data & Storage → Desktop integration**, you can hide the separate system tray icon. Channel previews are off by default. When enabled, the widget can show up to three recent unread channel messages while logind reports the session active and unlocked. Direct messages share chat metadata and counts, never message text. If the last widget or tray host disappears while BlastIRC is hidden, the window reopens.
 
 ## Screenshots
 

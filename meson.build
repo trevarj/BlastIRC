@@ -204,6 +204,7 @@ executable('blastirc',
   'src/main.cpp',
   'src/platform/window.cpp',
   'src/platform/tray.cpp',
+  'src/platform/activity.cpp',
   'src/platform/desktop_services.cpp',
   'src/platform/capture.cpp',
   app_protocol_sources,
@@ -217,8 +218,8 @@ executable('blastirc',
 if get_option('tests')
   check_args = ['-UNDEBUG']
   desktop_services_check = executable('blastirc-desktop-services-check',
-    'tests/desktop_services_check.cpp', 'src/platform/desktop_services.cpp',
-    dependencies: [irc_dep, glib_dep, curl_dep, json_dep],
+    'tests/desktop_services_check.cpp', 'src/platform/desktop_services.cpp', 'src/platform/activity.cpp',
+    dependencies: [irc_dep, gio_dep, curl_dep, json_dep],
     cpp_args: check_args + app_cpp_args)
   test('desktop_services', desktop_services_check, timeout: 8)
   check_driver_options = get_option('optimization') in ['2', '3'] ? ['optimization=1'] : []

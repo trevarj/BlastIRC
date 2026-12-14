@@ -2580,6 +2580,85 @@ struct ApplicationRegression {
         assert(app.model.activeBuffer == parent.name + "/*server*");
         assert(app.clients_.size() == clients);
     }
+    static void sendDuringOtherChannelHistory() {
+        RenameDrainPeer peer;
+        Application app;
+        app.model = Model{};
+        app.model.now = 100;
+        app.lastSave_ = app.model.now;
+        app.model.settings.retentionDays = 0;
+        app.storage_.prune(app.model.settings);
+        app.model.settings.typingSend = false;
+        Identity identity;
+        identity.nick = "Me";
+        ServerConfig server;
+        server.name = "history-send";
+        server.host = "127.0.0.1";
+        server.port = peer.port;
+        server.tls = false;
+        app.model.servers = {server};
+        auto &client =
+            *app.clients_.emplace(server.name, std::make_unique<NetworkClient>(server, identity))
+                 .first->second;
+        client.start();
+        peer.accept();
+        peer.expect("CAP", {"LS", "302"});
+        constexpr auto caps = "batch draft/chathistory echo-message server-time";
+        peer.send(string(":server CAP * LS :") + caps);
+        peer.expect("NICK", {identity.nick});
+        peer.expect("USER", {identity.username, "0", "*", identity.realname});
+        peer.expect("CAP", {"REQ", caps});
+        peer.send(string(":server CAP Me ACK :") + caps);
+        peer.expect("CAP", {"END"});
+        peer.send(":server 001 Me :Welcome");
+        peer.send(":server 376 Me :End of MOTD");
+        const auto drain = [&] { app.drainClients(Application::EventClock::time_point::max()); };
+        peer.fence();
+        drain();
+        auto &room = app.buffer(server.name, "#ready");
+        auto &background = app.buffer(server.name, "#sync");
+        room.joined = background.joined = true;
+        app.model.activeBuffer = room.id;
+        HistoryRequest request;
+        request.initial = true;
+        app.enqueueHistory(background, request);
+        peer.expect("CHATHISTORY", {"LATEST", "#sync", "*", "50"});
+        peer.send(":server BATCH +sync chathistory #sync");
+        peer.send("@batch=sync;msgid=backlog;time=2026-11-01T00:00:00.000Z "
+                  ":Other!u@h PRIVMSG #sync :background history");
+        peer.fence();
+        drain();
+        assert(background.initialHistorySync == HistorySyncState::Loading &&
+               room.initialHistorySync == HistorySyncState::Idle);
+
+        peer.send(":server BATCH -sync");
+        peer.fence();
+        auto stagedHistoryEnd = client.poll();
+        assert(stagedHistoryEnd.size() == 1 && stagedHistoryEnd.front().type == "history_end");
+        app.clientEvents_.emplace(server.name,
+                                  Application::ClientEvents{std::move(stagedHistoryEnd)});
+        app.model.actions.push_back({"send", room.id, "send without waiting for history", {}});
+        app.tick(100, true);
+        peer.expect("PRIVMSG", {"#ready", "send without waiting for history"});
+        peer.fence();
+        if (room.messages.empty())
+            app.tick(100, true);
+        assert(room.messages.size() == 1 && room.messages.front().id.starts_with("local:") &&
+               room.messages.front().text == "send without waiting for history");
+        assert(background.initialHistorySync == HistorySyncState::Loading &&
+               !app.storage_.message(background.id, "backlog"));
+
+        peer.send("@msgid=send-echo;time=2026-11-01T00:00:01.000Z "
+                  ":Me!u@h PRIVMSG #ready :send without waiting for history");
+        peer.fence();
+        app.tick(100);
+        drain();
+        assert(room.messages.size() == 1 && room.messages.front().id == "send-echo" &&
+               room.messages.front().sendStatus == SendStatus::Confirmed);
+        assert(background.initialHistorySync == HistorySyncState::Idle &&
+               app.storage_.message(background.id, "backlog"));
+    }
+
     static void sendStatuses() {
         Application app;
         app.model = Model{};
@@ -9183,6 +9262,7 @@ struct ApplicationRegression {
         saturatedDiscoveryFailsSafely();
         discoveredLatestHistory();
         sojuReconnectCatalog();
+        sendDuringOtherChannelHistory();
         sendStatuses();
         metadataStartup();
         avatars();
@@ -9849,9 +9929,10 @@ int main() {
         blast::ApplicationRegression::userProfiles();
     else if (std::getenv("BLAST_TEST_SEARCH"))
         blast::ApplicationRegression::privateSojuSearch();
-    else if (std::getenv("BLAST_TEST_COMPOSER_WIRE"))
+    else if (std::getenv("BLAST_TEST_COMPOSER_WIRE")) {
+        blast::ApplicationRegression::sendDuringOtherChannelHistory();
         blast::ApplicationRegression::appOriginAfterSwitch();
-    else if (std::getenv("BLAST_TEST_CHANNELS")) {
+    } else if (std::getenv("BLAST_TEST_CHANNELS")) {
         blast::ApplicationRegression::appOriginAfterSwitch();
         blast::ApplicationRegression::unlabeledChannelToolsLifecycle("reopen-before-324");
         blast::ApplicationRegression::unlabeledChannelToolsLifecycle("closed-324-before-329");

@@ -313,15 +313,17 @@ bool Application::applyHistoryPage(HistoryPage &page, const Event &end) {
         touched.insert(event.id);
         touched.insert(event.reply);
     }
-    for (const auto &row : b->messages)
-        if (std::any_of(page.events.begin(), page.events.end(), [&](const auto &event) {
+    for (const auto &row : b->messages) {
+        const bool local = row.id.starts_with("local:") || row.id.starts_with("local-");
+        if ((local || !row.label.empty()) &&
+            std::any_of(page.events.begin(), page.events.end(), [&](const auto &event) {
                 return (!row.label.empty() && row.label == event.label) ||
-                       ((row.id.starts_with("local:") || row.id.starts_with("local-")) &&
-                        row.time == event.time &&
-                        fold(b->server, row.nick) == fold(b->server, event.nick) &&
-                        row.text == event.text && row.action == (event.type == "action"));
+                       (local && row.time == event.time && row.text == event.text &&
+                        row.action == (event.type == "action") &&
+                        fold(b->server, row.nick) == fold(b->server, event.nick));
             }))
             touched.insert(row.id);
+    }
     for (const auto &row : b->messages)
         if (touched.contains(row.id)) {
             replayBefore[row.storageSequence] =

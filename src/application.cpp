@@ -1401,6 +1401,8 @@ void Application::stopClient(string server) {
     if (c)
         c->stop();
     cancelHistorySession(server);
+    if (deferredHistoryEnd_ && deferredHistoryEnd_->server == server)
+        deferredHistoryEnd_.reset();
     if (auto batch = clientEvents_.extract(server)) {
         auto &pending = batch.mapped();
         for (; pending.next < pending.events.size(); ++pending.next)
@@ -3716,7 +3718,7 @@ bool Application::markRead(Buffer &b, bool includeStored, std::string_view throu
     return true;
 }
 void Application::clear(Buffer *b) {
-    if (!clientEvents_.empty()) {
+    if (deferredHistoryEnd_ || !clientEvents_.empty()) {
         const auto id = b ? b->id : string{};
         drainClients(EventClock::time_point::max());
         if (!id.empty() && !(b = findBuffer(id)))
@@ -6634,12 +6636,21 @@ void Application::reduceClientEvent(const Event &event) {
         report(error.what(), event.server);
     }
 }
-void Application::drainClients(EventClock::time_point deadline) {
-    bool polled = false;
+bool Application::drainClients(EventClock::time_point deadline, bool foreground) {
+    const auto replayDeferred = [&] {
+        Event end = std::move(*deferredHistoryEnd_);
+        deferredHistoryEnd_.reset();
+        reduceClientEvent(end);
+    };
+    bool polled = false, admitted = false;
     while (EventClock::now() < deadline) {
+        if (!foreground && deferredHistoryEnd_) {
+            replayDeferred();
+            continue;
+        }
         if (clientEvents_.empty()) {
             if (polled)
-                return;
+                break;
             polled = true;
             for (const auto &[server, connection] : clients_) {
                 auto incoming = connection->poll();
@@ -6647,17 +6658,48 @@ void Application::drainClients(EventClock::time_point deadline) {
                     clientEvents_.emplace(server, ClientEvents{std::move(incoming)});
             }
             if (clientEvents_.empty())
-                return;
+                break;
         }
         auto current = clientEvents_.begin();
         auto &batch = current->second;
+        const auto &next = batch.events[batch.next];
+        if (deferredHistoryEnd_) {
+            const auto submission = next.tags.find("submission");
+            const auto send =
+                submission != next.tags.end() && next.own && !next.history && flag(next, "pending")
+                    ? queuedSends_.find(submission->second)
+                    : queuedSends_.end();
+            const auto *room =
+                send != queuedSends_.end() ? findBuffer(send->second.buffer) : nullptr;
+            const auto page = historyPages_.find(historyOwner(*deferredHistoryEnd_));
+            if (!room || room->server != next.server || page == historyPages_.end() ||
+                page->second.buffer == room->id || page->second.buffer == model.activeBuffer) {
+                if (admitted && model.actions.empty())
+                    break;
+                replayDeferred();
+                continue;
+            }
+            admitted = true;
+        }
+        bool defer = false;
+        if (foreground && !deferredHistoryEnd_ && next.type == "history_end" &&
+            !next.tags.contains("error") && !flag(next, "cancelled")) {
+            const auto page = historyPages_.find(historyOwner(next));
+            defer = page != historyPages_.end() && !page->second.buffer.empty() &&
+                    page->second.buffer != model.activeBuffer &&
+                    page->second.request.direction != HistoryDirection::Around;
+        }
         Event event = std::move(batch.events[batch.next++]);
         if (batch.next == batch.events.size())
             clientEvents_.erase(current);
-        reduceClientEvent(event);
+        if (defer)
+            deferredHistoryEnd_ = std::move(event);
+        else
+            reduceClientEvent(event);
     }
+    return admitted;
 }
-void Application::tick(double now) {
+void Application::tick(double now, bool foreground) {
     model.effects.clear();
     model.now = now;
     auto &tools = model.channelTools;
@@ -6726,7 +6768,9 @@ void Application::tick(double now) {
             report("History: request timed out", server);
     }
     const auto eventDeadline = EventClock::now() + std::chrono::milliseconds(4);
-    drainClients(eventDeadline);
+    const bool carriedHistory = deferredHistoryEnd_.has_value();
+    foreground &= !std::exchange(deferredHistoryDue_, false);
+    bool admitted = drainClients(eventDeadline, foreground);
     dispatchActions();
     if (localResetInProgress_)
         return;
@@ -6737,8 +6781,9 @@ void Application::tick(double now) {
                 "No confirmation for " + network.firstChannel + ". Try again.";
             network.firstChannel.clear();
         }
-    // Drain local echoes already produced by the worker; later ticks collect the rest.
-    drainClients(eventDeadline);
+    if (!admitted)
+        admitted = drainClients(eventDeadline, foreground);
+    deferredHistoryDue_ = deferredHistoryEnd_.has_value() && (carriedHistory || admitted);
     scheduleHistory();
     updatePeers();
     updateAvatars();

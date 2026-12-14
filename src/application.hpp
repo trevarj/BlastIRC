@@ -36,7 +36,7 @@ class Application {
                                                               std::function<void()> sendReady = {});
     ~Application() noexcept;
     // Frame order: tick, Theme::update, Ui::update, Effects::draw.
-    void tick(double now);
+    void tick(double now, bool foreground = false);
     void preloadScrollback();
     bool save();
     Storage &storage() { return storage_; }
@@ -175,7 +175,9 @@ class Application {
         size_t next = 0;
     };
     map<string, ClientEvents> clientEvents_;
-    void drainClients(EventClock::time_point deadline);
+    std::optional<Event> deferredHistoryEnd_;
+    bool deferredHistoryDue_ = false;
+    bool drainClients(EventClock::time_point deadline, bool foreground = false);
     void reduceClientEvent(const Event &);
     void adoptSojuProfiles();
     void synchronizeSoju(const string &parent);

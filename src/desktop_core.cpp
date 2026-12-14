@@ -78,19 +78,21 @@ struct DesktopCore::Impl {
                     model.effects.clear();
                 }
             };
-            const auto tick = [&] {
+            const auto tick = [&](bool foreground) {
                 stashEffects();
                 nextTick = Clock::now() + tickInterval;
-                app->tick(now());
+                app->tick(now(), foreground);
             };
             for (;;) {
+                const bool publishingForeground = foreground && unpublished;
                 bool finishing, reconciling, shouldPreload, foregroundWork;
                 {
                     std::unique_lock lock(mutex);
-                    wake.wait_until(lock, nextTick, [&] {
-                        return stop.stop_requested() || reconcileRequested || foregroundPending ||
-                               (foreground && !update);
-                    });
+                    wake.wait_until(
+                        lock, publishingForeground ? Clock::time_point::max() : nextTick, [&] {
+                            return stop.stop_requested() || reconcileRequested ||
+                                   foregroundPending || (foreground && !update);
+                        });
                     finishing = stop.stop_requested();
                     reconciling = reconcileRequested && !finishing;
                     batch.swap(pending);
@@ -101,18 +103,18 @@ struct DesktopCore::Impl {
                     break;
 
                 const bool running = !finishing && !reconciling;
-                const bool tickDue = Clock::now() >= nextTick;
+                const bool tickDue = !publishingForeground && Clock::now() >= nextTick;
                 foreground |= foregroundWork;
                 if ((running && (tickDue || foregroundWork)) || !batch.empty()) {
                     for (auto &input : batch) {
                         acknowledged = input.revision;
                         projection.apply(model, std::move(input));
                         if (&input != &batch.back() && !model.actions.empty())
-                            tick();
+                            tick(foregroundWork);
                     }
                     batch.clear();
                     if (running || !model.actions.empty())
-                        tick();
+                        tick(foregroundWork);
                     unpublished = true;
                 }
                 if (finishing)

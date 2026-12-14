@@ -1194,8 +1194,8 @@ struct TranscriptView::Impl {
         struct FuseCheck {
             InputArea *area = nullptr;
             Node *clip = nullptr;
-            RectNode *ring = nullptr, *shortArm = nullptr, *longArm = nullptr;
-            std::array<Color, 2> ink, rim;
+            RectNode *arc = nullptr, *shortArm = nullptr, *longArm = nullptr;
+            std::array<Color, 2> ink;
             SendStatus status = SendStatus::None;
             double started = -1;
         } mark;
@@ -5673,28 +5673,26 @@ struct TranscriptView::Impl {
             area->setTooltip(description);
             mark.clip = area->addChild(std::make_unique<Node>());
             mark.clip->setPosition(inset, inset);
+            mark.clip->setSize(.73f * size, size);
             mark.clip->setClipChildren(true);
             mark.clip->setHitTestVisible(false);
-            mark.ring = rectangle(*mark.clip, 0, 0, size, size, {}, size * .5f);
+            mark.arc = rectangle(*mark.clip, 0, 0, size, size, {}, size * .5f);
             for (size_t i = 0; i < mark.ink.size(); ++i) {
                 if (i && (gutter || row.backdrop[0] == row.backdrop[1])) {
                     mark.ink[i] = mark.ink[0];
-                    mark.rim[i] = mark.rim[0];
                     continue;
                 }
                 const auto backdrop = row.backdrop[i];
                 const auto muted = row.metadataInk[i];
                 const float base = relativeLuminance(backdrop);
-                const auto dim = [&](float alpha) {
-                    for (; alpha < 1; alpha += .06f) {
-                        const float l = relativeLuminance(lerpColor(backdrop, muted, alpha));
-                        if (std::max(l, base) + .05f >= 3 * (std::min(l, base) + .05f))
-                            return withAlpha(muted, alpha);
+                mark.ink[i] = muted;
+                for (float alpha = .78f; alpha < 1; alpha += .06f) {
+                    const float l = relativeLuminance(lerpColor(backdrop, muted, alpha));
+                    if (std::max(l, base) + .05f >= 3 * (std::min(l, base) + .05f)) {
+                        mark.ink[i] = withAlpha(muted, alpha);
+                        break;
                     }
-                    return muted;
-                };
-                mark.ink[i] = dim(.78f);
-                mark.rim[i] = dim(.64f);
+                }
             }
             const float s = size / 12;
             const float radius = size * .065f;
@@ -5898,33 +5896,30 @@ struct TranscriptView::Impl {
         const auto &settings = model.settings;
         const bool full = settings.fx == FxLevel::Full;
         if (status != mark.status) {
-            const bool advance =
-                mark.status == SendStatus::Queued ||
-                (mark.status == SendStatus::Sent && status == SendStatus::Confirmed);
-            mark.started = advance && !entry.history ? model.now : -1;
+            if (status == SendStatus::Sent && mark.status == SendStatus::Queued && !entry.history)
+                mark.started = model.now;
             mark.status = status;
             mark.area->setTooltip(description);
         }
-        if (!inViewport || settings.reducedMotion || settings.fx == FxLevel::Off)
-            mark.started = -1;
         const bool queued = status == SendStatus::Queued;
-        const bool confirmed = status == SendStatus::Confirmed;
-        const double duration = !full ? .08 : confirmed ? .12 : .10;
+        if (queued || !inViewport || settings.reducedMotion || settings.fx == FxLevel::Off)
+            mark.started = -1;
+        const double duration = full ? .10 : .08;
         const float t = mark.started < 0 ? 1.f : float((model.now - mark.started) / duration);
         if (t >= 1)
             mark.started = -1;
-        const float size = mark.ring->width(), s = size / 12;
+        const float size = mark.arc->width(), s = size / 12;
         const auto ink = mark.ink[highlighted];
-        const float rim = queued ? .73f : confirmed ? fx::smooth(t) : 0;
-        mark.clip->setFrameSize(size * rim, size);
-        mark.clip->setOpacity(rim > 0 ? 1 : 0);
-        RoundedRectStyle ring{};
-        ring.fillMode = FillMode::None;
-        ring.radius = size * .5f;
-        ring.border = queued ? ink : mark.rim[highlighted];
-        ring.borderWidth = (queued ? .13f : .10f) * size;
-        mark.ring->setStyle(ring);
-        const float progress = queued ? 0 : confirmed ? 1 : .08f + .92f * fx::smooth(t);
+        mark.clip->setOpacity(queued ? 1 : 0);
+        if (queued) {
+            RoundedRectStyle arc{};
+            arc.fillMode = FillMode::None;
+            arc.radius = size * .5f;
+            arc.border = ink;
+            arc.borderWidth = .13f * size;
+            mark.arc->setStyle(arc);
+        }
+        const float progress = queued ? 0 : .08f + .92f * fx::smooth(t);
         const auto arm = [&](RectNode *stroke, float length, float amount, bool glint) {
             const float visible = std::clamp(amount, 0.f, 1.f);
             stroke->setFrameSize(stroke->height() + length * visible * s, stroke->height());

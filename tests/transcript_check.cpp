@@ -1697,13 +1697,14 @@ void bubbleDelivery(const Body &b, const blast::Message &message, float zoom) {
     assert(bool(status) == (queued || sent));
     if (!status)
         return;
-    const auto &arc = *status->children().front();
-    const auto *ring = find<RectNode>(*status);
-    assert(ring && ring->style().borderWidth > 0 && ring->style().border.a > 0);
-    if (queued)
-        assert(arc.opacity() == 1 && arc.width() > 0 && arc.width() < status->width());
-    if (message.sendStatus == blast::SendStatus::Sent)
-        near(arc.opacity(), 0);
+    const auto &clip = *status->children().front();
+    const auto *arc = find<RectNode>(*status);
+    assert(arc);
+    near(clip.opacity(), queued ? 1 : 0);
+    if (queued) {
+        assert(arc->style().borderWidth > 0 && arc->style().border.a > 0);
+        assert(clip.width() > 0 && clip.width() < arc->width());
+    }
     assert(status->children().size() == 3);
     near(status->children()[1]->opacity(), sent ? 1 : 0);
     if (queued)
@@ -1711,9 +1712,9 @@ void bubbleDelivery(const Body &b, const blast::Message &message, float zoom) {
     assert(status->acceptedButtons() == 0 && !status->focusable());
     near(status->width(), 12 * zoom);
     near(status->height(), 12 * zoom);
-    near(ring->width(), 10 * zoom);
-    near(arc.x() + ring->width() * .5f, status->width() * .5f);
-    near(arc.y() + ring->height() * .5f, status->height() * .5f);
+    near(arc->width(), 10 * zoom);
+    near(clip.x() + arc->width() * .5f, status->width() * .5f);
+    near(clip.y() + arc->height() * .5f, status->height() * .5f);
     auto *surface = bubbleSurface(b);
     assert(surface && surface->visible());
     assert(status->x() >= surface->x() - .02f &&
@@ -8256,18 +8257,18 @@ void fuseCheckHeaders(TranscriptTestRenderer &renderer) {
                 } else
                     near(bounds.x, end + 4);
                 assert(bounds.y + bounds.height < text.y);
-                const auto *ring = find<RectNode>(*mark);
+                const auto *arc = find<RectNode>(*mark);
                 const auto *arm = dynamic_cast<RectNode *>(mark->children()[1].get());
-                assert(ring && arm);
-                near(ring->style().borderWidth, status == SendStatus::Queued ? 1.3f : 1.f);
-                near(arm->height(), 1.3f);
+                assert(arc && arm);
+                const bool queued = status == SendStatus::Queued;
+                near(mark->children().front()->opacity(), queued ? 1 : 0);
+                near(queued ? arc->style().borderWidth : arm->height(), 1.3f);
+                const auto color = queued ? arc->style().border : arm->style().fill;
+                assert(color.a < 1.f);
                 const auto backdrop = themeConversationBackdrop();
-                for (auto color : {ring->style().border, arm->style().fill}) {
-                    assert(color.a < 1.f);
-                    const auto a = relativeLuminance(backdrop);
-                    const auto b = relativeLuminance(lerpColor(backdrop, color, color.a));
-                    assert((std::max(a, b) + .05f) / (std::min(a, b) + .05f) >= 3);
-                }
+                const auto a = relativeLuminance(backdrop);
+                const auto b = relativeLuminance(lerpColor(backdrop, color, color.a));
+                assert((std::max(a, b) + .05f) / (std::min(a, b) + .05f) >= 3);
             }
         }
 }
@@ -8322,8 +8323,14 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
             }
             return *mark;
         };
-        auto &historic = inspect("Earlier");
-        near(historic.children().front()->width(), 10);
+        const auto plainCheck = [](const InputArea &mark) {
+            near(mark.children().front()->opacity(), 0);
+            near(mark.children()[1]->opacity(), 1);
+            near(mark.children()[2]->opacity(), 1);
+            assert(static_cast<RectNode &>(*mark.children()[2]).style().fillMode !=
+                   FillMode::LinearGradient);
+        };
+        plainCheck(inspect("Earlier"));
         auto &live = buffer.messages.emplace_back(earlier);
         live.id = live.label = live.text = "Outgoing";
         live.history = false;
@@ -8361,17 +8368,18 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
         near(check(0).children()[2]->width(), partial);
         auto &written = check(.05);
         assert(written.children()[2]->width() > partial);
-        near(written.children().front()->opacity(), 0);
+        plainCheck(written);
         const auto finalArm = written.children()[2]->width();
-        near(check(2).children().front()->opacity(), 0);
+        plainCheck(check(2));
         live.id = "server-echo";
         live.sendStatus = SendStatus::Confirmed;
         ++buffer.messagesRevision;
-        near(check(0).children()[2]->width(), finalArm);
-        auto &closing = check(.06);
-        assert(closing.children().front()->width() > 0 &&
-               closing.children().front()->width() < diameter);
-        near(check(.07).children().front()->width(), diameter);
+        for (double elapsed : {0., .06, .07}) {
+            auto &echo = check(elapsed);
+            plainCheck(echo);
+            near(echo.children()[2]->width(), finalArm);
+            assert(std::get<std::string>(echo.tooltipContent()) == "Confirmed by IRC server");
+        }
         for (auto level : {FxLevel::Subtle, FxLevel::Off, FxLevel::Full}) {
             settings.fx = level;
             settings.reducedMotion = level == FxLevel::Full;
@@ -8385,16 +8393,7 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
             arrange();
             action.sendStatus = SendStatus::Confirmed;
             arrange();
-            auto &mark = inspect(action.text.c_str());
-            const auto &arc = *mark.children().front();
-            near(mark.children()[2]->opacity(), 1);
-            if (level == FxLevel::Subtle) {
-                assert(arc.width() < find<RectNode>(mark)->width());
-                model.now += .09;
-                arrange();
-            }
-            auto &settled = inspect(action.text.c_str());
-            near(settled.children().front()->width(), find<RectNode>(settled)->width());
+            plainCheck(inspect(action.text.c_str()));
         }
         if (layout == MessageLayout::Stacked) {
             settings.reducedMotion = false;
@@ -8409,16 +8408,16 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
             const LayoutRect tail{17, 23, width, 180};
             view.sync();
             view.arrange(renderer, tail);
-            near(inspect("FastEcho").children().front()->width(), 0);
+            plainCheck(inspect("FastEcho"));
             model.now += .13;
             view.sync();
-            near(inspect("FastEcho").children().front()->width(), diameter);
+            plainCheck(inspect("FastEcho"));
             assert(view.scrollToBoundary(false));
             view.arrange(renderer, {17, 23, width, 720});
             assert(!bodyText(view, "FastEcho"));
             assert(view.scrollToBoundary(true));
             view.arrange(renderer, tail);
-            near(inspect("FastEcho").children().front()->width(), diameter);
+            plainCheck(inspect("FastEcho"));
         }
     }
 }

@@ -65,8 +65,22 @@ std::string plain(std::string_view value, size_t limit) {
     return text;
 }
 
-std::vector<std::string> excerpts(const Model &model, const Buffer &buffer) {
+struct Excerpts {
     std::vector<std::string> lines;
+    std::vector<int64_t> times;
+};
+
+int64_t excerptTime(const Message &message) {
+    // Match the transcript: the normalized message timestamp takes precedence.
+    constexpr int64_t lastSecond = 253402300799; // End of year 9999.
+    if (message.timestamp > 0 && message.timestamp <= lastSecond)
+        return message.timestamp;
+    const auto parsed = irc::parseTimestampParts(message.time);
+    return parsed && parsed->seconds > 0 && parsed->seconds <= lastSecond ? parsed->seconds : 0;
+}
+
+Excerpts excerpts(const Model &model, const Buffer &buffer) {
+    Excerpts preview;
     int remaining = buffer.unread;
     for (auto it = buffer.messages.rbegin(); it != buffer.messages.rend() && remaining > 0; ++it) {
         const auto &m = *it;
@@ -82,12 +96,14 @@ std::vector<std::string> excerpts(const Model &model, const Buffer &buffer) {
         if (!m.liveChat || m.deleted || m.history || m.pending || m.nick.empty() ||
             !m.sourceBuffer.empty() || isFool(model, buffer.server, m.nick))
             continue;
-        lines.push_back(plain(m.nick, 36) + (m.action ? " " : ": ") + plain(m.text, 120));
-        if (lines.size() == 3)
+        preview.lines.push_back(plain(m.nick, 36) + (m.action ? " " : ": ") + plain(m.text, 120));
+        preview.times.push_back(excerptTime(m));
+        if (preview.lines.size() == 3)
             break;
     }
-    std::ranges::reverse(lines);
-    return lines;
+    std::ranges::reverse(preview.lines);
+    std::ranges::reverse(preview.times);
+    return preview;
 }
 } // namespace
 
@@ -166,21 +182,23 @@ std::string DesktopActivity::snapshot(const Model &model, const std::string &ses
         }
         const bool direct = buffer->kind == "query";
         const auto name = serverDisplayName(model, buffer->server);
-        auto lines = !direct && model.settings.activityPreviews && unlocked
-                         ? excerpts(model, *buffer)
-                         : std::vector<std::string>{};
+        auto preview = !direct && model.settings.activityPreviews && unlocked
+                           ? excerpts(model, *buffer)
+                           : Excerpts{};
         const auto &path = buffer->avatarPath;
         const bool cached = model.settings.avatars && path.starts_with('/') &&
                             path.size() <= 1024 &&
                             g_utf8_validate(path.c_str(), path.size(), nullptr);
-        const nlohmann::json row{{"id", id},
-                                 {"title", plain(buffer->target, 96)},
-                                 {"network", plain(name == "Network" ? buffer->server : name, 80)},
-                                 {"direct", direct},
-                                 {"unread", buffer->unread},
-                                 {"mentions", count},
-                                 {"lines", std::move(lines)},
-                                 {"avatar", cached ? path : ""}};
+        nlohmann::json row{{"id", id},
+                           {"title", plain(buffer->target, 96)},
+                           {"network", plain(name == "Network" ? buffer->server : name, 80)},
+                           {"direct", direct},
+                           {"unread", buffer->unread},
+                           {"mentions", count},
+                           {"lines", std::move(preview.lines)},
+                           {"avatar", cached ? path : ""}};
+        if (!preview.times.empty())
+            row["lineTimes"] = std::move(preview.times);
         const auto chat = row.dump();
         if (result.size() + chat.size() + 3 > 60 * 1024 || next.size() >= 128)
             break;

@@ -43,17 +43,37 @@ local function render()
         for i, line in ipairs(chat.lines) do
             -- Ordinary excerpts use "nick: text". Keep /me excerpts intact.
             local sender, body = string.match(line, "^([^%s:]+): (.*)$")
+            local stamp = chat.lineTimes and chat.lineTimes[i]
+            local clock = if stamp and stamp > 0 then ui.label({
+                text = noctalia.formatTime("%H:%M", stamp), fontSize = 11, color = "on_surface_variant",
+            }) else nil
             local message = {}
             if sender then
-                table.insert(message, ui.label({ text = sender, fontSize = 12, fontWeight = "semibold",
-                    color = "primary", maxWidth = 304, maxLines = 1 }))
+                local name = ui.label({ text = sender, fontSize = 12, fontWeight = "semibold",
+                    color = "primary", maxWidth = if clock then 254 else 304, maxLines = 1, flexGrow = 1 })
+                table.insert(message, if clock then ui.row({ gap = 8, align = "center" }, { name, clock }) else name)
+                table.insert(message, ui.label({ text = body, fontSize = 13, maxWidth = 304, maxLines = 3 }))
+            else
+                local action = ui.label({ text = line, fontSize = 13, flexGrow = 1,
+                    maxWidth = if clock then 254 else 304, maxLines = 3 })
+                table.insert(message, if clock then ui.row({ gap = 8 }, { action, clock }) else action)
             end
-            table.insert(message, ui.label({ text = body or line, fontSize = 13, maxWidth = 304, maxLines = 3 }))
             table.insert(children, ui.column({ key = tostring(i), gap = 2, paddingH = 8, paddingV = 4,
                 fill = "surface_container", radius = 6 }, message))
         end
     end
-    panel.render(ui.column({ gap = 6, align = "stretch" }, children))
+    panel.render(ui.column({ gap = 6, align = "stretch", onHover = "onPreviewHover" }, children))
+end
+
+function onPreviewHover(state)
+    if not request then return end
+    local active = noctalia.state.get("preview")
+    if not active or active.token ~= request.token then return end
+    if state == true or state == "true" then
+        noctalia.state.set("previewPointer", request.token)
+    elseif noctalia.state.get("previewPointer") == request.token then
+        noctalia.state.set("previewPointer", false)
+    end
 end
 
 function onOpen()
@@ -67,8 +87,10 @@ function onOpen()
 end
 
 function onClose()
+    if not request then return end
     local active = noctalia.state.get("preview")
-    if request and active and active.token == request.token then noctalia.state.set("preview", false) end
+    if active and active.token == request.token then noctalia.state.set("preview", false) end
+    if noctalia.state.get("previewPointer") == request.token then noctalia.state.set("previewPointer", false) end
     request = nil
 end
 

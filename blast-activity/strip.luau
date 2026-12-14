@@ -9,12 +9,13 @@ local group = if vertical then ui.column else ui.row
 local size = 22
 local path, previous, reading
 local nextLease, nextRead = 0, 0
-local previewAt, previewToken
+local previewAt, previewToken, previewId, previewLeaveAt
+local transferMs = 260
 local previewOwner = `{noctalia.nowMs()}:{math.random()}`
 local previewSequence = 0
 
 local function cancelPreview()
-    previewAt = nil
+    previewAt, previewId, previewLeaveAt = nil, nil, nil
     if not previewToken then return end
     local active = noctalia.state.get("preview")
     if active and active.token == previewToken then noctalia.state.set("preview", false) end
@@ -26,8 +27,8 @@ local function showPreview()
     if not chat or chat.direct or not activity.fresh(lastSeen) then return end
     previewSequence += 1
     local token = `{previewOwner}:{previewSequence}`
-    previewToken = token
     local id, session = chat.id, data.session
+    previewToken, previewId = token, id
     -- A regular panel shares Noctalia's transient slot. Do not displace a menu on hover.
     noctalia.runAsync({ "noctalia", "msg", "status" }, function(result)
         if previewToken ~= token or hovered ~= id or not data or data.session ~= session
@@ -41,12 +42,13 @@ local function showPreview()
 end
 
 local function showPanel()
+    if not data then return end
     cancelPreview()
     noctalia.togglePanel("trev/blast-activity:panel")
 end
 
 function onClick()
-    activity.run(data, "open")
+    if data then activity.run(data, "open") end
 end
 
 function onRightClick()
@@ -78,6 +80,7 @@ local function avatar(chat, opacity)
 end
 
 local function render()
+    if not data then return end
     local children = {}
     if seats and progress > 0 then
         local visible = 0
@@ -117,7 +120,7 @@ local function render()
 end
 
 local function schedule()
-    local ms = if motion then 16 elseif leaveAt or previewAt then 55 else 300
+    local ms = if motion then 16 elseif leaveAt or previewAt or previewLeaveAt then 55 else 300
     if interval == ms then return end
     interval = ms
     noctalia.setUpdateInterval(ms)
@@ -150,21 +153,42 @@ function onConfigChanged()
     end
 end
 
+noctalia.state.watch("previewPointer", function(pointer)
+    if not previewToken then return end
+    if pointer == previewToken then
+        previewLeaveAt, leaveAt = nil, nil
+    elseif hovered ~= previewId then
+        previewLeaveAt = noctalia.nowMs() + transferMs
+    end
+    schedule()
+end)
+
 function onHover(state, key)
     key = key or "strip"
     local before = hovered
     if state == true or state == "true" then
         if before ~= key then
-            cancelPreview()
             local chat = chats[key]
-            if chat and not chat.direct then previewAt = noctalia.nowMs() + 450 end
+            if key == previewId then
+                previewLeaveAt = nil
+            elseif chat or key == "more" then
+                cancelPreview()
+                if chat and not chat.direct then previewAt = noctalia.nowMs() + 450 end
+            end
         end
         hovered, leaveAt = key, nil
         if data and data.total > 0 then reveal(1) end
     elseif hovered == key then
-        cancelPreview()
         hovered = nil
-        if seats then leaveAt = noctalia.nowMs() + 220 end
+        local active = previewToken and noctalia.state.get("preview")
+        if active and active.token == previewToken then
+            if key == previewId and noctalia.state.get("previewPointer") ~= previewToken then
+                previewLeaveAt = noctalia.nowMs() + transferMs
+            end
+        else
+            cancelPreview()
+            if seats then leaveAt = noctalia.nowMs() + 220 end
+        end
     end
     schedule()
     if before ~= hovered and seats then render() end
@@ -178,11 +202,13 @@ end
 local function clear()
     if not data then return end
     cancelPreview()
-    data, lastSeen, seats, leaveAt, previous = nil, nil, nil, nil, nil
+    data, lastSeen, seats, hovered, leaveAt, previous = nil, nil, nil, nil, nil, nil
     progress, motion, chats = 0, nil, {}
     schedule()
+    barWidget.setVisible(false)
+    barWidget.clearTooltip()
+    noctalia.state.set("seen", 0)
     noctalia.state.set("activity", {})
-    updateBadge()
 end
 
 local function valid(frame)
@@ -196,6 +222,15 @@ local function valid(frame)
             or type(chat.avatar) ~= "string" or (chat.avatar ~= "" and string.sub(chat.avatar, 1, 1) ~= "/")
             or type(chat.lines) ~= "table" or #chat.lines > (if chat.direct then 0 else 3) then return false end
         for _, line in ipairs(chat.lines) do if type(line) ~= "string" then return false end end
+        if chat.lineTimes ~= nil then
+            if type(chat.lineTimes) ~= "table" or #chat.lineTimes ~= #chat.lines then return false end
+            for i = 1, #chat.lines do
+                local stamp = chat.lineTimes[i]
+                if type(stamp) ~= "number" or stamp < 0 or stamp > 253402300799 or stamp % 1 ~= 0 then
+                    return false
+                end
+            end
+        end
     end
     return true
 end
@@ -215,7 +250,8 @@ local function refresh(raw, stamp)
     if previous ~= raw then
         local frame = noctalia.json.decode(raw)
         if type(frame) ~= "table" or frame.v ~= 1 or not valid(frame) then return clear() end
-        local changed = not data or data.session ~= frame.session
+        local appeared = not data
+        local changed = appeared or data.session ~= frame.session
         data, previous = frame, raw
         if changed then
             cancelPreview()
@@ -236,6 +272,7 @@ local function refresh(raw, stamp)
             reveal(1)
         end
         updateBadge()
+        if appeared then barWidget.setVisible(true) end
     elseif lastSeen ~= stamp then
         lastSeen = stamp
         noctalia.state.set("seen", stamp)
@@ -249,6 +286,14 @@ function update()
         previewAt = nil
         schedule()
         showPreview()
+    end
+    if previewLeaveAt and now >= previewLeaveAt then
+        previewLeaveAt = nil
+        if hovered ~= previewId and noctalia.state.get("previewPointer") ~= previewToken then
+            cancelPreview()
+            if seats and not hovered then leaveAt = now end
+        end
+        schedule()
     end
     local redraw = dark ~= noctalia.isDarkMode()
     if redraw then dark = noctalia.isDarkMode() end
@@ -283,7 +328,7 @@ function update()
 end
 
 noctalia.setUpdateInterval(interval)
-updateBadge()
+barWidget.setVisible(false)
 noctalia.runAsync({ "blastirc", "--activity-path" }, function(result)
     if result.exitCode ~= 0 or result.stdoutTruncated or result.timedOut then return end
     path = string.match(result.stdout, "^(/[^%c]+)%s*$")

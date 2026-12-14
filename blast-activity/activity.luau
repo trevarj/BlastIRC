@@ -5,6 +5,14 @@ function activity.fresh(timestamp)
     return age >= 0 and age < 7000
 end
 
+function activity.logo(data, size)
+    local theme = if noctalia.isDarkMode() then "dark" else "light"
+    local state = if data and data.mentions > 0 then "mention"
+        elseif data and data.total > 0 then "unread" else "idle"
+    return ui.image({ key = "tray", path = `tray-{theme}-{state}.png`,
+        width = size, height = size, fit = "contain" })
+end
+
 function activity.summary(data)
     if not data then return "BlastIRC · Not connected" end
     if data.total == 0 and data.mentions == 0 then return "BlastIRC · No unread chats" end

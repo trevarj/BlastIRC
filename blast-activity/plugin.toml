@@ -12,7 +12,6 @@ dependencies = ["blastirc"]
 [[widget]]
 id = "strip"
 entry = "strip.luau"
-hover_highlight = false
 
 [[panel]]
 id = "panel"
@@ -21,3 +20,18 @@ width = 394
 height = "content"
 max_height = 490
 keyboard_focus = "exclusive"
+placement = "attached"
+position = "auto"
+open_near_click = true
+
+[[panel]]
+id = "preview"
+entry = "preview.luau"
+width = 366
+height = "content"
+max_height = 320
+placement = "floating"
+position = "auto"
+open_near_click = true
+dismiss_on_outside_click = false
+keyboard_focus = "none"

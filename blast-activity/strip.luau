@@ -1,10 +1,48 @@
 local activity = require("./activity.luau")
-local data, lastSeen, seats, leaveAt
+local data, lastSeen, seats, hovered, leaveAt
+local chats = {}
+local progress, motion, interval = 0, nil, 300
+local dark = noctalia.isDarkMode()
+local animation = noctalia.getSetting("shell.animation")
+local vertical = barWidget.isVertical()
+local group = if vertical then ui.column else ui.row
+local size = 22
 local path, previous, reading
 local nextLease, nextRead = 0, 0
-local panelId = "trev/blast-activity:panel"
+local previewAt, previewToken
+local previewOwner = `{noctalia.nowMs()}:{math.random()}`
+local previewSequence = 0
+
+local function cancelPreview()
+    previewAt = nil
+    if not previewToken then return end
+    local active = noctalia.state.get("preview")
+    if active and active.token == previewToken then noctalia.state.set("preview", false) end
+    previewToken = nil
+end
+
+local function showPreview()
+    local chat = chats[hovered]
+    if not chat or chat.direct or not activity.fresh(lastSeen) then return end
+    previewSequence += 1
+    local token = `{previewOwner}:{previewSequence}`
+    previewToken = token
+    local id, session = chat.id, data.session
+    -- A regular panel shares Noctalia's transient slot. Do not displace a menu on hover.
+    noctalia.runAsync({ "noctalia", "msg", "status" }, function(result)
+        if previewToken ~= token or hovered ~= id or not data or data.session ~= session
+            or not chats[id] or chats[id].direct or not activity.fresh(lastSeen)
+            or result.exitCode ~= 0 or result.stdoutTruncated or result.timedOut then return end
+        local status = noctalia.json.decode(result.stdout)
+        if type(status) ~= "table" or status.panelOpen ~= false or status.locked ~= false then return end
+        noctalia.state.set("preview", { token = token, session = session, id = id })
+        noctalia.togglePanel("trev/blast-activity:preview")
+    end)
+end
+
 local function showPanel()
-    noctalia.togglePanel(panelId)
+    cancelPreview()
+    noctalia.togglePanel("trev/blast-activity:panel")
 end
 
 function onClick()
@@ -15,13 +53,16 @@ function onRightClick()
     showPanel()
 end
 
-local function avatar(chat)
-    local tip = activity.title(chat)
-    if not chat.direct and #chat.lines > 0 then tip ..= "\n" .. table.concat(chat.lines, "\n") end
+local function avatar(chat, opacity)
     local props = {
-        key = chat.id, width = 23, height = 23, radius = 12, tooltip = tip,
-        onHover = "onHover", onClick = function() activity.run(data, chat.id) end,
-        border = if chat.mentions > 0 then "primary" else "outline_variant", borderWidth = 1,
+        key = chat.id, width = size, height = size, radius = size / 2,
+        tooltip = if chat.direct then activity.title(chat) else nil,
+        onHover = "onHover", onClick = function()
+            cancelPreview()
+            activity.run(data, chat.id)
+        end, opacity = opacity,
+        border = if hovered == chat.id or chat.mentions > 0 then "primary" else "outline_variant",
+        borderWidth = if hovered == chat.id then 2 else 1,
     }
     if chat.avatar ~= "" then
         props.path = chat.avatar
@@ -37,62 +78,111 @@ local function avatar(chat)
 end
 
 local function render()
-    local group = if barWidget.isVertical() then ui.column else ui.row
     local children = {}
-    if seats and data then
+    if seats and progress > 0 then
         local visible = 0
-        local byId = {}
-        for _, chat in ipairs(data.chats) do byId[chat.id] = chat end
         for i = #seats, 1, -1 do
-            local chat = byId[seats[i]]
-            if chat then
-                table.insert(children, avatar(chat))
-                visible += 1
+            local id = seats[i]
+            local chat = chats[id]
+            if chat then visible += 1 end
+            if chat and progress > 0.5 then
+                local opacity = math.clamp((progress - 0.45 - i * 0.05) * 3, 0, 1)
+                table.insert(children, avatar(chat, opacity))
             else
-                table.insert(children, ui.box({ key = seats[i], width = 23, height = 23 }))
+                table.insert(children, ui.box({ key = id, width = size, height = size }))
             end
         end
-        if data.total > visible then
-            table.insert(children, 1, ui.row({ key = "more", align = "center", paddingH = 2,
-                onClick = showPanel, onHover = "onHover", tooltip = "Show all unread chats" }, {
-                ui.label({ text = if data.total - visible > 99 then "99+" else `+{data.total - visible}`, fontSize = 11 }),
+        local extra = data.total - visible
+        if extra > 0 then
+            table.insert(children, 1, ui.row({ key = "more", width = size, height = size,
+                align = "center", justify = "center", opacity = math.clamp(progress * 3 - 2, 0, 1),
+                onClick = if progress > 2 / 3 then showPanel else nil, onHover = "onHover",
+                tooltip = "Show all unread chats" }, {
+                ui.label({ text = if extra > 99 then "99+" else `+{extra}`, fontSize = 11,
+                    color = if hovered == "more" then "primary" else nil }),
             }))
         end
     end
-    local badge = { ui.glyph({ name = "messages", size = 17 }) }
+    local badge = { activity.logo(data, 16) }
     if data and (data.total > 0 or data.mentions > 0) then
         local count = if data.mentions > 0 then data.mentions else data.total
-        local text = if count > 99 then "99+" else tostring(count)
-        table.insert(badge, ui.label({ text = if data.mentions > 0 then "@" .. text else text,
-            fontWeight = "bold", fontSize = 12, color = "primary" }))
+        local limit = if vertical and data.mentions > 0 then 9 else 99
+        local text = if count > limit then `{limit}+` else tostring(count)
+        table.insert(badge, ui.label({ key = "count", fontSize = if vertical then 11 else nil,
+            text = if data.mentions > 0 then "@" .. text else text }))
     end
-    table.insert(children, group({ key = "blast", align = "center", gap = 3,
+    table.insert(children, group({ key = "blast", align = "center", gap = 4,
         onHover = "onHover", tooltip = activity.summary(data) }, badge))
-    barWidget.render(group({ align = "center", gap = 5 }, children))
+    barWidget.render(group({ key = "strip", align = "center", gap = (size + 6) * progress - size }, children))
 end
 
-function onHover(state)
-    if state == true or state == "true" then
-        if leaveAt then
-            leaveAt = nil
-            noctalia.setUpdateInterval(300)
-        end
-        if seats or not data or data.total == 0 then return end
+local function schedule()
+    local ms = if motion then 16 elseif leaveAt or previewAt then 55 else 300
+    if interval == ms then return end
+    interval = ms
+    noctalia.setUpdateInterval(ms)
+end
+
+local function reveal(target)
+    if target == 1 and not seats then
         seats = {}
         for i = 1, math.min(3, #data.chats) do seats[i] = data.chats[i].id end
-        render()
-    elseif seats then
-        leaveAt = noctalia.nowMs() + 250
-        noctalia.setUpdateInterval(80)
     end
+    local speed = animation and animation.speed or 1
+    if not animation or animation.enabled == false or speed <= 0 or target == progress then
+        motion, progress = nil, target
+        if target == 0 then seats = nil end
+    elseif not motion or motion.target ~= target then
+        local duration = if target == 1 then 200 else 150
+        motion = { start = noctalia.nowMs(), from = progress, target = target,
+            duration = duration * math.abs(target - progress) / speed }
+    end
+    schedule()
+end
+
+function onConfigChanged()
+    animation = noctalia.getSetting("shell.animation")
+    if motion then
+        local target = motion.target
+        motion = nil
+        reveal(target)
+        render()
+    end
+end
+
+function onHover(state, key)
+    key = key or "strip"
+    local before = hovered
+    if state == true or state == "true" then
+        if before ~= key then
+            cancelPreview()
+            local chat = chats[key]
+            if chat and not chat.direct then previewAt = noctalia.nowMs() + 450 end
+        end
+        hovered, leaveAt = key, nil
+        if data and data.total > 0 then reveal(1) end
+    elseif hovered == key then
+        cancelPreview()
+        hovered = nil
+        if seats then leaveAt = noctalia.nowMs() + 220 end
+    end
+    schedule()
+    if before ~= hovered and seats then render() end
+end
+
+local function updateBadge()
+    barWidget.setTooltip(activity.summary(data) .. "\nClick to open BlastIRC · Right-click for actions")
+    render()
 end
 
 local function clear()
     if not data then return end
+    cancelPreview()
     data, lastSeen, seats, leaveAt, previous = nil, nil, nil, nil, nil
+    progress, motion, chats = 0, nil, {}
+    schedule()
     noctalia.state.set("activity", {})
-    noctalia.setUpdateInterval(300)
-    render()
+    updateBadge()
 end
 
 local function valid(frame)
@@ -126,13 +216,26 @@ local function refresh(raw, stamp)
         local frame = noctalia.json.decode(raw)
         if type(frame) ~= "table" or frame.v ~= 1 or not valid(frame) then return clear() end
         local changed = not data or data.session ~= frame.session
-        if changed or frame.total == 0 then seats = nil end
         data, previous = frame, raw
-        if changed then lease() end
+        if changed then
+            cancelPreview()
+            seats, motion, leaveAt, progress = nil, nil, nil, 0
+            lease()
+        end
         lastSeen = stamp
         noctalia.state.set("seen", stamp)
         noctalia.state.set("activity", data)
-        render()
+        chats = {}
+        for _, chat in ipairs(data.chats) do
+            chats[chat.id] = chat
+        end
+        if data.total == 0 then
+            leaveAt = nil
+            reveal(0)
+        elseif hovered then
+            reveal(1)
+        end
+        updateBadge()
     elseif lastSeen ~= stamp then
         lastSeen = stamp
         noctalia.state.set("seen", stamp)
@@ -142,11 +245,29 @@ end
 function update()
     local now = noctalia.nowMs()
     if data and not activity.fresh(lastSeen) then clear() end
-    if leaveAt and now >= leaveAt then
-        seats, leaveAt = nil, nil
-        noctalia.setUpdateInterval(300)
-        render()
+    if previewAt and now >= previewAt then
+        previewAt = nil
+        schedule()
+        showPreview()
     end
+    local redraw = dark ~= noctalia.isDarkMode()
+    if redraw then dark = noctalia.isDarkMode() end
+    if leaveAt and now >= leaveAt then
+        leaveAt = nil
+        reveal(0)
+        redraw = true
+    end
+    if motion then
+        local t = math.clamp((now - motion.start) / motion.duration, 0, 1)
+        progress = motion.target + (motion.from - motion.target) * (1 - t) ^ 3
+        if t >= 1 then
+            motion = nil
+            if progress == 0 then seats = nil end
+            schedule()
+        end
+        redraw = true
+    end
+    if redraw then render() end
     if not path then return end
     if now >= nextLease then lease() end
     if reading or now < nextRead then return end
@@ -161,8 +282,8 @@ function update()
     end
 end
 
-noctalia.setUpdateInterval(300)
-render()
+noctalia.setUpdateInterval(interval)
+updateBadge()
 noctalia.runAsync({ "blastirc", "--activity-path" }, function(result)
     if result.exitCode ~= 0 or result.stdoutTruncated or result.timedOut then return end
     path = string.match(result.stdout, "^(/[^%c]+)%s*$")

@@ -12,8 +12,13 @@ local function render()
     end
     local children = {
         ui.row({ align = "center", gap = 8 }, {
-            ui.glyph({ name = "messages", size = 18, color = "primary" }),
-            ui.label({ text = "Blast Activity", fontSize = 16, fontWeight = "bold", flexGrow = 1 }),
+            activity.logo(data, 20),
+            ui.button({ text = "Blast Activity", glyph = "external-link", fontSize = 16, glyphSize = 14,
+                variant = "ghost", controlSize = "sm", tooltip = "View the plugin on GitHub",
+                onClick = function()
+                    noctalia.runAsync({ "xdg-open", "https://github.com/trevarj/BlastIRC/tree/main/blast-activity" })
+                end }),
+            ui.spacer({ flexGrow = 1 }),
             ui.button({ glyph = "x", variant = "ghost", tooltip = "Close", onClick = function() panel.close() end }),
         }),
         ui.label({ text = activity.summary(data), color = "on_surface_variant" }),

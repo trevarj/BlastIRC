@@ -3,6 +3,7 @@ local data, lastSeen, seats, hovered, leaveAt
 local chats = {}
 local progress, motion, interval = 0, nil, 300
 local dark = noctalia.isDarkMode()
+local badgeFill, badgeInk
 local animation = noctalia.getSetting("shell.animation")
 local vertical = barWidget.isVertical()
 local group = if vertical then ui.column else ui.row
@@ -79,6 +80,46 @@ local function avatar(chat, opacity)
         color = if chat.mentions > 0 then "on_primary_container" else "on_surface" }) })
 end
 
+local function linearChannel(hex, start)
+    local srgb = tonumber(string.sub(hex, start, start + 1), 16) / 255
+    return if srgb <= 0.04045 then srgb / 12.92 else ((srgb + 0.055) / 1.055) ^ 2.4
+end
+
+local function badgePaletteChanged()
+    if not data or (data.total <= 0 and data.mentions <= 0) then return false end
+    local fill = noctalia.getColor(if data.mentions > 0 then "error" else "primary")
+    if fill == badgeFill then return false end
+    local luminance = 0.2126 * linearChannel(fill, 2) + 0.7152 * linearChannel(fill, 4)
+        + 0.0722 * linearChannel(fill, 6)
+    badgeFill = fill
+    badgeInk = if (luminance + 0.05) ^ 2 >= 0.0525 then "#000000" else "#ffffff"
+    return true
+end
+
+local function tray()
+    local logoSize, cellWidth, cellHeight = 16, 22, 24
+    local inset = (cellWidth - logoSize) / 2
+    local children = { ui.row({ height = cellHeight, paddingV = inset, align = "start" }, {
+        activity.logo(data, logoSize),
+    }) }
+    local mention = data.mentions > 0
+    local count = data.total
+    if mention or count > 0 then
+        local text = if mention then "@" elseif count > 99 then "99+" else tostring(count)
+        local wide = #text > 2
+        local diameter = if mention then 10 else 6 + 2 * #text
+        table.insert(children, ui.row({ key = "count", width = diameter,
+            height = diameter, radius = diameter / 2, align = "center", justify = "center",
+            translateY = if mention or wide then 0 else -2, fill = badgeFill }, {
+            ui.label({ text = text, fontSize = if mention then 9 elseif wide then 6 else 7,
+                fontWeight = "bold", baseline = "inkCentered", color = badgeInk }),
+        }))
+    end
+    return ui.row({ key = "blast", width = cellWidth, height = cellHeight,
+        paddingH = inset, gap = -logoSize - inset, align = "end",
+        onHover = "onHover", tooltip = activity.summary(data) }, children)
+end
+
 local function render()
     if not data then return end
     local children = {}
@@ -106,16 +147,7 @@ local function render()
             }))
         end
     end
-    local badge = { activity.logo(data, 16) }
-    if data and (data.total > 0 or data.mentions > 0) then
-        local count = if data.mentions > 0 then data.mentions else data.total
-        local limit = if vertical and data.mentions > 0 then 9 else 99
-        local text = if count > limit then `{limit}+` else tostring(count)
-        table.insert(badge, ui.label({ key = "count", fontSize = if vertical then 11 else nil,
-            text = if data.mentions > 0 then "@" .. text else text }))
-    end
-    table.insert(children, group({ key = "blast", align = "center", gap = 4,
-        onHover = "onHover", tooltip = activity.summary(data) }, badge))
+    table.insert(children, tray())
     barWidget.render(group({ key = "strip", align = "center", gap = (size + 6) * progress - size }, children))
 end
 
@@ -195,6 +227,7 @@ function onHover(state, key)
 end
 
 local function updateBadge()
+    badgePaletteChanged()
     barWidget.setTooltip(activity.summary(data) .. "\nClick to open BlastIRC · Right-click for actions")
     render()
 end
@@ -309,8 +342,9 @@ function update()
         end
         schedule()
     end
-    local redraw = dark ~= noctalia.isDarkMode()
-    if redraw then dark = noctalia.isDarkMode() end
+    local nextDark = noctalia.isDarkMode()
+    local redraw = badgePaletteChanged() or dark ~= nextDark
+    dark = nextDark
     if leaveAt and now >= leaveAt then
         leaveAt = nil
         reveal(0)

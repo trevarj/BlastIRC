@@ -25,11 +25,20 @@ function activity.title(chat)
     return text
 end
 
-function activity.run(data, action)
+local function executable()
+    local path = noctalia.getConfig("executable")
+    return if type(path) == "string" and string.sub(path, 1, 1) == "/" then path else "blastirc"
+end
+
+function activity.path(callback)
+    return noctalia.runAsync({ executable(), "--activity-path" }, callback)
+end
+
+function activity.run(data, action, callback)
     if not data then
-        return action == "open" and noctalia.runAsync({ "blastirc" })
+        return action == "open" and noctalia.runAsync({ executable() }, callback)
     end
-    return noctalia.runAsync({ "blastirc", "--activity-action", data.session, action })
+    return noctalia.runAsync({ executable(), "--activity-action", data.session, action }, callback)
 end
 
 return activity

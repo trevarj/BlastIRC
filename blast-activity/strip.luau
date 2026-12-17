@@ -418,7 +418,7 @@ end
 
 noctalia.setUpdateInterval(interval)
 barWidget.setVisible(false)
-noctalia.runAsync({ "blastirc", "--activity-path" }, function(result)
+activity.path(function(result)
     if result.exitCode ~= 0 or result.stdoutTruncated or result.timedOut then return end
     path = string.match(result.stdout, "^(/[^%c]+)%s*$")
     if path then update() end

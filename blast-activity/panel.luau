@@ -45,7 +45,7 @@ local function confirmReadAll()
         pending, notice = nil, "Could not send Mark all as read to BlastIRC."
         render()
     end
-    if not noctalia.runAsync({ "blastirc", "--activity-action", request.session, "read-all" }, function(result)
+    if not activity.run(request, "read-all", function(result)
         if result.exitCode ~= 0 or result.timedOut then failed() end
     end) then
         failed()

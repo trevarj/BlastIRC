@@ -9,6 +9,13 @@ description = "Unread chats, mentions and optional channel previews from BlastIR
 tags = ["irc", "chat", "notifications"]
 dependencies = ["blastirc"]
 
+[[setting]]
+key = "executable"
+type = "string"
+label_key = "settings.executable.label"
+default = ""
+advanced = true
+
 [[widget]]
 id = "strip"
 entry = "strip.luau"

@@ -54,7 +54,7 @@ From the checkout:
 nix run .
 ```
 
-Use `nix build` to get `./result/bin/blastirc`. Run `nix run .#install-dev` to add a launcher that rebuilds from the checkout when opened. It shares the main profile, so quit the regular instance first. Rerun the installer after changing the flake or lockfile.
+Use `nix build` to get `./result/bin/blastirc`. Run `nix run .#install-dev` to build the checkout and install the **BlastIRC (Dev)** desktop launcher and `blastirc` in `$XDG_BIN_HOME` (default `~/.local/bin`). If Noctalia 5.8 or later is installed, it also enables the local Blast Activity widget on an existing bar, immediately if Noctalia is running or on its next start. If Noctalia is absent, only the app is installed. The installer leaves Noctalia’s declarative config untouched and stores the placement in its writable settings. The launcher rebuilds from the checkout when opened, and the widget loads its scripts directly from that checkout. The dev app shares the main profile, so quit any regular instance first. Rerun the installer after changing the flake or lockfile.
 
 ## Connect
 
@@ -74,7 +74,7 @@ Use `nix build` to get `./result/bin/blastirc`. Run `nix run .#install-dev` to a
 
 ## Blast Activity for Noctalia
 
-Add `https://github.com/trevarj/BlastIRC` as a Noctalia plugin source, enable **Blast Activity**, and add `trev/blast-activity:strip` to the end of a bar. The widget needs `blastirc` on Noctalia’s `PATH` and uses the same XDG profile as a normal launch. It does not read the chat database.
+If you use `nix run .#install-dev`, no separate plugin source or bar setup is needed. For a packaged BlastIRC, add `https://github.com/trevarj/BlastIRC` as a Noctalia plugin source, enable **Blast Activity**, and add `trev/blast-activity:strip` to the end of a bar. The plugin uses `blastirc` on Noctalia’s `PATH` unless an absolute executable is set in its advanced settings. It uses the normal XDG profile and does not read the chat database.
 
 Blast Activity stays visible while BlastIRC is running, even in the background; when it is hidden because BlastIRC has quit, start BlastIRC with your usual launcher. Hover to see active chats. Click an avatar to open that conversation, or click the badge to bring BlastIRC forward. Right-click the badge or click **+N** for the chat list, next mention and Quit. Click the double-check icon in the expanded strip or choose **Mark all as read** in the actions panel to confirm marking chats read on all networks in the current profile, including DMs, muted and archived chats, without focusing BlastIRC. For keyboard access, bind `noctalia msg panel-toggle trev/blast-activity:panel`. Hovering does not mark messages read. Whether the compositor grants focus when opening BlastIRC depends on its activation policy; the bar does not supply a Wayland activation token.
 

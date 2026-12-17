@@ -6,6 +6,7 @@
 #include "../render/graphics.hpp"
 #include "../theme/theme.hpp"
 #include "channel_avatar.hpp"
+#include "chat_games.hpp"
 #include "foundry_avatar.hpp"
 #include "irc_format.hpp"
 #include "logic.hpp"
@@ -30,13 +31,16 @@
 #include <optional>
 #include <render/animation/animation_manager.h>
 #include <render/animation/motion_service.h>
+#include <render/core/image_decoder.h>
 #include <render/core/renderer.h>
 #include <render/scene/input_area.h>
 #include <render/scene/input_dispatcher.h>
 #include <render/scene/rect_node.h>
 #include <render/scene/text_node.h>
+#include <span>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <ui/controls/box.h>
 #include <ui/controls/button.h>
 #include <ui/controls/glyph.h>
 #include <ui/controls/image.h>
@@ -806,6 +810,10 @@ struct Geometry {
     bool conversation = false, channel = false, inlineChannel = false, reading = false;
     bool bubbles = false, avatars = false, timestamps = false, tight = false;
     std::string key;
+    size_t presentationLength = 0;
+    std::string_view presentation() const {
+        return std::string_view(key).substr(0, presentationLength);
+    }
     bool groupsByMinute() const { return conversation && !inlineChannel; }
     bool dense() const { return !bubbles; }
     float spacing(bool presence) const { return presence ? 0 : messageSpacing; }
@@ -1071,6 +1079,8 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
         result.key += "|" + network->second.caseMapping + "|" + network->second.nick;
     for (const auto &[nick, color] : model.settings.nickColors)
         result.key += "|" + std::to_string(nick.size()) + ":" + nick + color;
+    // Roster changes can re-annotate the live chat, but don't change a frozen course.
+    result.presentationLength = result.key.size();
     for (const auto &nick : buffer.nicks)
         result.key += "|" + std::to_string(nick.name.size()) + ":" + nick.name;
     return result;
@@ -1145,6 +1155,12 @@ struct TranscriptView::Impl {
         };
         std::vector<Reaction> reactions;
     };
+    using ArrivalClock = std::chrono::steady_clock;
+    struct FurnaceArrival {
+        std::uint64_t identity;
+        std::size_t hint;
+        ArrivalClock::time_point deadline;
+    };
     struct Cache {
         std::vector<Row> rows;
         std::unordered_map<std::string, size_t> keys, ids;
@@ -1181,6 +1197,7 @@ struct TranscriptView::Impl {
         std::vector<size_t> materialized;
         std::vector<size_t> prepared;
         std::vector<size_t> arrivals;
+        std::vector<FurnaceArrival> furnaceArrivals;
         std::unordered_map<std::string, double> reactionTimes;
         std::vector<bool> smartEligible;
         std::unordered_map<std::string, std::deque<int64_t>> smartActivity;
@@ -1211,8 +1228,10 @@ struct TranscriptView::Impl {
         std::vector<std::pair<Label *, std::array<Color, 2>>> labelInk;
         TextNode *channelTime = nullptr;
         TextNode *bubbleTime = nullptr;
-        RectNode *nickChip = nullptr;
-        Label *nickChipText = nullptr;
+        RectNode *nickChip = nullptr, *mentionRail = nullptr;
+        Label *nickChipText = nullptr, *mentionMarker = nullptr;
+        Label *quoteAuthor = nullptr, *quoteExcerpt = nullptr;
+        RectNode *quoteCard = nullptr, *quoteRail = nullptr;
         Glyph *friendBadge = nullptr;
         Image *actionMarker = nullptr;
         bool avatarSprite = false;
@@ -1297,12 +1316,21 @@ struct TranscriptView::Impl {
     TranscriptView &view;
     Model &model;
     PaneState &pane;
+    FurnaceSurface *game = nullptr;
+    FurnaceSessions *gameBank = nullptr;
+    Node *gameHud = nullptr;
+    std::function<void(bool)> gameLeave;
+    bool gamePresent = false, gameWindowActive = false;
+    Node *chatLayer = nullptr;
+    std::vector<MessageSelectionRect> gameCells;
     TextClipboard &clipboard;
     UiCommand command;
     FocusPane focus;
     ScrollView *scroll = nullptr;
     Scrollbar *historyScrollbar = nullptr;
     Timer scrollbarIdle;
+    Timer furnacePreviewWait;
+    std::optional<ArrivalClock::time_point> furnaceDeadline;
     AnimationManager::Id scrollbarFade = 0;
     bool scrollbarCaptured = false, scrollbarActivity = false, focusScrollActivity = false;
     Node *canvas = nullptr;
@@ -1562,6 +1590,7 @@ struct TranscriptView::Impl {
         composerFocusKey = "composer:" + std::to_string(pane.id) + ":input";
         view.setClipChildren(true);
         view.setFlexGrow(1);
+        chatLayer = view.addChild(std::make_unique<Node>());
         auto scroller = std::make_unique<ScrollView>();
         scroll = scroller.get();
         scroll->setViewportPaddingH(0);
@@ -1618,7 +1647,7 @@ struct TranscriptView::Impl {
         scroll->content()->setGap(0);
         scroll->content()->setPadding(0);
         scroll->content()->addChild(std::move(body));
-        view.addChild(std::move(scroller));
+        chatLayer->addChild(std::move(scroller));
         auto keyArea = std::make_unique<InputArea>();
         keys = keyArea.get();
         keys->setFocusable(true);
@@ -1713,7 +1742,7 @@ struct TranscriptView::Impl {
         listScroll->setReserveScrollbarGutter(true);
         typingList->addChild(std::move(listScroll));
         preserveTypingFocus(*typingListScroll);
-        view.addChild(std::move(list));
+        chatLayer->addChild(std::move(list));
         auto footer = std::make_unique<InputArea>();
         footer->setFocusable(false);
         footer->setFocusOnPointerPress(false);
@@ -1753,7 +1782,7 @@ struct TranscriptView::Impl {
         });
         mentionFooter->addChild(std::move(count));
         newerMention = arrow("↓", ":mention-newer", 1);
-        view.addChild(std::move(footer));
+        chatLayer->addChild(std::move(footer));
         auto jump = std::make_unique<Button>();
         unseen = jump.get();
         unseen->inputArea()->setFocusOnPointerPress(false);
@@ -1768,7 +1797,7 @@ struct TranscriptView::Impl {
         });
         unseen->setZIndex(10);
         unseen->setVisible(false);
-        view.addChild(std::move(jump));
+        chatLayer->addChild(std::move(jump));
     }
     ~Impl() {
         resetScrollbar();
@@ -2261,6 +2290,546 @@ struct TranscriptView::Impl {
                                    fragment.font, 0, true);
         selectionScratch.reserve(fragment.displayEnd - fragment.displayBegin + 2);
         fragment.selectionReady = true;
+    }
+    struct GameRow {
+        const Slot &slot;
+        games::Point origin;
+        Renderer &renderer;
+        FurnaceGame mode;
+        std::uint64_t messageId;
+        std::size_t firstSupport;
+        using Kind = games::SupportKind;
+
+        // The row is placed by the native scroller. Ignore transient entrance transforms
+        // on content itself; the nodes below it are all positioned by layout.
+        LayoutRect bounds(const Node *node) const {
+            LayoutRect box{origin.x, origin.y, node->width(), node->height()};
+            for (; node != slot.content && node != slot.decorations; node = node->parent()) {
+                box.x += node->x();
+                box.y += node->y();
+            }
+            return box;
+        }
+
+        FurnaceRun ink(const TextNode &text, Color color, bool measure = true) const {
+            const auto box = bounds(&text);
+            FurnaceRun run{text.text(),
+                           text.font(),
+                           {box.x, box.y},
+                           text.fontSize(),
+                           color,
+                           text.maxWidth(),
+                           text.maxLines(),
+                           text.textAlign(),
+                           text.ellipsize(),
+                           text.useMarkup(),
+                           text.inkCenterY()};
+            if (measure) {
+                const auto m = renderer.measureText(
+                    text.text(), text.fontSize(), text.font(), text.maxWidth(), text.maxLines(),
+                    text.textAlign(), text.ellipsize(), text.useMarkup());
+                const float baseline =
+                    box.y +
+                    (text.inkCenterY() ? *text.inkCenterY() - (m.inkTop + m.inkBottom) * .5f : 0);
+                run.extent = {box.x + m.inkLeft, baseline + m.inkTop, m.inkRight - m.inkLeft,
+                              m.inkBottom - m.inkTop};
+            }
+            for (auto *parent = text.parent(); parent != slot.content && parent != slot.decorations;
+                 parent = parent->parent())
+                if (parent->clipChildren()) {
+                    run.clip = bounds(parent);
+                    break;
+                }
+            return run;
+        }
+
+        void support(FurnaceSnapshot &scene, Kind kind, LayoutRect box,
+                     const std::optional<LayoutRect> &clip = {}) const {
+            if (mode != FurnaceGame::FuseClimb || kind == Kind::None)
+                return;
+            if (clip) {
+                const auto x = std::max(box.x, clip->x), y = std::max(box.y, clip->y);
+                box = {x, y, std::min(box.x + box.width, clip->x + clip->width) - x,
+                       std::min(box.y + box.height, clip->y + clip->height) - y};
+            }
+            if (box.width <= 0 || box.height <= 0 || box.x >= scene.width ||
+                box.x + box.width <= 0 || box.y < 0 || box.y >= scene.height)
+                return;
+            // Each physical piece, including each reaction, needs its own one-shot identity.
+            const auto part = scene.supports.size() - firstSupport + 1;
+            const auto id = messageId + part * 0x9e3779b97f4a7c15ULL;
+            scene.supports.push_back(
+                {{box.x, box.y, box.width, box.height}, std::max<std::uint64_t>(1, id), kind});
+        }
+
+        void fixedInk(FurnaceSnapshot &scene, const TextNode &text, Color color, Kind kind) const {
+            auto run = ink(text, color);
+            if (kind == Kind::Separator &&
+                (run.extent.y + run.extent.height <= 0 || run.extent.y >= scene.height))
+                return;
+            if (color.a > 0)
+                support(scene, kind, run.extent, run.clip);
+            scene.runs.push_back(std::move(run));
+        }
+
+        void labelInk(FurnaceSnapshot &scene, const Label *label, std::optional<Color> color = {},
+                      Kind kind = Kind::None) const {
+            if (label && label->visible())
+                for (const auto &child : label->children())
+                    if (const auto *text = dynamic_cast<const TextNode *>(child.get());
+                        text && text->visible())
+                        fixedInk(scene, *text, color.value_or(text->color()), kind);
+        }
+        struct Preview {
+            FurnacePlate plate;
+            std::uint64_t revision;
+        };
+        std::optional<Preview> preview(FurnaceSnapshot &scene, std::uint64_t identity) const {
+            if (!slot.preview || !slot.preview->visible())
+                return {};
+            const auto cardBox = bounds(slot.preview);
+            if (cardBox.y + cardBox.height <= 0 || cardBox.y >= scene.height)
+                return {};
+            const auto card =
+                slot.preview->loadedPaint(FurnaceSnapshot::maxPreviewBytes - scene.previewBytes);
+            if (!card)
+                return {};
+            const auto plate = bounds(card->backing);
+            const auto image = bounds(card->image);
+            auto inkBounds = image;
+            if (!card->cover) {
+                const auto &r = *card->still;
+                const float fit = std::min(image.width / r.width, image.height / r.height);
+                inkBounds.width = r.width * fit;
+                inkBounds.height = r.height * fit;
+                inkBounds.x += (image.width - inkBounds.width) * .5f;
+                inkBounds.y += (image.height - inkBounds.height) * .5f;
+            }
+            scene.previewBytes += card->still->pixels.size();
+            labelInk(scene, card->site);
+            labelInk(scene, card->caption);
+            return Preview{{plate, card->backing->style(),
+                            FurnacePreview{identity, image, card->still, card->radius, card->cover},
+                            inkBounds},
+                           card->revision};
+        }
+        void chrome(FurnaceSnapshot &scene, const Row &row, const Message &entry, const Geometry &g,
+                    bool quoteVisible, std::optional<LayoutRect> previewCoverage) const {
+            const auto plate = [&](LayoutRect box, const RoundedRectStyle &style, Kind kind) {
+                if (style.fill.a <= 0 && (style.borderWidth <= 0 || style.border.a <= 0))
+                    return false;
+                scene.plates.push_back({box, style});
+                if (kind == Kind::Bubble) {
+                    scene.plates.back().collision = previewCoverage;
+                    // The painted rim is a ledge, not a wall in front of the message.
+                    box.x += style.radius.tl;
+                    box.width -= style.radius.tl + style.radius.tr;
+                    box.height = std::min(box.height, 2 * g.scale);
+                }
+                support(scene, kind, box);
+                return true;
+            };
+            if (slot.material->visible()) {
+                const auto box = bounds(slot.material);
+                RoundedRectStyle style{};
+                style.fill = themeSurfaceFill(themeMessageBackground(entry.own, false, false));
+                style.radius =
+                    std::min({themeBubbleRadius() * .75f, box.width * .5f, box.height * .5f});
+                style.border = withAlpha(themeColor("outline_variant"), .3f);
+                style.borderWidth = g.scale;
+                plate(box, style, Kind::Bubble);
+            }
+            if (slot.dense && slot.dense->visible()) {
+                auto style = slot.dense->style();
+                style.fill = denseBackground(entry, false);
+                if (style.fill.a > 0) {
+                    auto box = bounds(slot.material);
+                    if (!g.bubbles && !entry.presence)
+                        box.width = row.selectionWidth;
+                    style.radius = std::min({g.cornerRadius, box.width * .5f, box.height * .5f});
+                    plate(box, style, Kind::Bubble);
+                }
+            }
+            if (slot.nickChip && slot.nickChip->visible())
+                plate(bounds(slot.nickChip), slot.nickChip->style(), Kind::Author);
+            if (quoteVisible && slot.quoteCard && slot.quoteCard->visible()) {
+                plate(bounds(slot.quoteCard), slot.quoteCard->style(), Kind::Quote);
+                if (slot.quoteRail && slot.quoteRail->visible())
+                    plate(bounds(slot.quoteRail), slot.quoteRail->style(), Kind::None);
+            }
+            if (slot.avatarBackground && slot.avatarBackground->visible()) {
+                const auto box = bounds(slot.avatarBackground);
+                const auto &style = slot.avatarBackground->style();
+                const bool ring = slot.avatarSprite && entry.own && !entry.action && g.channel &&
+                                  !g.inlineChannel;
+                FurnaceAvatar avatar{
+                    box,
+                    entry.nick,
+                    slot.avatarColor,
+                    style.radius.tl,
+                    ring ? g.scale : 0,
+                    themePairedForeground(scene.backdrop, themeForegroundColor("primary")),
+                    messageId,
+                    style};
+                if (!slot.avatarSprite && slot.avatarInitial && slot.avatarInitial->visible())
+                    avatar.initials = ink(*slot.avatarInitial, slot.avatarColor);
+                if (slot.avatarSprite || avatar.initials)
+                    scene.avatars.push_back(std::move(avatar));
+                else
+                    plate(box, style, Kind::Avatar);
+            }
+            labelInk(scene, slot.nickChipText);
+            Color authorInk = slot.avatarColor;
+            for (const auto &[label, colors] : slot.labelInk) {
+                const bool quote = label == slot.quoteAuthor || label == slot.quoteExcerpt;
+                if (quote && !quoteVisible)
+                    continue;
+                if (label == slot.leadingNick)
+                    authorInk = colors[0];
+                const bool clock = g.dense() && !g.channel && label != slot.leadingNick &&
+                                   row.showClock && label->text() == row.clockLabel;
+                labelInk(scene, label, colors[0],
+                         quote   ? Kind::None
+                         : clock ? Kind::Clock
+                                 : Kind::Author);
+            }
+            for (const auto &reaction : slot.reactions) {
+                const auto *button = reaction.button;
+                if (!button->visible())
+                    continue;
+                bool backed = false;
+                for (const auto &child : button->children())
+                    if (const auto *box = dynamic_cast<const RectNode *>(child.get());
+                        box && box->visible())
+                        backed |= plate(bounds(box), box->style(), Kind::Reaction);
+                labelInk(scene, button->label(), button->foregroundColor(),
+                         backed ? Kind::None : Kind::Reaction);
+            }
+            for (const auto *clock : {slot.channelTime, slot.bubbleTime})
+                if (clock && clock->visible())
+                    fixedInk(scene, *clock, row.metadataInk[0], Kind::Clock);
+
+            if (mode != FurnaceGame::FuseClimb)
+                return;
+            if (slot.mentionRail && slot.mentionRail->visible()) {
+                plate(bounds(slot.mentionRail), slot.mentionRail->style(), Kind::None);
+                labelInk(scene, slot.mentionMarker, {}, Kind::Separator);
+            }
+            const auto &check = slot.mark;
+            if (entry.own && check.area && check.area->visible() && check.started < 0 &&
+                check.status == entry.sendStatus &&
+                (check.status == SendStatus::Sent || check.status == SendStatus::Confirmed)) {
+                for (const auto *arm : {check.shortArm, check.longArm}) {
+                    if (!arm->visible() || arm->opacity() <= 0)
+                        continue;
+                    auto style = arm->style();
+                    style.fill = check.ink[0];
+                    scene.marks.push_back({bounds(arm),
+                                           style,
+                                           arm->rotation(),
+                                           {arm->transformOriginX(), arm->transformOriginY()}});
+                }
+            }
+            const auto badge = [&](const Node *node, Color tint, FurnaceMark::Kind kind) {
+                FurnaceMark mark{bounds(node), {}};
+                mark.kind = kind;
+                mark.style.fill = tint;
+                for (auto *parent = node->parent(); parent != slot.content;
+                     parent = parent->parent())
+                    if (parent->clipChildren()) {
+                        mark.clip = bounds(parent);
+                        break;
+                    }
+                if (!slot.nickChip)
+                    support(scene, Kind::Author, mark.bounds, mark.clip);
+                scene.marks.push_back(mark);
+            };
+            if (slot.actionMarker && slot.actionMarker->visible() && slot.actionMarker->hasImage())
+                badge(slot.actionMarker, authorInk, FurnaceMark::Kind::Action);
+            if (slot.friendBadge && slot.friendBadge->visible()) {
+                const auto tint = slot.nickChip ? slot.nickChipText->color()
+                                  : g.bubbles && !entry.action
+                                      ? themePairedForeground(row.backdrop[0], authorInk)
+                                      : slot.avatarColor;
+                badge(slot.friendBadge, tint, FurnaceMark::Kind::Friend);
+            }
+            if (!slot.decorations->visible())
+                return;
+            // The unread rule is paint only: a full-width platform would block the course.
+            for (const auto &[rect, role] : slot.roleRects) {
+                if (!rect->visible() || !rect->parent()->visible())
+                    continue;
+                const bool day = role == "surface_container_high";
+                const auto box = bounds(rect);
+                if (day) {
+                    if (box.y + box.height <= 0 || box.y >= scene.height)
+                        continue;
+                    plate(box, rect->style(), Kind::Separator);
+                } else if (box.y + box.height > 0 && box.y < scene.height)
+                    scene.marks.push_back({box, rect->style()});
+                for (const auto &child : rect->parent()->children())
+                    if (const auto *label = dynamic_cast<const Label *>(child.get()))
+                        labelInk(scene, label, {}, day ? Kind::None : Kind::Separator);
+            }
+        }
+    };
+
+    FurnaceSnapshot gameSnapshot(const Buffer &buffer, FurnaceGame mode,
+                                 const Slot *arrival = nullptr) {
+        FurnaceSnapshot result;
+        const auto viewport = viewportBounds();
+        if (!viewport || !cache || pane.buffer != buffer.id || !selectionRenderer)
+            return result;
+        result.width = scroll->width();
+        const auto header = FurnaceSurface::barHeight(result.width, mode);
+        result.height = scroll->height() - header;
+        if (result.width < 180 || result.height < 130)
+            return result;
+        const auto &g = cache->geometry;
+        result.presentation = g.presentation();
+        result.backdrop = themeConversationBackdrop();
+        const float scale = selectionRenderer->renderScale();
+        std::size_t remaining = 2048;
+        const auto addSource = [&](FurnaceSource source) {
+            const auto prior = std::ranges::find(result.sources, source.id, &FurnaceSource::id);
+            if (prior == result.sources.end())
+                result.sources.push_back(std::move(source));
+            else if (source.previewRevision)
+                prior->previewRevision = source.previewRevision;
+        };
+        const auto candidates =
+            arrival ? std::span<const Slot>(arrival, 1) : std::span<const Slot>(slots);
+        for (const auto &slot : candidates) {
+            if (result.sources.size() >= 64 || result.words.size() >= 256 || !remaining)
+                break;
+            const auto index = slot.index;
+            if (!slot.area->visible() || !slot.body || slot.buffer != buffer.id ||
+                !readable(buffer, index))
+                continue;
+            const auto &message = buffer.messages[index];
+            auto &row = cache->rows[index];
+            if (!furnaceMessageEligible(model, buffer, message) || !row.fragmentsReady ||
+                row.focusIdentity != slot.focusIdentity || slot.revision != row.revision)
+                continue;
+            float left, top, right, bottom;
+            Node::transformedBounds(slot.area, left, top, right, bottom);
+            if (right <= viewport->x || left >= viewport->x + viewport->width ||
+                bottom <= viewport->y || top >= viewport->y + viewport->height)
+                continue;
+            const auto identity = std::max<std::uint64_t>(1, std::hash<std::string>{}(message.id));
+            GameRow placed{slot, {}, *selectionRenderer, mode, identity, result.supports.size()};
+            Node::mapFromScene(scroll, left, top, placed.origin.x, placed.origin.y);
+            placed.origin.y -= header;
+            if (placed.origin.y + slot.area->height() <= 0)
+                continue;
+            const auto before = result.runs.size(), plateCount = result.plates.size(),
+                       avatarCount = result.avatars.size(), markCount = result.marks.size();
+            const auto pieces = std::min(slot.text.size(), row.fragments.size());
+            for (size_t i = 0; i < pieces && remaining && result.words.size() < 256; ++i) {
+                auto &fragment = row.fragments[i];
+                const auto &piece = slot.text[i];
+                const auto *text = piece.node;
+                if (!text->visible() || fragment.displayBegin >= fragment.displayEnd)
+                    continue;
+                const auto line = placed.bounds(text->parent());
+                if (line.y + line.height <= 0 || line.y >= result.height ||
+                    line.x + line.width <= 0 || line.x >= result.width)
+                    continue;
+                const auto color = piece.color[0].value_or(row.bodyInk[0]);
+                if (!fragment.nick.empty() ||
+                    (mode != FurnaceGame::FuseClimb && !fragment.url.empty())) {
+                    placed.fixedInk(result, *text, color, GameRow::Kind::Author);
+                    continue;
+                }
+                ensureSelectionGeometry(row, message);
+                if (!row.selectionText || fragment.displayEnd > row.selectionText->text().size())
+                    continue;
+                const auto &selection = *row.selectionText;
+                const auto body = selection.text();
+                const auto &boundaries = selection.boundaries();
+                ensureFragmentSelection(row, fragment);
+                if (!fragment.selectionReady)
+                    continue;
+                const auto &metrics = fragment.selection.metrics();
+                const auto baseline = placed.bounds(text);
+                const float x = baseline.x - metrics.alignOffsetX;
+                const float y = baseline.y - std::floor(metrics.layoutBaseline * scale) / scale;
+                const auto first = result.words.size();
+                // An IRC style boundary may bisect a native cluster. Use the full body's
+                // legal UTF-8 endpoints, and the shaped fragment's visual (possibly RTL) cells.
+                auto point = std::ranges::lower_bound(
+                    boundaries,
+                    selection.snap(fragment.displayBegin, MessageSelectionSnap::Before));
+                const auto stop = std::ranges::lower_bound(
+                    boundaries, selection.snap(fragment.displayEnd, MessageSelectionSnap::After));
+                const auto space = [&](size_t byte) {
+                    return g_unichar_isspace(g_utf8_get_char(body.data() + byte));
+                };
+                while (point < stop && remaining && result.words.size() < 256) {
+                    if (space(*point)) {
+                        ++point;
+                        continue;
+                    }
+                    const auto begin = *point;
+                    games::Word word;
+                    word.message = identity;
+                    word.id = std::max(begin, fragment.displayBegin);
+                    while (point < stop && !space(*point) && remaining) {
+                        fragment.selection.rectangles(*point, *(point + 1), gameCells);
+                        for (const auto &cell : gameCells) {
+                            const games::Rect box{x + cell.x, y + cell.y, cell.width, cell.height};
+                            if (box.width <= .5f || box.x + box.width <= 0 ||
+                                box.x >= result.width || box.y + box.height <= 0 ||
+                                box.y >= result.height)
+                                continue;
+                            word.graphemes.push_back({box, *point - begin, *(point + 1) - begin});
+                            if (!--remaining)
+                                break;
+                        }
+                        ++point;
+                    }
+                    if (!word.graphemes.empty()) {
+                        word.text = body.substr(begin, *point - begin);
+                        result.wordRuns.push_back(result.runs.size());
+                        result.words.push_back(std::move(word));
+                    }
+                }
+                if (first != result.words.size()) {
+                    auto run = placed.ink(*text, color, false);
+                    const auto &initial = result.words[first].graphemes.front().bounds;
+                    float x0 = initial.x, y0 = initial.y, x1 = x0 + initial.width,
+                          y1 = y0 + initial.height;
+                    for (std::size_t w = first; w < result.words.size(); ++w)
+                        for (const auto &cell : result.words[w].graphemes) {
+                            const auto &b = cell.bounds;
+                            x0 = std::min(x0, b.x);
+                            x1 = std::max(x1, b.x + b.width);
+                            y0 = std::min(y0, b.y);
+                            y1 = std::max(y1, b.y + b.height);
+                        }
+                    run.extent = {x0, y0, x1 - x0, y1 - y0};
+                    result.runs.push_back(std::move(run));
+                }
+            }
+            std::size_t quote = absent;
+            if (!arrival && slot.quoteAuthor)
+                if (const auto *parent = quotedMessage(buffer, message);
+                    parent && quoteReadable(buffer, message, *parent)) {
+                    const auto i = resolve(buffer, parent->id);
+                    if (i < buffer.messages.size() && parent == &buffer.messages[i] &&
+                        readable(buffer, i) && furnaceMessageEligible(model, buffer, *parent))
+                        quote = i;
+                }
+            auto preview = placed.preview(result, identity);
+            placed.chrome(result, row, message, g, quote != absent,
+                          preview ? preview->plate.collision : std::nullopt);
+            if (preview)
+                result.plates.push_back(std::move(preview->plate));
+            if (result.runs.size() != before || result.plates.size() != plateCount ||
+                result.avatars.size() != avatarCount || result.marks.size() != markCount) {
+                auto source = furnaceSource(message, index);
+                source.previewRevision = preview ? preview->revision : 0;
+                addSource(std::move(source));
+                if (quote != absent)
+                    addSource(furnaceSource(buffer.messages[quote], quote));
+            }
+        }
+        return result;
+    }
+
+    void setGameTranscript(bool playing) {
+        chatLayer->setOpacity(playing ? 0.f : 1.f);
+        chatLayer->setHitTestVisible(!playing);
+        chatLayer->setExcludeSubtreeFromTabOrder(playing);
+    }
+    void armFurnacePreview(std::optional<ArrivalClock::time_point> deadline) {
+        if (furnaceDeadline == deadline)
+            return;
+        furnaceDeadline = deadline;
+        if (!deadline) {
+            furnacePreviewWait.stop();
+            return;
+        }
+        furnacePreviewWait.start(
+            std::max(std::chrono::milliseconds(1),
+                     std::chrono::ceil<std::chrono::milliseconds>(*deadline - ArrivalClock::now())),
+            [this] {
+                furnaceDeadline.reset();
+                if (game && game->climbing() && active == pane.buffer)
+                    view.markLayoutDirty();
+            });
+    }
+    void cancelFurnaceArrivals() {
+        armFurnacePreview({});
+        if (cache)
+            cache->furnaceArrivals.clear();
+    }
+    void createGame() {
+        auto surface = std::make_unique<FurnaceSurface>([this](bool restore) {
+            cancelFurnaceArrivals();
+            setGameTranscript(false);
+            gameHud->setVisible(false);
+            gameLeave(restore);
+        });
+        game = static_cast<FurnaceSurface *>(view.addChild(std::move(surface)));
+    }
+    void updateGame(Renderer &renderer, const Buffer &buffer) {
+        if (!game && gamePresent && gameBank->retains(buffer.id))
+            createGame();
+        if (game && gamePresent) {
+            game->setPosition(scroll->x(), scroll->y());
+            game->setSize(scroll->width(), scroll->height());
+            if (!game->playing() && buffer.kind == "channel" && !buffer.archived &&
+                game->resume(*gameBank, model, buffer, cache->geometry.presentation(), gameHud)) {
+                setGameTranscript(true);
+                view.setReadEligible(false);
+                gameHud->setVisible(true);
+                pane.focusComposer = false;
+            }
+            game->setSuspended(!gameWindowActive);
+        }
+        if (!game || !game->playing()) {
+            if (furnaceDeadline)
+                cancelFurnaceArrivals();
+            return;
+        }
+        game->setPosition(scroll->x(), scroll->y());
+        game->setSize(scroll->width(), scroll->height());
+        game->validatePresentation(cache->geometry.presentation());
+        if (!game->playing()) {
+            cancelFurnaceArrivals();
+            return;
+        }
+        if (game->climbing() && !cache->furnaceArrivals.empty()) {
+            const auto now = ArrivalClock::now();
+            std::optional<ArrivalClock::time_point> deadline;
+            std::erase_if(cache->furnaceArrivals, [&](const FurnaceArrival &pending) {
+                const auto &[identity, hint, expiry] = pending;
+                const auto index = identityIndex(identity, hint);
+                if (index >= buffer.messages.size())
+                    return true;
+                const auto &message = buffer.messages[index];
+                if (!message.liveChat || message.history || message.own ||
+                    message.arrival <= game->started() ||
+                    !furnaceMessageEligible(model, buffer, message))
+                    return true;
+                const auto slot = std::ranges::find_if(slots, [&](const Slot &item) {
+                    return item.index == index && item.buffer == buffer.id && item.area->visible();
+                });
+                if (slot == slots.end())
+                    return true;
+                if (expiry > now && mediaController && mediaController->pending(identity)) {
+                    deadline = deadline ? std::min(*deadline, expiry) : expiry;
+                    return false;
+                }
+                auto incoming = gameSnapshot(buffer, FurnaceGame::FuseClimb, &*slot);
+                if (!incoming.words.empty() || incoming.previewBytes || !incoming.supports.empty())
+                    game->considerLive(buffer, std::move(incoming));
+                return true;
+            });
+            armFurnacePreview(deadline);
+        }
+        game->layout(renderer);
     }
     std::optional<LayoutRect> viewportBounds() const {
         if (!view.visible() || view.width() <= 0 || view.height() <= 0)
@@ -4050,6 +4619,14 @@ struct TranscriptView::Impl {
             classifyArrivals && c.initialized && (!pane.following || unsettled);
         auto observeArrival = [&](size_t index, Row &row) {
             const auto &entry = buffer.messages[index];
+            if (game && game->climbing() && entry.liveChat && !entry.history && !entry.own &&
+                entry.arrival > game->started() && furnaceMessageEligible(model, buffer, entry)) {
+                game->noteArrival(model.now);
+                if (c.furnaceArrivals.size() < 32)
+                    c.furnaceArrivals.push_back(
+                        {row.focusIdentity, index,
+                         ArrivalClock::now() + std::chrono::milliseconds(350)});
+            }
             if (classifyArrivals && !switched && c.initialized && !typingActive &&
                 typingExpansion > 0 && !entry.own && !entry.history && !entry.pending &&
                 !entry.presence && !foolish(buffer, entry)) {
@@ -4996,8 +5573,10 @@ struct TranscriptView::Impl {
         slot.labelInk.clear();
         slot.channelTime = nullptr;
         slot.bubbleTime = nullptr;
-        slot.nickChip = nullptr;
-        slot.nickChipText = nullptr;
+        slot.nickChip = slot.mentionRail = nullptr;
+        slot.nickChipText = slot.mentionMarker = nullptr;
+        slot.quoteAuthor = slot.quoteExcerpt = nullptr;
+        slot.quoteCard = slot.quoteRail = nullptr;
         slot.friendBadge = nullptr;
         slot.actionMarker = nullptr;
         slot.avatarInitial = nullptr;
@@ -5065,10 +5644,11 @@ struct TranscriptView::Impl {
         if (row.mentionHighlight) {
             const auto ink =
                 themePairedForeground(themeConversationBackdrop(), themeForegroundColor("primary"));
-            rectangle(*slot.content, 2 * g.scale, top, 2 * g.scale, surfaceHeight, ink, g.scale);
-            auto *marker = label(*slot.content, "@", 5 * g.scale, top, 13 * g.scale, 12 * g.scale,
-                                 ink, g.timeStyle);
-            marker->setHitTestVisible(false);
+            slot.mentionRail = rectangle(*slot.content, 2 * g.scale, top, 2 * g.scale,
+                                         surfaceHeight, ink, g.scale);
+            slot.mentionMarker = label(*slot.content, "@", 5 * g.scale, top, 13 * g.scale,
+                                       12 * g.scale, ink, g.timeStyle);
+            slot.mentionMarker->setHitTestVisible(false);
         }
         slot.dense = nullptr;
         if (!slot.material->visible()) {
@@ -5459,13 +6039,14 @@ struct TranscriptView::Impl {
             slot.content->addChild(std::move(target));
             auto *card = rectangle(*reference, 0, 0, row.contentWidth, height,
                                    themeSurfaceColor("surface_container"), g.cornerRadius);
+            slot.quoteCard = card;
             auto style = card->style();
             style.border = themeForegroundColor("outline_variant");
             style.borderWidth = g.scale;
             card->setStyle(style);
-            rectangle(*reference, 5 * g.scale, 6 * g.scale, 2 * g.scale,
-                      std::max(1.f, height - 12 * g.scale), withAlpha(row.quoteColor, .6f),
-                      g.scale);
+            slot.quoteRail = rectangle(*reference, 5 * g.scale, 6 * g.scale, 2 * g.scale,
+                                       std::max(1.f, height - 12 * g.scale),
+                                       withAlpha(row.quoteColor, .6f), g.scale);
             auto authorFont = themeMessageFont();
             authorFont.weight = FontWeight::Bold;
             const auto *parent = quotedMessage(buffer, entry);
@@ -5483,11 +6064,13 @@ struct TranscriptView::Impl {
                                  std::max(1.f, row.contentWidth - 24 * g.scale), g.metadataFont,
                                  authorInk[0], authorFont);
             author->setUseMarkup(false);
+            slot.quoteAuthor = author;
             auto *excerpt = label(*reference, row.quoteMarkup, 12 * g.scale,
                                   6 * g.scale + row.quoteAuthorHeight,
                                   std::max(1.f, row.contentWidth - 24 * g.scale), g.metadataFont,
                                   excerptInk[0], themeMessageFont());
             excerpt->setUseMarkup(true);
+            slot.quoteExcerpt = excerpt;
             excerpt->setMaxLines(2);
             author->setHitTestVisible(false);
             excerpt->setHitTestVisible(false);
@@ -6410,6 +6993,15 @@ struct TranscriptView::Impl {
             return result == process || (result < 0 && errno == ECHILD);
         });
         auto *buffer = current();
+        if (game) {
+            if (!buffer || active != pane.buffer || buffer->archived) {
+                if (game->climbing() && active != pane.buffer)
+                    game->shelve();
+                else
+                    game->pause();
+            } else
+                game->sync(model.now, model.settings.reducedMotion);
+        }
         if (active != pane.buffer || !cache) {
             breachRow = 0;
             lastBreachArrival = -1;
@@ -6584,6 +7176,7 @@ struct TranscriptView::Impl {
         const float reserved = readOnly ? 0 : replyInset;
         const float height = std::max(1.f, view.height() - reserved);
         const float occlusion = 0;
+        chatLayer->setSize(view.width(), view.height());
         scroll->setSize(width, height);
         if (!buffer || !cache) {
             setTextFont(*empty, themeMessageFont());
@@ -7517,6 +8110,7 @@ struct TranscriptView::Impl {
         if (textDrag.armed && textDrag.active)
             moveTextSelection(textDrag.x, textDrag.y);
         visuals();
+        updateGame(renderer, *buffer);
         markRead(*buffer);
         if (!visible.empty() && std::ranges::none_of(slots, [&](const Slot &slot) {
                 return slot.area->visible() && (slot.preview || slot.mark.started >= 0 ||
@@ -7539,6 +8133,53 @@ TranscriptView::TranscriptView(Model &model, PaneState &pane, TextClipboard &cli
                                   std::move(focus))) {}
 TranscriptView::~TranscriptView() = default;
 void TranscriptView::sync() { impl->sync(); }
+FurnaceSurface *TranscriptView::gameSurface() const { return impl->game; }
+void TranscriptView::setFurnaceHost(FurnaceSessions &bank, Node &hudHost,
+                                    std::function<void(bool)> leave) {
+    impl->gameBank = &bank;
+    impl->gameHud = &hudHost;
+    impl->gameLeave = std::move(leave);
+}
+bool TranscriptView::startGame(FurnaceGame mode) {
+    auto &v = *impl;
+    const auto *buffer = v.current();
+    if (!buffer || buffer->kind != "channel" || buffer->archived || v.active != v.pane.buffer)
+        return false;
+    auto snapshot = v.gameSnapshot(*buffer, mode);
+    if (snapshot.width < 180 || snapshot.height < 130)
+        return false;
+    if (!v.game)
+        v.createGame();
+    v.cancelAutoscroll();
+    v.cancelFocusReveal();
+    v.cancelFurnaceArrivals();
+    v.closePopup();
+    v.closeTypingList();
+    v.game->setPosition(v.scroll->x(), v.scroll->y());
+    v.game->setSize(v.scroll->width(), v.scroll->height());
+    v.game->open(*v.gameBank, v.model, *buffer, mode, std::move(snapshot), v.gameHud);
+    v.gameHud->setVisible(mode == FurnaceGame::FuseClimb);
+    v.setGameTranscript(true);
+    setReadEligible(false);
+    return true;
+}
+void TranscriptView::setFurnaceContext(bool present, bool windowActive) {
+    auto &v = *impl;
+    const bool changed = v.gamePresent != present || v.gameWindowActive != windowActive;
+    v.gamePresent = present;
+    v.gameWindowActive = windowActive;
+    if (v.game && changed) {
+        if (!present) {
+            if (v.game->climbing())
+                v.game->shelve();
+            else
+                v.game->pause();
+        } else {
+            v.game->setSuspended(!windowActive);
+            markLayoutDirty();
+        }
+    }
+}
 void TranscriptView::setOnNickMenu(
     std::function<void(std::string, std::optional<InputArea::PointerData>)> callback) {
     impl->onNickMenu = std::move(callback);
@@ -7635,6 +8276,8 @@ void TranscriptView::remapBuffer(std::string_view oldId, std::string_view newId)
     impl->remapBuffer(oldId, newId);
 }
 void TranscriptView::setReadEligible(bool eligible) {
+    eligible = eligible && !(impl->game && impl->game->playing()) &&
+               !(impl->gamePresent && impl->gameBank->retains(impl->pane.buffer));
     // A hidden pane can resume with recent arrivals still in its unobserved tail.
     if (eligible && !impl->readEligible && impl->cache)
         impl->breachAfter = impl->model.now;

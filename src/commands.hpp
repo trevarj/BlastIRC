@@ -12,6 +12,9 @@ inline constexpr std::array commandCatalog{
     CommandInfo{"connect", "Connect a server", "[server]", true},
     CommandInfo{"disconnect", "Disconnect this server", "", true},
     CommandInfo{"clear", "Clear this buffer", "", true},
+    CommandInfo{"glassfall", "Play Glassfall locally in this channel", "", true},
+    CommandInfo{"aquarium", "Aquarium Creator — build a living tank in this channel", "", true},
+    CommandInfo{"fuse-climb", "Play Fuse Climb locally in this channel", "", true},
     CommandInfo{"messagestyle", "Change conversation display", "[default|bubbles|irc|stacked]",
                 true},
     CommandInfo{"quit", "Quit BlastIRC", "[reason]", true},
@@ -77,6 +80,13 @@ inline bool commandEqual(std::string_view a, std::string_view b) {
             return false;
     }
     return true;
+}
+inline std::string_view furnaceCommand(std::string_view command) {
+    for (auto name : {std::string_view("glassfall"), std::string_view("fuse-climb"),
+                      std::string_view("aquarium")})
+        if (commandEqual(command, name))
+            return name;
+    return {};
 }
 enum class CommandArgument { None, Channel, Nick, Bouncer, Network };
 struct CommandCompletion {

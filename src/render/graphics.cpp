@@ -1,31 +1,27 @@
 #include "graphics.hpp"
 #include "../theme/theme.hpp"
+#include "gl_state.hpp"
 #include <GLES2/gl2.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <core/files/resource_paths.h>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <render/backend/render_backend.h>
+#include <render/codecs/codecs.h>
 #include <render/core/renderer.h>
 #include <render/core/shader_program.h>
+#include <render/core/texture_manager.h>
 #include <stdexcept>
 #include <ui/controls/image.h>
 
 namespace blast {
 namespace {
-constexpr const char *vertex = R"glsl(
-precision highp float;
-attribute vec2 a_position;
-uniform mat3 Transform;
-uniform vec2 Surface, Extent;
-varying vec2 uv;
-void main() {
-    uv = a_position;
-    vec3 p = Transform * vec3(a_position * Extent, 1.0);
-    gl_Position = vec4(p.x / Surface.x * 2.0 - 1.0, 1.0 - p.y / Surface.y * 2.0, 0.0, 1.0);
-}
-)glsl";
+using render_detail::GlState;
+using render_detail::vertex;
+
 constexpr const char *postShader = R"glsl(
 precision highp float;
 varying vec2 uv;
@@ -102,72 +98,6 @@ struct VisualState {
     std::uint64_t revision = 1;
     float split = 0, desaturate = 0, splitAge = 0;
 } visuals;
-
-// Custom draws share a GLES context with the native renderer. Restore every state we change.
-struct GlState {
-    GLint program{}, framebuffer{}, viewport[4]{}, scissor[4]{}, buffer{}, activeTexture{},
-        texture{};
-    GLint srcRgb{}, dstRgb{}, srcAlpha{}, dstAlpha{}, eqRgb{}, eqAlpha{};
-    GLint attribute{}, attributeSize{}, attributeType{}, attributeNormalized{}, attributeStride{},
-        attributeBuffer{};
-    void *attributePointer = nullptr;
-    GLboolean blend{}, scissorEnabled{};
-    GlState() {
-        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
-        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
-        glGetIntegerv(GL_VIEWPORT, viewport);
-        glGetIntegerv(GL_SCISSOR_BOX, scissor);
-        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
-        glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTexture);
-        glActiveTexture(GL_TEXTURE0);
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
-        glGetIntegerv(GL_BLEND_SRC_RGB, &srcRgb);
-        glGetIntegerv(GL_BLEND_DST_RGB, &dstRgb);
-        glGetIntegerv(GL_BLEND_SRC_ALPHA, &srcAlpha);
-        glGetIntegerv(GL_BLEND_DST_ALPHA, &dstAlpha);
-        glGetIntegerv(GL_BLEND_EQUATION_RGB, &eqRgb);
-        glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &eqAlpha);
-        blend = glIsEnabled(GL_BLEND);
-        scissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
-        glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &attribute);
-        glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_SIZE, &attributeSize);
-        glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_TYPE, &attributeType);
-        glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &attributeNormalized);
-        glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &attributeStride);
-        glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &attributeBuffer);
-        glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &attributePointer);
-    }
-    ~GlState() {
-        restoreTarget();
-        glUseProgram(program);
-        glBindBuffer(GL_ARRAY_BUFFER, attributeBuffer);
-        glVertexAttribPointer(0, attributeSize, attributeType, attributeNormalized, attributeStride,
-                              attributePointer);
-        if (attribute)
-            glEnableVertexAttribArray(0);
-        else
-            glDisableVertexAttribArray(0);
-        glBindBuffer(GL_ARRAY_BUFFER, buffer);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, texture);
-        glActiveTexture(activeTexture);
-        glBlendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha);
-        glBlendEquationSeparate(eqRgb, eqAlpha);
-        if (blend)
-            glEnable(GL_BLEND);
-        else
-            glDisable(GL_BLEND);
-    }
-    void restoreTarget() const {
-        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-        glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
-        if (scissorEnabled)
-            glEnable(GL_SCISSOR_TEST);
-        else
-            glDisable(GL_SCISSOR_TEST);
-    }
-};
 
 struct Program {
     ShaderProgram shader;
@@ -253,6 +183,24 @@ class VisualPostprocess final : public RenderExtension {
     static void texture(GLuint value) {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, value);
+    }
+};
+
+class FurnaceGpu final : public RenderExtension {
+  public:
+    std::array<TextureHandle, FurnaceArtNode::Count> sprites{};
+    TextureManager *textures = nullptr;
+
+    void destroy() override {
+        if (textures)
+            for (auto &sprite : sprites)
+                if (sprite.valid())
+                    textures->unload(sprite);
+        abandon();
+    }
+    void abandon() noexcept override {
+        sprites = {};
+        textures = nullptr;
     }
 };
 
@@ -375,6 +323,80 @@ void IonBreachNode::draw(RenderBackend &backend, const CustomDrawContext &contex
     glUniform4f(gpu.breachWave, originX_, originY_, std::min({radius_, w, h}), scale_);
     glUniform3f(gpu.breachPhase, progress_, full_ ? 1.f : 0.f, context.opacity);
     gpu.quad();
+}
+
+void FurnaceArtNode::draw(RenderBackend &backend, const CustomDrawContext &context) const {
+    constexpr std::array names = {
+        "miner-idle",      "miner-run-a",    "miner-run-b",     "miner-jump",
+        "miner-land",      "miner-death",    "mite-ground",     "mite-fly",
+        "loot-spring",     "loot-shield",    "loot-fuse",       "loot-fuel",
+        "tile-launch",     "tile-exit",      "miner-jet-flame", "material-sand",
+        "material-water",  "material-fire",  "material-wood",   "material-stone",
+        "material-oil",    "material-ice",   "material-steam",  "material-lava",
+        "material-tnt",    "scaffold-joint", "drop-fuel-core",  "drop-shield-core",
+        "drop-scrap-core", "contact-tick",   "impact-burst",    "live-arrival",
+    };
+    static_assert(names.size() == Chip);
+    auto &gpu = backend.extension<FurnaceGpu>();
+    auto &textures = backend.textureManager();
+    for (const auto &sprite : sprites_) {
+        const auto &b = sprite.bounds;
+        const float x = std::round(b.x * context.pixelScaleX) / context.pixelScaleX;
+        const float y = std::round(b.y * context.pixelScaleY) / context.pixelScaleY;
+        auto transform = context.transform * Mat3::translation(x, y);
+        if (sprite.art >= Chip) {
+            RoundedRectStyle style;
+            const float alpha = context.opacity * sprite.opacity;
+            const auto color =
+                sprite.art == Chip           ? rgba(.64f, .93f, 1.f, 1.f)
+                : sprite.art == ScaffoldBeam ? themeForegroundColor("secondary")
+                : sprite.art == HealthBack   ? themeForegroundColor("surface")
+                : sprite.art == Heat         ? rgba(1.f, .49f, .17f, 1.f)
+                : sprite.art == ArrivalScan || sprite.art == FuelInk ? rgba(1.f, .72f, .22f, 1.f)
+                : sprite.art == ArrivalSpark                         ? rgba(1.f, .93f, .62f, 1.f)
+                : sprite.art == FuelLow                              ? rgba(1.f, .37f, .38f, 1.f)
+                : sprite.art == ScrapInk                             ? rgba(.82f, .66f, 1.f, 1.f)
+                : sprite.art == ShieldInk                            ? rgba(.35f, .91f, .92f, 1.f)
+                : sprite.art == MeterTrack                           ? rgba(.09f, .10f, .13f, 1.f)
+                : sprite.art == ArrivalBadge ? themeForegroundColor("surface_container_high")
+                                             : themeForegroundColor("primary");
+            style.fill = withAlpha(color, alpha);
+            if (sprite.art == MeterTrack || sprite.art == ArrivalBadge) {
+                style.radius = sprite.art == ArrivalBadge ? 4.f : 1.f;
+                style.borderWidth = 1;
+                style.border =
+                    withAlpha(sprite.art == ArrivalBadge ? rgba(1.f, .72f, .22f, 1.f)
+                                                         : themeForegroundColor("outline"),
+                              alpha);
+            }
+            backend.drawRect(context.surfaceWidth, context.surfaceHeight, b.width, b.height, style,
+                             transform);
+            continue;
+        }
+        auto &image = gpu.sprites[sprite.art];
+        if (!image.valid()) {
+            const auto path = paths::assetPath(std::string("games/") + names[sprite.art] + ".svg");
+            const auto source = codecs::loadImageFile(path.string());
+            if (!source)
+                throw std::runtime_error("Cannot decode Blast Furnace sprite: " + source.error());
+            image = textures.loadFromPixels(source->rgba.data(), source->width, source->height,
+                                            TextureDataFormat::Rgba, TextureFilter::Nearest);
+            if (!image.valid())
+                throw std::runtime_error("Cannot upload Blast Furnace sprite: " + path.string());
+            gpu.textures = &textures;
+        }
+        if (sprite.left)
+            transform = transform * Mat3::translation(b.width, 0) * Mat3::scale(-1, 1);
+        backend.drawImage({.texture = image.id,
+                           .surfaceWidth = context.surfaceWidth,
+                           .surfaceHeight = context.surfaceHeight,
+                           .width = b.width,
+                           .height = b.height,
+                           .opacity = sprite.opacity * context.opacity,
+                           .textureWidth = float(image.width),
+                           .textureHeight = float(image.height),
+                           .transform = transform});
+    }
 }
 
 void setVisualImpulse(float distance, float desaturate, float age) {

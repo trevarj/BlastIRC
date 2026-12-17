@@ -374,6 +374,7 @@ void runFindAnythingCheck();
 void runSettingsCheck();
 void runTranscriptCheck();
 void runUiIntegrationCheck();
+void runFurnaceUiCheck();
 void runSidebarCheck();
 void runChannelUiChecks();
 void runDccUiCheck();
@@ -406,6 +407,8 @@ int main(int argc, char **argv) {
         runSettingsCheck();
     else if (check == "transcript")
         runTranscriptCheck();
+    else if (check == "furnace")
+        runFurnaceUiCheck();
     else if (check == "channels")
         runChannelUiChecks();
     else if (check == "dcc-ui")

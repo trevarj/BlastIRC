@@ -153,11 +153,16 @@ app_core_sources = application_sources + files(
   'src/ui/symbols.cpp',
   'src/ui/message_selection.cpp',
   'src/ui/transcript.cpp',
+  'src/ui/chat_games.cpp',
+  'src/games/chat_games.cpp',
+  'src/games/glassfall.cpp',
+  'src/games/aquarium.cpp',
   'src/ui/foundry_avatar.cpp',
   'src/ui/media_preview.cpp',
   'src/ui/media_player.cpp',
   'src/ui/presentation.cpp',
   'src/render/graphics.cpp',
+  'src/render/aquarium.cpp',
   'src/theme/theme.cpp',
   'src/fx/effects.cpp',
 )
@@ -344,6 +349,15 @@ if get_option('tests')
   keyring_fixture = files('tests/secret_service_fixture.py')
   test('native_rename_check', native_ui_check, args: ['rename'])
   test('native_composer_check', native_ui_check, args: ['composer'])
+  chat_games_check = executable('blastirc-chat-games-check',
+    'tests/chat_games_check.cpp', 'src/games/chat_games.cpp', 'src/games/glassfall.cpp',
+    include_directories: src_inc, override_options: check_driver_options, cpp_args: check_args)
+  test('chat_games', chat_games_check)
+  aquarium_check = executable('blastirc-aquarium-check',
+    'tests/aquarium_check.cpp', 'src/games/aquarium.cpp', 'src/games/glassfall.cpp',
+    include_directories: src_inc, override_options: check_driver_options, cpp_args: check_args)
+  test('aquarium', aquarium_check)
+  test('native_furnace_check', native_ui_check, args: ['furnace'])
   test('native_palette_check', native_ui_check, args: ['palette'])
   test('native_settings_check', python_test, args: keyring_fixture + [native_ui_check, 'settings'])
   test('native_transcript_check', native_ui_check, args: ['transcript'])
@@ -404,6 +418,7 @@ install_subdir(noctalia_translations, install_dir: asset_dir)
 install_subdir(noctalia_fonts, install_dir: asset_dir)
 install_data(noctalia_emoji, install_dir: asset_dir)
 install_subdir('assets/face-font', install_dir: asset_dir)
+install_subdir('assets/games', install_dir: asset_dir)
 install_subdir('assets/lucide', install_dir: asset_dir)
 install_subdir('assets/sfx', install_dir: asset_dir)
 install_data('assets/icon.png', 'assets/action-star.svg', 'assets/tray-icon.png', install_dir: asset_dir)
@@ -436,6 +451,7 @@ foreach bundle_dir : [
   noctalia_emoji[0],
   noctalia_fonts,
   meson.project_source_root() / 'assets' / 'face-font',
+  meson.project_source_root() / 'assets' / 'games',
   meson.project_source_root() / 'assets' / 'lucide',
   meson.project_source_root() / 'assets' / 'sfx',
   meson.project_source_root() / 'assets' / 'foundry',

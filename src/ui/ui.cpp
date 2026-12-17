@@ -10,6 +10,7 @@
 #include "../theme/theme.hpp"
 #include "../upload.hpp"
 #include "buffer_chrome.hpp"
+#include "chat_games.hpp"
 #include "dialogs.hpp"
 #include "editor.hpp"
 #include "emoji_picker.hpp"
@@ -945,6 +946,9 @@ struct Ui::Impl {
     People *people = nullptr;
     Dialogs *dialogs = nullptr;
     std::map<std::uint64_t, PaneView *> views;
+    FurnaceSessions furnace;
+    FurnaceSurface *activeFurnace() const;
+    void pauseFurnace();
     std::array<InputArea *, 8> resizeEdges{};
     std::array<IconButton *, 4> windowButtons{};
     std::array<std::string, 5> windowBindings;
@@ -1471,6 +1475,7 @@ struct Ui::Impl {
               std::optional<InputArea::PointerData> pointer = {});
     void paneMenu(std::uint64_t id, Node &anchor, bool includeHiddenTools,
                   std::optional<InputArea::PointerData> pointer = {});
+    void runFurnace(FurnaceGame, std::string_view boundBuffer);
     BufferChromeCallbacks chromeCallbacks();
     void showTopic(std::uint64_t, Node &);
     void dismissTopic(bool restoreFocus = true);
@@ -1633,7 +1638,7 @@ struct Ui::Impl::PaneView final : Node {
     BufferTitleLine *titleLine = nullptr;
     Box *titleDivider = nullptr;
     TranscriptView *transcript = nullptr;
-    Node *composer = nullptr;
+    Node *composer = nullptr, *furnaceHud = nullptr;
     Node *replyHost = nullptr;
     ScrollView *welcomeScroll = nullptr;
     Flex *welcome = nullptr;
@@ -1670,6 +1675,13 @@ struct Ui::Impl::PaneView final : Node {
             transcript->setInputDispatcher(*ui.dispatcher);
         }
         composer = addChild(ui.editors.composer(pane));
+        furnaceHud = addChild(std::make_unique<Node>());
+        furnaceHud->setVisible(false);
+        transcript->setFurnaceHost(ui.furnace, *furnaceHud, [this](bool restore) {
+            syncGameChrome();
+            if (restore && ui.workspace.focused == pane.id && ui.windowActive)
+                ui.focus(pane.id);
+        });
         replyHost = addChild(std::make_unique<Node>());
         ui.editors.setReplyHost(pane.id, replyHost);
         welcomeScroll = static_cast<ScrollView *>(addChild(std::make_unique<ScrollView>()));
@@ -1736,6 +1748,15 @@ struct Ui::Impl::PaneView final : Node {
         welcome->setFillWidth(true);
     }
     ~PaneView() override { ui.editors.setReplyHost(pane.id, nullptr); }
+    void syncGameChrome() {
+        const auto *game = transcript->gameSurface();
+        const bool fuse = game && game->climbing();
+        for (auto *part : {composer, replyHost}) {
+            part->setOpacity(fuse ? 0.f : 1.f);
+            part->setHitTestVisible(!fuse);
+            part->setExcludeSubtreeFromTabOrder(fuse);
+        }
+    }
     const ServerConfig *onboardingProfile() const {
         const auto &model = ui.model;
         if (model.onboardingNetwork.empty())
@@ -1948,6 +1969,8 @@ struct Ui::Impl::PaneView final : Node {
         titleLine->sync(pane, ui.workspace.focused == pane.id, ui.scale, ui.peopleRegularMode,
                         ui.navigationMode);
         if (!selected) {
+            transcript->setFurnaceContext(false, ui.windowActive);
+            syncGameChrome();
             transcript->setReadEligible(false);
             ui.editors.setComposerHeightLimit(pane.id, 0);
             return;
@@ -1964,6 +1987,14 @@ struct Ui::Impl::PaneView final : Node {
         titleDivider->setFill(withAlpha(themeColor("outline_variant"), .25f * themeSurfaceAlpha()));
         if (guide && transcript->visible())
             ui.retireSubtreePointerCapture(*transcript);
+        const bool gamePane = !guide && ui.workspace.focused == pane.id;
+        const bool gameInput = ui.windowActive && !ui.paletteOpen && !ui.jumpOpen &&
+                               !ui.pickerOpen() && !ui.dialogs->active() && !ui.topicSource &&
+                               ui.uploadStage == UploadStage::Closed && !ui.media->modalActive();
+        transcript->setFurnaceContext(gamePane, gameInput);
+        if (!gameInput)
+            if (auto *game = transcript->gameSurface(); game && !game->climbing())
+                game->pause();
         transcript->setVisible(exists && !guide);
         transcript->setReadEligible(!guide && !readOnly && ui.windowActive &&
                                     ui.conversationFocus == pane.id &&
@@ -1973,6 +2004,7 @@ struct Ui::Impl::PaneView final : Node {
             ui.topicSource || ui.uploadStage != UploadStage::Closed || ui.media->modalActive())
             transcript->cancelAutoscroll();
         transcript->sync();
+        syncGameChrome();
         composer->setVisible(exists && !readOnly && !guide);
         if (!guide && welcomeScroll->visible())
             ui.retireSubtreePointerCapture(*welcomeScroll);
@@ -2048,7 +2080,7 @@ struct Ui::Impl::PaneView final : Node {
         place(*replyHost, left,
               composerY + composerPadding - (replyHeight > 0 ? 4 * s : 0) - replyHeight, 0, 0);
         replyHost->setVisible(composing);
-        replyHost->setExcludeSubtreeFromTabOrder(!composing);
+        place(*furnaceHud, left, composerY + composerPadding, innerWidth, composerHeight);
         for (const auto &reply : replyHost->children())
             reply->arrange(renderer, {0, 0, innerWidth, replyHeight});
         // setSize would pin this content-sized Flex to its previous measured height.
@@ -2057,6 +2089,7 @@ struct Ui::Impl::PaneView final : Node {
         welcomeScroll->setContentScale(s);
         place(*welcomeScroll, left, top, std::min(innerWidth, 600 * s), available);
         Node::doLayout(renderer);
+        syncGameChrome();
     }
 };
 
@@ -3878,9 +3911,25 @@ void Ui::Impl::choose() {
     }
     refresh();
 }
+FurnaceSurface *Ui::Impl::activeFurnace() const {
+    const auto pane = views.find(workspace.focused);
+    return pane == views.end() ? nullptr : pane->second->transcript->gameSurface();
+}
+void Ui::Impl::pauseFurnace() {
+    if (auto *game = activeFurnace())
+        game->pause();
+}
 void Ui::Impl::focus(std::uint64_t id, bool focusComposer) {
     if (!workspace.panes.contains(id))
         return;
+    if (auto *game = activeFurnace(); game && game->playing()) {
+        if (!game->climbing())
+            game->pause();
+        else if (id != workspace.focused)
+            game->shelve();
+        else
+            focusComposer = false;
+    }
     if (textInsertion && id != textInsertion->pane)
         finishPicker({}, false);
     workspace.focus(id);
@@ -3900,6 +3949,12 @@ void Ui::Impl::focus(std::uint64_t id, bool focusComposer) {
 void Ui::Impl::changeBuffer(std::string_view id) {
     if (!model.buffers.contains(std::string(id)))
         return;
+    if (auto *game = activeFurnace(); game && game->playing()) {
+        if (!game->climbing())
+            game->pause();
+        else if (workspace.panes.at(workspace.focused).buffer != id)
+            game->shelve();
+    }
     focus(workspace.open(id));
     if (paletteOpen)
         dismissPalette();
@@ -4354,9 +4409,43 @@ bool Ui::Impl::statusControlsAvailable() const {
            uploadStage == UploadStage::Closed && !media->modalActive();
 }
 
+void Ui::Impl::runFurnace(FurnaceGame game, std::string_view boundBuffer) {
+    const auto selected = views.find(workspace.focused);
+    if (selected == views.end() || !dispatcher || !windowActive || !statusControlsAvailable())
+        return;
+    auto &pane = *selected->second;
+    const auto buffer = model.buffers.find(pane.pane.buffer);
+    if (buffer == model.buffers.end() || buffer->second.kind != "channel" ||
+        buffer->second.archived || !pane.visible() || !pane.transcript->visible()) {
+        model.status = "Open a channel to play";
+        return;
+    }
+    if (!boundBuffer.empty() && boundBuffer != pane.pane.buffer)
+        return;
+    pauseFurnace();
+    retireSubtreePointerCapture(*pane.transcript);
+    if (pane.transcript->startGame(game)) {
+        pane.syncGameChrome();
+        pane.pane.focusComposer = false;
+        dispatcher->setFocus(pane.transcript->gameSurface()->inputArea());
+    } else {
+        model.status = "Make the channel pane larger to play";
+    }
+}
 void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> pointer) {
     if (command.empty())
         return;
+    if (command.starts_with('/')) {
+        const auto route = std::string_view(command).substr(1);
+        const auto split = route.find('\n');
+        if (const auto local = furnaceCommand(route.substr(0, split)); !local.empty()) {
+            const auto mode = local == "aquarium"    ? FurnaceGame::Aquarium
+                              : local == "glassfall" ? FurnaceGame::Glassfall
+                                                     : FurnaceGame::FuseClimb;
+            runFurnace(mode, split == route.npos ? std::string_view{} : route.substr(split + 1));
+            return;
+        }
+    }
     if (command.starts_with("review-certificate:")) {
         if (statusControlsAvailable())
             dialogs->open(command);
@@ -4955,6 +5044,7 @@ void Ui::Impl::observeLocalResets() {
         if (widthDrag)
             retirePointerCapture();
         workspace.resetPreferences();
+        furnace.clear();
         selectedServer.clear();
         lastServerBuffer.clear();
         shellDirty = true;
@@ -4979,6 +5069,7 @@ void Ui::Impl::observeLocalResets() {
 
 void Ui::Impl::refresh(ShellResize resize) {
     observeLocalResets();
+    furnace.validate(model);
     std::string externalActive;
     if (!motionEnabled()) {
         resetPanelOpacity(*palettePanel);
@@ -5409,6 +5500,24 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
             consumed.insert(keyId);
         return true;
     };
+    auto *game = activeFurnace();
+    if (game && game->climbing() && event.pressed) {
+        auto *area = dispatcher ? dispatcher->focusedArea() : nullptr;
+        if (!event.preedit && dispatcher && KeySymbol::isTab(event.sym)) {
+            dispatcher->cycleTabFocusInSubtree(game->controls(),
+                                               event.sym == XKB_KEY_ISO_Left_Tab ||
+                                                   (event.modifiers & KeyMod::Shift));
+        } else if (!event.preedit && !event.modifiers && KeySymbol::isEnterOrSpace(event.sym) &&
+                   withinNode(area, game->controls())) {
+            return false;
+        } else if (!isConsumed()) {
+            game->handleKey(event);
+        }
+        return consume();
+    }
+    if (game && game->playing() && (!event.pressed || !isConsumed()) && game->handleKey(event) &&
+        event.pressed)
+        return consume();
     if (!event.pressed) {
         const bool mediaHandled = media->handleKey(event);
         if (jumpActivationKey == keyId)
@@ -5876,6 +5985,15 @@ void Ui::setInputDispatcher(InputDispatcher &dispatcher) {
             impl_->completeJumpRestore();
         if (!area)
             return;
+        if (auto *game = impl_->activeFurnace(); game && game->playing()) {
+            if (game->owns(area)) {
+                impl_->conversationFocus = 0;
+                return;
+            }
+            if (game->climbing())
+                return;
+            game->pause();
+        }
         impl_->conversationFocus = 0;
         bool sidebarFocus = false, transcriptFocus = false;
         for (Node *node = area; node; node = node->parent()) {
@@ -5921,6 +6039,10 @@ void Ui::setInputDispatcher(InputDispatcher &dispatcher) {
     impl_->dialogs->setInputDispatcher(dispatcher);
 }
 void Ui::setWindowActive(bool active) {
+    if (auto *game = impl_->activeFurnace(); game && game->climbing())
+        game->setSuspended(!active);
+    else if (!active && impl_->windowActive)
+        impl_->pauseFurnace();
     if (!active && impl_->windowActive) {
         impl_->chord.clear();
         impl_->consumed.clear();
@@ -6055,6 +6177,27 @@ bool Ui::handlePointerButton(std::uint32_t button, bool pressed, float x, float 
             impl_->suppressedPointer[source].set(button);
         return true;
     }
+    bool leavingGame = false;
+    if (pressed && impl_->dispatcher)
+        if (auto *game = impl_->activeFurnace(); game && game->playing()) {
+            auto *hit = impl_->dispatcher->inputAreaAt(x, y);
+            if (game->owns(hit))
+                return false;
+            if (game->climbing()) {
+                const bool windowControl =
+                    hit == impl_->titleMove || withinNode(hit, impl_->windowButtons.back()) ||
+                    std::ranges::find(impl_->resizeEdges, hit) != impl_->resizeEdges.end();
+                const bool navigating =
+                    withinNode(hit, impl_->sidebar) || withinNode(hit, impl_->rail);
+                if (windowControl || navigating)
+                    return false;
+                if (button < impl_->suppressedPointer[source].size())
+                    impl_->suppressedPointer[source].set(button);
+                return true;
+            }
+            game->pause();
+            leavingGame = true;
+        }
     if (pressed && !touch && button == BTN_MIDDLE && impl_->dispatcher && !impl_->jumpOpen &&
         !impl_->paletteOpen && !impl_->pickerOpen() && !impl_->topicSource &&
         impl_->uploadStage == Impl::UploadStage::Closed && !impl_->dialogs->active()) {
@@ -6065,7 +6208,7 @@ bool Ui::handlePointerButton(std::uint32_t button, bool pressed, float x, float 
                 return true;
             }
     }
-    if (pressed && impl_->dispatcher && !impl_->jumpOpen && !impl_->paletteOpen &&
+    if (pressed && !leavingGame && impl_->dispatcher && !impl_->jumpOpen && !impl_->paletteOpen &&
         !impl_->pickerOpen() && !impl_->dialogs->active()) {
         const auto view = impl_->views.find(impl_->workspace.focused);
         auto *hit = impl_->dispatcher->inputAreaAt(x, y);

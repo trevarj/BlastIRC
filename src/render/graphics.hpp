@@ -5,6 +5,7 @@
 #include <render/scene/custom_draw_node.h>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace blast {
 enum class MaterialKind { Backdrop, Panel, Conversation, Message };
@@ -57,6 +58,70 @@ class LucideIcon : public Node {
   private:
     struct Impl;
     std::unique_ptr<Impl> impl;
+};
+
+class FurnaceArtNode final : public CustomDrawNode {
+  public:
+    enum Art {
+        Idle,
+        RunA,
+        RunB,
+        Jump,
+        Land,
+        Death,
+        GroundMite,
+        FlyingMite,
+        Spring,
+        Shield,
+        Fuse,
+        Fuel,
+        Launch,
+        Exit,
+        JetFlame,
+        MaterialSand,
+        MaterialWater,
+        MaterialFire,
+        MaterialWood,
+        MaterialStone,
+        MaterialOil,
+        MaterialIce,
+        MaterialSteam,
+        MaterialLava,
+        MaterialTNT,
+        ScaffoldJoint,
+        FuelCore,
+        ShieldCore,
+        ScrapCore,
+        ContactTick,
+        ImpactBurst,
+        LiveArrival,
+        Chip,
+        ScaffoldBeam,
+        HealthBack,
+        HealthInk,
+        Heat,
+        ArrivalScan,
+        ArrivalSpark,
+        ArrivalBadge,
+        MeterTrack,
+        FuelInk,
+        FuelLow,
+        ScrapInk,
+        ShieldInk,
+        Count
+    };
+    struct Sprite {
+        Art art;
+        LayoutRect bounds;
+        bool left = false;
+        float opacity = 1;
+    };
+    std::vector<Sprite> &frame() { return sprites_; }
+    const std::vector<Sprite> &frame() const { return sprites_; }
+    void draw(RenderBackend &, const CustomDrawContext &) const override;
+
+  private:
+    std::vector<Sprite> sprites_;
 };
 
 void setVisualImpulse(float netsplitDistance, float disconnectAmount, float splitAge);

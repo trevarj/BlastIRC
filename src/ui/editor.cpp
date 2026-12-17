@@ -915,28 +915,43 @@ void EditorStore::Impl::send(PaneState &pane, Draft &d, const Composer *composer
     }
     const auto &b = model.buffers.at(pane.buffer);
     const bool command = text.front() == '/' && !text.starts_with("//");
-    Action outgoing{command ? "command" : "send",
-                    pane.buffer,
-                    text.starts_with("//") ? text.substr(1) : text,
-                    {}};
-    if (!command && !pane.reply.empty()) {
-        const auto source =
-            std::find_if(b.messages.begin(), b.messages.end(),
-                         [&](const Message &m) { return ui_logic::messageKey(m) == pane.reply; });
-        if (source == b.messages.end() || source->nick.empty() ||
-            effectiveFoolDisplay(model, b, source->nick, source->own) == FoolDisplay::Hidden) {
-            model.status =
-                "Reply source or author is unavailable. Cancel the reply to send normally.";
+    auto arguments = command ? std::string_view(text).substr(1) : std::string_view{};
+    const auto localGame = furnaceCommand(commandWord(arguments));
+    if (!localGame.empty()) {
+        if (arguments.find_first_not_of(" \t") != std::string_view::npos) {
+            model.status = "Usage: /" + std::string(localGame);
             return;
         }
-        if (!source->pending && !source->id.starts_with("local:"))
-            outgoing.extra = source->id;
-        outgoing.attributes.emplace("reply-nick", source->nick);
+        if (b.kind != "channel" || b.archived) {
+            model.status = "Open a channel to play";
+            return;
+        }
+        this->command("/" + std::string(localGame) + "\n" + pane.buffer);
+    } else {
+        Action outgoing{command ? "command" : "send",
+                        pane.buffer,
+                        text.starts_with("//") ? text.substr(1) : text,
+                        {}};
+        if (!command && !pane.reply.empty()) {
+            const auto source =
+                std::find_if(b.messages.begin(), b.messages.end(), [&](const Message &m) {
+                    return ui_logic::messageKey(m) == pane.reply;
+                });
+            if (source == b.messages.end() || source->nick.empty() ||
+                effectiveFoolDisplay(model, b, source->nick, source->own) == FoolDisplay::Hidden) {
+                model.status =
+                    "Reply source or author is unavailable. Cancel the reply to send normally.";
+                return;
+            }
+            if (!source->pending && !source->id.starts_with("local:"))
+                outgoing.extra = source->id;
+            outgoing.attributes.emplace("reply-nick", source->nick);
+        }
+        if (composer)
+            outgoing.handoff = composer->sendHandoff();
+        // Dispatch re-evaluates capabilities and builds any fallback prefix from this raw body.
+        model.actions.push_back(std::move(outgoing));
     }
-    if (composer)
-        outgoing.handoff = composer->sendHandoff();
-    // Dispatch re-evaluates capabilities and builds any fallback prefix from this raw body.
-    model.actions.push_back(std::move(outgoing));
     d.history.push_back(text);
     if (d.history.size() > 100)
         d.history.erase(d.history.begin());
@@ -947,7 +962,9 @@ void EditorStore::Impl::send(PaneState &pane, Draft &d, const Composer *composer
     e.mark = false;
     apply(pane.buffer, d, std::move(e), pane.id, {}, Change::Reset);
     pane.reply.clear();
-    pane.following = pane.focusComposer = true;
+    pane.focusComposer = true;
+    if (localGame.empty())
+        pane.following = true;
     if (d.typingActive && model.settings.typingSend && permitted(b, "+typing"))
         model.actions.push_back({"typing", pane.buffer, "done", {}});
     d.typingActive = false;

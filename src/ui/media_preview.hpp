@@ -3,15 +3,33 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <render/core/color.h>
 #include <render/scene/input_area.h>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 class InputDispatcher;
+class Box;
+class Image;
+class Label;
+struct DecodedRasterImage;
 namespace blast {
 struct Model;
+enum class PreviewMode;
+using MediaPreviewPolicy = std::tuple<PreviewMode, PreviewMode, PreviewMode, int, int, int, bool>;
+MediaPreviewPolicy mediaPreviewPolicy(const Model &);
+struct LoadedPreviewPaint {
+    const Box *backing;
+    const Image *image;
+    const Label *caption, *site;
+    std::shared_ptr<const DecodedRasterImage> still;
+    std::uint64_t revision;
+    bool cover;
+    float radius;
+};
 class MediaPreviewCard;
 // UI-thread controller. Destroy before the overlay host; invalidate before buffer/policy
 // retirement.
@@ -33,6 +51,7 @@ class MediaPreviewController {
     bool active() const;
     bool modalActive() const;
     bool ready(std::uint64_t messageId = 0) const;
+    bool pending(std::uint64_t messageId) const;
     std::string_view error(std::uint64_t messageId = 0) const;
     bool replacesUrl(std::uint64_t messageId) const;
     bool canLoadPreview(std::uint64_t messageId, std::string_view originalUrl) const;
@@ -61,6 +80,7 @@ class MediaPreviewCard final : public Node {
               bool automaticAllowed = true, const std::string &server = {});
     float measure(Renderer &, float actualWidth, float scale) const;
     void sync(Renderer &, float width, float scale);
+    std::optional<LoadedPreviewPaint> loadedPaint(std::size_t pixelBudget) const;
 
   protected:
     void doLayout(Renderer &) override;

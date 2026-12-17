@@ -132,6 +132,10 @@ std::optional<DecodedRasterImage> readRaster(const PreviewAsset &asset, int targ
     }
     return std::move(*decoded);
 }
+std::shared_ptr<const DecodedRasterImage> readCardRaster(const PreviewAsset &asset, float scale) {
+    auto still = readRaster(asset, std::clamp(static_cast<int>(240 * scale), 64, 512));
+    return still ? std::make_shared<const DecodedRasterImage>(std::move(*still)) : nullptr;
+}
 bool loadRaster(Image &image, Renderer &renderer, const PreviewAsset &asset, int target = 0) {
     auto decoded = readRaster(asset, target);
     return decoded && image.setSourceRaw(renderer, decoded->pixels.data(), decoded->pixels.size(),
@@ -178,6 +182,12 @@ class GifPlayback {
         return true;
     }
 
+    std::shared_ptr<const DecodedRasterImage> still(std::size_t byteBudget) const {
+        if (!source || source->frames[frame].rgba.size() > byteBudget)
+            return {};
+        return std::make_shared<const DecodedRasterImage>(
+            DecodedRasterImage{source->frames[frame].rgba, source->width, source->height});
+    }
     void rebind(Renderer &r) { renderer = &r; }
     void pause() { deadline = {}; }
 
@@ -292,6 +302,11 @@ std::string downloadPercent(const PreviewService::Progress &progress) {
 }
 } // namespace
 
+MediaPreviewPolicy mediaPreviewPolicy(const Model &model) {
+    const auto &s = model.settings;
+    return {s.linkPreviews,       s.imagePreviews,          s.mediaPreviews,    s.previewMaxHeight,
+            s.previewMediaMaxMiB, s.previewMediaMaxSeconds, s.previewAllowLocal};
+}
 struct MediaPreviewController::Impl {
     struct Entry {
         std::string origin, url, host, title, imageUrl, error, server;
@@ -303,7 +318,7 @@ struct MediaPreviewController::Impl {
         std::shared_ptr<const codecs::DecodedRasterAnimation> gif;
         std::uint64_t ticket = 0, assetRevision = 0;
         std::optional<PreviewService::Progress> progress;
-        std::optional<DecodedRasterImage> thumbnail;
+        std::shared_ptr<const DecodedRasterImage> thumbnail;
         std::uint64_t decodedRevision = 0;
         bool confirmedLink = false;
         bool pending = false, fetched = false, automaticAllowed = true, needsConsent = false;
@@ -619,8 +634,7 @@ struct MediaPreviewController::Impl {
     bool windowActive = false;
     float viewportWidth = 0, viewportHeight = 0;
     double mediaLimit() const { return std::clamp(model.settings.previewMediaMaxSeconds, 1, 7200); }
-    using Policy = std::tuple<PreviewMode, PreviewMode, PreviewMode, int, int, int, bool>;
-    Policy policy;
+    MediaPreviewPolicy policy;
     explicit Impl(Model &m, Node &root, std::string caBundle)
         : model(m), host(root), service(std::move(caBundle)), policy(currentPolicy()) {
         auto view = std::make_unique<Overlay>(*this);
@@ -672,12 +686,7 @@ struct MediaPreviewController::Impl {
         caption.measure(renderer);
         return std::max(24 * scale, siteHeight + caption.height() + 8 * scale);
     }
-    Policy currentPolicy() const {
-        const auto &s = model.settings;
-        return {s.linkPreviews,     s.imagePreviews,      s.mediaPreviews,
-                s.previewMaxHeight, s.previewMediaMaxMiB, s.previewMediaMaxSeconds,
-                s.previewAllowLocal};
-    }
+    MediaPreviewPolicy currentPolicy() const { return mediaPreviewPolicy(model); }
     PreviewMode mode(PreviewKind kind) const {
         if (kind == PreviewKind::Image)
             return model.settings.imagePreviews;
@@ -1148,8 +1157,7 @@ float MediaPreviewController::measure(Renderer &renderer, std::uint64_t id, floa
             return 0;
         if (!entry.gif && entry.decodedRevision != entry.assetRevision) {
             entry.decodedRevision = entry.assetRevision;
-            entry.thumbnail =
-                readRaster(*entry.asset, std::clamp(static_cast<int>(240 * scale), 64, 512));
+            entry.thumbnail = readCardRaster(*entry.asset, scale);
             if (!entry.thumbnail) {
                 entry.error = "Image decode failed.";
                 s.decodeChanged = true;
@@ -1236,6 +1244,11 @@ bool MediaPreviewController::loadPreview(std::uint64_t id, std::string_view url)
         return false;
     impl_->activate(id);
     return true;
+}
+bool MediaPreviewController::pending(std::uint64_t id) const {
+    const auto &s = *impl_;
+    const auto entry = s.entries.find(id);
+    return entry != s.entries.end() && entry->second.pending && !entry->second.proxyBlocked;
 }
 std::string_view MediaPreviewController::error(std::uint64_t id) const {
     auto it = impl_->entries.find(id);
@@ -1511,6 +1524,7 @@ struct MediaPreviewCard::Impl {
     std::uint64_t shownRevision = 0;
     GifPlayback gif;
     std::shared_ptr<MediaPreviewController::Impl::CardPin> visibleAsset;
+    std::shared_ptr<const DecodedRasterImage> raster;
     float scale = 1;
     std::optional<Color> backdrop;
     bool web = false;
@@ -1675,6 +1689,7 @@ void MediaPreviewCard::bind(std::uint64_t id, std::string_view url, bool readabl
         impl_->shownRevision = 0;
         impl_->gif.reset();
         impl_->visibleAsset->asset.reset();
+        impl_->raster.reset();
     }
     impl_->visibleAsset->id = id;
     impl_->id = id;
@@ -1693,6 +1708,34 @@ void MediaPreviewCard::sync(Renderer &renderer, float width, float scale) {
     if (!visible())
         impl_->visibleAsset->asset.reset();
     markLayoutDirty();
+}
+std::optional<LoadedPreviewPaint> MediaPreviewCard::loadedPaint(std::size_t byteBudget) const {
+    const auto &s = *impl_;
+    const auto &controller = *s.controller.impl_;
+    if (!visible() || !s.background->visible() || !s.image->visible() || !s.image->hasImage() ||
+        controller.policy != controller.currentPolicy())
+        return {};
+    const auto found = controller.entries.find(s.id);
+    if (found == controller.entries.end())
+        return {};
+    const auto &entry = found->second;
+    if (!entry.asset || entry.asset != s.visibleAsset->asset || entry.kind != PreviewKind::Image ||
+        entry.assetRevision != s.shownRevision || entry.pending || entry.needsConsent ||
+        !entry.error.empty() || usesNetworkProxy(controller.model, entry.server) ||
+        controller.mode(entry.kind) == PreviewMode::Off ||
+        (entry.confirmedLink && controller.mode(PreviewKind::Link) == PreviewMode::Off))
+        return {};
+    auto frame = entry.gif ? s.gif.still(byteBudget) : s.raster;
+    if (!frame || frame->pixels.size() > byteBudget)
+        return {};
+    return LoadedPreviewPaint{s.background,
+                              s.image,
+                              s.caption->visible() ? s.caption : nullptr,
+                              s.status->visible() ? s.status : nullptr,
+                              std::move(frame),
+                              entry.assetRevision,
+                              s.web,
+                              s.web ? s.background->style().radius.tl : 0};
 }
 void MediaPreviewCard::doLayout(Renderer &renderer) {
     auto &s = *impl_;
@@ -1728,16 +1771,15 @@ void MediaPreviewCard::doLayout(Renderer &renderer) {
         if (!entry.gif) {
             s.gif.reset();
             s.image->clear(renderer);
+            s.raster = entry.confirmedLink ? entry.thumbnail : readCardRaster(*entry.asset, scale);
+        } else {
+            s.raster.reset();
         }
         const bool loaded =
             entry.gif ? s.gif.load(*s.image, renderer, entry.gif)
-            : entry.confirmedLink
-                ? entry.thumbnail &&
-                      s.image->setSourceRaw(renderer, entry.thumbnail->pixels.data(),
-                                            entry.thumbnail->pixels.size(), entry.thumbnail->width,
-                                            entry.thumbnail->height, 0, PixmapFormat::RGBA)
-                : loadRaster(*s.image, renderer, *entry.asset,
-                             std::clamp(static_cast<int>(240 * scale), 64, 512));
+                      : s.raster && s.image->setSourceRaw(renderer, s.raster->pixels.data(),
+                                                          s.raster->pixels.size(), s.raster->width,
+                                                          s.raster->height, 0, PixmapFormat::RGBA);
         if (!loaded) {
             entry.error = "Image decode failed.";
             if (entry.confirmedLink) {

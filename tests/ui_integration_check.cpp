@@ -7,6 +7,7 @@
 #include "../src/storage.hpp"
 #include "../src/theme/theme.hpp"
 #include "../src/ui/buffer_chrome.hpp"
+#include "../src/ui/chat_games.hpp"
 #include "../src/ui/dialogs.hpp"
 #include "../src/ui/emoji_picker.hpp"
 #include "../src/ui/mode_line.hpp"
@@ -14,6 +15,7 @@
 #include "../src/ui/sidebar.hpp"
 #include "../src/ui/transcript.hpp"
 #include "../src/ui/ui.hpp"
+#include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
 #include <cairo.h>
@@ -58,6 +60,109 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+static const blast::FurnaceArtNode *furnaceMeter(const blast::FurnaceSurface &scene,
+                                                 blast::FurnaceArtNode::Art icon) {
+    for (const auto &area : scene.controls()->children())
+        if (area->visible())
+            for (const auto &child : area->children())
+                if (const auto *art = dynamic_cast<const blast::FurnaceArtNode *>(child.get());
+                    art && !art->frame().empty() && art->frame().front().art == icon)
+                    return art;
+    return nullptr;
+}
+
+static std::optional<float> furnaceFuel(const blast::FurnaceSurface &scene) {
+    using A = blast::FurnaceArtNode;
+    const auto *art = furnaceMeter(scene, A::Fuel);
+    if (!art)
+        return std::nullopt;
+    const auto track = std::ranges::find(art->frame(), A::MeterTrack, &A::Sprite::art);
+    assert(track != art->frame().end());
+    const auto ink = std::ranges::find_if(art->frame(), [](const auto &sprite) {
+        return sprite.art == A::FuelInk || sprite.art == A::FuelLow;
+    });
+    return ink != art->frame().end() ? ink->bounds.width / (track->bounds.width - 2) : 0.f;
+}
+
+static void furnaceVirtualPadCheck(Renderer &renderer) {
+    using namespace blast;
+    Model model;
+    Buffer channel;
+    channel.id = "private:#test";
+    channel.kind = "channel";
+    auto &message = channel.messages.emplace_back();
+    message.id = "source";
+    message.nick = "miner";
+    message.text = "jump";
+    auto &buffer = model.buffers.emplace(channel.id, std::move(channel)).first->second;
+    FurnaceSessions sessions;
+    bool returned = false;
+    FurnaceSurface scene([&](bool toChat) { returned = toChat; });
+    FurnaceSnapshot snapshot;
+    snapshot.width = 400;
+    snapshot.height = 320;
+    snapshot.sources.push_back(furnaceSource(buffer.messages.front(), 0));
+    assert(SDL_InitSubSystem(SDL_INIT_GAMEPAD));
+    int existing = 0;
+    SDL_free(SDL_GetGamepads(&existing));
+    SDL_JoystickID virtualId = 0;
+    SDL_Joystick *stick = nullptr;
+    if (existing == 0) {
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1;
+        desc.name = "Blast Furnace virtual pad";
+        virtualId = SDL_AttachVirtualJoystick(&desc);
+        assert(virtualId != 0);
+        stick = SDL_OpenJoystick(virtualId);
+        assert(stick);
+        assert(SDL_SetJoystickVirtualButton(stick, SDL_GAMEPAD_BUTTON_WEST, true));
+    }
+    scene.setSize(snapshot.width, snapshot.height);
+    scene.open(sessions, model, buffer, FurnaceGame::FuseClimb, snapshot);
+    scene.layout(renderer);
+    const auto fuel = [&] { return furnaceFuel(scene); };
+    const auto fullFuel = fuel();
+    assert(fullFuel && std::abs(*fullFuel - .75f) < .001f);
+    if (stick) {
+        scene.sync(.025, false);
+        assert(fuel() == fullFuel);
+        const auto update = [&](bool down, double at) {
+            assert(SDL_SetJoystickVirtualButton(stick, SDL_GAMEPAD_BUTTON_WEST, down));
+            scene.sync(at, false);
+        };
+        update(false, .05);
+        update(true, .075);
+        const auto once = fuel();
+        assert(once && once != fullFuel);
+        update(true, .10);
+        assert(fuel() == once);
+        update(false, .125);
+        update(true, .15);
+        assert(fuel() && fuel() != once);
+        SDL_CloseJoystick(stick);
+        assert(SDL_DetachVirtualJoystick(virtualId));
+    }
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    auto &newMessage = buffer.messages.emplace_back();
+    newMessage.id = "second";
+    newMessage.nick = "miner";
+    newMessage.text = "boom";
+    sessions.validate(model);
+    assert(scene.playing());
+    scene.pause();
+    buffer.messages.front().deleted = true;
+    ++buffer.messagesContentRevision;
+    sessions.validate(model);
+    snapshot.sources.clear();
+    scene.open(sessions, model, buffer, FurnaceGame::FuseClimb, std::move(snapshot));
+    assert(scene.playing() && fuel() == fullFuel);
+    scene.handleKey({.sym = XKB_KEY_Escape, .pressed = true});
+    assert(returned && !scene.playing());
+}
 
 namespace {
 // Same CPU-only native layout adapter as transcript_check: real text and icon
@@ -12378,6 +12483,272 @@ void runDccUiCheck() {
 void runFindAnythingCheck() {
     codecs::installImageDecoder();
     findAnythingNativeCheck();
+}
+void runFurnaceUiCheck() {
+    using namespace blast;
+    PangoRenderer renderer;
+    furnaceVirtualPadCheck(renderer);
+    FurnaceSnapshot wide;
+    wide.width = 560;
+    wide.height = 260;
+    wide.plates.push_back({{12, 44, 500, 140}, {}, {}, LayoutRect{24, 58, 180, 95}});
+    const auto fixtures = glassfallFixtures(wide);
+    games::Glassfall paint(wide.width, wide.height, fixtures);
+    const auto hasPaint = [&](games::Point at) {
+        const auto x = int(at.x / paint.cellWidth()), y = int(at.y / paint.cellHeight());
+        return paint.pixels()[std::size_t(y * paint.columns() + x)].a != 0;
+    };
+    const games::Point photo{114, 100}, gutter{440, 100}, below{114, 170};
+    for (const auto p : {photo, gutter, below})
+        paint.stroke(p, p, 6, games::Material::Stone);
+    assert(!hasPaint(photo) && hasPaint(gutter) && hasPaint(below));
+    paint.stroke(gutter, gutter, 6, games::Material::Stone, true);
+    assert(!hasPaint(gutter) && hasPaint(below));
+    codecs::installImageDecoder();
+    auto model = edgeModel();
+    auto &buffer = model.buffers.at(edgeBuffers[0]);
+    buffer.kind = "channel";
+    buffer.target = "#first";
+    buffer.joined = true;
+    for (int i = 0; i < 4; ++i) {
+        auto &message = buffer.messages.emplace_back();
+        message.id = "filler-" + std::to_string(i);
+        message.nick = "mara";
+        message.text = "A synthetic conversation line.";
+        message.timestamp = 90 + i;
+    }
+    auto &url = buffer.messages.emplace_back();
+    url.id = "url";
+    url.nick = "mara";
+    url.text = "https://example.invalid/synthetic-wrapped-message";
+    url.timestamp = 95;
+    auto &hidden = buffer.messages.emplace_back();
+    hidden.id = "hidden";
+    hidden.nick = "mara";
+    hidden.text = "https://hidden.invalid/never-reveal";
+    hidden.timestamp = 96;
+    hidden.deleted = true;
+    Theme theme;
+    theme.update(model);
+    Clipboard clipboard;
+    InputDispatcher dispatcher;
+    Ui ui(model, clipboard);
+    dispatcher.setSceneRoot(&ui.root());
+    ui.setInputDispatcher(dispatcher);
+    ui.setWindowActive(true);
+    const auto frame = [&] {
+        ui.update(1200, 800, 1);
+        ui.root().layout(renderer);
+    };
+    WindowActions window;
+    window.synchronizeLayout = [&] {
+        frame();
+        return true;
+    };
+    ui.setWindowActions(std::move(window));
+    frame();
+    auto *composer = inputWithText(ui.root(), edgeDrafts[0]);
+    assert(composer);
+    const std::string route = "/glassfall\n" + buffer.id;
+    ui.execute(route);
+    frame();
+    auto *field = areaWithKey(ui.root(), "blast-furnace:field");
+    assert(field && dispatcher.focusedArea() == field);
+    auto *game = dynamic_cast<FurnaceSurface *>(field->parent());
+    assert(game && game->playing() && visibleLabelContaining(*game, "Sand"));
+    nativeKey(ui, dispatcher, XKB_KEY_8, 0, '8');
+    frame();
+    assert(visibleLabelContaining(*game, "Steam"));
+    const auto press = [&](const auto &point) {
+        ui.beginPointerInteraction(point[0], point[1]);
+        assert(!ui.handlePointerButton(BTN_LEFT, true, point[0], point[1]));
+        pointerButton(dispatcher, point, BTN_LEFT, true);
+    };
+    const auto release = [&](const auto &point) {
+        assert(!ui.handlePointerButton(BTN_LEFT, false, point[0], point[1]));
+        pointerButton(dispatcher, point, BTN_LEFT, false);
+    };
+    auto *stone = areaWithKey(*game, "blast-furnace:Stone");
+    assert(stone);
+    const auto palettePoint = pointerPoint(*stone);
+    press(palettePoint);
+    release(palettePoint);
+    frame();
+    assert(visibleLabelContaining(*game, "Stone"));
+    auto point = pointerPoint(*field);
+    assert(dispatcher.inputAreaAt(point[0], point[1]) == field);
+    press(point);
+    assert(dispatcher.capturedArea() == field);
+    point[0] += 35;
+    ui.handlePointerMotion(point[0], point[1], false);
+    dispatcher.pointerMotion(point[0], point[1], 0);
+    release(point);
+    assert(game->playing() && dispatcher.focusedArea() == field);
+    point = pointerPoint(*composer);
+    press(point);
+    assert(!game->playing());
+    release(point);
+    nativeKey(ui, dispatcher, XKB_KEY_exclam, 0, '!');
+    assert(composer->value().size() == std::string_view(edgeDrafts[0]).size() + 1 &&
+           composer->value().find('!') != std::string::npos);
+
+    model.settings.messageLayouts[buffer.id] = MessageLayout::Irc;
+    frame();
+    const std::string climb = "/fuse-climb\n" + buffer.id;
+    const auto updateGame = [&] {
+        model.now += .1;
+        frame();
+    };
+    const auto fuel = [&] { return furnaceFuel(*game); };
+    ui.execute(climb);
+    updateGame();
+    const auto fullFuel = fuel();
+    assert(game->playing() && fullFuel);
+    const auto containsText = [](const auto &self, const Node &node,
+                                 std::string_view text) -> bool {
+        if (!node.visible())
+            return false;
+        if (const auto *ink = dynamic_cast<const TextNode *>(&node);
+            ink && ink->text().find(text) != std::string::npos)
+            return true;
+        return std::ranges::any_of(node.children(),
+                                   [&](const auto &child) { return self(self, *child, text); });
+    };
+    assert(containsText(containsText, *game, "example.invalid"));
+    assert(!containsText(containsText, *game, "hidden.invalid"));
+    const auto draft = composer->value();
+    nativeKey(ui, dispatcher, XKB_KEY_s, 0, 's');
+    point = pointerPoint(*composer);
+    ui.beginPointerInteraction(point[0], point[1]);
+    for (bool down : {true, false})
+        if (!ui.handlePointerButton(BTN_LEFT, down, point[0], point[1]))
+            dispatcher.pointerButton(point[0], point[1], BTN_LEFT, down, 20, 200, false);
+    assert(game->playing() && composer->value() == draft && fuel() == fullFuel);
+    game->noteArrival(model.now);
+    updateGame();
+    using A = FurnaceArtNode;
+    const auto *scrap = furnaceMeter(*game, A::ScrapCore);
+    const auto *shield = furnaceMeter(*game, A::Shield);
+    const auto *arrival = visibleLabelContaining(*game->controls(), "New message");
+    assert(scrap && shield && arrival && !visibleLabelContaining(*game->controls(), "bolt"));
+    assert(std::ranges::count(scrap->frame(), A::MeterTrack, &A::Sprite::art) == 4 &&
+           std::ranges::count(scrap->frame(), A::ScrapInk, &A::Sprite::art) >= 1);
+    assert(std::ranges::count(shield->frame(), A::MeterTrack, &A::Sprite::art) == 3 &&
+           std::ranges::find(shield->frame(), A::ShieldInk, &A::Sprite::art) ==
+               shield->frame().end());
+    const auto actualInk = [&](const Label &label) {
+        const auto &text = dynamic_cast<const TextNode &>(*label.children().front());
+        return renderer
+            .measureText(text.text(), text.fontSize(), text.font(), text.maxWidth(),
+                         text.maxLines(), text.textAlign(), text.ellipsize(), false)
+            .inkRight;
+    };
+    assert(shield->parent()->x() + shield->parent()->width() <= arrival->parent()->x() &&
+           actualInk(*arrival) <= arrival->width());
+    nativeKey(ui, dispatcher, XKB_KEY_f, 0, 'f');
+    updateGame();
+    const auto spentFuel = fuel();
+    assert(spentFuel && spentFuel != fullFuel);
+    nativeKey(ui, dispatcher, XKB_KEY_Escape);
+    updateGame();
+    assert(!game->playing());
+    ui.execute(climb);
+    updateGame();
+    assert(game->playing() && fuel() == spentFuel);
+    ui.execute("buffer:" + std::string(edgeBuffers[1]));
+    updateGame();
+    assert(!game->playing());
+    ui.execute("buffer:" + buffer.id);
+    updateGame();
+    assert(game->playing() && fuel() == spentFuel);
+    ui.setWindowActive(false);
+    updateGame();
+    updateGame();
+    ui.setWindowActive(true);
+    updateGame();
+    assert(game->playing() && fuel() == spentFuel);
+    nativeKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    updateGame();
+    assert(game->playing() && fuel() == fullFuel && composer->value() == draft);
+    nativeKey(ui, dispatcher, XKB_KEY_Escape);
+    updateGame();
+    ui.execute("message-style:bubbles");
+    frame();
+    assert(model.settings.messageLayouts.at(buffer.id) == MessageLayout::Bubbles);
+    ui.execute(climb);
+    updateGame();
+    assert(game->playing() && fuel() == fullFuel);
+    assert(containsText(containsText, *game, "example.invalid"));
+    assert(!containsText(containsText, *game, "hidden.invalid"));
+    game->pause();
+
+    ui.execute("/aquarium\n" + buffer.id);
+    updateGame();
+    assert(game->playing() && !game->climbing() && dispatcher.focusedArea() == field);
+    assert(visibleLabelContaining(*game, "Aquarium Creator") &&
+           visibleLabelContaining(*game, "Pour water"));
+    const auto selectAquarium = [&](std::string_view key, std::string_view name) {
+        auto *tool = areaWithKey(*game, key);
+        assert(tool && tool->visible());
+        const auto at = pointerPoint(*tool);
+        press(at);
+        release(at);
+        updateGame();
+        assert(visibleLabelContaining(*game, name));
+    };
+    selectAquarium("blast-aquarium:Drain water", "Drain water");
+    nativeKey(ui, dispatcher, XKB_KEY_bracketright, 0, ']');
+    updateGame();
+    assert(visibleLabelContaining(*game, "Move") && composer->value() == draft);
+    const auto tankPoint = pointerPoint(*field);
+    press(tankPoint);
+    release(tankPoint);
+    updateGame();
+    assert(visibleLabelContaining(*game, "Grab an animal"));
+    nativeKey(ui, dispatcher, XKB_KEY_Escape);
+    updateGame();
+    assert(!game->playing() && composer->value() == draft);
+
+    FurnaceSessions compactSessions;
+    FurnaceSurface compact([](bool) {});
+    constexpr float narrowWidth = 180, fieldHeight = 230;
+    const auto header = FurnaceSurface::barHeight(narrowWidth, FurnaceGame::Glassfall);
+    compact.setSize(narrowWidth, fieldHeight + header);
+    FurnaceSnapshot narrowScene;
+    narrowScene.width = narrowWidth;
+    narrowScene.height = fieldHeight;
+    compact.open(compactSessions, model, buffer, FurnaceGame::Glassfall, std::move(narrowScene));
+    compact.layout(renderer);
+    auto *tool = visibleLabelContaining(compact, "Sand");
+    auto *back = visibleLabelContaining(compact, "Back to chat");
+    assert(tool && back && !visibleLabelContaining(compact, "Glassfall ·"));
+    float toolX, toolY, backX, backY;
+    Node::absolutePosition(tool, toolX, toolY);
+    Node::absolutePosition(back, backX, backY);
+    const auto ink = renderer.measureText(tool->text(), tool->fontSize(), tool->font(), 0, 1,
+                                          tool->textAlign(), tool->ellipsize(), false);
+    assert(tool->width() >= ink.width && toolX + tool->width() <= backX &&
+           backX + back->width() <= narrowWidth);
+
+    FurnaceSnapshot narrowFuse;
+    narrowFuse.width = narrowWidth;
+    narrowFuse.height = fieldHeight;
+    compact.setSize(narrowWidth, fieldHeight);
+    compact.open(compactSessions, model, buffer, FurnaceGame::FuseClimb, std::move(narrowFuse));
+    compact.noteArrival(model.now);
+    compact.layout(renderer);
+    const auto *miniShield = furnaceMeter(compact, A::Shield);
+    const auto *miniBadge = areaWithKey(*compact.controls(), "blast-furnace:arrival");
+    const auto *reset = visibleLabelContaining(compact, "Reset");
+    const auto miniFuel = furnaceFuel(compact);
+    assert(miniShield && miniBadge && reset && miniFuel && fullFuel &&
+           std::abs(*miniFuel - *fullFuel) < .001f);
+    float resetX, resetY;
+    Node::absolutePosition(reset, resetX, resetY);
+    assert(miniShield->parent()->x() + miniShield->parent()->width() <= miniBadge->x() &&
+           miniBadge->x() + miniBadge->width() <= resetX);
+
+    dispatcher.setSceneRoot(nullptr);
 }
 
 void runUiIntegrationCheck() {

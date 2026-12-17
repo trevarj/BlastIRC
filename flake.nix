@@ -164,6 +164,7 @@
         ./assets/asciilib-LICENSE.txt
         ./assets/face-font
         ./assets/foundry/atlas.png
+        ./assets/games
         ./assets/icon.png
         ./assets/lucide
         ./assets/sfx

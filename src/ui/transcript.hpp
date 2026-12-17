@@ -28,6 +28,9 @@ struct NickAnnotation {
 std::vector<NickAnnotation> annotateNicks(const Model &, const Buffer &, const IrcDocument &,
                                           std::string_view author = {});
 class MediaPreviewController;
+class FurnaceSessions;
+class FurnaceSurface;
+enum class FurnaceGame;
 Color nickColor(const Model &, const std::string &nick, const std::string &server);
 Color nickTextColor(const Model &, const std::string &nick, const std::string &server,
                     Color background);
@@ -46,6 +49,10 @@ class TranscriptView final : public Node {
     TranscriptView(Model &, PaneState &, TextClipboard &, UiCommand, FocusPane);
     ~TranscriptView() override;
     void sync();
+    FurnaceSurface *gameSurface() const;
+    void setFurnaceHost(FurnaceSessions &, Node &hudHost, std::function<void(bool)> leave);
+    bool startGame(FurnaceGame);
+    void setFurnaceContext(bool present, bool windowActive);
     // Retain keyboard action focus when native message controls rematerialize.
     void setInputDispatcher(InputDispatcher &);
     void setOnNickMenu(std::function<void(std::string, std::optional<InputArea::PointerData>)>);

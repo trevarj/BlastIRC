@@ -360,6 +360,7 @@ if get_option('tests')
     override_options: check_driver_options,
     include_directories: src_inc, dependencies: [irc_dep] + storage_deps, cpp_args: check_args)
   test('storage', python_test, args: keyring_fixture + [storage_check])
+  test('storage_history_anchor', storage_check, args: ['--history-anchor'])
   test('fool_storage', storage_check, args: ['--fool-rules'])
   test('credentials', python_test, args: keyring_fixture + [storage_check, '--keyring'])
 
@@ -389,6 +390,7 @@ if get_option('tests')
   test('chat_collections', application_check, env: ['BLAST_TEST_COLLECTIONS=1'])
   test('composer_wire', application_check, env: ['BLAST_TEST_COMPOSER_WIRE=1'])
   test('history_echo', application_check, env: ['BLAST_TEST_HISTORY_ECHO=1'])
+  test('application_history_anchor', application_check, env: ['BLAST_TEST_HISTORY_ANCHOR=1'])
   test('channel_reducer', application_check, env: ['BLAST_TEST_CHANNELS=1'])
   test('dcc_application', application_check, env: ['BLAST_TEST_DCC=1'])
 

@@ -2207,7 +2207,7 @@ struct Storage::Impl {
     }
     bool persist(const string &buffer, const Message &message, const string &completedSend,
                  size_t completedParts, bool confirmed, const Buffer *source,
-                 int64_t *storedSequence, int64_t *storedOrder) {
+                 int64_t *storedSequence, int64_t *storedOrder, int64_t *storedSortTime) {
         if (buffer.empty())
             fail("cannot store a message without a buffer ID");
         if (source && source->id != buffer)
@@ -2382,6 +2382,8 @@ struct Storage::Impl {
             *storedSequence = sequence;
         if (storedOrder)
             *storedOrder = order;
+        if (storedSortTime)
+            *storedSortTime = sortTime;
         if (!message.mention && !message.own && !message.presence && !deleted) {
             const auto scanned = mentionScans.find(buffer);
             if (scanned != mentionScans.end())
@@ -3335,15 +3337,15 @@ void Storage::closeBuffer(const Buffer &buffer, const vector<string> &submission
 }
 bool Storage::append(const string &buffer, const Message &message, const string &completedSend,
                      size_t completedParts, bool confirmed, const Buffer *source,
-                     int64_t *storedSequence, int64_t *storedOrder) {
+                     int64_t *storedSequence, int64_t *storedOrder, int64_t *storedSortTime) {
     return impl->persist(buffer, message, completedSend, completedParts, confirmed, source,
-                         storedSequence, storedOrder);
+                         storedSequence, storedOrder, storedSortTime);
 }
 bool Storage::update(const string &buffer, const Message &message, const string &completedSend,
                      size_t completedParts, bool confirmed, const Buffer *source,
-                     int64_t *storedSequence, int64_t *storedOrder) {
+                     int64_t *storedSequence, int64_t *storedOrder, int64_t *storedSortTime) {
     return impl->persist(buffer, message, completedSend, completedParts, confirmed, source,
-                         storedSequence, storedOrder);
+                         storedSequence, storedOrder, storedSortTime);
 }
 bool Storage::ownReplyTarget(const string &buffer, const string &id) {
     Statement query(impl->db, "SELECT 1 FROM messages WHERE buffer=? AND id=? AND own=1 "
@@ -3771,7 +3773,8 @@ string Storage::renameBuffer(const string &oldId, const string &newId) {
     impl->mentionScans.erase(newId);
     return marker;
 }
-vector<Message> Storage::history(const string &buffer, int limit, const string &before) {
+vector<Message> Storage::history(const string &buffer, int limit, const string &before,
+                                 const HistoryAnchor *retained) {
     if (limit == 0 || limit < -1)
         return {};
     if (limit > 0)
@@ -3801,6 +3804,25 @@ vector<Message> Storage::history(const string &buffer, int limit, const string &
             beforeNanoseconds = cursor.integer(1);
             beforeOrder = cursor.integer(2);
             beforeSequence = cursor.integer(3);
+            found = true;
+        } else if (retained && retained->buffer == buffer && retained->id == before &&
+                   retained->sequence > 0 && retained->tieOrder >= 0) {
+            Statement row(impl->db,
+                          "SELECT sort_time,server_nanoseconds(time),tie_order,seq FROM messages "
+                          "WHERE buffer=? AND seq=?");
+            row.bind(1, buffer);
+            row.bind(2, retained->sequence);
+            if (row.step()) {
+                beforeTime = row.integer(0);
+                beforeNanoseconds = row.integer(1);
+                beforeOrder = row.integer(2);
+                beforeSequence = row.integer(3);
+            } else {
+                beforeTime = retained->sortTime;
+                beforeNanoseconds = retained->nanoseconds;
+                beforeOrder = retained->tieOrder;
+                beforeSequence = retained->sequence;
+            }
             found = true;
         } else {
             // Raw times retain their stored seconds/sequence boundary, even for legacy

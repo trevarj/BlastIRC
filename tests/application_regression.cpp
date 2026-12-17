@@ -8252,6 +8252,54 @@ struct ApplicationRegression {
                                      [&](const auto &loaded) { return loaded.id == row.id; }) == 1);
         }
     }
+    static void retainedHistoryCursors() {
+        for (const bool automatic : {false, true}) {
+            Application app;
+            app.model = Model{};
+            app.model.settings.retentionDays = 0;
+            app.storage_.prune(app.model.settings);
+            auto &room =
+                app.buffer(automatic ? "preload-stale-cursor" : "manual-stale-cursor", "#room");
+            for (const auto *id : {"older-a", "older-b", "stale-anchor", "newer"}) {
+                Message row;
+                row.id = id;
+                row.text = id;
+                row.time = "2026-11-01T00:00:00.500Z";
+                row.timestamp = 1793491200;
+                app.storage_.append(room.id, row, {}, 0, false, &room);
+            }
+            room.messages.push_back(*app.storage_.message(room.id, "stale-anchor"));
+            room.messages.push_back(*app.storage_.message(room.id, "newer"));
+            app.messageCount_ = room.messages.size();
+            app.storage_.eraseMessage(room.id, "stale-anchor");
+            if (automatic) {
+                app.model.activeBuffer = room.id;
+                app.model.now = 1;
+                app.preloadScrollback();
+                app.model.now = 2;
+                app.preloadScrollback();
+            } else {
+                app.action({"history", room.id, {}, "stale-anchor"});
+            }
+            assert(room.messages.size() == 4 && room.messages[0].id == "older-a" &&
+                   room.messages[1].id == "older-b" && room.messages[2].id == "stale-anchor" &&
+                   room.messages[3].id == "newer");
+            app.action({"history", room.id, {}, "stale-anchor"});
+            for (const auto *id : {"older-a", "older-b", "stale-anchor", "newer"})
+                assert(std::count_if(room.messages.begin(), room.messages.end(),
+                                     [&](const auto &row) { return row.id == id; }) == 1);
+            assert(app.model.status.find("history cursor") == string::npos);
+
+            Message untimed;
+            untimed.id = "untimed-history";
+            untimed.history = true;
+            assert(app.store(room, untimed, false));
+            const auto stored = app.storage_.message(room.id, untimed.id);
+            assert(stored && untimed.storageSequence == stored->storageSequence &&
+                   untimed.orderingTimestamp > 0 &&
+                   untimed.orderingTimestamp == stored->orderingTimestamp);
+        }
+    }
     static void preloadActiveScrollback() {
         Application app;
         app.model = Model{};
@@ -9280,6 +9328,7 @@ struct ApplicationRegression {
         onboardingAndLocalData();
         sojuCertificateApproval();
         localHistorySkipsProvisionalWindowEdge();
+        retainedHistoryCursors();
         preloadActiveScrollback();
         preloadResumesWhenCacheHasRoom();
         commandArgumentContext();
@@ -10002,6 +10051,9 @@ int main() {
         blast::ApplicationRegression::unlabeledChannelToolsLifecycle("reopen-before-324");
         blast::ApplicationRegression::unlabeledChannelToolsLifecycle("closed-324-before-329");
         blast::ApplicationRegression::unlabeledChannelToolsLifecycle("closed-mid-ban-with-mode-reopen");
+    } else if (std::getenv("BLAST_TEST_HISTORY_ANCHOR")) {
+        blast::ApplicationRegression::retainedHistoryCursors();
+        blast::ApplicationRegression::unknownTimeAroundPreservesNativeOrder();
     } else if (std::getenv("BLAST_TEST_HISTORY_ECHO")) {
         blast::ApplicationRegression::startupHistoryEcho();
         blast::ApplicationRegression::previewCatchupProvenance();

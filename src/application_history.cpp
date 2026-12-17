@@ -845,7 +845,17 @@ size_t Application::loadLocalHistory(Buffer &b, int limit, const string &before)
     if (!savingAllowed_)
         return 0;
     try {
-        auto page = storage_.history(b.id, limit, before);
+        std::optional<Storage::HistoryAnchor> retained;
+        if (!before.empty()) {
+            const auto row =
+                std::find_if(b.messages.begin(), b.messages.end(),
+                             [&](const auto &message) { return message.id == before; });
+            if (row != b.messages.end() && row->storageSequence > 0 && row->historyOrder >= 0)
+                retained.emplace(Storage::HistoryAnchor{b.id, row->id, row->orderingTimestamp,
+                                                        markerFraction(row->time),
+                                                        row->historyOrder, row->storageSequence});
+        }
+        auto page = storage_.history(b.id, limit, before, retained ? &*retained : nullptr);
         for (auto &message : page) {
             message.history = true;
             message.pending = false;

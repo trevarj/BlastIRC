@@ -1454,10 +1454,11 @@ bool Application::store(Buffer &b, Message &m, bool update, const string &comple
     }
     try {
         const size_t parts = completedSend.empty() ? 0 : queuedSends_.at(completedSend).parts;
-        const bool retired = update ? storage_.update(b.id, m, completedSend, parts, confirmed, &b,
-                                                      &m.storageSequence, &m.historyOrder)
-                                    : storage_.append(b.id, m, completedSend, parts, confirmed, &b,
-                                                      &m.storageSequence, &m.historyOrder);
+        const bool retired =
+            update ? storage_.update(b.id, m, completedSend, parts, confirmed, &b,
+                                     &m.storageSequence, &m.historyOrder, &m.orderingTimestamp)
+                   : storage_.append(b.id, m, completedSend, parts, confirmed, &b,
+                                     &m.storageSequence, &m.historyOrder, &m.orderingTimestamp);
         if (applyingHistory_)
             historyCanonicalId_ = m.id;
         if (!applyingHistory_)

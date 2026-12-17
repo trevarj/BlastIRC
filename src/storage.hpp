@@ -88,20 +88,26 @@ class Storage {
     bool append(const string &buffer, const Message &, const string &completedSend = "",
                 std::size_t completedParts = 0, bool confirmed = false,
                 const Buffer *source = nullptr, int64_t *storedSequence = nullptr,
-                int64_t *storedOrder = nullptr);
+                int64_t *storedOrder = nullptr, int64_t *storedSortTime = nullptr);
     bool update(const string &buffer, const Message &, const string &completedSend = "",
                 std::size_t completedParts = 0, bool confirmed = false,
                 const Buffer *source = nullptr, int64_t *storedSequence = nullptr,
-                int64_t *storedOrder = nullptr);
+                int64_t *storedOrder = nullptr, int64_t *storedSortTime = nullptr);
     // Atomically backs up a submission and the current post-submission editable draft.
     void queueSend(const Buffer &, const string &label, const string &text);
     // Persist a restored draft and retire its backup and provisional local messages.
     void recoverSend(const Buffer &, const string &label);
+    struct HistoryAnchor {
+        std::string_view buffer, id;
+        int64_t sortTime, nanoseconds, tieOrder, sequence;
+    };
     // Oldest-to-newest by seconds, server-time nanoseconds, then durable history order.
     // before is a stored message ID or RFC3339 server time (exclusive).
+    // A retained anchor is a previously persisted row from this buffer, not an arbitrary cursor.
     // Positive channel/query windows exclude presence and provisional own local echoes.
     // limit=-1 returns every retained row.
-    vector<Message> history(const string &buffer, int limit = 200, const string &before = "");
+    vector<Message> history(const string &buffer, int limit = 200, const string &before = "",
+                            const HistoryAnchor *retained = nullptr);
     vector<Message> historyAround(const string &buffer, const Message &anchor);
     // Visit eligible SMART speakers from the positive history window.
     // Each nick view is valid only during the callback.

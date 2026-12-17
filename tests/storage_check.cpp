@@ -192,6 +192,103 @@ static void chatActivityMetadata(int64_t now) {
     storage.load(loaded);
     assert(loaded.settings.pinnedBuffers == vector<string>{peer} && !loaded.buffers.contains(id));
 }
+static void retainedHistoryAnchors(const fs::path &database, int64_t now) {
+    Storage storage;
+    Settings settings;
+    settings.retentionDays = 0;
+    settings.maxMessages = 100;
+    storage.prune(settings);
+    storage.clearHistory();
+    const auto source = sendBuffer("Libera/#retained-anchor");
+    auto timed = [&](const string &id, const string &time = "2023-11-14T22:13:20.500Z") {
+        auto row = message(id, 1700000000);
+        row.time = time;
+        storage.append(source.id, row, "", 0, false, &source);
+    };
+    auto anchorFor = [&](const Message &row) {
+        const auto time = irc::parseTimestampParts(row.time);
+        return Storage::HistoryAnchor{source.id,
+                                      row.id,
+                                      row.orderingTimestamp,
+                                      time ? time->nanoseconds : 0,
+                                      row.historyOrder,
+                                      row.storageSequence};
+    };
+    auto missing = [&](const string &id, const Storage::HistoryAnchor *anchor) {
+        try {
+            storage.history(source.id, 20, id, anchor);
+            assert(false && "unknown cursor must not fall back");
+        } catch (const std::runtime_error &error) {
+            assert(string(error.what()).find("history cursor '" + id + "' was not found") !=
+                   string::npos);
+        }
+    };
+
+    for (const auto *id : {"older-a", "older-b", "pruned-anchor", "newer"})
+        timed(id);
+    auto cached = *storage.message(source.id, "pruned-anchor");
+    auto anchor = anchorFor(cached);
+    storage.eraseMessage(source.id, cached.id);
+    const auto prior = storage.history(source.id, 20, cached.id, &anchor);
+    assert(prior.size() == 2 && prior[0].id == "older-a" && prior[1].id == "older-b");
+    missing(cached.id, nullptr);
+    auto unrelated = anchor;
+    unrelated.buffer = "Libera/#another-buffer";
+    missing(cached.id, &unrelated);
+    unrelated = anchor;
+    unrelated.id = "another-id";
+    missing(cached.id, &unrelated);
+    unrelated = anchor;
+    unrelated.sequence = 0;
+    missing(cached.id, &unrelated);
+
+    storage.clearHistory();
+    for (const auto *id : {"rank-first", "rank-anchor", "rank-last"})
+        timed(id);
+    cached = *storage.message(source.id, "rank-anchor");
+    anchor = anchorFor(cached);
+    sql(database, "UPDATE messages SET id='rank-renamed',tie_order=9 WHERE id='rank-anchor'");
+    auto reranked = storage.history(source.id, 20, cached.id, &anchor);
+    assert(reranked.size() == 2 && reranked[0].id == "rank-first" && reranked[1].id == "rank-last");
+    sql(database, "UPDATE messages SET id='rank-anchor' WHERE id='rank-renamed'");
+    reranked = storage.history(source.id, 20, cached.id, &anchor);
+    assert(reranked.size() == 2 && reranked[0].id == "rank-first" && reranked[1].id == "rank-last");
+
+    storage.clearHistory();
+    const string timestampId = "2023-11-14T22:13:20.500Z";
+    timed("raw-time-match", timestampId);
+    timed("fraction-middle", "2023-11-14T22:13:20.700Z");
+    timed(timestampId, "2023-11-14T22:13:20.900Z");
+    cached = *storage.message(source.id, timestampId);
+    anchor = anchorFor(cached);
+    storage.eraseMessage(source.id, timestampId);
+    const auto fractions = storage.history(source.id, 20, timestampId, &anchor);
+    assert(fractions.size() == 2 && fractions[0].id == "raw-time-match" &&
+           fractions[1].id == "fraction-middle");
+
+    storage.clearHistory();
+    settings.maxMessages = 1;
+    storage.prune(settings);
+    auto old = message("retention-anchor", now - 10);
+    storage.append(source.id, old, "", 0, false, &source);
+    cached = *storage.message(source.id, old.id);
+    anchor = anchorFor(cached);
+    storage.append(source.id, message("retention-newer", now), "", 0, false, &source);
+    assert(!storage.message(source.id, cached.id));
+    settings.maxMessages = 100;
+    storage.prune(settings);
+    storage.append(source.id, message("imported-older", now - 20), "", 0, false, &source);
+    const auto imported = storage.history(source.id, 20, cached.id, &anchor);
+    assert(imported.size() == 1 && imported.front().id == "imported-older");
+
+    auto untimed = message("untimed-anchor", 0);
+    int64_t sequence = 0, order = -1, sortTime = 0;
+    storage.append(source.id, untimed, "", 0, false, &source, &sequence, &order, &sortTime);
+    const auto stored = storage.message(source.id, untimed.id);
+    assert(stored && sequence == stored->storageSequence && order == stored->historyOrder &&
+           sortTime > 0 && sortTime == stored->orderingTimestamp);
+    storage.clearHistory();
+}
 static void contentHistoryWindows(int64_t now) {
     Storage storage;
     Model model;
@@ -3243,6 +3340,11 @@ int main(int argc, char **argv) {
     try {
         if (argc == 2) {
             const std::string_view check(argv[1]);
+            if (check == "--history-anchor") {
+                retainedHistoryAnchors(data / "state.sqlite3", now);
+                fs::remove_all(root);
+                return 0;
+            }
             if (check == "--keyring" || check == "--fool-rules" || check == "--recent-insert-text") {
                 if (check == "--keyring")
                     keyringMigration(root / "credentials");
@@ -3643,6 +3745,7 @@ int main(int argc, char **argv) {
             reopened.clearHistory();
         }
         fractionalHistory(data / "state.sqlite3");
+        retainedHistoryAnchors(data / "state.sqlite3", now);
         queuedSends(data / "state.sqlite3", now);
         sendBoundaries(data / "state.sqlite3", now);
         writtenSendStatus(data / "state.sqlite3", now);

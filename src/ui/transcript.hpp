@@ -93,8 +93,6 @@ class TranscriptView final : public Node {
     // Focus suppresses the visit separator, independently of whether history is read.
     void setWindowActive(bool active);
     void setContextInset(float replyInset = 0);
-    // Pane-owned overlay and live source, detached before the native subtree is retired.
-    void setMotionHost(Node *host, const Node *composer);
 
   private:
     struct Impl;

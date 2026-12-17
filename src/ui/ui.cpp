@@ -1635,7 +1635,6 @@ struct Ui::Impl::PaneView final : Node {
     TranscriptView *transcript = nullptr;
     Node *composer = nullptr;
     Node *replyHost = nullptr;
-    Node *motionHost = nullptr;
     ScrollView *welcomeScroll = nullptr;
     Flex *welcome = nullptr;
     Label *welcomeTitle = nullptr, *welcomeBody = nullptr;
@@ -1735,16 +1734,8 @@ struct Ui::Impl::PaneView final : Node {
         welcomeScroll->content()->addChild(std::move(content));
         welcomeScroll->content()->setAlign(FlexAlign::Stretch);
         welcome->setFillWidth(true);
-        motionHost = addChild(std::make_unique<Node>());
-        motionHost->setHitTestVisible(false);
-        motionHost->setExcludeSubtreeFromTabOrder(true);
-        motionHost->setClipChildren(true);
-        transcript->setMotionHost(motionHost, composer);
     }
-    ~PaneView() override {
-        ui.editors.setReplyHost(pane.id, nullptr);
-        transcript->setMotionHost(nullptr, nullptr);
-    }
+    ~PaneView() override { ui.editors.setReplyHost(pane.id, nullptr); }
     const ServerConfig *onboardingProfile() const {
         const auto &model = ui.model;
         if (model.onboardingNetwork.empty())
@@ -2052,7 +2043,6 @@ struct Ui::Impl::PaneView final : Node {
                 : 0;
         const float historyHeight = std::max(0.f, available - composerCardHeight - composerGap);
         const float composerY = top + historyHeight + composerGap;
-        place(*motionHost, 0, 0, width(), height());
         place(*transcript, left, top, innerWidth, historyHeight);
         transcript->setContextInset(std::max(0.f, replySpace - composerGap - composerPadding));
         place(*replyHost, left,

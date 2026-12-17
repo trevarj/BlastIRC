@@ -7,10 +7,6 @@ inline float cubicOut(float t) {
     t = 1 - std::clamp(t, 0.f, 1.f);
     return 1 - t * t * t;
 }
-inline float backOut(float t) {
-    t = std::clamp(t, 0.f, 1.f) - 1;
-    return 1 + 2.70158f * t * t * t + 1.70158f * t * t;
-}
 inline float bounceOut(float t) {
     t = std::clamp(t, 0.f, 1.f);
     if (t < 1 / 2.75f)
@@ -31,41 +27,54 @@ inline float smooth(float t) {
     return t * t * (3 - 2 * t);
 }
 inline constexpr double outgoingArrivalWindow = .44;
-struct ComposerHandoff {
-    float progress = 1, spread = 1, opacity = 0;
-    bool active = false;
+struct SendAxis {
+    float reach = 0, remaining = 0;
+    float offset(float room, float scale) const {
+        return std::min(reach * scale, std::max(room, 0.f)) * remaining;
+    }
 };
-inline ComposerHandoff composerHandoff(double age, FxLevel level, bool landingOnly) {
-    const bool full = level == FxLevel::Full;
-    const double travel = landingOnly ? 0 : full ? .16 : .12;
-    const double landing = full ? .07 : .06;
-    if (level == FxLevel::Off || !std::isfinite(age) || age < 0 || age >= travel + landing)
+struct SendSettle {
+    SendAxis x, y;
+    float scale = 1, tint = 0;
+    bool moving() const { return x.remaining > 0 || y.remaining > 0 || scale != 1; }
+};
+inline SendSettle sendSettle(double age, FxLevel level, SendMotion motion, SendReveal reveal) {
+    if (level == FxLevel::Off || !std::isfinite(age) || age < 0)
         return {};
-    const float finish = float((age - travel) / landing);
-    return {landingOnly ? 1.f : smooth(float(age / travel)), cubicOut(finish),
-            1 - smooth(finish), true};
+    const bool full = level == FxLevel::Full;
+    const double duration = full ? .24 : .155;
+    SendSettle settle;
+    if (reveal == SendReveal::Fade)
+        settle.tint = (full ? .15f : .10f) * (1 - smooth(float(age / duration)));
+    if (age >= duration)
+        return settle;
+    const float t = float(age / duration);
+    const float remaining = 1 - smooth(t);
+    switch (motion) {
+    case SendMotion::Flight:
+        settle.x = {full ? 16.f : 11.f, 1 - smooth(t * 1.16f)};
+        settle.y = {full ? 12.f : 9.f, remaining};
+        break;
+    case SendMotion::Rise:
+        settle.y = {full ? 12.f : 8.f, remaining};
+        break;
+    case SendMotion::Pop:
+        settle.scale = 1 - (full ? .04f : .025f) * (1 - cubicOut(t));
+        break;
+    case SendMotion::Slide:
+        settle.x = {full ? 17.f : 12.f, remaining};
+        break;
+    case SendMotion::None:
+    case SendMotion::IonBreach:
+        break;
+    }
+    return settle;
 }
 struct MessageEntrance {
     float x = 0, y = 0, reveal = 1, scale = 1;
     bool active = false;
 };
-// Independent native transforms and reveal clocks; a row stays live until both settle.
-inline constexpr double incomingDuration = .28, sendRevealDuration = .45;
-inline double messageMotionDuration(SendMotion motion) {
-    switch (motion) {
-    case SendMotion::Rise:
-        return .38;
-    case SendMotion::Pop:
-        return .32;
-    case SendMotion::Slide:
-        return .55;
-    case SendMotion::Flight:
-    case SendMotion::IonBreach:
-    case SendMotion::None:
-        return 0;
-    }
-    return 0;
-}
+inline constexpr double incomingDuration = .28;
 inline double messageIncomingDuration(float milliseconds) {
     return std::isfinite(milliseconds) ? std::clamp(double(milliseconds), 100., 2000.) / 1000.
                                        : incomingDuration;
@@ -77,26 +86,18 @@ inline float ionBreachProgress(double age, FxLevel level, float milliseconds) {
                             (level == FxLevel::Full ? 1. : 180. / 280.);
     return std::min(1.f, float(age / duration));
 }
-inline MessageEntrance messageEntrance(double age, bool own, bool enabled,
-                                       SendMotion motion = SendMotion::Flight,
-                                       SendReveal reveal = SendReveal::None,
-                                       SendMotion incomingMotion = SendMotion::Pop,
-                                       SendReveal incomingReveal = SendReveal::None,
-                                       float incomingDurationMs = float(incomingDuration * 1000)) {
+inline MessageEntrance incomingEntrance(double age, bool enabled,
+                                        SendMotion motion = SendMotion::Pop,
+                                        SendReveal reveal = SendReveal::None,
+                                        float durationMs = float(incomingDuration * 1000)) {
     if (!enabled || !std::isfinite(age) || age < 0)
         return {};
-    if (!own) {
-        // Ion Breach owns a paint clock, not a row transform. Fade stays independent.
-        motion = incomingMotion == SendMotion::Flight || incomingMotion == SendMotion::IonBreach
-                     ? SendMotion::None
-                     : incomingMotion;
-        reveal = incomingReveal;
-    }
-    const double duration = own ? 0 : messageIncomingDuration(incomingDurationMs);
-    const double motionDuration =
-        motion == SendMotion::None ? 0 : (own ? messageMotionDuration(motion) : duration);
-    const double revealDuration =
-        reveal == SendReveal::None ? 0 : (own ? sendRevealDuration : duration);
+    // Ion Breach owns a paint clock, not a row transform. Fade stays independent.
+    if (motion == SendMotion::Flight || motion == SendMotion::IonBreach)
+        motion = SendMotion::None;
+    const double duration = messageIncomingDuration(durationMs);
+    const double motionDuration = motion == SendMotion::None ? 0 : duration;
+    const double revealDuration = reveal == SendReveal::None ? 0 : duration;
     MessageEntrance result;
     result.active = age < std::max(motionDuration, revealDuration);
     if (age < revealDuration)
@@ -108,7 +109,7 @@ inline MessageEntrance messageEntrance(double age, bool own, bool enabled,
             result.y = 18 * (1 - cubicOut(t));
             break;
         case SendMotion::Pop:
-            result.scale = own ? .92f + .08f * backOut(t) : .94f + .06f * cubicOut(t);
+            result.scale = .94f + .06f * cubicOut(t);
             break;
         case SendMotion::Slide:
             result.x = 24 * (1 - smooth(t));

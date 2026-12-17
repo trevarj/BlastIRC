@@ -1574,7 +1574,7 @@ struct ApplicationRegression {
         app.model.settings.typingSend = false;
         app.savingAllowed_ = true;
         app.model.settings.foolRules.push_back({"ParentNick", server.name, FoolDisplay::Minimized});
-        const SendHandoff composer{2, 100, 420, 655};
+        const SendHandoff composer{2};
         Action localReply{"send", origin, "raw reply body", {}};
         localReply.attributes["reply-nick"] = "ParentNick";
         localReply.handoff = composer;

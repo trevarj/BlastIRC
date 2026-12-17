@@ -7850,7 +7850,7 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
         buffer.messages.push_back(message);
         arrange();
         auto rendered = body(view, message.text);
-        assert(rendered.content.opacity() == 0);
+        assert(rendered.content.opacity() == (own ? 1 : 0));
         const float rowHeight = rendered.row.height();
         const float textX = rendered.text.x(), textY = rendered.text.y();
         if (traditional) {
@@ -7863,8 +7863,8 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
         float dateX, dateY;
         Node::absolutePosition(date, dateX, dateY);
         if (own) {
-            near(rendered.content.x(), 0);
-            near(rendered.content.y(), 0);
+            assert(rendered.content.y() > 0);
+            near(rendered.content.scaleX(), 1);
             assert(rendered.row.hitTestVisible());
         } else {
             assert(rendered.content.x() > 0);
@@ -7872,14 +7872,13 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
         }
         model.now += .3;
         arrange();
-        if (traditional && own)
-            near(body(view, message.text).content.opacity(), .3f / .45f);
+        if (own)
+            near(body(view, message.text).content.opacity(), 1);
         date = plainText(view, "Undated history");
         float stillX, stillY;
         Node::absolutePosition(date, stillX, stillY);
         near(stillX, dateX);
         near(stillY, dateY);
-        const float inFlightOpacity = body(view, message.text).content.opacity();
         if (!own && !traditional) {
             const auto moving = body(view, message.text);
             auto *surface = bubbleSurface(moving);
@@ -7911,7 +7910,7 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
             const auto echo = body(view, message.text);
             near(echo.content.x(), 0);
             near(echo.content.y(), 0);
-            assert(echo.content.opacity() > inFlightOpacity);
+            near(echo.content.opacity(), 1);
         }
         model.now = 11;
         arrange();
@@ -7938,7 +7937,7 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
             message.arrival = model.now;
             buffer.messages.push_back(message);
             arrange();
-            assert(body(view, message.text).content.opacity() == 0);
+            assert(body(view, message.text).content.opacity() == (own ? 1 : 0));
             if (reduced)
                 model.settings.reducedMotion = true;
             else
@@ -7968,11 +7967,13 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
             buffer.messages.push_back(message);
             arrange();
             const auto pop = body(view, message.text);
-            const float initialScale = own ? .92f : .94f;
-            near(pop.content.scaleX(), initialScale);
+            const float initialScale = pop.content.scaleX();
+            assert(initialScale < 1);
+            if (!own)
+                near(initialScale, .94f);
             near(pop.content.scaleY(), initialScale);
             near(pop.content.opacity(), 1);
-            assert(pop.row.hitTestVisible() == (!traditional && !own));
+            assert(pop.row.hitTestVisible() == (!traditional || own));
             const auto *material = find<blast::MaterialNode>(pop.content);
             assert(material);
             float originX = material->x() + material->width() * .5f;
@@ -7983,14 +7984,14 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
                 assert(label && label->parent()->parent() == &pop.content);
                 originX = label->parent()->x() + label->x();
             }
-            near(pop.content.transformOriginX(), originX);
-            near(pop.content.transformOriginY(), material->y() + material->height() * .5f);
+            if (!own) {
+                near(pop.content.transformOriginX(), originX);
+                near(pop.content.transformOriginY(), material->y() + material->height() * .5f);
+            }
             model.now += .15;
             arrange();
             const auto movingPop = body(view, message.text);
-            assert(movingPop.content.scaleX() > initialScale);
-            if (!own)
-                assert(movingPop.content.scaleX() < 1);
+            assert(movingPop.content.scaleX() > initialScale && movingPop.content.scaleX() < 1);
             near(movingPop.content.opacity(), 1);
             model.now += 1;
             arrange();
@@ -8014,54 +8015,171 @@ void messageEntranceLifecycle(TranscriptTestRenderer &renderer) {
     }
 }
 
-void independentSendEffects(TranscriptTestRenderer &renderer) {
-    using blast::SendMotion, blast::SendReveal;
-    for (const auto &[motion, reveal] : {std::pair{SendMotion::Flight, SendReveal::None},
-                                         std::pair{SendMotion::Flight, SendReveal::Fade},
-                                         std::pair{SendMotion::Pop, SendReveal::Fade},
-                                         std::pair{SendMotion::None, SendReveal::Fade},
-                                         std::pair{SendMotion::None, SendReveal::None}}) {
-        blast::Model model;
-        model.now = 20;
-        model.settings.fx = blast::FxLevel::Full;
-        model.settings.sendMotion = motion;
-        model.settings.sendReveal = reveal;
-        blast::Theme theme;
-        theme.update(model);
-        auto &buffer = model.buffers["independent-send"];
-        buffer.id = buffer.target = "independent-send";
-        buffer.kind = "query";
-        blast::PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
-        Clipboard clipboard;
-        blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
-        const auto arrange = [&] {
-            view.sync();
-            view.arrange(renderer, {17, 23, 700, 300});
-        };
-        arrange();
-        blast::Message message;
-        message.id = message.label = "independent-local";
-        message.nick = "Me";
-        message.text = "IndependentSend";
-        message.own = message.pending = true;
-        message.arrival = model.now;
-        buffer.messages.push_back(message);
-        const auto inspect = [&](float opacity, float scale, bool interactive) {
-            arrange();
-            const auto rendered = body(view, message.text);
-            near(rendered.content.x(), 0);
-            near(rendered.content.y(), 0);
-            near(rendered.content.opacity(), opacity);
-            near(rendered.content.scaleX(), scale);
-            assert(rendered.row.hitTestVisible() == interactive);
-        };
-        const bool pop = motion == SendMotion::Pop;
-        inspect(reveal == SendReveal::Fade ? 0.f : 1.f, pop ? .92f : 1.f, !pop);
-        model.now += .40;
-        inspect(reveal == SendReveal::Fade ? .4f / .45f : 1.f, 1, !pop);
-        model.now += .06;
-        inspect(1, 1, true);
+// Records the primitive emitted by the real material painter; no GPU or replacement layout.
+class TranscriptPaintRecorder final : public RenderBackend {
+  public:
+    struct Rect {
+        float width, height;
+        RoundedRectStyle style;
+    };
+    std::vector<Rect> rectangles;
+    CpuTextureUploadSink textures;
+    void initialize(GlSharedContext &) override { std::abort(); }
+    void cleanup() override {}
+    bool makeCurrent(RenderTarget &) override { std::abort(); }
+    bool makeCurrentNoSurface() override { std::abort(); }
+    bool beginFrame(RenderTarget &) override { std::abort(); }
+    void endFrame(RenderTarget &) override { std::abort(); }
+    RenderGraphicsResetStatus graphicsResetStatus() override { std::abort(); }
+    void invalidateGpuResources() override { std::abort(); }
+    void abandonAfterGraphicsReset() noexcept override {}
+    std::unique_ptr<RenderSurfaceTarget> createSurfaceTarget(wl_surface *) override {
+        std::abort();
     }
+    std::unique_ptr<RenderFramebuffer> createFramebuffer(std::uint32_t, std::uint32_t) override {
+        std::abort();
+    }
+    void bindFramebuffer(const RenderFramebuffer &) override { std::abort(); }
+    void bindDefaultFramebuffer() override { std::abort(); }
+    void setViewport(std::uint32_t, std::uint32_t) override { std::abort(); }
+    void clear(Color) override { std::abort(); }
+    void setBlendMode(RenderBlendMode) override { std::abort(); }
+    int maxTextureSize() override { std::abort(); }
+    void setScissor(RenderScissor) override { std::abort(); }
+    void disableScissor() override { std::abort(); }
+    void drawRect(float, float, float width, float height, const RoundedRectStyle &style,
+                  const Mat3 &) override {
+        rectangles.push_back({width, height, style});
+    }
+    void drawImage(const RenderImageDraw &) override { std::abort(); }
+    void drawGlyph(const RenderGlyphDraw &) override { std::abort(); }
+    void drawSpinner(float, float, float, float, const SpinnerStyle &, const Mat3 &) override {
+        std::abort();
+    }
+    void drawFullscreenTexture(TextureId, bool) override { std::abort(); }
+    void drawFullscreenTint(Color) override { std::abort(); }
+    void drawFramebufferBlur(TextureId, std::uint32_t, std::uint32_t, float, float,
+                             float) override {
+        std::abort();
+    }
+    TextureManager &textureManager() override { return textures; }
+};
+
+void independentSendEffects(TranscriptTestRenderer &renderer) {
+    using namespace blast;
+    for (const auto layout : {MessageLayout::Bubbles, MessageLayout::Irc, MessageLayout::Stacked})
+        for (const auto motion : {SendMotion::None, SendMotion::Flight, SendMotion::Rise,
+                                  SendMotion::Pop, SendMotion::Slide})
+            for (const auto reveal : {SendReveal::None, SendReveal::Fade}) {
+                Model model;
+                model.now = 20;
+                model.settings.fx = FxLevel::Full;
+                model.settings.sendMotion = motion;
+                model.settings.sendReveal = reveal;
+                model.settings.scale = 1.25f;
+                model.settings.timestamps = layout == MessageLayout::Stacked;
+                Theme theme;
+                theme.update(model);
+                auto &buffer = model.buffers["#independent-send"];
+                buffer.id = buffer.target = "#independent-send";
+                buffer.kind = "channel";
+                model.settings.messageLayouts[buffer.id] = layout;
+                PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
+                Clipboard clipboard;
+                TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+                const auto arrange = [&] {
+                    view.sync();
+                    view.arrange(renderer, {17, 23, 340, 300});
+                };
+                arrange();
+                Message message;
+                message.id = message.label = "independent-local";
+                message.nick = "Me";
+                message.text = "First send";
+                message.own = message.pending = true;
+                message.timestamp = 1'700'000'000;
+                message.arrival = model.now;
+                message.sendStatus = SendStatus::Queued;
+                buffer.messages.push_back(message);
+                message.id = message.label = "independent-next";
+                message.text = "Second send";
+                buffer.messages.push_back(message);
+                const auto inspect = [&](std::string_view text) {
+                    const auto row = body(view, text);
+                    near(row.content.opacity(), 1);
+                    near(row.content.scaleX(), row.content.scaleY());
+                    assert(row.row.hitTestVisible());
+                    containedBounds(sceneBounds(row.fragment), nativeHistoryClip(view));
+                    return row;
+                };
+                const auto checkTint = [&](const Body &row, bool tinted) {
+                    if (layout == MessageLayout::Bubbles) {
+                        const auto *material = find<MaterialNode>(row.content);
+                        assert(material);
+                        TranscriptPaintRecorder paint;
+                        material->draw(paint, {.surfaceWidth = view.width(),
+                                               .surfaceHeight = view.height(),
+                                               .width = material->width(),
+                                               .height = material->height()});
+                        assert(paint.rectangles.size() == 1);
+                        const auto &style = paint.rectangles.front().style;
+                        const auto normal =
+                            themeSurfaceFill(themeMessageBackground(true, false, false));
+                        assert(style.fillMode == FillMode::Solid);
+                        near(style.fill.a, normal.a);
+                        assert((style.fill != normal) == tinted);
+                    } else {
+                        const auto *surface = find<RectNode>(row.content);
+                        assert(surface && surface->style().fillMode == FillMode::Solid);
+                        const float alpha = surface->style().fill.a;
+                        assert(tinted ? alpha > 0 && alpha < .08f : alpha == 0);
+                    }
+                };
+                const bool moves = motion != SendMotion::None;
+                arrange();
+                const auto first = inspect("First send");
+                const auto second = inspect("Second send");
+                const auto initial = sceneBounds(second.fragment);
+                const auto firstRow = sceneBounds(first.row), secondRow = sceneBounds(second.row);
+                assert((second.content.y() > 0) ==
+                       (motion == SendMotion::Flight || motion == SendMotion::Rise));
+                assert((second.content.x() != 0) ==
+                       (motion == SendMotion::Flight || motion == SendMotion::Slide));
+                assert((second.content.scaleX() < 1) == (motion == SendMotion::Pop));
+                checkTint(second, reveal == SendReveal::Fade);
+
+                model.now += .065;
+                arrange();
+                const auto moving = sceneBounds(inspect("Second send").fragment);
+                buffer.messages.back().id = "server-echo";
+                buffer.messages.back().pending = false;
+                buffer.messages.back().sendStatus = SendStatus::Confirmed;
+                ++buffer.messagesRevision;
+                arrange();
+                const auto echo = sceneBounds(inspect("Second send").fragment);
+                near(echo.x, moving.x);
+                near(echo.y, moving.y);
+
+                model.now += .30;
+                arrange();
+                const auto settledFirst = inspect("First send");
+                const auto settledSecond = inspect("Second send");
+                near(settledSecond.content.x(), 0);
+                near(settledSecond.content.y(), 0);
+                near(settledSecond.content.scaleX(), 1);
+                near(sceneBounds(settledFirst.row).y, firstRow.y);
+                near(sceneBounds(settledSecond.row).y, secondRow.y);
+                const auto settled = sceneBounds(settledSecond.fragment);
+                assert((std::abs(initial.x - settled.x) > .1f ||
+                        std::abs(initial.y - settled.y) > .1f ||
+                        std::abs(initial.width - settled.width) > .1f) == moves);
+                if (motion == SendMotion::Flight) {
+                    assert(std::abs(moving.x - settled.x) >= 3 &&
+                           std::abs(moving.x - settled.x) < std::abs(initial.x - settled.x));
+                    near(moving.width, settled.width);
+                }
+                checkTint(settledSecond, false);
+            }
 }
 
 void ionBreachArrival(TranscriptTestRenderer &renderer) {
@@ -8308,6 +8426,7 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
         model.now = 12;
         auto &settings = model.settings;
         settings.fx = FxLevel::Full;
+        settings.sendMotion = SendMotion::None;
         settings.avatars = settings.timestamps = false;
         Theme theme;
         theme.update(model);
@@ -8450,293 +8569,106 @@ void fuseCheckTransitions(TranscriptTestRenderer &renderer) {
 }
 
 void composerSendHandoff(TranscriptTestRenderer &renderer) {
-    using blast::MessageLayout;
-    struct Case {
-        MessageLayout layout;
-        float width, zoom;
-    };
-    for (const auto [layout, width, zoom] :
-         {Case{MessageLayout::Bubbles, 700, 1}, Case{MessageLayout::Irc, 700, 1},
-          Case{MessageLayout::Irc, 260, 1.35f}, Case{MessageLayout::Stacked, 700, 1},
-          Case{MessageLayout::Stacked, 260, 1.35f}}) {
-        blast::Model model;
+    using namespace blast;
+    for (const auto layout : {MessageLayout::Bubbles, MessageLayout::Irc, MessageLayout::Stacked}) {
+        Model model;
         model.now = 30;
-        model.settings.fx = blast::FxLevel::Full;
-        model.settings.scale = zoom;
-        blast::Theme theme;
+        model.settings.fx = FxLevel::Full;
+        model.settings.scale = 1.35f;
+        Theme theme;
         theme.update(model);
-        auto &buffer = model.buffers["handoff"];
-        buffer.id = buffer.target = "handoff";
+        auto &buffer = model.buffers["#handoff"];
+        buffer.id = buffer.target = "#handoff";
         buffer.kind = "channel";
         model.settings.messageLayouts[buffer.id] = layout;
-        for (int i = 0; i < 22; ++i) {
-            blast::Message history;
-            history.id = std::to_string(i);
-            history.nick = "Peer";
-            history.text = "Earlier message " + history.id;
-            history.history = true;
-            buffer.messages.push_back(std::move(history));
-        }
-        blast::PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
-        blast::PaneState otherPane{.id = 2, .buffer = buffer.id, .reply = {}};
+        PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
+        PaneState splitPane{.id = 2, .buffer = buffer.id, .reply = {}};
         Clipboard clipboard;
-        Node host, otherHost;
-        host.setPosition(7, 11);
-        host.setSize(width + 20, 410);
-        otherHost.setSize(width + 40, 410);
-        blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
-        blast::TranscriptView other(model, otherPane, clipboard, [](auto) {}, [](auto) {});
-        const LayoutRect viewport{17, 23, width, 300};
-        const blast::SendHandoff origin{pane.id, 17, 17 + width, 340};
-        Node composer;
-        composer.setPosition(origin.left, origin.top);
-        composer.setSize(width, 48);
-        view.setMotionHost(&host, &composer);
-        other.setMotionHost(&otherHost, &composer);
+        TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+        TranscriptView split(model, splitPane, clipboard, [](auto) {}, [](auto) {});
         view.setReadEligible(true);
-        other.setReadEligible(true);
+        const LayoutRect viewport{17, 23, layout == MessageLayout::Irc ? 740.f : 292.f, 240};
+        const auto append = [&](std::string_view id, bool history = false) {
+            Message msg;
+            msg.id = msg.label = msg.text = id;
+            msg.nick = "HandoffSender";
+            msg.own = true;
+            msg.handoff = SendHandoff{pane.id};
+            msg.history = history;
+            msg.sendStatus = history ? SendStatus::Confirmed : SendStatus::Queued;
+            msg.pending = !history;
+            msg.arrival = model.now;
+            msg.timestamp = 1'700'000'000;
+            buffer.messages.push_back(std::move(msg));
+            ++buffer.messagesRevision;
+        };
+        for (int i = 0; i < 8; ++i)
+            append("History " + std::to_string(i), true);
+        append("Restored");
         const auto arrange = [&] {
             view.sync();
             view.arrange(renderer, viewport);
-            other.sync();
-            other.arrange(renderer, viewport);
+            split.sync();
+            split.arrange(renderer, viewport);
         };
-        const auto marker = [](Node &overlay) {
-            auto *rect = find<RectNode>(overlay);
-            return rect && rect->visible() ? rect : nullptr;
+        const auto active = [](const Body &row) {
+            return row.content.x() != 0 || row.content.y() != 0 || row.content.scaleX() != 1;
         };
-        const auto append = [&](const char *id, std::optional<blast::SendHandoff> source,
-                                bool history = false) {
-            blast::Message message;
-            message.id = message.label = id;
-            message.nick = "HandoffSender";
-            message.text = id;
-            message.own = true;
-            message.history = history;
-            message.sendStatus = history ? blast::SendStatus::Confirmed : blast::SendStatus::Queued;
-            message.timestamp = 1'700'000'000;
-            message.pending = !history;
-            message.arrival = model.now;
-            message.handoff = source;
-            buffer.messages.push_back(std::move(message));
-            ++buffer.messagesRevision;
-        };
-        const auto visibleStrokes = [&] {
-            return std::ranges::count_if(host.children(), [](const auto &node) {
-                return node->visible();
-            });
-        };
-        const bool bubbles = layout == MessageLayout::Bubbles;
-        const auto landing = [&](const Body &row) {
-            assert(marker(host) && visibleStrokes() == 1 && !marker(otherHost));
-            const auto line = sceneBounds(*marker(host));
-            containedBounds(line, nativeHistoryClip(view));
-            if (bubbles) {
-                const auto edge = sceneBounds(*bubbleSurface(row));
-                near(line.y + line.height, edge.y + edge.height);
-                const auto status = sceneBounds(*sendMark(row.content));
-                assert(status.y + status.height <= line.y);
-            } else {
-                const auto text = sceneBounds(row.body);
-                assert(line.x + line.width < text.x && line.x >= text.x - 8 * zoom);
-                assert(line.y >= text.y - .02f && line.y < text.y + 16 * zoom);
-            }
-            return bubbles ? line.width : line.height;
-        };
-
-        // Hydrating a recently queued row is not a new local admission.
-        append("Restored", origin);
         arrange();
-        assert(!marker(host));
-        append("Lift", origin);
-        arrange();
-        auto &local = buffer.messages.back();
-        const auto *launch = marker(host);
-        assert(launch && !launch->hitTestVisible() && !marker(otherHost));
-        const auto start = sceneBounds(*launch);
-        near(start.y + start.height, origin.top);
-        near(start.height, 4 * zoom);
-        const auto first = body(view, "Lift");
-        const auto initialBody = sceneBounds(first.body);
-        const auto initialRow = sceneBounds(first.row);
-        near(first.content.opacity(), 1);
-        assert(first.row.hitTestVisible());
-        if (bubbles)
-            bubbleDelivery(first, local, zoom);
-
-        model.now += .08;
-        local.sendStatus = blast::SendStatus::Sent;
-        ++buffer.messagesContentRevision;
-        arrange();
-        assert(marker(host) && visibleStrokes() == 3 && !marker(otherHost));
-        const auto middle = sceneBounds(*marker(host));
-        assert(middle.y < start.y && middle.height > start.height);
-        near(middle.width, 4 * zoom);
-        near(middle.x + middle.width * .5f, start.x + start.width * .5f);
-        float previousBottom = middle.y;
-        for (const auto &stroke : host.children()) {
-            const auto bounds = sceneBounds(*stroke);
-            containedBounds(bounds, sceneBounds(host));
-            near(bounds.y, previousBottom);
-            previousBottom = bounds.y + bounds.height;
-            assert(!stroke->hitTestVisible() && previousBottom <= origin.top + .02f);
-            if (!bubbles)
-                assert(bounds.x + bounds.width < initialBody.x);
-        }
-        const auto sent = body(view, "Lift");
-        near(sent.content.opacity(), 1);
-        if (bubbles)
-            bubbleDelivery(sent, local, zoom);
-
-        model.now += .115;
-        local.id = "server-echo";
-        local.pending = false;
-        local.sendStatus = blast::SendStatus::Confirmed;
-        local.handoff.reset();
-        ++buffer.messagesRevision;
-        arrange();
-        const auto confirmed = body(view, "Lift");
-        const auto confirmedBody = sceneBounds(confirmed.body);
-        near(confirmedBody.x, initialBody.x);
-        near(confirmedBody.y, initialBody.y);
-        near(sceneBounds(confirmed.row).height, initialRow.height);
-        near(confirmed.content.opacity(), 1);
-        assert(confirmed.row.hitTestVisible());
-        if (bubbles)
-            bubbleDelivery(confirmed, local, zoom);
-        assert(landing(confirmed) > (bubbles ? 20 : 10) * zoom);
-        near(marker(host)->style().fill.a, .475f);
-        model.now += .04;
-        arrange();
-        assert(!marker(host) && !visibleStrokes());
-
-        model.settings.fx = blast::FxLevel::Subtle;
-        append("Dash", origin);
-        arrange();
-        assert(marker(host) && visibleStrokes() == 1);
-        near(marker(host)->height(), 3 * zoom);
-        near(marker(host)->style().fill.a, .75f);
-        model.now += .06;
-        arrange();
-        assert(marker(host) && visibleStrokes() == 1);
-        near(marker(host)->width(), 3 * zoom);
-        assert(marker(host)->height() > 3 * zoom);
-        model.now += .09;
-        arrange();
-        assert(landing(body(view, "Dash")) <= 15 * zoom);
-        model.now += .035;
-        arrange();
-        assert(!marker(host));
-        model.settings.fx = blast::FxLevel::Full;
-
-        // A pre-clear lip inside the new viewport, a distant source and an active
-        // typing tray all rule out travel, not the in-place finish.
-        for (const char *id : {"Tall", "Far", "Tray", "Reply"}) {
-            auto source = origin;
-            if (std::string_view(id) == "Tall")
-                source.top -= 60;
-            else if (std::string_view(id) == "Far") {
-                source.top += 50;
-                composer.setPosition(origin.left, source.top);
-            } else if (std::string_view(id) == "Tray") {
-                model.settings.typingReceive = true;
-                buffer.typing["Peer"] = model.now;
-            } else
-                source.landingOnly = true;
-            append(id, source);
-            if (source.landingOnly) {
-                auto &reply = buffer.messages.back();
-                reply.reply = "21";
-                reply.text += "\nA second line in this reply.";
-            }
-            arrange();
-            const float edge = landing(body(view, id));
-            model.now += .035;
-            arrange();
-            assert(landing(body(view, id)) > edge);
-            model.now += .04;
-            arrange();
-            assert(!marker(host));
-            composer.setPosition(origin.left, origin.top);
-            buffer.typing.clear();
-        }
-
-        // A second wire part cannot steal the first part's cue or invite travel
-        // across the new row. The next local submission replaces it outright.
-        append("Part", origin);
-        append("Next", std::nullopt);
-        arrange();
-        landing(body(view, "Part"));
-        append("Newest", origin);
-        arrange();
-        assert(marker(host) && visibleStrokes() == 1 && !marker(otherHost));
-        near(sceneBounds(*marker(host)).y + marker(host)->height(), origin.top);
-        assert(view.scrollToBoundary(false));
-        arrange();
-        assert(!marker(host));
-        assert(view.scrollToBoundary(true));
-        arrange();
-        assert(!marker(host));
-
-        for (const bool reduced : {false, true}) {
-            model.now += .3;
-            append(reduced ? "ReducedHandoff" : "OffHandoff", origin);
-            arrange();
-            assert(marker(host));
-            if (reduced)
-                model.settings.reducedMotion = true;
-            else
-                model.settings.fx = blast::FxLevel::Off;
-            arrange();
-            assert(!marker(host));
-            model.settings.reducedMotion = false;
-            model.settings.fx = blast::FxLevel::Full;
-            arrange();
-            assert(!marker(host));
-        }
+        assert(!active(body(view, "Restored")));
         InputDispatcher dispatcher;
         dispatcher.setSceneRoot(&view);
         view.setInputDispatcher(dispatcher);
-        append("Select", origin);
+
+        append("First launch https://x.io");
+        append("Second launch with enough text to wrap in the narrow channel");
         arrange();
-        assert(marker(host));
-        dispatcher.setFocus(&body(view, "Select").row);
+        for (auto text : {"First launch", "Second launch"}) {
+            const auto row = body(view, text);
+            assert(active(row) && !active(body(split, text)) && row.row.hitTestVisible());
+            containedBounds(sceneBounds(row.fragment), nativeHistoryClip(view));
+        }
+        const auto link = body(view, "https://x.io");
+        const auto hit = sceneBounds(link.fragment);
+        dispatcher.pointerMotion(hit.x + hit.width * .5f, hit.y + hit.height * .5f, 1);
+        assert(dispatcher.hoveredArea() == &link.fragment);
+        const auto row = body(view, "Second launch");
+        dispatcher.setFocus(&row.row);
         arrange();
-        assert(!marker(host));
+        assert(!active(body(view, "Second launch")));
         dispatcher.setFocus(nullptr);
-        append("Hidden", origin);
+
+        for (const bool reduced : {false, true}) {
+            model.now += 1;
+            const std::string token = reduced ? "Reduced send" : "Off send";
+            append(token);
+            arrange();
+            assert(active(body(view, token)));
+            if (reduced)
+                model.settings.reducedMotion = true;
+            else
+                model.settings.fx = FxLevel::Off;
+            arrange();
+            assert(!active(body(view, token)));
+            model.settings.reducedMotion = false;
+            model.settings.fx = FxLevel::Full;
+            arrange();
+            assert(!active(body(view, token)));
+        }
+
+        append("Scrollback send");
         arrange();
-        assert(marker(host));
-        composer.setVisible(false);
+        assert(active(body(view, "Scrollback send")));
+        assert(view.scrollToBoundary(false));
         arrange();
-        assert(!marker(host));
-        composer.setVisible(true);
+        assert(view.scrollToBoundary(true));
         arrange();
-        assert(!marker(host));
-        append("Removed", origin);
+        assert(!active(body(view, "Scrollback send")));
+
+        append("History replay", true);
         arrange();
-        assert(marker(host));
-        buffer.messages.pop_back();
-        ++buffer.messagesRevision;
-        arrange();
-        assert(!marker(host));
-        append("OwnFromAnotherClient", std::nullopt);
-        arrange();
-        assert(!marker(host) && body(view, "OwnFromAnotherClient").row.hitTestVisible());
-        append("ReplayedHandoff", origin, true);
-        arrange();
-        assert(!marker(host));
-        append("BeforeSwitch", origin);
-        arrange();
-        assert(marker(host));
-        pane.buffer.clear();
-        arrange();
-        pane.buffer = buffer.id;
-        arrange();
-        assert(!marker(host));
-        view.setMotionHost(nullptr, nullptr);
-        other.setMotionHost(nullptr, nullptr);
-        assert(host.children().empty());
+        assert(!active(body(view, "History replay")));
+        dispatcher.setSceneRoot(nullptr);
     }
 }
 
@@ -11188,56 +11120,6 @@ void contentFitAndConsecutiveGroups(TranscriptTestRenderer &renderer) {
     const float messageGap = gapBefore("Short-4", "Short-5");
     assert(groupGap > messageGap && messageGap > 0);
 }
-
-// Records the primitive emitted by the real material painter; no GPU or replacement layout.
-class TranscriptPaintRecorder final : public RenderBackend {
-  public:
-    struct Rect {
-        float width, height;
-        RoundedRectStyle style;
-    };
-    std::vector<Rect> rectangles;
-    CpuTextureUploadSink textures;
-    void initialize(GlSharedContext &) override { std::abort(); }
-    void cleanup() override {}
-    bool makeCurrent(RenderTarget &) override { std::abort(); }
-    bool makeCurrentNoSurface() override { std::abort(); }
-    bool beginFrame(RenderTarget &) override { std::abort(); }
-    void endFrame(RenderTarget &) override { std::abort(); }
-    RenderGraphicsResetStatus graphicsResetStatus() override { std::abort(); }
-    void invalidateGpuResources() override { std::abort(); }
-    void abandonAfterGraphicsReset() noexcept override {}
-    std::unique_ptr<RenderSurfaceTarget> createSurfaceTarget(wl_surface *) override {
-        std::abort();
-    }
-    std::unique_ptr<RenderFramebuffer> createFramebuffer(std::uint32_t, std::uint32_t) override {
-        std::abort();
-    }
-    void bindFramebuffer(const RenderFramebuffer &) override { std::abort(); }
-    void bindDefaultFramebuffer() override { std::abort(); }
-    void setViewport(std::uint32_t, std::uint32_t) override { std::abort(); }
-    void clear(Color) override { std::abort(); }
-    void setBlendMode(RenderBlendMode) override { std::abort(); }
-    int maxTextureSize() override { std::abort(); }
-    void setScissor(RenderScissor) override { std::abort(); }
-    void disableScissor() override { std::abort(); }
-    void drawRect(float, float, float width, float height, const RoundedRectStyle &style,
-                  const Mat3 &) override {
-        rectangles.push_back({width, height, style});
-    }
-    void drawImage(const RenderImageDraw &) override { std::abort(); }
-    void drawGlyph(const RenderGlyphDraw &) override { std::abort(); }
-    void drawSpinner(float, float, float, float, const SpinnerStyle &, const Mat3 &) override {
-        std::abort();
-    }
-    void drawFullscreenTexture(TextureId, bool) override { std::abort(); }
-    void drawFullscreenTint(Color) override { std::abort(); }
-    void drawFramebufferBlur(TextureId, std::uint32_t, std::uint32_t, float, float,
-                             float) override {
-        std::abort();
-    }
-    TextureManager &textureManager() override { return textures; }
-};
 
 void selectedContentGeometry(TranscriptTestRenderer &renderer) {
     for (int variant = 0; variant < 32; ++variant) {

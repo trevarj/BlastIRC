@@ -2840,21 +2840,22 @@ struct Dialogs::Impl {
         static constexpr const char *movements[] = {"None", "Composer handoff", "Rise", "Pop",
                                                     "Slide"};
         select(
-            *sending, "Sending movement", {std::begin(movements), std::end(movements)},
+            *sending, "Sending motion", {std::begin(movements), std::end(movements)},
             movements[std::clamp(int(model.settings.sendMotion), 0, int(std::size(movements)) - 1)],
             [this](std::size_t index, std::string_view) {
                 if (index < std::size(movements))
                     model.settings.sendMotion = SendMotion(index);
             });
         static constexpr const char *reveals[] = {"None", "Fade"};
-        select(*sending, "Sending reveal", {std::begin(reveals), std::end(reveals)},
+        select(*sending, "Sending accent", {std::begin(reveals), std::end(reveals)},
                reveals[std::clamp(int(model.settings.sendReveal), 0, int(std::size(reveals)) - 1)],
                [this](std::size_t index, std::string_view) {
                    if (index < std::size(reveals))
                        model.settings.sendReveal = SendReveal(index);
                });
-        label(*sending, "Composer handoff sends a dash of color to your message without moving "
-                        "the row. Full adds a short trail. Fade works with or without movement.");
+        label(*sending, "Sent text is readable immediately as the message settles. Composer "
+                        "handoff leans in from below; Rise lifts, Pop grows, and Slide moves "
+                        "sideways. The optional Fade briefly tints the message background.");
         auto *incoming = section("effects.receiving", "Receiving");
         static constexpr SendMotion incomingValues[] = {
             SendMotion::None, SendMotion::Rise, SendMotion::Pop, SendMotion::Slide,

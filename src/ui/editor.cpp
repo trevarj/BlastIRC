@@ -2259,16 +2259,11 @@ void EditorStore::Impl::Composer::insertPaste() {
 }
 std::optional<SendHandoff> EditorStore::Impl::Composer::sendHandoff() const {
     const auto &settings = owner.model.settings;
-    if (settings.sendMotion != SendMotion::Flight || settings.fx == FxLevel::Off ||
-        settings.reducedMotion || buffer != pane.buffer || !parent() || !visibleInScene(*this) ||
-        width() <= 0 || height() <= 0)
+    if ((settings.sendMotion == SendMotion::None && settings.sendReveal == SendReveal::None) ||
+        settings.fx == FxLevel::Off || settings.reducedMotion || buffer != pane.buffer ||
+        !visibleInScene(*this))
         return {};
-    SendHandoff handoff{pane.id};
-    // The reply strip disappears even when the server only gets a plain-text prefix.
-    handoff.landingOnly = !pane.reply.empty();
-    float bottom;
-    Node::transformedBounds(this, handoff.left, handoff.top, handoff.right, bottom);
-    return handoff;
+    return SendHandoff{pane.id};
 }
 void EditorStore::Impl::Composer::sendPaste() {
     if (!pasteTargetValid())

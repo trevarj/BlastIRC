@@ -2611,8 +2611,8 @@ void runSettingsCheck() {
     edit(dispatcher, *named<Input>(dialogs, "Custom upload password"), "saved-upload-secret");
 
     category("Effects");
-    auto *movement = named<Select>(dialogs, "Sending movement");
-    auto *reveal = named<Select>(dialogs, "Sending reveal");
+    auto *movement = named<Select>(dialogs, "Sending motion");
+    auto *reveal = named<Select>(dialogs, "Sending accent");
     auto *incomingMovement = named<Select>(dialogs, "Incoming movement");
     auto *incomingReveal = named<Select>(dialogs, "Incoming reveal");
     auto *incomingDuration = named<Slider>(dialogs, "Incoming duration (100–2000 ms)");

@@ -1314,16 +1314,8 @@ struct TranscriptView::Impl {
     TextFont lastMessageFont;
     decltype(Settings::nickColors) lastNickColors;
     std::vector<std::string> lastNickNames;
-    struct Handoff {
-        uint64_t row;
-        SendHandoff origin;
-    };
-    std::optional<Handoff> handoff;
     uint64_t breachRow = 0;
     double lastBreachArrival = -1, breachAfter = -1;
-    std::array<RectNode *, 3> handoffStrokes{};
-    Node *motionHost = nullptr;
-    const Node *composer = nullptr;
     float replyInset = 0;
     AnimationManager::Id typingAnimation = 0;
     float typingExpansion = 0, typingTarget = 0, typingSpeed = 0;
@@ -4041,7 +4033,9 @@ struct TranscriptView::Impl {
             if (classifyArrivals && !switched && pane.following && effectivelyVisible() &&
                 c.initialized && !entry.history && !entry.presence && entry.arrival > 0 &&
                 model.now >= entry.arrival && !model.settings.reducedMotion &&
-                model.settings.fx != FxLevel::Off) {
+                model.settings.fx != FxLevel::Off &&
+                (!entry.own || (g.conversation && (entry.pending || !entry.label.empty()) &&
+                                (!entry.handoff || entry.handoff->pane == pane.id)))) {
                 const double age = model.now - entry.arrival;
                 if (age < (entry.own
                                ? fx::outgoingArrivalWindow
@@ -4049,12 +4043,6 @@ struct TranscriptView::Impl {
                     !foolish(buffer, entry)) {
                     row.entranceStarted = model.now;
                     c.arrivals.push_back(index);
-                    // Core gives only the first admitted part a source. The transport may
-                    // already have written or confirmed it before the first layout.
-                    if (entry.own && entry.handoff && entry.handoff->pane == pane.id &&
-                        readEligible && g.conversation &&
-                        model.settings.sendMotion == SendMotion::Flight)
-                        handoff = Handoff{row.focusIdentity, *entry.handoff};
                 }
             }
             if (observeArrivals && !entry.own && !entry.history && !entry.pending &&
@@ -5736,115 +5724,32 @@ struct TranscriptView::Impl {
         }
     }
 
-    void stopHandoff() {
-        handoff.reset();
-        for (auto *stroke : handoffStrokes)
-            if (stroke)
-                stroke->setVisible(false);
+    void applySendPose(Slot &slot, const Row &row, const Geometry &g, const LayoutRect &viewport,
+                       fx::SendSettle pose) {
+        const bool bubble = slot.material->visible();
+        const auto &surface = *slot.material;
+        const float x = surface.x(), y = surface.y();
+        const float end = x + (bubble ? surface.width() : row.selectionWidth);
+        const float base = y + surface.height();
+        const float originX = bubble ? end : slot.bodyX;
+        const float originY = base;
+        float clipLeft, clipTop, clipRight, clipBottom;
+        Node::mapFromScene(slot.content, viewport.x, viewport.y, clipLeft, clipTop);
+        Node::mapFromScene(slot.content, viewport.x + viewport.width, viewport.y + viewport.height,
+                           clipRight, clipBottom);
+        const float roomX =
+            bubble ? x - std::max(0.f, clipLeft) : std::min(slot.content->width(), clipRight) - end;
+        const float roomY = std::min(slot.content->height(), clipBottom) - base;
+        const float dx = (bubble ? -1.f : 1.f) * pose.x.offset(roomX, g.scale);
+        const float dy = pose.y.offset(roomY, g.scale);
+        if (pose.scale != 1) {
+            slot.content->setTransformOrigin(originX, originY);
+            slot.content->setScale(pose.scale);
+        }
+        slot.content->setPosition(dx, dy);
+        slot.rowClip->setClipChildren(!g.bubbles || dx != 0 || dy != 0 || pose.scale != 1);
     }
 
-    bool drawHandoff(const Slot &slot, const Geometry &g, const LayoutRect &viewport,
-                     const LayoutRect &material, double age) {
-        if (!motionHost || !composer || !composer->visible() || composer->height() <= 0 ||
-            composer->width() <= 0)
-            return false;
-        const float s = g.scale;
-        const bool full = model.settings.fx == FxLevel::Full;
-        const float head = (full ? 4 : 3) * s;
-        const float launchWidth = (g.bubbles ? 9 : 6) * s;
-        const float bottom = viewport.y + viewport.height;
-        float x, edge, length;
-        if (g.bubbles) {
-            x = material.x + material.width * .5f;
-            length = std::min((full ? 26 : 15) * s, material.width - 4 * s);
-            // Stay below the footer even when a short pane has surrendered its padding.
-            edge = material.y + material.height - std::min(2 * s, g.paddingY(false));
-            if (length < head || edge < viewport.y ||
-                edge + 2 * s > std::min(bottom, material.y + material.height + g.rowGap(false)))
-                return false;
-        } else {
-            if (!slot.body || slot.body->height() <= 0)
-                return false;
-            const float line = std::min(g.bodyLine, slot.body->height());
-            Node::mapToScene(slot.body, 0, line * .5f, x, edge);
-            // The inline nick pill leaves 8px; the same lane is clear below stacked
-            // headers (including narrow adaptive IRC) and after action prefixes.
-            x -= 4 * s;
-            length = std::min((full ? 24 : 15) * s, line);
-            if (edge - length * .5f < viewport.y || edge + length * .5f > bottom)
-                return false;
-        }
-        const float halfWidth = g.bubbles ? std::max(length, launchWidth) * .5f : launchWidth * .5f;
-        if (x - halfWidth < viewport.x || x + halfWidth > viewport.x + viewport.width)
-            return false;
-
-        // Only a clear, straight lane from the live lip can travel. A collapsed draft,
-        // new row or typing tray must never turn a landing back into a launch.
-        auto &origin = handoff->origin;
-        const float target = g.bubbles ? edge : edge - 3 * s;
-        if (!origin.landingOnly) {
-            float left, top, right, base;
-            Node::transformedBounds(composer, left, top, right, base);
-            float localX, localY;
-            Node::mapFromScene(motionHost, x, top, localX, localY);
-            origin.landingOnly = slot.index + 1 != cache->rows.size() || typing->visible() ||
-                                 localY > motionHost->height() || localX < halfWidth ||
-                                 localX + halfWidth > motionHost->width() ||
-                                 !pane.reply.empty() || std::abs(top - origin.top) > .5f ||
-                                 x - halfWidth < std::max(left, origin.left) ||
-                                 x + halfWidth > std::min(right, origin.right) ||
-                                 top < bottom || top - target > 40 * s || top - target <= head;
-            origin.top = top;
-        }
-        const auto cue = fx::composerHandoff(age, model.settings.fx, origin.landingOnly);
-        if (!cue.active)
-            return false;
-        const float p = cue.progress;
-        const float stretch = 4 * p * (1 - p);
-        const float width = std::lerp(std::lerp(launchWidth, head, fx::smooth(3 * p)),
-                                      g.bubbles ? length : 2 * s, cue.spread);
-        const float landingHeight = g.bubbles ? 2 * s : std::lerp(6 * s, length, cue.spread);
-        const float y =
-            std::lerp(origin.top - head, g.bubbles ? edge : edge - landingHeight * .5f, p);
-        const float streak = std::lerp(head, landingHeight, p) + 6 * s * stretch;
-        const float available = origin.landingOnly ? streak : origin.top - y;
-        const float h = std::min(streak, available);
-        const float trail = full ? std::min(9 * s * stretch, available - h) : 0;
-        float localX, localY;
-        Node::mapFromScene(motionHost, x, y, localX, localY);
-        if (!std::isfinite(localX) || !std::isfinite(localY) || localX < width * .5f ||
-            localX + width * .5f > motionHost->width() || localY < 0 ||
-            localY + h + trail > motionHost->height())
-            return false;
-
-        const auto accent = themeForegroundColor("secondary");
-        const auto paint = [&](size_t i, float w, float height, float alpha) {
-            auto *&stroke = handoffStrokes[i];
-            if (height <= 0) {
-                if (stroke)
-                    stroke->setVisible(false);
-                return;
-            }
-            if (!stroke) {
-                auto rect = std::make_unique<RectNode>();
-                rect->setHitTestVisible(false);
-                stroke = rect.get();
-                motionHost->addChild(std::move(rect));
-            }
-            RoundedRectStyle style{};
-            style.fill = withAlpha(accent, alpha * cue.opacity);
-            style.radius = std::min(w, height) * .5f;
-            stroke->setStyle(style);
-            stroke->setPosition(localX - w * .5f, localY);
-            stroke->setSize(w, height);
-            stroke->setVisible(true);
-            localY += height;
-        };
-        paint(0, width, h, full ? .95f : .75f);
-        paint(1, 3 * s, trail * .6f, .35f);
-        paint(2, 2 * s, trail * .4f, .15f);
-        return true;
-    }
     bool drawBreach(Slot &slot, const Row &row, const Geometry &g, const LayoutRect &viewport,
                     double age) {
         const auto &settings = model.settings;
@@ -5960,7 +5865,6 @@ struct TranscriptView::Impl {
         }
     }
     void excludeRows() {
-        stopHandoff();
         for (auto &slot : slots) {
             if (!slot.area->excludeSubtreeFromTabOrder() || slot.area->pressed() || slot.clickArmed)
                 cancelMessagePresses(*slot.area);
@@ -5975,10 +5879,8 @@ struct TranscriptView::Impl {
             return;
         }
         auto *buffer = current();
-        if (!buffer) {
-            stopHandoff();
+        if (!buffer)
             return;
-        }
         const auto viewport = viewportBounds();
         if (!viewport) {
             excludeRows();
@@ -5989,7 +5891,7 @@ struct TranscriptView::Impl {
         const float bottom = viewport->y + viewport->height;
         fxViewport(left, top, right - left, bottom - top);
         const auto textRange = orderedTextRange();
-        bool handoffVisible = false, breachVisible = false;
+        bool breachVisible = false;
         for (auto &slot : slots) {
             if (!slot.area->visible() || slot.index >= buffer->messages.size() || !slot.material ||
                 slot.key != ui_logic::messageKey(buffer->messages[slot.index])) {
@@ -6023,20 +5925,16 @@ struct TranscriptView::Impl {
             const bool enabled = row.entranceStarted >= 0 && !interacting && destinationVisible &&
                                  !foolish(*buffer, entry) && !model.settings.reducedMotion &&
                                  model.settings.fx != FxLevel::Off;
-            const auto sendMotion = model.settings.sendMotion;
             const double age = model.now - row.entranceStarted;
-            const auto entrance =
-                fx::messageEntrance(age, entry.own, enabled, sendMotion, model.settings.sendReveal,
-                                    model.settings.incomingMotion, model.settings.incomingReveal,
-                                    model.settings.incomingDurationMs);
-            const bool drawsHandoff =
-                enabled && handoff && handoff->row == row.focusIdentity && pane.following &&
-                readEligible && !entry.deleted && effectivelyVisible() &&
-                sendMotion == SendMotion::Flight &&
-                drawHandoff(slot, g, *viewport,
-                            {finalLeft, finalTop, finalRight - finalLeft, finalBottom - finalTop},
-                            age);
-            handoffVisible |= drawsHandoff;
+            const auto entrance = fx::incomingEntrance(
+                age, enabled && !entry.own, model.settings.incomingMotion,
+                model.settings.incomingReveal, model.settings.incomingDurationMs);
+            const bool sending = enabled && entry.own && !entry.deleted && pane.following &&
+                                 (!entry.handoff || readEligible) && effectivelyVisible();
+            const auto send =
+                sending ? fx::sendSettle(age, model.settings.fx, model.settings.sendMotion,
+                                         model.settings.sendReveal)
+                        : fx::SendSettle{};
             const bool ion = !entry.own && model.settings.incomingMotion == SendMotion::IonBreach;
             const bool drawsBreach =
                 ion && breachRow == row.focusIdentity && enabled && readEligible && pane.following &&
@@ -6047,25 +5945,30 @@ struct TranscriptView::Impl {
             if (slot.breach)
                 slot.breach->setVisible(drawsBreach);
             breachVisible |= drawsBreach;
-            if (!entrance.active && !drawsHandoff && !drawsBreach)
+            const bool sendMoves = send.moving();
+            if (!entrance.active && !drawsBreach && !sendMoves && send.tint == 0)
                 row.entranceStarted = -1;
 
-            slot.content->setPosition(entrance.x, entrance.y);
-            float originX = slot.material->x() + slot.material->width() * .5f;
-            if (entrance.active && !g.bubbles && !entry.own &&
-                model.settings.incomingMotion == SendMotion::Pop) {
-                // Scale from the reading start, not the center of a wide history row.
-                const auto *nick = slot.leadingNick;
-                originX = nick ? nick->parent()->x() + nick->x() : slot.material->x();
+            if (entry.own) {
+                if (sendMoves)
+                    applySendPose(slot, row, g, *viewport, send);
+                else
+                    slot.rowClip->setClipChildren(!g.bubbles);
+            } else {
+                slot.content->setPosition(entrance.x, entrance.y);
+                float originX = slot.material->x() + slot.material->width() * .5f;
+                if (entrance.active && !g.bubbles &&
+                    model.settings.incomingMotion == SendMotion::Pop) {
+                    // Scale from the reading start, not the center of a wide history row.
+                    const auto *nick = slot.leadingNick;
+                    originX = nick ? nick->parent()->x() + nick->x() : slot.material->x();
+                }
+                const float originY = slot.material->y() + slot.material->height() * .5f;
+                slot.content->setTransformOrigin(originX, originY);
+                slot.content->setScale(entrance.scale);
             }
-            slot.content->setTransformOrigin(originX,
-                                             slot.material->y() + slot.material->height() * .5f);
-            slot.content->setScale(entrance.scale);
             slot.content->setOpacity(opacity * entrance.reveal);
-            const bool interactiveEntrance =
-                entry.own ? sendMotion == SendMotion::None || sendMotion == SendMotion::Flight
-                          : g.bubbles || ion;
-            setEntranceHitTesting(slot, interactiveEntrance || !entrance.active);
+            setEntranceHitTesting(slot, g.bubbles || ion || !entrance.active);
             const bool hovered =
                 dispatcher ? owns(dispatcher->hoveredArea()) : slot.area->hovered();
             const bool highlighted = hovered || (selected && !sourceJump);
@@ -6141,6 +6044,14 @@ struct TranscriptView::Impl {
             const float highlightRadius = std::min(
                 {slot.material->visible() ? themeBubbleRadius() * .75f + padding : 6 * g.scale,
                  highlightWidth * .5f, highlightHeight * .5f});
+            const auto tint = [&](Color fill) {
+                if (send.tint <= 0)
+                    return fill;
+                const auto accent = themeForegroundColor("secondary_container");
+                return fill.a > 0 || !slot.dense
+                           ? withAlpha(lerpColor(fill, accent, send.tint), fill.a)
+                           : withAlpha(accent, .42f * send.tint);
+            };
             if (slot.dense) {
                 slot.dense->setVisible(
                     folded ? highlighted
@@ -6151,7 +6062,7 @@ struct TranscriptView::Impl {
                 slot.dense->setSize(highlighted ? highlightWidth : contentWidth,
                                     highlighted ? highlightHeight : slot.material->height());
                 RoundedRectStyle denseStyle{};
-                denseStyle.fill = denseBackground(entry, highlighted);
+                denseStyle.fill = tint(denseBackground(entry, highlighted));
                 denseStyle.radius = highlighted
                                         ? highlightRadius
                                         : std::min({g.cornerRadius, slot.dense->width() * .5f,
@@ -6159,7 +6070,7 @@ struct TranscriptView::Impl {
                 slot.dense->setStyle(denseStyle);
             } else {
                 slot.material->setMessage(
-                    themeSurfaceFill(themeMessageBackground(entry.own, false, highlighted)),
+                    tint(themeSurfaceFill(themeMessageBackground(entry.own, false, highlighted))),
                     highlighted);
             }
             slot.material->sync();
@@ -6191,8 +6102,6 @@ struct TranscriptView::Impl {
             if (r > l && b > t)
                 fxAnchor(buffer->server, buffer->target, entry.id, l, t, r - l, b - t);
         }
-        if (!handoffVisible)
-            stopHandoff();
         if (!breachVisible)
             breachRow = 0;
     }
@@ -6214,7 +6123,6 @@ struct TranscriptView::Impl {
     void remapBuffer(std::string_view oldId, std::string_view newId) {
         resetScrollbar();
         cancelAutoscroll();
-        stopHandoff();
         for (auto &slot : slots)
             cancelEntrance(slot);
         closePopup();
@@ -6402,7 +6310,6 @@ struct TranscriptView::Impl {
         });
         auto *buffer = current();
         if (active != pane.buffer || !cache) {
-            stopHandoff();
             breachRow = 0;
             lastBreachArrival = -1;
             resetScrollbar();
@@ -7657,19 +7564,6 @@ void TranscriptView::setContextInset(float replyInset) {
     if (impl->replyInset == replyInset)
         return;
     impl->replyInset = replyInset;
-    markLayoutDirty();
-}
-void TranscriptView::setMotionHost(Node *host, const Node *composer) {
-    if (impl->motionHost == host && impl->composer == composer)
-        return;
-    impl->stopHandoff();
-    for (auto *&stroke : impl->handoffStrokes)
-        if (stroke) {
-            impl->motionHost->removeChild(stroke);
-            stroke = nullptr;
-        }
-    impl->motionHost = host;
-    impl->composer = composer;
     markLayoutDirty();
 }
 void TranscriptView::doLayout(Renderer &renderer) { impl->layout(renderer); }

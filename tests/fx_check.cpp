@@ -373,7 +373,6 @@ int main() {
     using blast::SendMotion;
     using blast::SendReveal;
     assert(cubicOut(0) == 0 && cubicOut(1) == 1);
-    assert(std::abs(backOut(0)) < .00001f && std::abs(backOut(1) - 1) < .00001f);
     assert(bounceOut(0) == 0 && bounceOut(1) == 1);
     float previous = 0;
     for (int i = 0; i <= 1000; ++i) {
@@ -382,46 +381,32 @@ int main() {
         previous = cubicOut(t);
         assert(bounceOut(t) >= 0 && bounceOut(t) <= 1.00001f);
     }
-    for (auto level : {blast::FxLevel::Subtle, blast::FxLevel::Full}) {
-        const double travel = level == blast::FxLevel::Full ? .16 : .12;
-        const double finish = level == blast::FxLevel::Full ? .07 : .06;
-        const auto lift = composerHandoff(0, level, false);
-        assert(lift.active && lift.progress == 0 && lift.spread == 0 && lift.opacity == 1);
-        const auto middle = composerHandoff(travel / 2, level, false);
-        assert(middle.progress == .5f && middle.spread == 0 && middle.opacity == 1);
-        auto last = lift;
-        for (int step = 0; step < 100; ++step) {
-            const auto cue = composerHandoff((travel + finish) * step / 100, level, false);
-            assert(cue.active && cue.progress >= last.progress && cue.progress <= 1);
-            assert(cue.spread >= last.spread && cue.spread <= 1);
-            assert(cue.opacity <= last.opacity && cue.opacity >= 0);
-            if (cue.progress < 1)
-                assert(cue.spread == 0 && cue.opacity == 1);
-            last = cue;
-        }
-        for (bool landingOnly : {true, false}) {
-            const double start = landingOnly ? 0 : travel;
-            const auto edge = composerHandoff(start, level, landingOnly);
-            const auto line = composerHandoff(start + finish / 2, level, landingOnly);
-            assert(edge.active && edge.progress == 1 && edge.opacity == 1 && edge.spread == 0);
-            assert(line.progress == 1 && line.spread > .8f && line.opacity == .5f);
-            const auto end = composerHandoff(start + finish, level, landingOnly);
-            assert(!end.active && end.opacity == 0);
-        }
-    }
-    assert(!composerHandoff(0, blast::FxLevel::Off, false).active);
     const auto assertSettled = [](const MessageEntrance &value) {
         assert(!value.active && value.x == 0 && value.y == 0 && value.scale == 1 &&
                value.reveal == 1);
     };
-    assertSettled(messageEntrance(0, true, true));
-    const auto handoffFade =
-        messageEntrance(.23, true, true, SendMotion::Flight, SendReveal::Fade);
-    assert(handoffFade.active && handoffFade.x == 0 && handoffFade.y == 0 &&
-           handoffFade.scale == 1 && handoffFade.reveal > 0 && handoffFade.reveal < 1);
+    using blast::FxLevel;
+    const auto settledSend = [](const SendSettle &pose) {
+        return !pose.moving() && pose.tint == 0;
+    };
+    for (auto level : {FxLevel::Subtle, FxLevel::Full}) {
+        const auto start = sendSettle(0, level, SendMotion::Flight, SendReveal::None);
+        const auto middle = sendSettle(.075, level, SendMotion::Flight, SendReveal::None);
+        assert(start.x.offset(20, 1) >= 10 && start.y.offset(4, 1) == 4);
+        assert(start.scale == 1 && middle.scale == 1 && start.tint == 0 && middle.tint == 0);
+        assert(middle.x.offset(20, 1) >= 4 && middle.y.offset(4, 1) >= 2 &&
+               middle.y.offset(4, 1) < 4);
+        assert(middle.x.remaining < middle.y.remaining);
+        assert(settledSend(sendSettle(.25, level, SendMotion::Flight, SendReveal::None)));
+        assert(settledSend(sendSettle(0, level, SendMotion::None, SendReveal::None)));
+        const auto fade = sendSettle(.075, level, SendMotion::None, SendReveal::Fade);
+        assert(!fade.moving() && fade.tint > 0);
+        assert(settledSend(sendSettle(.25, level, SendMotion::None, SendReveal::Fade)));
+    }
+    assert(settledSend(sendSettle(0, FxLevel::Off, SendMotion::Flight, SendReveal::Fade)));
     float previousScale = .94f;
     for (int step = 0; step <= 20; ++step) {
-        const auto pop = messageEntrance(incomingDuration * (step / 20.), false, true);
+        const auto pop = incomingEntrance(incomingDuration * (step / 20.), true);
         assert(pop.x == 0 && pop.y == 0 && pop.reveal == 1);
         assert(pop.active == (step < 20) && pop.scale >= previousScale && pop.scale <= 1);
         if (step == 0)
@@ -431,68 +416,31 @@ int main() {
         previousScale = pop.scale;
     }
     assert(previousScale == 1);
-    const auto revealing = messageEntrance(.4, true, true, SendMotion::Pop, SendReveal::Fade);
-    assert(revealing.active && revealing.scale == 1 && revealing.reveal < 1);
-    for (auto motion : {SendMotion::None, SendMotion::Flight, SendMotion::Rise, SendMotion::Pop,
-                        SendMotion::Slide})
-        for (auto reveal : {SendReveal::None, SendReveal::Fade}) {
-            const double lifetime = std::max(messageMotionDuration(motion),
-                                             reveal == SendReveal::None ? 0 : sendRevealDuration);
-            const auto sample = messageEntrance(.1, true, true, motion, reveal);
-            const bool moves = motion != SendMotion::None && motion != SendMotion::Flight;
-            assert(sample.active == (moves || reveal == SendReveal::Fade));
-            assert(sample.reveal ==
-                   (reveal == SendReveal::None ? 1.f : float(.1 / sendRevealDuration)));
-            if (!moves)
-                assert(sample.x == 0 && sample.y == 0 && sample.scale == 1);
-            if (motion == SendMotion::Rise)
-                assert(sample.x == 0 && sample.y > 0 && sample.y < 18 && sample.scale == 1);
-            if (motion == SendMotion::Pop)
-                assert(sample.x == 0 && sample.y == 0 && sample.scale > .92f);
-            if (motion == SendMotion::Slide)
-                assert(sample.x > 0 && sample.x < 24 && sample.y == 0 && sample.scale == 1);
-            assertSettled(messageEntrance(lifetime, true, true, motion, reveal));
-            assertSettled(messageEntrance(.1, true, false, motion, reveal));
-            const auto received = messageEntrance(.1, false, true, motion, reveal);
-            assert(received.active && received.x == 0 && received.y == 0 && received.scale < 1 &&
-                   received.reveal == 1);
-        }
-    for (double age : {-1., std::numeric_limits<double>::infinity(),
-                       std::numeric_limits<double>::quiet_NaN()}) {
-        const auto invalid = composerHandoff(age, blast::FxLevel::Full, false);
-        assert(!invalid.active && invalid.opacity == 0);
-        assertSettled(messageEntrance(age, true, true, SendMotion::Pop, SendReveal::Fade));
-    }
+    assert(sendSettle(.18, FxLevel::Full, SendMotion::Flight, SendReveal::None).moving());
+    assert(settledSend(sendSettle(.18, FxLevel::Subtle, SendMotion::Flight, SendReveal::None)));
+    for (double age :
+         {-1., std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+        assert(settledSend(sendSettle(age, FxLevel::Full, SendMotion::Pop, SendReveal::Fade)));
     for (float milliseconds : {100.f, 280.f, 2000.f}) {
         const double duration = messageIncomingDuration(milliseconds);
         const double subtle = duration * (180. / 280.);
-        using blast::FxLevel;
         assert(ionBreachProgress(0, FxLevel::Full, milliseconds) == 0);
         assert(ionBreachProgress(subtle, FxLevel::Subtle, milliseconds) == 1);
         assert(ionBreachProgress(subtle, FxLevel::Full, milliseconds) < 1);
         assert(ionBreachProgress(duration, FxLevel::Full, milliseconds) == 1);
         assert(ionBreachProgress(0, FxLevel::Off, milliseconds) == 1);
-        assertSettled(messageEntrance(0, false, true, SendMotion::Flight, SendReveal::Fade,
-                                      SendMotion::IonBreach, SendReveal::None, milliseconds));
-        const auto fade = messageEntrance(duration / 2, false, true, SendMotion::Flight,
-                                          SendReveal::None, SendMotion::IonBreach,
-                                          SendReveal::Fade, milliseconds);
+        assertSettled(
+            incomingEntrance(0, true, SendMotion::IonBreach, SendReveal::None, milliseconds));
+        const auto fade = incomingEntrance(duration / 2, true, SendMotion::IonBreach,
+                                           SendReveal::Fade, milliseconds);
         assert(fade.active && fade.reveal == .5f && fade.scale == 1 && fade.x == 0 && fade.y == 0);
     }
-    // Incoming choices are independent of the composer choices and of each other.
     for (auto motion : {SendMotion::None, SendMotion::Rise, SendMotion::Pop, SendMotion::Slide})
         for (auto reveal : {SendReveal::None, SendReveal::Fade}) {
             for (float milliseconds : {100.f, 550.f, 2000.f}) {
                 const double duration = messageIncomingDuration(milliseconds);
                 const auto sample =
-                    messageEntrance(duration / 2, false, true, SendMotion::Flight,
-                                    SendReveal::Fade, motion, reveal, milliseconds);
-                const auto alternate =
-                    messageEntrance(duration / 2, false, true, SendMotion::None,
-                                    SendReveal::None, motion, reveal, milliseconds);
-                assert(sample.x == alternate.x && sample.y == alternate.y &&
-                       sample.scale == alternate.scale && sample.reveal == alternate.reveal &&
-                       sample.active == alternate.active);
+                    incomingEntrance(duration / 2, true, motion, reveal, milliseconds);
                 assert(sample.active == (motion != SendMotion::None || reveal != SendReveal::None));
                 assert(sample.reveal == (reveal == SendReveal::None ? 1.f : .5f));
                 if (motion == SendMotion::None)
@@ -505,40 +453,26 @@ int main() {
                 if (motion == SendMotion::Slide)
                     assert(sample.x == 12 && sample.y == 0 && sample.scale == 1);
                 const auto opaque =
-                    messageEntrance(duration / 2, false, true, SendMotion::None,
-                                    SendReveal::None, motion, SendReveal::None, milliseconds);
+                    incomingEntrance(duration / 2, true, motion, SendReveal::None, milliseconds);
                 assert(sample.x == opaque.x && sample.y == opaque.y &&
                        sample.scale == opaque.scale);
                 for (double age :
                      {-1., duration, duration + 1., std::numeric_limits<double>::quiet_NaN(),
                       std::numeric_limits<double>::infinity()})
-                    assertSettled(messageEntrance(age, false, true, SendMotion::None,
-                                                  SendReveal::None, motion, reveal, milliseconds));
-                assertSettled(messageEntrance(duration / 2, false, false, SendMotion::None,
-                                              SendReveal::None, motion, reveal, milliseconds));
-                // Incoming preferences never change outgoing motion or reveal.
-                const auto outgoing =
-                    messageEntrance(.2, true, true, SendMotion::Rise,
-                                    SendReveal::Fade, motion, reveal, milliseconds);
-                const auto legacy =
-                    messageEntrance(.2, true, true, SendMotion::Rise, SendReveal::Fade);
-                assert(outgoing.x == legacy.x && outgoing.y == legacy.y &&
-                       outgoing.scale == legacy.scale && outgoing.reveal == legacy.reveal &&
-                       outgoing.active == legacy.active);
+                    assertSettled(incomingEntrance(age, true, motion, reveal, milliseconds));
+                assertSettled(incomingEntrance(duration / 2, false, motion, reveal, milliseconds));
             }
         }
     // A malformed incoming Flight preference still leaves the row in place.
-    assertSettled(messageEntrance(0, false, true, SendMotion::Flight,
-                                  SendReveal::Fade, SendMotion::Flight, SendReveal::None));
+    assertSettled(incomingEntrance(0, true, SendMotion::Flight, SendReveal::None));
     assert(messageIncomingDuration(-100) == .1 && messageIncomingDuration(0) == .1);
     assert(messageIncomingDuration(10000) == 2);
     for (float invalid :
          {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
           -std::numeric_limits<float>::infinity()}) {
         assert(messageIncomingDuration(invalid) == incomingDuration);
-        const auto received =
-            messageEntrance(incomingDuration / 2, false, true, SendMotion::None,
-                            SendReveal::None, SendMotion::Slide, SendReveal::Fade, invalid);
+        const auto received = incomingEntrance(incomingDuration / 2, true, SendMotion::Slide,
+                                               SendReveal::Fade, invalid);
         assert(received.active && received.x == 12 && received.reveal == .5f);
     }
 #ifdef BLASTIRC_FX_INTEGRATION

@@ -155,8 +155,10 @@ std::string DesktopActivity::snapshot(const Model &model, const std::string &ses
         int mentions;
     };
     std::vector<Chat> chats;
-    int unread = 0, highlights = 0;
+    int unread = 0, highlights = 0, markable = 0;
     for (const auto &[id, buffer] : model.buffers) {
+        if (buffer.unread > 0 && inReadAllScope(buffer))
+            ++markable;
         const int count = mentions(model, buffer);
         highlights += count;
         if (!eligible(model, buffer) || (buffer.unread <= 0 && !count))
@@ -174,9 +176,16 @@ std::string DesktopActivity::snapshot(const Model &model, const std::string &ses
     const auto availability = !model.settings.activityPreviews ? "disabled"
                               : unlocked                       ? "available"
                                                                : "unavailable";
-    const nlohmann::json summary{
-        {"v", 1},           {"session", session},     {"total", chats.size()},
-        {"unread", unread}, {"mentions", highlights}, {"previewAvailability", availability}};
+    const nlohmann::json summary{{"v", 1},
+                                 {"session", session},
+                                 {"total", chats.size()},
+                                 {"unread", unread},
+                                 {"mentions", highlights},
+                                 {"previewAvailability", availability},
+                                 {"readAll",
+                                  {{"chats", markable},
+                                   {"requestId", model.readAllResult.requestId},
+                                   {"success", model.readAllResult.success}}}};
     auto result = summary.dump();
     result.pop_back();
     result += ",\"chats\":[";

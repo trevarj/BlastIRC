@@ -14,6 +14,8 @@ local previewAt, previewToken, previewId, previewLeaveAt
 local transferMs = 260
 local previewOwner = `{noctalia.nowMs()}:{math.random()}`
 local previewSequence = 0
+local readAllIntent
+local actionsPanel = "trev/blast-activity:panel"
 
 local function cancelPreview()
     previewAt, previewId, previewLeaveAt = nil, nil, nil
@@ -42,10 +44,39 @@ local function showPreview()
     end)
 end
 
+local function clearReadAllIntent()
+    if not readAllIntent then return end
+    local intent = noctalia.state.get("readAllIntent")
+    if intent and intent.owner == previewOwner then noctalia.state.set("readAllIntent", false) end
+    readAllIntent = nil
+end
+
 local function showPanel()
     if not data then return end
     cancelPreview()
-    noctalia.togglePanel("trev/blast-activity:panel")
+    noctalia.state.set("readAllIntent", false)
+    noctalia.togglePanel(actionsPanel)
+end
+
+local function showReadAll()
+    if motion or progress ~= 1 or not data or not data.readAll or data.readAll.chats <= 0
+        or not activity.fresh(lastSeen) then return end
+    cancelPreview()
+    readAllIntent = noctalia.nowMs() + 1000
+    noctalia.state.set("readAllIntent", { owner = previewOwner, session = data.session, expires = readAllIntent })
+    noctalia.togglePanel(actionsPanel)
+end
+
+local function readAllSeat()
+    local active = progress == 1 and not motion
+    return group({ key = "read-all", width = size, height = size, align = "center", justify = "center",
+        gap = 3, opacity = math.clamp((progress - 0.85) / 0.15, 0, 1),
+        onClick = if active then showReadAll else nil, onHover = if active then "onHover" else nil,
+        tooltip = if active then "Mark all as read" else nil }, {
+        ui.glyph({ name = "checks", size = 16, color = if hovered == "read-all" then "primary" else nil }),
+        ui.box({ width = if vertical then 12 else 1, height = if vertical then 1 else 12,
+            fill = "outline_variant" }),
+    })
 end
 
 function onClick()
@@ -146,6 +177,9 @@ local function render()
                     color = if hovered == "more" then "primary" else nil }),
             }))
         end
+        if data.readAll and data.readAll.chats > 0 then
+            table.insert(children, 1, readAllSeat())
+        end
     end
     table.insert(children, tray())
     barWidget.render(group({ key = "strip", align = "center", gap = (size + 6) * progress - size }, children))
@@ -203,7 +237,7 @@ function onHover(state, key)
             local chat = chats[key]
             if key == previewId then
                 previewLeaveAt = nil
-            elseif chat or key == "more" then
+            elseif chat or key == "more" or key == "read-all" then
                 cancelPreview()
                 if chat and not chat.direct then previewAt = noctalia.nowMs() + 450 end
             end
@@ -235,6 +269,7 @@ end
 local function clear()
     if not data then return end
     cancelPreview()
+    clearReadAllIntent()
     data, lastSeen, seats, hovered, leaveAt, previous = nil, nil, nil, nil, nil, nil
     progress, motion, chats = 0, nil, {}
     schedule()
@@ -254,6 +289,10 @@ local function valid(frame)
     if type(frame.session) ~= "string" or #frame.session ~= 36 or type(frame.chats) ~= "table"
         or #frame.chats > 128 or type(frame.total) ~= "number" or frame.total < #frame.chats
         or type(frame.unread) ~= "number" or type(frame.mentions) ~= "number" then return false end
+    local readAll = frame.readAll
+    if readAll ~= nil and (type(readAll) ~= "table" or type(readAll.chats) ~= "number"
+        or readAll.chats < 0 or readAll.chats % 1 ~= 0 or type(readAll.requestId) ~= "number"
+        or readAll.requestId < 0 or readAll.requestId % 1 ~= 0 or type(readAll.success) ~= "boolean") then return false end
     for _, chat in ipairs(frame.chats) do
         if type(chat) ~= "table" or type(chat.id) ~= "string" or #chat.id ~= 36
             or type(chat.title) ~= "string" or type(chat.network) ~= "string"
@@ -302,6 +341,7 @@ local function refresh(raw, stamp)
         data, previous = frame, raw
         if changed then
             cancelPreview()
+            clearReadAllIntent()
             seats, motion, leaveAt, progress = nil, nil, nil, 0
             lease()
         end
@@ -328,6 +368,7 @@ end
 
 function update()
     local now = noctalia.nowMs()
+    if readAllIntent and now >= readAllIntent then clearReadAllIntent() end
     if data and not activity.fresh(lastSeen) then clear() end
     if previewAt and now >= previewAt then
         previewAt = nil

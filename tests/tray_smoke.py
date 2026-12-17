@@ -169,7 +169,8 @@ class TrayIRC(DemoIRC):
         self.server.joined.put((channel, self))
 
 
-def activity_smoke(binary, env, sway, watcher, server, client, windows, close, rendered_source):
+def activity_smoke(binary, env, sway, watcher, server, client, windows, close, rendered_source,
+                   read_all=False):
     def command(*args):
         return subprocess.check_output([binary, *args], env=env, text=True, timeout=4).strip()
 
@@ -200,6 +201,20 @@ def activity_smoke(binary, env, sway, watcher, server, client, windows, close, r
     require(data["mentions"] == 1 and not windows(), "activity restored the hidden window")
     dm = next(chat for chat in data["chats"] if chat["direct"])
     require(dm["title"] == "mira" and not dm["lines"], "missing direct chat metadata")
+    if read_all:
+        require(data["readAll"]["chats"] == 2, "read-all scope missed a channel or DM")
+        lease.touch()
+        command("--activity-action", session, "read-all")
+        sway.until("native mark all acknowledgement", lambda: snapshot()["readAll"]["requestId"] == 1)
+        cleared = snapshot()
+        require(cleared["readAll"]["success"] and cleared["readAll"]["chats"] == 0 and
+                cleared["total"] == 0 and not windows(), "mark all restored the window or left unread chats")
+        command("--activity-action", session, "quit")
+        require(client.wait(timeout=8) == 0 and not path.exists(), "private app did not exit")
+        stopped = subprocess.run([binary, "--activity-action", session, "read-all"], env=env, timeout=4)
+        require(stopped.returncode == 1 and not path.exists(), "mark all started the stopped app")
+        print("Blast Activity: native Mark all as read clears channel and DM without opening or starting the app")
+        return
     command("--activity-action", session, dm["id"])
     shown, = sway.until("direct activation remaps the original process", windows)
     sway.until("only the chosen DM became read",
@@ -242,8 +257,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("build-native/blastirc"))
     parser.add_argument("--output-dir", type=Path, required=True, help="new directory for smoke artifacts")
-    parser.add_argument("--activity", action="store_true", help="exercise the stock widget bridge")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--activity", action="store_true", help="exercise the stock widget bridge")
+    mode.add_argument("--activity-read-all", action="store_true", help="exercise background Mark all as read")
     args = parser.parse_args()
+    activity = args.activity or args.activity_read_all
     binary = args.binary.resolve(strict=True)
     artifacts = args.output_dir.resolve()
     artifacts.mkdir(parents=True, exist_ok=False)
@@ -278,14 +296,14 @@ identity = "demo"
 channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
 ''')
         profile.chmod(0o600)
-        if args.activity:
+        if activity:
             (config / "settings.toml").write_text(
                 "schema_version = 1\n[desktop]\nshow_tray_icon = false\nactivity_previews = true\n")
         sway = cleanup.enter_context(HeadlessSway(tmp / "runtime", artifacts, env,
                                      outputs=(("HEADLESS-1", *SIZE, 0, 0, 1),)))
         env = sway.env
         cleanup.enter_context(DesktopServices(env, artifacts, None, None))
-        if args.activity:
+        if activity:
             env["DBUS_SYSTEM_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
             cleanup.enter_context(VirtualSeat(Path(env["XDG_RUNTIME_DIR"]) / env["WAYLAND_DISPLAY"]))
         watcher = Watcher(env["DBUS_SESSION_BUS_ADDRESS"], cleanup)
@@ -323,8 +341,9 @@ channels = {json.dumps([CHANNEL, OTHER_CHANNEL])}
             except RuntimeError as error:
                 raise RuntimeError(f"{error}; rendered text: {words}") from error
 
-        if args.activity:
-            return activity_smoke(binary, env, sway, watcher, server, client, windows, close, rendered_source)
+        if activity:
+            return activity_smoke(binary, env, sway, watcher, server, client, windows, close,
+                                  rendered_source, read_all=args.activity_read_all)
 
         def call(path, method, *parameters):
             return subprocess.check_output(

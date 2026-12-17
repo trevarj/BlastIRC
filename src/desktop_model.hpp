@@ -88,6 +88,7 @@ struct DesktopUpdate {
     std::optional<ConnectionSetup> connectionSetup;
     uint64_t draftResetRevision = 0, preferencesResetRevision = 0, cacheResetRevision = 0;
     SettingsSaveResult settingsSaveResult;
+    ReadAllResult readAllResult;
     WhoisProfile whoisProfile;
     std::optional<ChannelToolsState> channelTools;
     ChannelDirectoryState channelDirectory;

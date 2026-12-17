@@ -389,6 +389,9 @@ struct Buffer {
         notificationOverride = muted ? NotificationLevel::Inherit : level;
     }
 };
+inline bool inReadAllScope(const Buffer &buffer) {
+    return buffer.kind != "search" && buffer.kind != "mentions";
+}
 inline std::optional<MessageReadPosition> loadedMessageReadPosition(const Buffer &buffer,
                                                                     std::string_view marker) {
     constexpr auto last = std::numeric_limits<int64_t>::max();
@@ -612,6 +615,10 @@ struct SettingsSaveResult {
     bool success = false;
     string error;
 };
+struct ReadAllResult {
+    uint64_t requestId = 0;
+    bool success = false;
+};
 struct WhoisRecord {
     string nick, username, host, realName, account, server, serverInfo, away, idle, signon,
         channels;
@@ -698,6 +705,7 @@ struct Model {
     vector<Action> actions;
     uint64_t settingsSaveRequest = 0;
     SettingsSaveResult settingsSaveResult;
+    ReadAllResult readAllResult;
     WhoisProfile whoisProfile;
     ChannelToolsState channelTools;
     ChannelDirectoryState channelDirectory;

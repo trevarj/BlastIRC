@@ -79,6 +79,12 @@ void profileChecks() {
     assert(!secondary.sendActivity(current, {"", {}, "irc://host/#join"}));
     assert(secondary.sendActivity(session, {"", {}, "quit"}));
     assert(primary.receive().empty());
+    assert(secondary.sendActivity(session, {"", {}, "read-all"}));
+    assert(primary.receive().empty());
+    assert(secondary.sendActivity(current, {"", {}, "read-all"}));
+    const auto readAll = primary.receive();
+    assert(readAll.size() == 1 && readAll.front().activity == "read-all" &&
+           readAll.front().token.empty() && readAll.front().links.empty());
     assert(secondary.sendActivity(current, {"wayland", {}, "mention"}));
     const auto activated = primary.receive();
     assert(activated.size() == 1 && activated.front().activity == "mention" &&
@@ -86,6 +92,10 @@ void profileChecks() {
     assert(independent.receive().empty());
     primary.publishActivity(std::string(64 * 1024, 'x'));
     assert(!primary.widgetAvailable() && !fs::exists(snapshot));
+    assert(secondary.sendActivity(current, {"", {}, "read-all"}));
+    assert(primary.receive().empty());
+    blast::ProfileActivation unowned(directory / "stopped");
+    assert(!unowned.sendActivity(current, {"", {}, "read-all"}));
     fs::remove_all(directory);
 }
 
@@ -143,9 +153,10 @@ void activityChecks() {
                                                                                 : "unavailable"));
         return data;
     };
-    const auto disabled = snapshot(true)["chats"][0];
-    assert(disabled["lines"].empty() && !disabled.contains("lineTimes") &&
-           !disabled.contains("lineTargets"));
+    const auto disabled = snapshot(true);
+    assert(disabled["chats"][0]["lines"].empty() && !disabled["chats"][0].contains("lineTimes") &&
+           !disabled["chats"][0].contains("lineTargets"));
+    assert(disabled["readAll"]["chats"] == 4 && disabled["readAll"]["requestId"] == 0);
     model.settings.activityPreviews = true;
     const auto locked = snapshot(false)["chats"][0];
     assert(locked["lines"].empty() && !locked.contains("lineTimes") &&
@@ -215,6 +226,13 @@ void activityChecks() {
     const auto migrated = snapshot(true)["chats"][0];
     assert(migrated["lines"] == restored["lines"] &&
            migrated["lineTargets"] == restored["lineTargets"]);
+    room.unread = dm.unread = muted.unread = archived.unread = 0;
+    room.readMarker = muted.readMarker = "2025-01-01T00:00:00Z";
+    model.readAllResult = {7, true};
+    const auto afterReadAll = snapshot(false);
+    assert(afterReadAll["total"] == 0 &&
+           afterReadAll["readAll"] ==
+               nlohmann::json({{"chats", 0}, {"requestId", 7}, {"success", true}}));
 }
 
 void releaseChecks() {

@@ -504,6 +504,7 @@ int main(int argc, char **argv) {
         double nextActivity = 0;
         bool previewsEnabled = false, sharing = false;
         bool quitRequested = false;
+        uint64_t readAllRequest = 0;
         const auto admitActivation = [&](blast::DesktopActivation activation) {
             const auto &action = activation.activity;
             if (!action.empty()) {
@@ -511,6 +512,13 @@ int main(int argc, char **argv) {
                     return;
                 if (action == "quit") {
                     quitRequested = true;
+                    return;
+                }
+                if (action == "read-all") {
+                    if (readAllRequest == model.readAllResult.requestId) {
+                        model.actions.push_back({"read-all", {}, {}, {}, ++readAllRequest});
+                        nextTick = Clock::now();
+                    }
                     return;
                 }
                 if (action == "mention") {

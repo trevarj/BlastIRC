@@ -5480,8 +5480,10 @@ void Application::action(const Action &a) {
     if (a.type == "read-all") {
         bool success = true;
         for (auto &[id, buffer] : model.buffers)
-            if (buffer.kind != "search" && buffer.kind != "mentions")
+            if (inReadAllScope(buffer))
                 success = markRead(buffer, true) && success;
+        if (a.requestId)
+            model.readAllResult = {a.requestId, success};
         if (success)
             model.status = "All buffers marked as read";
         return;

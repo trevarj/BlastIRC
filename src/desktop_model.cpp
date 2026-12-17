@@ -654,6 +654,10 @@ void DesktopFrontend::apply(Model &model, DesktopUpdate &&update) {
     model.preferencesResetRevision = update.preferencesResetRevision;
     model.cacheResetRevision = update.cacheResetRevision;
     model.settingsSaveResult = std::move(update.settingsSaveResult);
+    if (model.readAllResult.requestId != update.readAllResult.requestId) {
+        model.readAllResult = update.readAllResult;
+        model.desktopActivityChanged = true;
+    }
     if (whoisOpen_.revision > ack) {
         update.whoisProfile.open = model.whoisProfile.open;
         update.whoisProfile.loading = model.whoisProfile.loading;
@@ -812,6 +816,7 @@ DesktopUpdate DesktopProjection::publish(Model &model, uint64_t acknowledged) {
     update.preferencesResetRevision = model.preferencesResetRevision;
     update.cacheResetRevision = model.cacheResetRevision;
     update.settingsSaveResult = model.settingsSaveResult;
+    update.readAllResult = model.readAllResult;
     update.whoisProfile = model.whoisProfile;
     const auto &tools = model.channelTools;
     const std::array toolsStamp{tools.revision, tools.sessionGeneration, uint64_t(tools.open)};

@@ -141,7 +141,7 @@ bool validActivationToken(std::string_view value) {
 }
 
 bool validAction(const std::string &action) {
-    return action == "open" || action == "mention" || action == "quit" ||
+    return action == "open" || action == "mention" || action == "quit" || action == "read-all" ||
            (action.size() == 36 && g_uuid_string_is_valid(action.c_str()));
 }
 

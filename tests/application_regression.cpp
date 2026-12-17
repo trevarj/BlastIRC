@@ -5575,6 +5575,7 @@ struct ApplicationRegression {
         }
         auto &room = app.buffer(server.name, "#room");
         auto &offline = app.buffer("global-read-offline", "Peer", "query");
+        auto &archived = app.buffer("global-read-offline", "#archived");
         auto &search = app.buffer(server.name, "*search*", "search");
         Message row;
         row.id = "global-read-message";
@@ -5596,6 +5597,11 @@ struct ApplicationRegression {
         row.time.clear();
         offline.messages.push_back(row);
         offline.unread = 2;
+        offline.muted = true;
+        archived.messages.push_back(row);
+        archived.unread = 1;
+        archived.archived = true;
+        app.model.settings.activityPreviews = false;
         row.pending = true;
         room.messages.push_back(row);
         row.pending = false;
@@ -5603,17 +5609,20 @@ struct ApplicationRegression {
         room.messages.push_back(row);
         search.unread = 9;
         app.model.activeBuffer = room.id;
-        app.action({"read-all", {}, {}, {}});
+        app.action({"read-all", {}, {}, {}, 1});
         peer.expect("MARKREAD", {"#room", "timestamp=2026-11-05T00:00:00.900Z"});
+        assert(app.model.readAllResult.requestId == 1 && app.model.readAllResult.success);
         assert(room.unread == 0 && room.readMarker == "2026-11-05T00:00:00.900Z");
         assert(offline.unread == 0 && offline.readMarker == "local:local:global-read");
+        assert(archived.unread == 0 && archived.readMarker == offline.readMarker);
         assert(search.unread == 9 && search.readMarker.empty());
         assert(room.messages.size() == 3 && room.draft == "keep this draft" &&
                app.model.activeBuffer == room.id);
         Model reloaded;
         app.storage_.load(reloaded);
         assert(reloaded.buffers.at(room.id).readMarker == room.readMarker &&
-               reloaded.buffers.at(offline.id).readMarker == offline.readMarker);
+               reloaded.buffers.at(offline.id).readMarker == offline.readMarker &&
+               reloaded.buffers.at(archived.id).readMarker == archived.readMarker);
 
         // A real database write failure leaves the failed buffer retryable and
         // cannot overwrite failure feedback with a blanket success message.
@@ -5629,7 +5638,8 @@ struct ApplicationRegression {
         room.messages.front().time = "2026-11-05T00:00:01.900Z";
         room.unread = 1;
         offline.unread = 1;
-        app.action({"read-all", {}, {}, {}});
+        app.action({"read-all", {}, {}, {}, 2});
+        assert(app.model.readAllResult.requestId == 2 && !app.model.readAllResult.success);
         assert(room.unread == 1 && room.readMarker == "2026-11-05T00:00:00.900Z");
         assert(offline.unread == 0 &&
                app.model.status.find("read marker rejected") != string::npos);
@@ -9977,9 +9987,10 @@ int main() {
     else if (std::getenv("BLAST_TEST_ATTENTION")) {
         blast::ApplicationRegression::notificationPolicies();
         blast::ApplicationRegression::foolPolicy();
-    } else if (std::getenv("BLAST_TEST_DESKTOP"))
+    } else if (std::getenv("BLAST_TEST_DESKTOP")) {
+        blast::ApplicationRegression::globalRead();
         blast::ApplicationRegression::desktopLinkAndAway();
-    else if (std::getenv("BLAST_TEST_PRESENCE"))
+    } else if (std::getenv("BLAST_TEST_PRESENCE"))
         blast::ApplicationRegression::userProfiles();
     else if (std::getenv("BLAST_TEST_SEARCH"))
         blast::ApplicationRegression::privateSojuSearch();

@@ -1572,6 +1572,10 @@ struct ApplicationRegression {
         };
         // Exercise composer metadata through the real application/network boundary.
         app.model.settings.typingSend = false;
+        peer.send(":Me!u@h JOIN #origin");
+        peer.expect("WHO", {"#origin"});
+        drain();
+        assert(app.model.buffers.at(origin).joined);
         app.savingAllowed_ = true;
         app.model.settings.foolRules.push_back({"ParentNick", server.name, FoolDisplay::Minimized});
         const SendHandoff composer{2};
@@ -1658,7 +1662,9 @@ struct ApplicationRegression {
         app.reduce(rejected);
         assert(originChat.draft == "raw reply body");
         originChat.draft.clear();
-        originChat.joined = false;
+        peer.send(":Me!u@h PART #origin");
+        drain();
+        assert(!originChat.joined && originChat.nicks.empty());
         app.savingAllowed_ = false;
         // Capture through the public command path, not by seeding the private route map.
         const auto submit = [&](const string &id, const string &input) {
@@ -2129,6 +2135,10 @@ struct ApplicationRegression {
         // A fully written no-echo reply must not resurrect on a real disconnect/reload.
         app.savingAllowed_ = true;
         app.model.networks[server.name].state = "Ready";
+        peer.send(":Me!u@h JOIN #origin");
+        peer.expect("WHO", {"#origin"});
+        drain();
+        assert(app.model.buffers.at(origin).joined);
         localReply.text = "successful noecho reply";
         app.action(localReply);
         peer.expect("PRIVMSG", {"#origin", "ParentNick: successful noecho reply"});
@@ -2657,6 +2667,367 @@ struct ApplicationRegression {
                room.messages.front().sendStatus == SendStatus::Confirmed);
         assert(background.initialHistorySync == HistorySyncState::Idle &&
                app.storage_.message(background.id, "backlog"));
+    }
+
+    static void sendBeforeJoin() {
+        RenameDrainPeer peer;
+        Application app;
+        app.model = Model{};
+        app.model.settings.retentionDays = 0;
+        app.model.settings.typingSend = false;
+        app.model.now = app.lastSave_ = 100;
+        Identity identity;
+        identity.nick = "Me";
+        app.model.identities = {identity};
+        ServerConfig server;
+        server.name = "outbox";
+        server.host = "127.0.0.1";
+        server.port = peer.port;
+        server.tls = false;
+        server.channels = {"#room"};
+        app.model.servers = {server};
+        auto &room = app.buffer(server.name, "#room");
+        const auto row = [&](const string &id) -> const Message & {
+            const auto found = std::ranges::find(room.messages, id, &Message::id);
+            assert(found != room.messages.end());
+            return *found;
+        };
+        const auto submit = [&](std::string_view id, const char *body) {
+            Action send{"send", room.id, body, {}};
+            send.attributes["local-submission"] = id;
+            app.action(send);
+        };
+        const auto drain = [&] { app.drainClients(Application::EventClock::time_point::max()); };
+        const auto fenceSends = [&] {
+            peer.send("PING :outbox");
+            vector<string> texts;
+            for (;;) {
+                const auto frame = peer.read();
+                if (frame.command == "PONG")
+                    return texts;
+                if (frame.command == "PRIVMSG")
+                    texts.push_back(frame.params.back());
+            }
+        };
+        const string first = string(outboxLabelPrefix) + "first";
+        const string second = string(outboxLabelPrefix) + "second";
+        submit(first, "expires while joining");
+        assert(room.messages.size() == 1 && room.messages.front().id == first &&
+               room.messages.front().sendStatus == SendStatus::Waiting);
+        app.connect(server.name);
+        peer.accept();
+        peer.expect("CAP", {"LS", "302"});
+        peer.send(":server CAP * LS :echo-message");
+        peer.expect("NICK", {identity.nick});
+        peer.expect("USER", {identity.username, "0", "*", identity.realname});
+        peer.expect("CAP", {"REQ", "echo-message"});
+        peer.send(":server CAP Me ACK :echo-message");
+        peer.expect("CAP", {"END"});
+        peer.send(":server 001 Me :Welcome");
+        peer.send(":server 376 Me :End of MOTD");
+        assert(fenceSends().empty());
+        app.tick(120);
+        submit(second, "only once after joining");
+        assert(fenceSends().empty());
+        assert(!room.joined && room.messages.size() == 2 &&
+               room.messages.front().sendStatus == SendStatus::Waiting);
+        peer.send(":Me!u@h JOIN #room");
+        assert(fenceSends().empty());
+        drain();
+        assert(room.joined);
+        app.tick(130);
+        assert(row(first).sendStatus == SendStatus::Failed);
+        for (;;) {
+            const auto frame = peer.read();
+            if (frame.command != "PRIVMSG")
+                continue;
+            assert(frame.params == vector<string>({"#room", "only once after joining"}));
+            break;
+        }
+        peer.send("@msgid=exact-second :Me!u@h PRIVMSG #room :only once after joining");
+        assert(fenceSends().empty());
+        drain();
+        assert(row("exact-second").sendStatus == SendStatus::Confirmed);
+        app.action({"retry-send", room.id, {}, first});
+        app.tick(131);
+        peer.expect("PRIVMSG", {"#room", "expires while joining"});
+        assert(fenceSends().empty());
+        drain();
+        app.tick(162);
+        assert(row(first).sendStatus == SendStatus::Unknown);
+        app.action({"retry-send", room.id, {}, first});
+        app.tick(163);
+        assert(fenceSends().empty());
+        app.action({"delete-send", room.id, {}, first});
+        assert(std::ranges::find(room.messages, first, &Message::id) == room.messages.end());
+        assert(row("exact-second").sendStatus == SendStatus::Confirmed);
+
+        peer.send(":server CAP Me DEL :echo-message");
+        assert(fenceSends().empty());
+        app.tick(164);
+        const string split = string(outboxLabelPrefix) + "split";
+        const string after = string(outboxLabelPrefix) + "after";
+        submit(split, "part one\npart two");
+        submit(after, "after both parts");
+        app.tick(165);
+        peer.expect("PRIVMSG", {"#room", "part one"});
+        peer.expect("PRIVMSG", {"#room", "part two"});
+        assert(fenceSends().empty());
+        drain();
+        app.tick(166);
+        peer.expect("PRIVMSG", {"#room", "after both parts"});
+        assert(fenceSends().empty());
+        drain();
+        app.tick(167);
+        const auto splitRow = std::ranges::find(room.messages, split, &Message::id);
+        assert(splitRow != room.messages.end() && splitRow->text == "part one");
+        const auto part = std::next(splitRow);
+        assert(part->id == split + ".part1" && part->text == "part two" &&
+               std::next(part)->id == after);
+        Event disconnect;
+        disconnect.server = server.name;
+        disconnect.tags["unconfirmed"] = "1";
+        app.failSends(disconnect, "Synthetic broad disconnect");
+        assert(row(split).sendStatus == SendStatus::Sent &&
+               row(after).sendStatus == SendStatus::Sent);
+        Event rejected = disconnect;
+        rejected.type = "error";
+        rejected.label = after;
+        rejected.tags["send-failed"] = "1";
+        rejected.text = "Synthetic matching rejection";
+        app.reduce(rejected);
+        assert(row(after).sendStatus == SendStatus::Unknown &&
+               row(split).sendStatus == SendStatus::Sent &&
+               row("exact-second").sendStatus == SendStatus::Confirmed);
+        app.action({"retry-send", room.id, {}, after});
+        app.flushWaitingSends();
+        assert(fenceSends().empty());
+
+        const string unwritten = string(outboxLabelPrefix) + "part-race";
+        submit(unwritten, "only after explicit retry");
+        peer.send(":Me!u@h PART #room");
+        assert(fenceSends().empty()); // The worker knows before the model drains its PART.
+        assert(room.joined);
+        app.flushWaitingSends();
+        assert(fenceSends().empty());
+        drain();
+        app.tick(168);
+        assert(!room.joined && row(unwritten).sendStatus == SendStatus::Failed);
+        peer.send(":Me!u@h JOIN #room");
+        assert(fenceSends().empty());
+        app.tick(169);
+        assert(room.joined && row(unwritten).sendStatus == SendStatus::Failed);
+        app.action({"retry-send", room.id, {}, unwritten});
+        app.tick(170);
+        peer.expect("PRIVMSG", {"#room", "only after explicit retry"});
+        assert(fenceSends().empty());
+        drain();
+        app.tick(171);
+        assert(row(unwritten).sendStatus == SendStatus::Sent);
+
+        const string changed = string(outboxLabelPrefix) + "another-network";
+        submit(changed, "must not cross profiles");
+        app.model.servers.front().host = "localhost";
+        app.tick(172);
+        assert(row(changed).sendStatus == SendStatus::Failed && fenceSends().empty());
+    }
+
+    static void sendOnDiscoveredSojuChild() {
+        RenameDrainPeer peer;
+        Application app;
+        app.model = Model{};
+        app.savingAllowed_ = false;
+        app.model.settings.typingSend = false;
+        app.model.now = app.lastSave_ = 100;
+        Identity account;
+        account.name = "fixture-account";
+        account.nick = "Me";
+        account.username = "fixture";
+        account.password = "fixture-only";
+        app.model.identities = {Identity{}, account};
+        ServerConfig root;
+        root.name = "outbox-soju";
+        root.host = "127.0.0.1";
+        root.port = peer.port;
+        root.tls = false;
+        root.identity = account.name;
+        root.sasl = "PLAIN";
+        root.bouncer = "soju";
+        root.sojuAccount = true;
+        app.model.servers = {root};
+        auto &control = app.model.networks[root.name];
+        control.state = "Ready";
+        control.saslAuthenticated = true;
+        control.sojuDiscoveryComplete = true;
+        control.sojuSessionKey = sojuSessionKey(root, account);
+        control.sojuNetworks["42"] = {"42", {{"host", "irc.fixture.invalid"}}};
+        app.synchronizeSoju(root.name);
+        assert(app.model.servers.size() == 2 && app.model.servers.back().identity.empty());
+        const string child = app.model.servers.back().name;
+        auto &room = app.buffer(child, "#room");
+        const auto drain = [&] { app.drainClients(Application::EventClock::time_point::max()); };
+        const auto submit = [&](const char *id, const char *body) {
+            Action send{"send", room.id, body, {}};
+            send.attributes["local-submission"] = string(outboxLabelPrefix) + id;
+            app.action(send);
+        };
+        const auto row = [&](const char *id) -> const Message & {
+            const auto found =
+                std::ranges::find(room.messages, string(outboxLabelPrefix) + id, &Message::id);
+            assert(found != room.messages.end());
+            return *found;
+        };
+        const auto welcome = [&] {
+            peer.send(":server CAP * LS :sasl=PLAIN soju.im/bouncer-networks");
+            peer.expect("NICK", {account.nick});
+            peer.expect("USER", {account.username, "0", "*", account.realname});
+            peer.expect("CAP", {"REQ", "sasl soju.im/bouncer-networks"});
+            peer.send(":server CAP Me ACK :sasl soju.im/bouncer-networks");
+            peer.expect("AUTHENTICATE", {"PLAIN"});
+            peer.send("AUTHENTICATE +");
+            const auto credentials = peer.read();
+            assert(credentials.command == "AUTHENTICATE" && credentials.params.size() == 1);
+            peer.send(":server 903 Me :Authenticated");
+            peer.expect("BOUNCER", {"BIND", "42"});
+            peer.expect("CAP", {"END"});
+            peer.send(":server 001 Me :Welcome");
+            peer.send(":server 376 Me :End of MOTD");
+            peer.fence();
+            drain();
+            assert(app.model.networks.at(child).state == "Ready" && !room.joined);
+        };
+        const auto join = [&] {
+            peer.send(":Me!u@h JOIN #room");
+            peer.expect("WHO", {"#room"});
+            peer.fence();
+            drain();
+            assert(room.joined);
+        };
+        peer.accept();
+        peer.expect("CAP", {"LS", "302"});
+        welcome();
+        join();
+        submit("soju-ready", "Joined Soju child");
+        app.tick(100);
+        peer.expect("PRIVMSG", {"#room", "Joined Soju child"});
+        peer.fence();
+        drain();
+        assert(room.draft.empty() && row("soju-ready").sendStatus == SendStatus::Sent);
+
+        ::close(std::exchange(peer.connection.value, -1));
+        peer.accept();
+        peer.expect("CAP", {"LS", "302"});
+        drain();
+        assert(!room.joined);
+        submit("soju-rejoin", "Wait for the new join");
+        assert(row("soju-rejoin").sendStatus == SendStatus::Waiting);
+        welcome();
+        app.tick(101);
+        peer.fence();
+        assert(row("soju-rejoin").sendStatus == SendStatus::Waiting);
+        join();
+        app.tick(102);
+        peer.expect("PRIVMSG", {"#room", "Wait for the new join"});
+        peer.fence();
+        drain();
+        assert(row("soju-rejoin").sendStatus == SendStatus::Sent);
+
+        submit("soju-reconfigured", "Keep bound to the submitted identity");
+        app.model.identities.back().passwordRef = "opaque-fixture-reference";
+        app.tick(103);
+        peer.fence();
+        assert(row("soju-reconfigured").sendStatus == SendStatus::Failed && room.draft.empty());
+    }
+
+    static void outboxCapacityKeepsFailedRows() {
+        Application app;
+        app.model = Model{};
+        app.savingAllowed_ = false;
+        app.model.identities = {Identity{}};
+        ServerConfig server;
+        server.name = "outbox-capacity";
+        app.model.servers = {server};
+        app.model.now = 100;
+        auto &first = app.buffer(server.name, "#first");
+        auto &other = app.buffer(server.name, "#other");
+        first.draft = "Original draft";
+        for (int i = 0; i < 64; ++i)
+            app.action({"send", first.id, "Offline " + std::to_string(i), {}});
+        assert(first.messages.size() == 64);
+        app.model.now = 130;
+        app.flushWaitingSends();
+        const auto failed = first.messages.front().id;
+        app.action({"send", other.id, "New message", {}});
+        assert(other.draft == "New message" && first.draft == "Original draft" &&
+               app.model.status.find("clear failed messages") != string::npos &&
+               first.messages.size() == 64 && first.messages.front().id == failed &&
+               first.messages.front().sendStatus == SendStatus::Failed);
+        app.action({"delete-send", first.id, {}, failed});
+        app.action({"send", other.id, "After clearing one row", {}});
+        assert(other.messages.size() == 1 &&
+               other.messages.back().sendStatus == SendStatus::Waiting &&
+               other.messages.back().text == "After clearing one row");
+    }
+
+    static void activeHistoryKeepsOutgoingTail() {
+        Application app;
+        app.model = Model{};
+        app.model.settings.retentionDays = 0;
+        app.model.identities = {Identity{}};
+        ServerConfig profile;
+        profile.name = "outbox-history-tail";
+        app.model.servers = {profile};
+        auto &room = app.buffer(profile.name, "#room");
+        app.model.activeBuffer = room.id;
+        app.storage_.prune(app.model.settings);
+        constexpr auto localTime = "2026-11-01T12:00:00Z";
+        const auto stamp = irc::parseTimestampParts(localTime)->seconds;
+        vector<string> labels;
+        for (int i = 0; i < 8; ++i) {
+            Action submit{"send", room.id, "Outgoing " + std::to_string(i), {}};
+            labels.push_back(string(outboxLabelPrefix) + "tail-" + std::to_string(i));
+            submit.attributes["local-submission"] = labels.back();
+            app.action(submit);
+            auto &local = room.messages.back();
+            assert(local.time.empty() && local.id == labels.back());
+            local.timestamp = stamp;
+            if (i < 4) {
+                local.pending = false;
+                local.sendStatus = SendStatus::Sent;
+            }
+        }
+        Application::HistoryPage page;
+        page.server = room.server;
+        page.buffer = room.id;
+        page.request.target = room.target;
+        page.request.initial = true;
+        page.request.direction = HistoryDirection::Latest;
+        const auto make = [&](string id, string time) {
+            Event row;
+            row.type = "message";
+            row.server = room.server;
+            row.target = room.target;
+            row.nick = "Peer";
+            row.id = row.text = std::move(id);
+            row.time = std::move(time);
+            row.timestamp = irc::parseTimestampParts(row.time)->seconds;
+            row.history = true;
+            return row;
+        };
+        for (int i = 0; i < 49; ++i)
+            page.events.push_back(make("replayed-" + std::to_string(i), "2026-11-01T11:00:00Z"));
+        Event end;
+        end.tags = {{"direction", "latest"}, {"count", "49"}};
+        app.applyHistoryPage(page, end);
+        assert(room.messages.size() == 49 + labels.size() &&
+               room.messages.front().id == "replayed-0" && room.messages[48].id == "replayed-48");
+        for (size_t i = 0; i < labels.size(); ++i)
+            assert(room.messages[49 + i].id == labels[i] && room.messages[49 + i].time.empty());
+        page.events = {make("later-catchup", "2026-11-01T13:00:00Z")};
+        end.tags["count"] = "1";
+        app.applyHistoryPage(page, end);
+        assert(room.messages.back().id == "later-catchup" &&
+               room.messages[room.messages.size() - 2].id == labels.back());
     }
 
     static void sendStatuses() {
@@ -10044,6 +10415,10 @@ int main() {
     else if (std::getenv("BLAST_TEST_SEARCH"))
         blast::ApplicationRegression::privateSojuSearch();
     else if (std::getenv("BLAST_TEST_COMPOSER_WIRE")) {
+        blast::ApplicationRegression::sendBeforeJoin();
+        blast::ApplicationRegression::sendOnDiscoveredSojuChild();
+        blast::ApplicationRegression::outboxCapacityKeepsFailedRows();
+        blast::ApplicationRegression::activeHistoryKeepsOutgoingTail();
         blast::ApplicationRegression::sendDuringOtherChannelHistory();
         blast::ApplicationRegression::appOriginAfterSwitch();
     } else if (std::getenv("BLAST_TEST_CHANNELS")) {

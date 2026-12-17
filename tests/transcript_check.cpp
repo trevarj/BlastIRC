@@ -45,6 +45,7 @@
 #include <ui/controls/scroll_view.h>
 #include <ui/controls/scrollbar.h>
 #include <ui/controls/select_popup_context.h>
+#include <ui/controls/spinner.h>
 #include <ui/style.h>
 #include <unistd.h>
 #include <wayland-client-protocol.h>
@@ -1680,9 +1681,8 @@ InputArea *sendMark(Node &content) {
     InputArea *mark = nullptr;
     for (const auto &child : content.children())
         if (auto *area = dynamic_cast<InputArea *>(child.get());
-            area && area->visible() && area->acceptedButtons() == 0 && !area->focusable() &&
-            !area->children().empty() && area->children().front()->clipChildren() &&
-            find<RectNode>(*area->children().front())) {
+            area && area->visible() && !area->children().empty() &&
+            area->children().front()->clipChildren() && find<RectNode>(*area->children().front())) {
             assert(!mark);
             mark = area;
         }
@@ -2867,6 +2867,34 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
         }
         near(row.content.opacity(), 1);
     }
+    model.settings.messageLayouts[buffer.id] = blast::MessageLayout::Stacked;
+    const auto groupedLabel = std::string(blast::outboxLabelPrefix) + "grouped";
+    auto &groupedMessage = buffer.messages[3];
+    groupedMessage.label = groupedLabel;
+    groupedMessage.sendStatus = blast::SendStatus::Waiting;
+    ++buffer.messagesRevision;
+    view.sync();
+    view.arrange(renderer, wide);
+    auto waiting = body(view, "OutgoingGrouped");
+    auto *waitMark = sendMark(waiting.content);
+    assert(waitMark && waitMark->acceptedButtons() == 0 && find<Spinner>(*waitMark));
+    groupedMessage.sendStatus = blast::SendStatus::Failed;
+    view.sync();
+    view.arrange(renderer, wide);
+    auto failed = body(view, "OutgoingGrouped");
+    auto *failedMark = sendMark(failed.content);
+    assert(failedMark && failedMark->focusable() && failedMark->acceptsButton(BTN_LEFT) &&
+           failedMark->acceptsButton(BTN_RIGHT));
+    const auto markBounds = sceneBounds(*failedMark);
+    const auto bodyBounds = sceneBounds(failed.body);
+    assert(markBounds.x >= bodyBounds.x - .02f &&
+           markBounds.y >= bodyBounds.y + bodyBounds.height - .02f);
+    groupedMessage.label.clear();
+    groupedMessage.sendStatus = blast::SendStatus::Confirmed;
+    ++buffer.messagesRevision;
+    view.sync();
+    view.arrange(renderer, wide);
+    assert(!sendMark(body(view, "OutgoingGrouped").content));
     for (const auto layout : {blast::MessageLayout::Irc, blast::MessageLayout::Stacked})
         for (const float width : {240 * zoom, 800 * zoom}) {
             model.settings.messageLayouts[buffer.id] = layout;
@@ -3144,6 +3172,80 @@ void minuteAuthorGroups(TranscriptTestRenderer &renderer, const char *kind) {
     assert(plainText(view, "New messages"));
     header("AfterUnread", true);
     assert(model.actions.empty());
+}
+
+void activeHistoryKeepsOutgoingVisible(TranscriptTestRenderer &renderer) {
+    blast::Model model;
+    model.settings.timestamps = false;
+    model.settings.avatars = false;
+    model.settings.reducedMotion = true;
+    model.settings.themeSource = "builtin";
+    blast::Theme theme;
+    theme.update(model);
+    auto &room = model.buffers["tail-history/#room"];
+    room.id = "tail-history/#room";
+    room.server = "tail-history";
+    room.target = "#room";
+    room.kind = "channel";
+    room.historyState.beginning = true;
+    room.messagesRevision = 1;
+    const auto outgoing = [&](int index) {
+        blast::Message row;
+        row.id = row.label = std::string(blast::outboxLabelPrefix) + std::to_string(index);
+        row.text = "Outgoing Tail " + std::to_string(index);
+        row.nick = "Me";
+        row.timestamp = 1760000000;
+        row.own = row.pending = true;
+        row.sendStatus = blast::SendStatus::Waiting;
+        return row;
+    };
+    for (int i = 0; i < 7; ++i)
+        room.messages.push_back(outgoing(i));
+    blast::PaneState pane{.id = 1, .buffer = room.id, .reply = {}};
+    Clipboard clipboard;
+    blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+    view.setReadEligible(false);
+    const LayoutRect viewport{17, 23, 680, 180};
+    view.sync();
+    view.arrange(renderer, viewport);
+    auto *scroll = find<ScrollView>(view);
+    const auto visible = [&](const char *text) {
+        const auto rect = sceneBounds(body(view, text).fragment);
+        const auto clip = sceneBounds(*scroll);
+        assert(rect.y >= clip.y - .02f && rect.y + rect.height <= clip.y + clip.height + .02f);
+    };
+    assert(scroll && pane.following);
+    visible("Outgoing Tail 6");
+    const auto history = [](int index) {
+        blast::Message row;
+        row.id = row.text = "History Tail " + std::to_string(index);
+        row.nick = "Peer";
+        row.history = true;
+        row.timestamp = 1750000000 + index;
+        return row;
+    };
+    for (int i = 48; i >= 0; --i)
+        room.messages.push_front(history(i));
+    room.messages.push_back(outgoing(7));
+    ++room.messagesRevision;
+    view.sync();
+    view.arrange(renderer, viewport);
+    assert(pane.following);
+    visible("Outgoing Tail 6");
+    visible("Outgoing Tail 7");
+
+    scroll->setScrollOffset(0);
+    view.sync();
+    view.arrange(renderer, viewport);
+    assert(!pane.following);
+    const auto anchor = sceneBounds(body(view, "History Tail 0").fragment);
+    for (int i = -1; i >= -7; --i)
+        room.messages.push_front(history(i));
+    ++room.messagesRevision;
+    view.sync();
+    view.arrange(renderer, viewport);
+    assert(!pane.following);
+    near(sceneBounds(body(view, "History Tail 0").fragment).y, anchor.y);
 }
 
 void tailAppendKeepsActions(TranscriptTestRenderer &renderer) {
@@ -12558,6 +12660,7 @@ void runTranscriptCheck() {
     channelActivity(renderer, .7f, 2);
     smartPresenceEligibility(renderer);
     ownJoinProjection(renderer);
+    activeHistoryKeepsOutgoingVisible(renderer);
     tailAppendKeepsActions(renderer);
     focusRevealIntents(renderer);
     durableHistoryGaps(renderer);

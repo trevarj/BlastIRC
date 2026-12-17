@@ -440,7 +440,8 @@ int main(int argc, char **argv) {
         blast::Model model;
         const auto foregroundInput = [&] {
             return std::ranges::any_of(model.actions, [](const auto &action) {
-                return action.type == "send" || action.type == "command";
+                return action.type == "send" || action.type == "command" ||
+                       action.type == "retry-send" || action.type == "delete-send";
             });
         };
         blast::Theme theme;

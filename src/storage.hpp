@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string_view>
 #include <tuple>
@@ -95,6 +96,9 @@ class Storage {
                 int64_t *storedOrder = nullptr, int64_t *storedSortTime = nullptr);
     // Atomically backs up a submission and the current post-submission editable draft.
     void queueSend(const Buffer &, const string &label, const string &text);
+    void beginOutboxSend(const Buffer &, Message &);
+    void storeOutboxParts(const Buffer &, std::span<Message *const>);
+    void restoreOutboxSend(const Buffer &, const string &label, const string &text);
     // Persist a restored draft and retire its backup and provisional local messages.
     void recoverSend(const Buffer &, const string &label);
     struct HistoryAnchor {

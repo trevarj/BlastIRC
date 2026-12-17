@@ -155,7 +155,7 @@ class NetworkClient {
     void stop();
     bool matchesProxy(const std::optional<irc::ProxyConfig> &) const;
     void send(const string &target, const string &text, const string &reply = "",
-              const string &submission = "", const string &fallbackNick = "");
+              const string &submission = "", const string &fallbackNick = "", bool action = false);
     void command(const string &line, const string &submission = "", const string &commandId = "");
     void dccFile(const string &target, string ctcp, dcc::SignalReceipt receipt = {},
                  const string &peerHost = {}, const string &peerAccount = {});

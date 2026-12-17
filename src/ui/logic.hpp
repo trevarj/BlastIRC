@@ -65,8 +65,11 @@ inline void remapPaneFocusKey(std::string &key, uint64_t oldID, uint64_t newID) 
 inline const Message *readTarget(const Buffer &buffer) {
     // Match Application::markRead; pending row continuity is not a read position.
     auto last =
-        std::find_if(buffer.messages.rbegin(), buffer.messages.rend(),
-                     [](const Message &message) { return !message.pending && !message.presence; });
+        std::find_if(buffer.messages.rbegin(), buffer.messages.rend(), [](const Message &message) {
+            return !message.pending && !message.presence &&
+                   message.sendStatus != SendStatus::Failed &&
+                   message.sendStatus != SendStatus::Unknown;
+        });
     return last == buffer.messages.rend() ? nullptr : &*last;
 }
 // Read state belongs to the live source, even when the transcript retains older rows.

@@ -130,6 +130,7 @@ class DesktopFrontend {
         string core;
     };
     map<string, Draft> drafts_;
+    map<string, vector<uint64_t>> optimisticSends_;
 };
 
 class DesktopProjection {

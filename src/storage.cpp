@@ -2231,7 +2231,8 @@ struct Storage::Impl {
         int64_t order = -1, orderConfirmed = 0, oldSortTime = 0, oldNanoseconds = 0;
         bool deleted = message.deleted;
         // 0: server-confirmed, 1: provisional, 2: written without an echo acknowledgement.
-        int64_t localEcho = message.pending && message.own ? 1 : 0;
+        int64_t localEcho =
+            message.own && (message.pending || message.sendStatus == SendStatus::Unknown) ? 1 : 0;
         {
             Statement existing(
                 db, "SELECT seq,deleted,received_at,local_echo,id,tie_order,sort_time,time,"
@@ -3316,6 +3317,26 @@ void Storage::queueSend(const Buffer &buffer, const string &label, const string 
     write.bind(2, label);
     write.bind(3, text);
     write.step();
+    transaction.commit();
+}
+void Storage::beginOutboxSend(const Buffer &buffer, Message &message) {
+    Transaction transaction(impl->db);
+    impl->persist(buffer.id, message, {}, 0, false, &buffer, &message.storageSequence,
+                  &message.historyOrder, &message.orderingTimestamp);
+    impl->retireSend(buffer.id, message.label);
+    transaction.commit();
+}
+void Storage::storeOutboxParts(const Buffer &buffer, std::span<Message *const> parts) {
+    Transaction transaction(impl->db);
+    for (auto *part : parts)
+        impl->persist(buffer.id, *part, {}, 0, false, &buffer, &part->storageSequence,
+                      &part->historyOrder, &part->orderingTimestamp);
+    transaction.commit();
+}
+void Storage::restoreOutboxSend(const Buffer &buffer, const string &label, const string &text) {
+    Transaction transaction(impl->db);
+    queueSend(buffer, label, text);
+    impl->removeSendGhosts(buffer.id, label);
     transaction.commit();
 }
 void Storage::recoverSend(const Buffer &buffer, const string &label) {

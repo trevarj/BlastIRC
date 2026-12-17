@@ -257,6 +257,7 @@ struct NetworkClient::Impl {
         Clock::time_point admitted = Clock::now();
         bool timestampRetry = false;
         std::shared_ptr<DccAnnouncement> dcc{};
+        bool action = false;
     };
     struct SentMultiline {
         Request request;
@@ -454,8 +455,8 @@ struct NetworkClient::Impl {
         });
         // Shutdown must retain completed writes and admitted submission handoffs.
         if (stopping && e.type != "sent" && e.type != "state" && e.type != "history_end" &&
-            e.type != "error" && !e.tags.contains("command-complete") &&
-            !e.tags.contains("rollback") &&
+            e.type != "error" && e.type != "outbox-not-sent" &&
+            !e.tags.contains("command-complete") && !e.tags.contains("rollback") &&
             !(e.tags.contains("pending") && e.tags.contains("submission")))
             return;
         eventBytes += bytes;
@@ -508,7 +509,8 @@ struct NetworkClient::Impl {
         }
         bool control = e.type == "sent" || e.type == "state" || e.type == "caps" ||
                        e.type == "error" || e.type == "history_begin" ||
-                       e.tags.contains("pending") || e.tags.contains("rollback") ||
+                       e.type == "outbox-not-sent" || e.tags.contains("pending") ||
+                       e.tags.contains("rollback") ||
                        (e.type == "history_end" && e.tags.contains("error")) ||
                        (e.tags.contains("command-complete") && e.tags.contains("error"));
         if (control || (!capture && ordered.empty())) {
@@ -641,7 +643,7 @@ struct NetworkClient::Impl {
             text = "/me " + text;
         failedSend(target, text, l, reason);
     }
-    void rejectRequest(const Request &r, const string &reason) {
+    void rejectRequest(const Request &r, const string &reason, bool unwritten = false) {
         if (r.dcc) {
             r.dcc->fail();
             return;
@@ -657,7 +659,16 @@ struct NetworkClient::Impl {
             return;
         }
         if (r.type == "send") {
-            failedSend(r.target, r.text, r.submission, reason);
+            if (unwritten && r.submission.starts_with(outboxLabelPrefix)) {
+                Event e;
+                e.type = "outbox-not-sent";
+                e.target = r.target;
+                e.label = r.submission;
+                emit(std::move(e));
+                if (sendReady)
+                    sendReady();
+            } else
+                failedSend(r.target, r.text, r.submission, reason);
             return;
         }
         if (r.type == "command") {
@@ -697,7 +708,7 @@ struct NetworkClient::Impl {
             requestBytes = 0;
         }
         for (const auto &r : rejected)
-            rejectRequest(r, reason);
+            rejectRequest(r, reason, true);
     }
     // ponytail: at most 4096 pending sends; index by target if large bursts ever
     // make this bounded scan material. Unlabeled errors cannot identify more.
@@ -3901,6 +3912,11 @@ struct NetworkClient::Impl {
                     ++it;
             return;
         }
+        if (r.type == "send" && r.submission.starts_with(outboxLabelPrefix) &&
+            (!ready || (channel(r.target) && joinedChannel(r.target) == joinedChannels.end()))) {
+            rejectRequest(r, "Destination is not ready on this connection", true);
+            return;
+        }
         if (!ready)
             throw std::invalid_argument("Not connected");
         if (r.type == "peers") {
@@ -3978,8 +3994,8 @@ struct NetworkClient::Impl {
             return;
         }
         if (r.type == "send") {
-            sendText(r.target, r.text, r.extra, false, r.submission, false, !r.submission.empty(),
-                     r.fallbackNick);
+            sendText(r.target, r.text, r.extra, r.action, r.submission, false,
+                     !r.submission.empty(), r.fallbackNick);
             return;
         }
         if (r.type == "history") {
@@ -4173,7 +4189,7 @@ struct NetworkClient::Impl {
             Request r = std::move(work.front());
             work.pop_front();
             if (stopping) {
-                rejectRequest(r, "IRC client stopped before send");
+                rejectRequest(r, "IRC client stopped before send", true);
                 continue;
             }
             try {
@@ -4185,7 +4201,7 @@ struct NetworkClient::Impl {
                     (r.type == "send" || !r.submission.empty() || !r.commandId.empty())))
                     rejectRequest(r, e.what());
                 for (const auto &queued : work)
-                    rejectRequest(queued, "Connection changed before send");
+                    rejectRequest(queued, "Connection changed before send", true);
                 throw;
             }
         }
@@ -4484,8 +4500,10 @@ bool NetworkClient::matchesProxy(const std::optional<irc::ProxyConfig> &proxy) c
     return impl_->config.proxy == proxy;
 }
 void NetworkClient::send(const string &target, const string &text, const string &reply,
-                         const string &submission, const string &fallbackNick) {
-    impl_->enqueue({"send", target, text, reply, submission, {}, fallbackNick});
+                         const string &submission, const string &fallbackNick, bool action) {
+    Impl::Request request{"send", target, text, reply, submission, {}, fallbackNick};
+    request.action = action;
+    impl_->enqueue(std::move(request));
 }
 void NetworkClient::command(const string &line, const string &submission, const string &commandId) {
     impl_->enqueue({"command", {}, line, {}, submission, commandId});

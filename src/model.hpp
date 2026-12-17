@@ -278,7 +278,8 @@ struct CollectionFilter {
 };
 enum class Collection { Search, Bookmarks, Reactions };
 // Sent means the full IRC frame was written, not delivered or read by a recipient.
-enum class SendStatus { None, Queued, Sent, Confirmed, Unknown };
+enum class SendStatus { None, Queued, Sent, Confirmed, Unknown, Waiting, Failed };
+inline constexpr std::string_view outboxLabelPrefix = "local:outbox:";
 enum class ActivityKind { None, Join, Part, Quit, Nick };
 struct SendHandoff {
     uint64_t pane = 0;
@@ -302,6 +303,7 @@ struct Message {
     bool own = false, history = false, pending = false, deleted = false, mention = false,
          action = false, presence = false, timestampFromHistory = false;
     bool liveChat = false; // Runtime only: first admission of a peer PRIVMSG or /me, not NOTICE.
+    bool outboxStoreBlocked = false;
     PreviewOrigin previewOrigin = PreviewOrigin::Excluded;
     map<string, vector<string>> reactions;
     std::optional<SendHandoff> handoff{};
@@ -431,6 +433,8 @@ inline MessageLayout defaultMessageLayout(const Settings &settings, const Buffer
 inline bool isHistoryWindowMessage(const Message &message) {
     return !message.presence &&
            !(message.own && (message.pending || message.sendStatus == SendStatus::Queued ||
+                             message.sendStatus == SendStatus::Waiting ||
+                             message.sendStatus == SendStatus::Failed ||
                              message.sendStatus == SendStatus::Unknown));
 }
 inline const Message *oldestHistoryMessage(const Buffer &buffer) {

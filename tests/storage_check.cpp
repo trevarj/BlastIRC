@@ -892,6 +892,62 @@ static void queuedSends(const fs::path &database, int64_t now) {
         assert(!model.buffers.contains("Libera/QueueOnly"));
     }
 }
+static void outboxPersistence(int64_t now) {
+    const string id = "Libera/#outbox", label = string(outboxLabelPrefix) + "attempt";
+    const string unsent = string(outboxLabelPrefix) + "not-attempted";
+    Buffer room;
+    room.id = id;
+    room.server = "Libera";
+    room.kind = "channel";
+    room.title = room.target = "#outbox";
+    auto whole = message(label, now, "First line\nSecond line");
+    whole.label = label;
+    whole.own = whole.pending = true;
+    {
+        Storage storage;
+        storage.queueSend(room, label, "First line\nSecond line");
+        storage.beginOutboxSend(room, whole);
+        storage.queueSend(room, unsent, "Never handed off");
+    }
+    {
+        Storage storage;
+        Model restarted;
+        storage.load(restarted);
+        assert(restarted.buffers.at(id).draft == "Never handed off");
+        const auto saved = storage.history(id, -1);
+        assert(saved.size() == 1 && saved.front().id == label &&
+               saved.front().text == "First line\nSecond line" &&
+               saved.front().sendStatus == SendStatus::Unknown);
+        assert(restarted.buffers.at(id).messages.front().id == label);
+        auto part = message(label + ".part1", now, "Second line");
+        part.label = part.id;
+        part.own = part.pending = true;
+        whole.text = "First line";
+        std::array<Message *, 2> parts{&whole, &part};
+        storage.storeOutboxParts(room, parts);
+    }
+    {
+        Storage storage;
+        Model restarted;
+        storage.load(restarted);
+        assert(restarted.buffers.at(id).draft == "Never handed off");
+        const auto saved = storage.history(id, -1);
+        assert(saved.size() == 2 && saved[0].text == "First line" &&
+               saved[1].text == "Second line" && saved[0].sendStatus == SendStatus::Unknown &&
+               saved[1].sendStatus == SendStatus::Unknown);
+        room.draft = restarted.buffers.at(id).draft;
+        storage.restoreOutboxSend(room, label, "Proven not written");
+        assert(!storage.message(id, label) && !storage.message(id, label + ".part1"));
+    }
+    {
+        Storage storage;
+        Model restarted;
+        storage.load(restarted);
+        assert(restarted.buffers.at(id).draft == "Proven not written\nNever handed off" &&
+               storage.history(id, -1).empty());
+    }
+}
+
 static void sendBoundaries(const fs::path &database, int64_t now) {
     const string id = "Libera/#send-boundary";
     auto ghost = [&](const string &label, const string &text) {
@@ -3340,6 +3396,11 @@ int main(int argc, char **argv) {
     try {
         if (argc == 2) {
             const std::string_view check(argv[1]);
+            if (check == "--outbox") {
+                outboxPersistence(now);
+                fs::remove_all(root);
+                return 0;
+            }
             if (check == "--history-anchor") {
                 retainedHistoryAnchors(data / "state.sqlite3", now);
                 fs::remove_all(root);

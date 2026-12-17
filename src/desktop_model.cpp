@@ -1,4 +1,6 @@
 #include "desktop_model.hpp"
+#include <ctime>
+#include <glib.h>
 #include <iterator>
 #include <tuple>
 #include <utility>
@@ -452,6 +454,33 @@ DesktopInput DesktopFrontend::collect(Model &model) {
     input.renamesSeen = renamesSeen_;
     input.renamesChanged = renamesSent_ != renamesSeen_;
     input.actions.swap(model.actions);
+    for (auto &action : input.actions) {
+        if ((action.type != "send" && action.type != "command") || action.text.empty())
+            continue;
+        std::unique_ptr<char, decltype(&g_free)> token(g_uuid_string_random(), g_free);
+        auto &id = action.attributes["local-submission"];
+        id = string(outboxLabelPrefix) + token.get();
+        if (action.type != "send")
+            continue;
+        const auto room = model.buffers.find(action.buffer);
+        if (room == model.buffers.end() ||
+            (room->second.kind != "channel" && room->second.kind != "query"))
+            continue;
+        auto &b = room->second;
+        Message row;
+        row.label = row.id = id;
+        row.text = action.text;
+        row.reply = action.extra;
+        if (const auto network = model.networks.find(b.server); network != model.networks.end())
+            row.nick = network->second.nick;
+        row.own = row.pending = true;
+        row.sendStatus = SendStatus::Waiting;
+        row.timestamp = std::time(nullptr);
+        row.arrival = model.now;
+        row.handoff = action.handoff;
+        b.messages.push_back(std::move(row));
+        optimisticSends_[b.id].push_back(next);
+    }
     forSettings([&](size_t i, auto member) {
         const auto &value = model.settings.*member;
         auto &observed = observedSettings_.*member;
@@ -515,6 +544,21 @@ DesktopInput DesktopFrontend::collect(Model &model) {
 
 void DesktopFrontend::apply(Model &model, DesktopUpdate &&update) {
     const auto ack = update.acknowledged;
+    struct OptimisticTail {
+        string buffer;
+        uint64_t revision;
+        Message row;
+    };
+    vector<OptimisticTail> local;
+    for (const auto &[id, revisions] : optimisticSends_) {
+        auto &messages = model.buffers.at(id).messages;
+        const size_t base = messages.size() - revisions.size();
+        for (size_t i = 0; i < revisions.size(); ++i)
+            if (revisions[i] > ack)
+                local.push_back({id, revisions[i], std::move(messages[base + i])});
+        messages.resize(base);
+    }
+    optimisticSends_.clear();
     for (auto &rename : update.renames) {
         auto &patch = rename.replacement;
         const auto &oldId = rename.oldId;
@@ -523,6 +567,9 @@ void DesktopFrontend::apply(Model &model, DesktopUpdate &&update) {
             model.bufferWillRename(oldId, newId);
         if (oldId != newId) {
             remapActions(model.actions, oldId, newId);
+            for (auto &pending : local)
+                if (pending.buffer == oldId)
+                    pending.buffer = newId;
             const auto old = model.buffers.find(oldId);
             const auto dest = model.buffers.find(newId);
             const auto sourceDraft = drafts_.find(oldId);
@@ -595,6 +642,11 @@ void DesktopFrontend::apply(Model &model, DesktopUpdate &&update) {
         if (patch.draft)
             drafts_[patch.id].core = std::move(*patch.draft);
     }
+    for (auto &pending : local)
+        if (auto b = model.buffers.find(pending.buffer); b != model.buffers.end()) {
+            b->second.messages.push_back(std::move(pending.row));
+            optimisticSends_[pending.buffer].push_back(pending.revision);
+        }
     for (auto &[id, draft] : drafts_)
         if (auto b = model.buffers.find(id);
             b != model.buffers.end() && draft.local.revision <= ack) {

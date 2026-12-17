@@ -168,6 +168,9 @@ std::string_view submissionRoot(std::string_view label) {
                ? label.substr(0, part)
                : label;
 }
+bool localOutboxDraft(const Message &row) {
+    return row.sendStatus == SendStatus::Waiting || row.sendStatus == SendStatus::Failed;
+}
 void resolveSojuEndpoint(ServerConfig &child, const ServerConfig &parent) {
     child.host = parent.host;
     child.port = parent.port;
@@ -180,6 +183,29 @@ void resolveSojuEndpoint(ServerConfig &child, const ServerConfig &parent) {
     child.passwordRef.clear();
     child.bouncer = "soju:" + child.sojuNetworkId;
     child.sojuTrustedFileHost = parent.sojuTrustedFileHost;
+}
+struct EffectiveConnection {
+    const ServerConfig *parent = nullptr;
+    const Identity *identity = nullptr;
+    std::optional<ServerConfig> child;
+};
+EffectiveConnection effectiveConnection(const Model &model, const ServerConfig &profile) {
+    EffectiveConnection result;
+    if (!profile.sojuParent.empty()) {
+        const auto parent = std::ranges::find_if(model.servers, [&](const auto &server) {
+            return server.name == profile.sojuParent && server.sojuAccount;
+        });
+        if (parent == model.servers.end())
+            return result;
+        result.parent = &*parent;
+        result.child = profile;
+        resolveSojuEndpoint(*result.child, *parent);
+    }
+    const auto &effective = result.child ? *result.child : profile;
+    const auto identity = std::ranges::find(model.identities, effective.identity, &Identity::name);
+    if (identity != model.identities.end())
+        result.identity = &*identity;
+    return result;
 }
 } // namespace
 
@@ -215,6 +241,17 @@ string sojuSessionKey(const ServerConfig &config, const Identity &identity) {
     SHA256(reinterpret_cast<const unsigned char *>(serialized.data()), serialized.size(), digest);
     return string(reinterpret_cast<const char *>(digest), sizeof(digest));
 }
+namespace {
+string outboxProfileKey(const Model &model, const string &server) {
+    const auto profile = std::ranges::find(model.servers, server, &ServerConfig::name);
+    if (profile == model.servers.end() || (!profile->sojuParent.empty() && !profile->sojuEnabled))
+        return {};
+    const auto effective = effectiveConnection(model, *profile);
+    return effective.identity
+               ? sojuSessionKey(effective.child ? *effective.child : *profile, *effective.identity)
+               : string{};
+}
+} // namespace
 std::optional<SojuFileHostContext> sojuFileHostContext(const Model &model, const string &source) {
     if (usesNetworkProxy(model, source))
         return {};
@@ -931,6 +968,9 @@ void Application::renameBuffer(string oldId, string target) {
             queued.buffer = id;
             queued.handoff.reset();
         }
+    for (auto &send : waitingSends_)
+        if (send.buffer == oldId)
+            send.buffer = id;
     for (auto i = activity_.begin(); i != activity_.end();) {
         if (!i->first.starts_with(oldId + "\n")) {
             ++i;
@@ -1185,7 +1225,9 @@ void Application::connect(string name, string origin) {
         report("Unknown server: " + string(serverDisplayName(model, name)), name, origin);
         return;
     }
-    ServerConfig resolved = *config;
+    auto effective = effectiveConnection(model, *config);
+    ServerConfig resolved = effective.child ? std::move(*effective.child) : *config;
+    const auto *identity = effective.identity;
     if (resolved.sojuAccount) {
         vector<string> children;
         for (const auto &s : model.servers)
@@ -1199,12 +1241,8 @@ void Application::connect(string name, string origin) {
         }
     }
     if (!resolved.sojuParent.empty()) {
-        if (!resolved.sojuEnabled)
-            return;
-        auto parent = std::find_if(model.servers.begin(), model.servers.end(), [&](const auto &s) {
-            return s.name == resolved.sojuParent && s.sojuAccount;
-        });
-        if (parent == model.servers.end())
+        const auto *parent = effective.parent;
+        if (!resolved.sojuEnabled || !parent)
             return;
         if (parent->sasl.empty()) {
             auto &network = model.networks[name];
@@ -1219,17 +1257,10 @@ void Application::connect(string name, string origin) {
             !control->second.sojuDiscoveryComplete ||
             !control->second.sojuNetworks.contains(resolved.sojuNetworkId))
             return;
-        auto parentIdentity =
-            std::find_if(model.identities.begin(), model.identities.end(),
-                         [&](const auto &i) { return i.name == parent->identity; });
-        if (parentIdentity == model.identities.end() ||
-            control->second.sojuSessionKey != sojuSessionKey(*parent, *parentIdentity))
+        if (!identity || control->second.sojuSessionKey != sojuSessionKey(*parent, *identity))
             return;
-        resolveSojuEndpoint(resolved, *parent);
     }
-    auto identity = std::find_if(model.identities.begin(), model.identities.end(),
-                                 [&](const auto &i) { return i.name == resolved.identity; });
-    if (identity == model.identities.end()) {
+    if (!identity) {
         report("Unknown identity: " + resolved.identity, name, origin);
         return;
     }
@@ -1435,6 +1466,8 @@ bool Application::store(Buffer &b, Message &m, bool update, const string &comple
     if (update)
         ++b.messagesContentRevision;
     ++mentionsLiveRevision_;
+    if (m.outboxStoreBlocked)
+        return false;
     auto remember = [&] {
         // Own-send recovery is backed by queued_sends, not the incoming-source retry cache.
         if (m.own)
@@ -1498,7 +1531,7 @@ bool Application::recoverQueuedSends(const Event &e, const string &reason) {
     vector<string> labels;
     for (const auto &[label, queued] : queuedSends_) {
         const auto *b = findBuffer(queued.buffer);
-        if (b && b->server == e.server &&
+        if (!label.starts_with(outboxLabelPrefix) && b && b->server == e.server &&
             (e.label.empty()
                  ? (flag(e, "queued-unconfirmed") || (queued.preserveRaw && flag(e, "unconfirmed")))
                  : submissionPart(e.label, label)))
@@ -1565,16 +1598,54 @@ bool Application::failedSubmission(const string &label) const {
            std::any_of(failedSubmissions_.begin(), failedSubmissions_.end(),
                        [&](const auto &failed) { return submissionPart(label, failed.first); });
 }
+bool Application::keepUncertainSends(const Event &e) {
+    if (!e.label.empty() && !e.label.starts_with(outboxLabelPrefix))
+        return false;
+    bool found = !e.label.empty();
+    for (auto &[id, b] : model.buffers) {
+        if (b.server != e.server)
+            continue;
+        for (auto &row : b.messages) {
+            if (!row.own || !row.label.starts_with(outboxLabelPrefix) ||
+                (!e.label.empty() && row.label != e.label))
+                continue;
+            const auto key = id + "\n" + row.id;
+            if (row.sendStatus != SendStatus::Queued &&
+                !(row.sendStatus == SendStatus::Sent &&
+                  (!e.label.empty() || pending_.contains(key))) &&
+                !(row.sendStatus == SendStatus::Unknown && row.pending))
+                continue;
+            row.pending = false;
+            row.sendStatus = SendStatus::Unknown;
+            ++b.messagesContentRevision;
+            pending_.erase(key);
+            store(b, row, true);
+            found = true;
+        }
+    }
+    std::erase_if(waitingSends_, [&](const auto &send) {
+        const auto *b = findBuffer(send.buffer);
+        if (!b || b->server != e.server || (!e.label.empty() && e.label != send.label))
+            return false;
+        const auto row = std::ranges::find(b->messages, send.label, &Message::id);
+        return row != b->messages.end() && row->sendStatus == SendStatus::Unknown;
+    });
+    return found;
+}
 bool Application::failSends(const Event &e, const string &reason) {
     if (!e.label.empty() && (failedLabels_.contains(e.label) || failedSubmission(e.label)))
         return true;
-    bool restored = recoverQueuedSends(e, reason);
+    const bool retained = keepUncertainSends(e);
+    if (e.label.starts_with(outboxLabelPrefix))
+        return true;
+    bool restored = recoverQueuedSends(e, reason) || retained;
     for (auto &[id, b] : model.buffers)
         if (b.server == e.server && b.kind != "search") {
             vector<Message> failed;
             for (auto m = b.messages.begin(); m != b.messages.end();) {
                 const bool match =
                     m->own && m->id.starts_with("local:") &&
+                    !m->label.starts_with(outboxLabelPrefix) &&
                     (!e.label.empty() ? m->label == e.label
                                       : flag(e, "unconfirmed") &&
                                             (m->pending || m->sendStatus == SendStatus::Queued));
@@ -1821,12 +1892,17 @@ bool Application::insert(Buffer &b, Message m, bool persist, const string &compl
     const auto incomingTime = irc::parseTimestampParts(m.time);
     const bool incomingKnown =
         incomingTime || ((m.history || m.timestampFromHistory) && m.timestamp > 0);
+    const auto knownForInsertion = [&](const Message &existing) {
+        return chronologyKnown(existing) ||
+               (m.history && incomingTime && existing.own && existing.timestamp > 0 &&
+                existing.label.starts_with(outboxLabelPrefix));
+    };
     auto earlierThan = [&](const Message &existing) {
         if (existing.history && existing.timestamp == 0)
             return false;
         if (m.history && m.timestamp == 0)
             return !(existing.history && existing.timestamp == 0);
-        if (!incomingKnown || !chronologyKnown(existing))
+        if (!incomingKnown || !knownForInsertion(existing))
             return false;
         if (chronologyLess(m, existing))
             return true;
@@ -1837,7 +1913,7 @@ bool Application::insert(Buffer &b, Message m, bool persist, const string &compl
     };
     auto lastTimed = b.messages.rbegin();
     if (incomingKnown && !(m.history && m.timestamp == 0))
-        while (lastTimed != b.messages.rend() && !chronologyKnown(*lastTimed) &&
+        while (lastTimed != b.messages.rend() && !knownForInsertion(*lastTimed) &&
                !(lastTimed->history && lastTimed->timestamp == 0))
             ++lastTimed;
     if (lastTimed == b.messages.rend() || !earlierThan(*lastTimed))
@@ -1979,6 +2055,10 @@ void Application::receive(Event e, bool previewCatchup) {
         historyCanonicalId_ = std::move(canonical);
     };
     const string submission = pending ? tag(e, "submission") : string{};
+    if (submission.starts_with(outboxLabelPrefix)) {
+        outboxGhost(b, e, submission);
+        return;
+    }
     auto queued = pending ? queuedSends_.find(submission) : queuedSends_.end();
     auto retry =
         pending && !e.label.empty()
@@ -2027,11 +2107,13 @@ void Application::receive(Event e, bool previewCatchup) {
             : string{};
     if (retry != b.messages.end()) {
         retry->text = e.text;
+        retry->nick = e.nick;
         retry->pending = true;
         if (retry->sendStatus != SendStatus::Confirmed)
             retry->sendStatus = SendStatus::Queued;
         retry->action = e.type == "action";
         retry->reply = e.reply;
+        ++b.messagesContentRevision;
         pending_[b.id + "\n" + retry->id] = {b.id, retry->id, model.now, e.label};
         if (const auto raw = e.tags.find("original-text"); raw != e.tags.end())
             pending_.at(b.id + "\n" + retry->id).originalText = raw->second;
@@ -2443,9 +2525,14 @@ void Application::reduce(const Event &input, bool previewCatchup) {
             n.retrying = true;
         return;
     }
+    if (e.type == "outbox-not-sent") {
+        outboxNotSent(e);
+        return;
+    }
     if (e.type == "sent") {
         if (e.label.empty() || failedLabels_.contains(e.label) || failedSubmission(e.label))
             return;
+        const bool noEcho = tag(e, "echo-expected") == "0";
         // Labels include the originating client/submission session. Never match text
         // or visual pending state: either can also describe a different send.
         for (auto &[id, b] : model.buffers)
@@ -2454,8 +2541,13 @@ void Application::reduce(const Event &input, bool previewCatchup) {
                     if (m.own && m.label == e.label && m.sendStatus == SendStatus::Queued) {
                         m.sendStatus = SendStatus::Sent;
                         ++b.messagesContentRevision;
+                        if (noEcho && m.label.starts_with(outboxLabelPrefix)) {
+                            m.pending = false;
+                            pending_.erase(id + "\n" + m.id);
+                            store(b, m, true);
+                        }
                     }
-        if (tag(e, "echo-expected") == "0")
+        if (noEcho)
             for (auto queued = queuedSends_.begin(); queued != queuedSends_.end(); ++queued) {
                 auto &send = queued->second;
                 if (!send.preserveRaw || !submissionPart(e.label, queued->first))
@@ -2728,20 +2820,24 @@ void Application::reduce(const Event &input, bool previewCatchup) {
         auto kind = tag(e, "kind");
         if (!e.nick.empty() && (kind == "chghost" || kind == "account" || kind == "setname"))
             invalidateDcc(e.server, e.nick);
-        if (!n.firstChannel.empty()) {
-            constexpr std::array joinErrors{"403", "405", "437", "471", "473", "474",
-                                            "475", "476", "477", "479", "489"};
-            const auto command = tag(e, "command");
-            const bool standard =
-                command == "FAIL" && e.params.size() >= 4 && e.params.front() == "JOIN";
-            const size_t target = standard ? 2 : 1;
-            if (e.params.size() > target &&
-                (standard ||
-                 std::find(joinErrors.begin(), joinErrors.end(), command) != joinErrors.end()) &&
-                fold(e.server, e.params[target]) == fold(e.server, n.firstChannel)) {
+        constexpr std::array joinErrors{"403", "405", "437", "471", "473", "474",
+                                        "475", "476", "477", "479", "489"};
+        const auto command = tag(e, "command");
+        const bool standard =
+            command == "FAIL" && e.params.size() >= 4 && e.params.front() == "JOIN";
+        const size_t target = standard ? 2 : 1;
+        if (e.params.size() > target &&
+            (standard || std::ranges::find(joinErrors, command) != joinErrors.end())) {
+            const auto room = fold(e.server, e.params[target]);
+            if (!n.firstChannel.empty() && room == fold(e.server, n.firstChannel)) {
                 n.firstChannelError = "Could not join " + n.firstChannel + ": " + e.text;
                 n.firstChannel.clear();
             }
+            for (auto &send : waitingSends_)
+                if (const auto *b = findBuffer(send.buffer); b && b->server == e.server &&
+                                                             b->kind == "channel" && !b->joined &&
+                                                             room == fold(e.server, send.target))
+                    send.deadline = model.now;
         }
         if (kind == "isupport-settled") {
             historyClassificationSettled_.insert(e.server);
@@ -3445,6 +3541,9 @@ void Application::reduce(const Event &input, bool previewCatchup) {
         if (victim.empty())
             victim = e.nick;
         if (!e.history && fold(e.server, victim) == fold(e.server, n.nick)) {
+            for (auto &send : waitingSends_)
+                if (send.buffer == b.id)
+                    send.deadline = model.now;
             b.joined = false;
             b.nicks.clear();
             b.typing.clear();
@@ -3648,7 +3747,8 @@ bool Application::markRead(Buffer &b, bool includeStored, std::string_view throu
             if (!through.empty() && row.id != through)
                 continue;
             seen = true;
-            if (!row.pending && !row.presence &&
+            if (!row.pending && !row.presence && row.sendStatus != SendStatus::Failed &&
+                row.sendStatus != SendStatus::Unknown &&
                 (!position || afterMessageReadPosition(row, n - 1, *position))) {
                 position = readRowPosition(row, n - 1);
                 newest = &row;
@@ -3754,11 +3854,14 @@ void Application::clear(Buffer *b) {
     for (auto &[id, value] : model.buffers)
         if (!b || id == b->id) {
             cancelHistory(value);
+            const auto removed = std::erase_if(value.messages, [](const Message &row) {
+                return !localOutboxDraft(row) &&
+                       !(row.pending && row.label.starts_with(outboxLabelPrefix));
+            });
             if (value.kind != "search" && value.kind != "mentions")
-                messageCount_ -= value.messages.size();
-            if (!value.messages.empty())
+                messageCount_ -= removed;
+            if (removed)
                 reviseMessages(value);
-            value.messages.clear();
             value.historyState = {};
             value.unread = 0;
             value.readMarker.clear();
@@ -3776,17 +3879,14 @@ void Application::clear(Buffer *b) {
 void Application::send(Buffer &b, const string &text, const string &reply, bool isAction,
                        const string &origin, const string &fallbackNick,
                        std::optional<TypedFormatting> formatting, const string &commandText,
-                       std::optional<SendHandoff> handoff) {
+                       std::optional<SendHandoff> handoff, const string &submission) {
     if (text.empty())
         return;
     const string actionText = isAction ? "/me " + text : string{};
     const string &recovered = !commandText.empty() ? commandText : isAction ? actionText : text;
     auto *c = client(b.server);
-    if (!c || model.networks[b.server].state != "Ready") {
-        restoreDraft(b, recovered, true);
-        report("Not connected to " + string(serverDisplayName(model, b.server)), b.server, origin);
-        return;
-    }
+    const auto network = model.networks.find(b.server);
+    const bool ready = c && network != model.networks.end() && network->second.state == "Ready";
     if (b.kind != "channel" && b.kind != "query") {
         restoreDraft(b, recovered, true);
         report("Choose a conversation before sending", b.server, origin);
@@ -3799,12 +3899,11 @@ void Application::send(Buffer &b, const string &text, const string &reply, bool 
     }
     if (!reply.empty() || !fallbackNick.empty()) {
         const auto *parent = reply.empty() ? nullptr : sourceMessage(model, b.id, reply);
-        const auto &network = model.networks.at(b.server);
-        const auto display =
-            parent ? effectiveFoolDisplay(model, b, parent->nick, parent->own)
-                   : effectiveFoolDisplay(
-                         model, b, fallbackNick,
-                         irc::casefoldEqual(network.nick, fallbackNick, network.caseMapping));
+        const bool own =
+            network != model.networks.end() &&
+            irc::casefoldEqual(network->second.nick, fallbackNick, network->second.caseMapping);
+        const auto display = parent ? effectiveFoolDisplay(model, b, parent->nick, parent->own)
+                                    : effectiveFoolDisplay(model, b, fallbackNick, own);
         if ((!reply.empty() && (!parent || parent->presence || parent->pending)) ||
             display == FoolDisplay::Hidden) {
             restoreDraft(b, recovered, true);
@@ -3820,6 +3919,51 @@ void Application::send(Buffer &b, const string &text, const string &reply, bool 
         (b.kind != "query" || !serviceMessage(b.target, text)))
         formatted = formatTypedBody(text, mode);
     const string &body = formatted ? *formatted : text;
+    if (!ready || !submission.empty() || (b.kind == "channel" && !b.joined)) {
+        auto profile = outboxProfileKey(model, b.server);
+        constexpr size_t byteLimit = 8 * 1024 * 1024;
+        size_t bytes = body.size() + recovered.size();
+        const char *rejection = nullptr;
+        if (profile.empty())
+            rejection =
+                "No usable connection profile for this conversation. Text kept in your draft.";
+        else if (bytes > byteLimit)
+            rejection = "This message is too large for the send queue. Text kept in your draft.";
+        else {
+            for (const auto &send : waitingSends_)
+                bytes += send.text.size() + send.raw.size();
+            if (waitingSends_.size() >= 64 || bytes > byteLimit)
+                rejection = "Send queue full. Wait for pending sends or clear failed messages to "
+                            "make room.";
+        }
+        if (rejection) {
+            restoreDraft(b, recovered, true);
+            report(rejection, b.server, origin);
+            return;
+        }
+        const string label =
+            submission.empty() ? string(outboxLabelPrefix) + localId() : submission;
+        if (std::ranges::find(b.messages, label, &Message::id) != b.messages.end())
+            return;
+        if (savingAllowed_)
+            storage_.queueSend(b, label, recovered);
+        Message row;
+        row.id = row.label = label;
+        row.nick = network == model.networks.end() ? "" : network->second.nick;
+        row.text = body;
+        row.reply = reply;
+        row.timestamp = epoch();
+        row.arrival = model.now;
+        row.own = row.pending = true;
+        row.action = isAction;
+        row.handoff = handoff;
+        row.sendStatus = SendStatus::Waiting;
+        b.messages.push_back(std::move(row));
+        ++messageCount_;
+        waitingSends_.push_back({label, b.id, b.target, std::move(profile), body, recovered, reply,
+                                 fallbackNick, model.now + 30, isAction});
+        return;
+    }
     const string label = localId();
     auto &queued = queuedSends_.emplace(label, QueuedSend{b.id, recovered, sequence_}).first->second;
     queued.handoff = handoff;
@@ -3847,6 +3991,201 @@ void Application::send(Buffer &b, const string &text, const string &reply, bool 
             // The send is already queued; a typing failure must not resurrect its text.
             report(error.what(), b.server, origin);
         }
+}
+void Application::outboxGhost(Buffer &b, Event &e, const string &submission) {
+    auto root =
+        std::ranges::find(b.messages.rbegin(), b.messages.rend(), submission, &Message::label);
+    if (root == b.messages.rend() || root->sendStatus == SendStatus::Confirmed)
+        return;
+    auto row = std::prev(root.base());
+    while (row != b.messages.end() && submissionPart(row->label, submission) &&
+           row->label != e.label)
+        ++row;
+    const auto waiting = std::ranges::find(waitingSends_, submission, &WaitingSend::label);
+    const bool first = e.label == submission && waiting != waitingSends_.end() &&
+                       !pending_.contains(b.id + "\n" + root->id);
+    if (row == b.messages.end() || row->label != e.label) {
+        const bool append = row == b.messages.end();
+        Message part;
+        part.id = part.label = e.label;
+        part.own = true;
+        part.timestamp = root->timestamp;
+        part.arrival = root->arrival;
+        row = b.messages.insert(row, std::move(part));
+        ++messageCount_;
+        if (!append)
+            reviseMessages(b);
+    }
+    row->text = e.text;
+    row->nick = e.nick;
+    row->reply = e.reply;
+    row->action = e.type == "action";
+    row->pending = true;
+    row->sendStatus = SendStatus::Queued;
+    row->outboxStoreBlocked = true;
+    pending_[b.id + "\n" + row->id] = {b.id, row->id, model.now, e.label};
+    ++b.messagesContentRevision;
+    if (first) {
+        Event sound = e;
+        sound.id = row->id;
+        sound.type = "send";
+        effect(sound, b);
+    }
+    if (!flag(e, "submission-complete"))
+        return;
+    if (savingAllowed_) {
+        vector<Message *> parts;
+        for (auto part = row;; --part) {
+            parts.push_back(&*part);
+            if (part->label == submission)
+                break;
+        }
+        std::ranges::reverse(parts);
+        try {
+            storage_.storeOutboxParts(b, parts);
+            for (auto *part : parts)
+                part->outboxStoreBlocked = false;
+        } catch (const std::exception &error) {
+            report(error.what(), b.server);
+        }
+    }
+    if (waiting != waitingSends_.end())
+        waitingSends_.erase(waiting);
+}
+void Application::outboxNotSent(const Event &e) {
+    const auto waiting = std::ranges::find(waitingSends_, e.label, &WaitingSend::label);
+    if (waiting == waitingSends_.end())
+        return;
+    auto *b = findBuffer(waiting->buffer);
+    if (!b || b->server != e.server)
+        return;
+    const auto row = std::ranges::find(b->messages, waiting->label, &Message::id);
+    if (row == b->messages.end() || row->sendStatus != SendStatus::Queued ||
+        pending_.contains(b->id + "\n" + row->id))
+        return;
+    if (savingAllowed_)
+        try {
+            storage_.restoreOutboxSend(*b, waiting->label, waiting->raw);
+        } catch (const std::exception &error) {
+            report(error.what(), b->server);
+        }
+    row->sendStatus = SendStatus::Failed;
+    row->pending = false;
+    ++b->messagesContentRevision;
+}
+void Application::flushWaitingSends() {
+    set<string> busyBuffers;
+    for (const auto &send : waitingSends_)
+        if (const auto *b = findBuffer(send.buffer); b) {
+            const auto row = std::ranges::find(b->messages.rbegin(), b->messages.rend(), send.label,
+                                               &Message::id);
+            if (row != b->messages.rend() && row->sendStatus == SendStatus::Queued)
+                busyBuffers.insert(send.buffer);
+        }
+    map<string, string> profileKeys;
+    for (auto it = waitingSends_.begin(); it != waitingSends_.end();) {
+        auto *b = findBuffer(it->buffer);
+        if (!b) {
+            it = waitingSends_.erase(it);
+            continue;
+        }
+        auto latest =
+            std::ranges::find(b->messages.rbegin(), b->messages.rend(), it->label, &Message::id);
+        if (latest == b->messages.rend()) {
+            it = waitingSends_.erase(it);
+            continue;
+        }
+        auto &row = *latest;
+        if (row.sendStatus != SendStatus::Waiting) {
+            ++it;
+            continue;
+        }
+        bool rejected =
+            model.now >= it->deadline || fold(b->server, it->target) != fold(b->server, b->target);
+        auto *c = client(b->server);
+        const auto n = model.networks.find(b->server);
+        if (!rejected && (!c || n == model.networks.end() || n->second.state != "Ready" ||
+                          (b->kind == "channel" && !b->joined) ||
+                          clientEvents_.contains(b->server) || busyBuffers.contains(b->id))) {
+            ++it;
+            continue;
+        }
+        if (!rejected) {
+            auto [key, missing] = profileKeys.try_emplace(b->server);
+            if (missing)
+                key->second = outboxProfileKey(model, b->server);
+            rejected = key->second != it->profile || n->second.sojuSessionKey != it->profile;
+        }
+        if (!rejected && !it->reply.empty()) {
+            const auto *parent = sourceMessage(model, b->id, it->reply);
+            rejected =
+                !parent || parent->presence || parent->pending || parent->deleted ||
+                effectiveFoolDisplay(model, *b, parent->nick, parent->own) == FoolDisplay::Hidden;
+        }
+        row.sendStatus = rejected ? SendStatus::Failed : SendStatus::Queued;
+        row.pending = !rejected;
+        ++b->messagesContentRevision;
+        if (!rejected) {
+            bool handed = false;
+            try {
+                if (savingAllowed_) {
+                    storage_.beginOutboxSend(*b, row);
+                    handed = true;
+                }
+                c->send(b->target, it->text, it->reply, it->label, it->fallbackNick, it->action);
+            } catch (const std::exception &error) {
+                if (handed) {
+                    Event failure;
+                    failure.type = "outbox-not-sent";
+                    failure.server = b->server;
+                    failure.label = it->label;
+                    outboxNotSent(failure);
+                } else {
+                    row.sendStatus = SendStatus::Failed;
+                    row.pending = false;
+                }
+                report(error.what(), b->server);
+                ++it;
+                continue;
+            }
+            busyBuffers.insert(b->id);
+            if (model.settings.typingSend)
+                try {
+                    c->typing(b->target, "done");
+                } catch (const std::exception &error) {
+                    report(error.what(), b->server);
+                }
+        }
+        ++it;
+    }
+}
+void Application::waitingSendAction(Buffer &b, const Action &a) {
+    const auto row = std::ranges::find(b.messages, a.extra, &Message::id);
+    if (row == b.messages.end() || !row->own || !row->label.starts_with(outboxLabelPrefix))
+        return;
+    const auto found = std::ranges::find(waitingSends_, row->label, &WaitingSend::label);
+    if (a.type == "retry-send") {
+        if (row->sendStatus != SendStatus::Failed || found == waitingSends_.end() ||
+            found->buffer != b.id)
+            return;
+        found->deadline = model.now + 30;
+        row->sendStatus = SendStatus::Waiting;
+        row->pending = true;
+        ++b.messagesContentRevision;
+    } else if (row->sendStatus == SendStatus::Failed || row->sendStatus == SendStatus::Unknown) {
+        if (savingAllowed_) {
+            if (row->sendStatus == SendStatus::Failed)
+                storage_.recoverSend(b, row->label);
+            else
+                storage_.eraseMessage(b.id, row->id);
+        }
+        if (found != waitingSends_.end())
+            waitingSends_.erase(found);
+        pending_.erase(b.id + "\n" + row->id);
+        b.messages.erase(row);
+        --messageCount_;
+        reviseMessages(b);
+    }
 }
 void Application::enqueueCommand(const Buffer &b, const string &line, const string &channelQuery,
                                  const string &channelTarget, char listMode) {
@@ -4274,7 +4613,8 @@ void Application::updateWhois(const Event &e, const CommandOrigin &origin) {
     if (flag(e, "command-complete"))
         finishWhois({});
 }
-void Application::command(Buffer &b, const string &input, std::optional<SendHandoff> handoff) {
+void Application::command(Buffer &b, const string &input, std::optional<SendHandoff> handoff,
+                          const string &submission) {
     std::string_view formattedBody = input;
     if (formattedBody.starts_with('/'))
         formattedBody.remove_prefix(1);
@@ -4290,7 +4630,7 @@ void Application::command(Buffer &b, const string &input, std::optional<SendHand
             return;
         }
         send(b, string(formattedBody), {}, false, b.id, {},
-             format ? TypedFormatting::All : TypedFormatting::Off, input, handoff);
+             format ? TypedFormatting::All : TypedFormatting::Off, input, handoff, submission);
         return;
     }
     if (unsafeLine(input)) {
@@ -4369,7 +4709,7 @@ void Application::command(Buffer &b, const string &input, std::optional<SendHand
             report("Usage: /me action (in a conversation)", b.server, b.id);
             return;
         }
-        send(b, args, {}, true, b.id, {}, {}, {}, handoff);
+        send(b, args, {}, true, b.id, {}, {}, {}, handoff, submission);
         return;
     }
     if (name == "MSG" || name == "QUERY") {
@@ -4382,7 +4722,8 @@ void Application::command(Buffer &b, const string &input, std::optional<SendHand
         model.activeBuffer = query.id;
         requestHistory(query, "", true);
         if (!text.empty())
-            send(query, text, {}, false, b.id, {}, {}, {}, query.id == b.id ? handoff : std::nullopt);
+            send(query, text, {}, false, b.id, {}, {}, {},
+                 query.id == b.id ? handoff : std::nullopt, submission);
         return;
     }
     if (!c) {
@@ -4451,6 +4792,13 @@ void Application::command(Buffer &b, const string &input, std::optional<SendHand
             return;
         }
         const auto targets = commaWords(target);
+        for (auto &send : waitingSends_)
+            if (const auto *room = findBuffer(send.buffer);
+                room && room->server == b.server &&
+                std::ranges::any_of(targets, [&](const auto &part) {
+                    return fold(b.server, send.target) == fold(b.server, part);
+                }))
+                send.deadline = model.now;
         for (auto &s : model.servers)
             if (s.name == b.server)
                 std::erase_if(s.channels, [&](const auto &value) {
@@ -4731,8 +5079,9 @@ void Application::clearLoaded(Buffer &b, bool preserveRecovery) {
     auto removed = b.messages.size();
     if (preserveRecovery)
         removed = std::erase_if(b.messages, [](const Message &m) {
-            return !m.own || (!m.pending && m.sendStatus != SendStatus::Queued &&
-                              m.sendStatus != SendStatus::Unknown);
+            return !m.own ||
+                   (!m.pending && !localOutboxDraft(m) && m.sendStatus != SendStatus::Queued &&
+                    m.sendStatus != SendStatus::Unknown);
         });
     else
         b.messages.clear();
@@ -4827,12 +5176,14 @@ void Application::clearLocalData(const Action &a) {
             for (const auto &[label, queued] : queuedSends_)
                 failedSubmissions_[label] = model.now;
             queuedSends_.clear();
+            waitingSends_.clear();
             pending_.clear();
             for (auto &[id, b] : model.buffers) {
                 b.draft.clear();
                 const auto removed = std::erase_if(b.messages, [&](const Message &m) {
-                    if (!m.own || (!m.pending && m.sendStatus != SendStatus::Queued &&
-                                   m.sendStatus != SendStatus::Unknown))
+                    if (!m.own ||
+                        (!m.pending && m.sendStatus != SendStatus::Queued &&
+                         m.sendStatus != SendStatus::Unknown && m.sendStatus != SendStatus::Failed))
                         return false;
                     if (!m.label.empty())
                         failedSubmissions_[string(submissionRoot(m.label))] = model.now;
@@ -5580,7 +5931,9 @@ void Application::action(const Action &a) {
         return;
     }
     if (a.type == "command") {
-        command(*b, a.text, a.handoff);
+        const auto submission = a.attributes.find("local-submission");
+        command(*b, a.text, a.handoff,
+                submission == a.attributes.end() ? string{} : submission->second);
         return;
     }
     if (a.type == "read") {
@@ -5589,8 +5942,14 @@ void Application::action(const Action &a) {
     }
     if (a.type == "send") {
         const auto fallback = a.attributes.find("reply-nick");
+        const auto submission = a.attributes.find("local-submission");
         send(*b, a.text, a.extra, false, "",
-             fallback == a.attributes.end() ? string{} : fallback->second, {}, {}, a.handoff);
+             fallback == a.attributes.end() ? string{} : fallback->second, {}, {}, a.handoff,
+             submission == a.attributes.end() ? string{} : submission->second);
+        return;
+    }
+    if (a.type == "retry-send" || a.type == "delete-send") {
+        waitingSendAction(*b, a);
         return;
     }
     if (a.type == "typing") {
@@ -5785,6 +6144,9 @@ void Application::action(const Action &a) {
             return;
         }
         vector<string> submissions;
+        for (const auto &send : waitingSends_)
+            if (send.buffer == id)
+                submissions.push_back(send.label);
         for (const auto &[label, queued] : queuedSends_)
             if (queued.buffer == id)
                 submissions.emplace_back(label);
@@ -5802,6 +6164,7 @@ void Application::action(const Action &a) {
             storage_.saveSettings(model.settings);
         for (const auto &label : submissions)
             failedSubmissions_[label] = model.now;
+        std::erase_if(waitingSends_, [&](const auto &send) { return send.buffer == id; });
         for (auto queued = queuedSends_.begin(); queued != queuedSends_.end();) {
             if (queued->second.buffer != id) {
                 ++queued;
@@ -6464,7 +6827,8 @@ void Application::trim() {
                     continue;
                 auto removed = std::erase_if(b.messages, [&](const auto &m) {
                     const auto at = m.orderingTimestamp > 0 ? m.orderingTimestamp : m.timestamp;
-                    if (at <= 0 || at >= cutoff)
+                    if (at <= 0 || at >= cutoff || localOutboxDraft(m) ||
+                        (m.pending && m.label.starts_with(outboxLabelPrefix)))
                         return false;
                     pending_.erase(id + "\n" + m.id);
                     if (auto source = unsavedSources_.find(id); source != unsavedSources_.end())
@@ -6484,26 +6848,31 @@ void Application::trim() {
     }
     while (messageCount_ > limit) {
         Buffer *oldest = nullptr;
+        std::deque<Message>::iterator oldestRow;
         int64_t when = std::numeric_limits<int64_t>::max();
         for (auto &[id, b] : model.buffers)
             if (b.kind != "search" && b.kind != "mentions" && !b.messages.empty() &&
                 !(searchJump_ && searchJump_->sourceBuffer == id) &&
                 !(model.pendingSourceJump.buffer == id && model.now <= sourceJumpProtectedUntil_)) {
-                const auto at = b.messages.front().timestamp;
-                if (!oldest || at < when) {
+                const auto eligible = std::ranges::find_if(b.messages, [](const auto &row) {
+                    return !localOutboxDraft(row) &&
+                           !(row.pending && row.label.starts_with(outboxLabelPrefix));
+                });
+                if (eligible != b.messages.end() && (!oldest || eligible->timestamp < when)) {
                     oldest = &b;
-                    when = at;
+                    oldestRow = eligible;
+                    when = eligible->timestamp;
                 }
             }
         if (!oldest)
             break;
         if (changed.insert(oldest->id).second)
             reviseMessages(*oldest);
-        pending_.erase(oldest->id + "\n" + oldest->messages.front().id);
+        pending_.erase(oldest->id + "\n" + oldestRow->id);
         if (auto source = unsavedSources_.find(oldest->id); source != unsavedSources_.end())
             std::erase_if(source->second.messages,
-                          [&](const auto &row) { return row.id == oldest->messages.front().id; });
-        oldest->messages.pop_front();
+                          [&](const auto &row) { return row.id == oldestRow->id; });
+        oldest->messages.erase(oldestRow);
         --messageCount_;
     }
     for (const auto &id : changed)
@@ -6642,6 +7011,9 @@ bool Application::drainClients(EventClock::time_point deadline, bool foreground)
         deferredHistoryEnd_.reset();
         reduceClientEvent(end);
     };
+    const bool localSend = foreground && std::ranges::any_of(model.actions, [](const auto &action) {
+                               return action.attributes.contains("local-submission");
+                           });
     bool polled = false, admitted = false;
     while (EventClock::now() < deadline) {
         if (!foreground && deferredHistoryEnd_) {
@@ -6686,15 +7058,17 @@ bool Application::drainClients(EventClock::time_point deadline, bool foreground)
             !next.tags.contains("error") && !flag(next, "cancelled")) {
             const auto page = historyPages_.find(historyOwner(next));
             defer = page != historyPages_.end() && !page->second.buffer.empty() &&
-                    page->second.buffer != model.activeBuffer &&
+                    (localSend || page->second.buffer != model.activeBuffer) &&
                     page->second.request.direction != HistoryDirection::Around;
         }
         Event event = std::move(batch.events[batch.next++]);
         if (batch.next == batch.events.size())
             clientEvents_.erase(current);
-        if (defer)
+        if (defer) {
             deferredHistoryEnd_ = std::move(event);
-        else
+            if (localSend)
+                return true;
+        } else
             reduceClientEvent(event);
     }
     return admitted;
@@ -6784,6 +7158,7 @@ void Application::tick(double now, bool foreground) {
     if (!admitted)
         admitted = drainClients(eventDeadline, foreground);
     deferredHistoryDue_ = deferredHistoryEnd_.has_value() && (carriedHistory || admitted);
+    flushWaitingSends();
     scheduleHistory();
     updatePeers();
     updateAvatars();
@@ -6803,9 +7178,16 @@ void Application::tick(double now, bool foreground) {
             m->pending = false;
             store(*b, *m, true);
         }
-        if (now - i->second.sent > 30)
+        if (now - i->second.sent > 30) {
+            if (m->label.starts_with(outboxLabelPrefix) &&
+                (m->sendStatus == SendStatus::Sent || m->sendStatus == SendStatus::Queued)) {
+                m->pending = false;
+                m->sendStatus = SendStatus::Unknown;
+                ++b->messagesContentRevision;
+                store(*b, *m, true);
+            }
             i = pending_.erase(i);
-        else
+        } else
             ++i;
     }
     for (auto &[id, b] : model.buffers) {

@@ -3008,6 +3008,27 @@ void checkDesktopProjection() {
     projection.apply(core, frontend.collect(presentation));
     assert(core.settings.recentInsertText == recent &&
            core.settings.spellcheckLanguage == "de_DE");
+    room.kind = "channel";
+    const auto currentAck = newerAck + 1;
+    frontend.apply(presentation, projection.publish(core, currentAck));
+    room.messages.push_back(Message{.id = "history-result", .text = "Older work arrives"});
+    auto inFlight = projection.publish(core, currentAck);
+    presentation.actions.push_back({"send", room.id, "type during startup", {}});
+    auto admission = frontend.collect(presentation);
+    const auto label = admission.actions.front().attributes.at("local-submission");
+    auto &visible = presentation.buffers.at(room.id).messages;
+    assert(visible.back().label == label && visible.back().text == "type during startup" &&
+           visible.back().sendStatus == SendStatus::Waiting);
+    frontend.apply(presentation, std::move(inFlight));
+    assert(visible.size() == 4 && visible[2].id == "history-result" &&
+           visible.back().label == label);
+    room.messages.push_back(Message{.id = label,
+                                    .text = "type during startup",
+                                    .label = label,
+                                    .sendStatus = SendStatus::Queued});
+    frontend.apply(presentation, projection.publish(core, admission.revision));
+    assert(visible.size() == 4 && visible.back().label == label &&
+           visible.back().sendStatus == SendStatus::Queued);
 }
 } // namespace
 

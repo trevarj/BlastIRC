@@ -44,6 +44,7 @@
 #include <ui/controls/scroll_view.h>
 #include <ui/controls/scrollbar.h>
 #include <ui/controls/select_popup_context.h>
+#include <ui/controls/spinner.h>
 #include <ui/style.h>
 #include <unordered_map>
 #include <utility>
@@ -244,10 +245,25 @@ bool sameDisplayMinute(const Message &left, const Message &right) {
     const auto value = displayMinute(left);
     return value >= 0 && value == displayMinute(right);
 }
+bool outboxFailure(const Message &message) {
+    return message.own && message.label.starts_with(outboxLabelPrefix) &&
+           (message.sendStatus == SendStatus::Failed || message.sendStatus == SendStatus::Unknown);
+}
+bool outboxIndicator(const Message &message) {
+    return message.own && message.label.starts_with(outboxLabelPrefix) &&
+           (outboxFailure(message) || message.sendStatus == SendStatus::Waiting ||
+            message.sendStatus == SendStatus::Queued);
+}
 const char *sendIndicator(const Message &message) {
     if (!message.own || message.presence || message.deleted)
         return nullptr;
     switch (message.sendStatus) {
+    case SendStatus::Waiting:
+        return "Waiting to send";
+    case SendStatus::Failed:
+        return "Not sent";
+    case SendStatus::Unknown:
+        return outboxFailure(message) ? "Delivery unconfirmed" : nullptr;
     case SendStatus::Queued:
         return "Queued locally";
     case SendStatus::Sent:
@@ -257,6 +273,14 @@ const char *sendIndicator(const Message &message) {
     default:
         return nullptr;
     }
+}
+const char *sendDescription(const Model &model, const Buffer &b, const Message &message) {
+    if (message.sendStatus != SendStatus::Waiting)
+        return sendIndicator(message);
+    const auto n = model.networks.find(b.server);
+    if (n == model.networks.end() || n->second.state != "Ready")
+        return "Waiting for connection";
+    return b.kind == "channel" && !b.joined ? "Waiting to join channel" : "Queued locally";
 }
 unsigned char nickByte(unsigned char c, std::string_view mapping) {
     if (c >= 'A' && c <= 'Z')
@@ -352,6 +376,8 @@ size_t signature(const Message &message, const Message *previous) {
         unsigned(message.own) << 4 | unsigned(message.mention) << 5);
     mix(static_cast<size_t>(message.activity));
     mix(sendIndicator(message) != nullptr);
+    mix(outboxIndicator(message));
+    mix(outboxFailure(message));
     for (const auto &[emoji, nicks] : message.reactions) {
         mix(std::hash<std::string>{}(emoji));
         for (const auto &nick : nicks)
@@ -1195,6 +1221,8 @@ struct TranscriptView::Impl {
             InputArea *area = nullptr;
             Node *clip = nullptr;
             RectNode *arc = nullptr, *shortArm = nullptr, *longArm = nullptr;
+            Spinner *spinner = nullptr;
+            Glyph *error = nullptr;
             std::array<Color, 2> ink;
             SendStatus status = SendStatus::None;
             double started = -1;
@@ -3380,11 +3408,24 @@ struct TranscriptView::Impl {
                 entries.emplace_back().separator = true;
         };
         std::optional<ContextMenuEntry> deletion;
-        if (const auto *description = sendIndicator(*entry);
+        if (const auto *description = sendDescription(model, found->second, *entry);
             description && cache->geometry.conversation) {
             auto &heading = entries.emplace_back();
             heading.header = true;
             heading.label = description;
+        }
+        if (outboxFailure(*entry)) {
+            if (entry->sendStatus == SendStatus::Failed) {
+                actions.emplace_back("Retry send", [this, bufferId, id = entry->id] {
+                    model.actions.push_back({"retry-send", bufferId, {}, id});
+                });
+                entries.push_back(actionEntry("refresh"));
+            }
+            actions.emplace_back("Delete local message", [this, bufferId, id = entry->id] {
+                model.actions.push_back({"delete-send", bufferId, {}, id});
+            });
+            entries.push_back(actionEntry("trash"));
+            separate();
         }
         actions.emplace_back("Copy text", [this, bufferId, key] {
             const auto found = model.buffers.find(bufferId);
@@ -4697,6 +4738,8 @@ struct TranscriptView::Impl {
         if (!row.reactions.empty())
             bodyEnd += g.reaction;
         row.contentEnd = bodyEnd;
+        if (!g.bubbles && row.grouped && outboxIndicator(entry))
+            bodyEnd += g.markSize() + g.footerGap();
         if (!collapsed && g.stackedPrefix(row.grouped, entry.presence) && g.avatars)
             bodyEnd =
                 std::max(bodyEnd, row.prefixBaseline - row.prefixAscent +
@@ -4961,6 +5004,8 @@ struct TranscriptView::Impl {
         if (focusRebound || !sendIndicator(entry))
             slot.mark = {};
         slot.mark.area = nullptr;
+        slot.mark.spinner = nullptr;
+        slot.mark.error = nullptr;
         slot.avatarBackground = nullptr;
         slot.roleRects.clear();
         slot.reactions.clear();
@@ -5632,12 +5677,14 @@ struct TranscriptView::Impl {
             time->setHitTestVisible(false);
             addRowPaint(*slot.content, std::move(time));
         }
-        if (const auto *description = sendIndicator(entry);
-            description && g.conversation && (g.bubbles || !row.grouped)) {
+        if (const auto *description = sendDescription(model, buffer, entry);
+            description && g.conversation &&
+            (g.bubbles || !row.grouped || outboxIndicator(entry))) {
             auto &mark = slot.mark;
             auto area = std::make_unique<InputArea>();
             mark.area = area.get();
-            const bool gutter = !g.bubbles && !stacked;
+            const bool continuation = !g.bubbles && row.grouped;
+            const bool gutter = !g.bubbles && !stacked && !continuation;
             const float size = gutter ? std::min(g.markSize(), x - 9 * g.scale) : g.markSize();
             const float extent = g.bubbles ? g.statusSize() : size;
             const float inset = (extent - size) * .5f;
@@ -5645,6 +5692,8 @@ struct TranscriptView::Impl {
                 const float statusTop = row.footerStacked ? row.clockHeight + g.statusGap()
                                                           : (row.footerHeight - extent) * .5f;
                 area->setPosition(x + row.contentWidth - extent, row.footerOffset + statusTop);
+            } else if (continuation) {
+                area->setPosition(x, row.contentEnd + g.footerGap() * .5f);
             } else if (stacked) {
                 const float end = clusterEnd + (row.showClock ? row.clockWidth + 8 * g.scale : 0);
                 const float markTop = std::clamp(row.prefixAscent + row.authorCenter - size * .5f,
@@ -5694,6 +5743,41 @@ struct TranscriptView::Impl {
             };
             mark.shortArm = arm(3, 6, std::numbers::pi_v<float> / 4);
             mark.longArm = arm(5, 8, -std::numbers::pi_v<float> / 4);
+            if (outboxIndicator(entry)) {
+                auto spinner = std::make_unique<Spinner>();
+                mark.spinner = spinner.get();
+                spinner->setPosition(inset, inset);
+                spinner->setSpinnerSize(size);
+                spinner->setThickness(1.3f * g.scale);
+                spinner->setHitTestVisible(false);
+                area->addChild(std::move(spinner));
+                auto error = std::make_unique<Glyph>();
+                mark.error = error.get();
+                error->setPosition(inset, inset);
+                error->setSize(size, size);
+                error->setGlyph("alert-circle");
+                error->setGlyphSize(size);
+                error->setHitTestVisible(false);
+                area->addChild(std::move(error));
+                if (outboxFailure(entry)) {
+                    area->setAcceptedButtons(InputArea::buttonMask({BTN_LEFT, BTN_RIGHT}));
+                    area->setFocusable(true);
+                    area->setTabStop(true);
+                    area->setPassiveTouchPress(true);
+                    area->setCursorShape(cursorPointer);
+                    area->setTabFocusKey(slot.actionFocusKey("failed-send", entry.id));
+                    const auto open = [this, anchor = area.get(), bufferId = active, key = row.key](
+                                          std::optional<InputArea::PointerData> pointer) {
+                        menu(*anchor, bufferId, key, pointer);
+                    };
+                    area->setOnClick([open](const auto &pointer) { open(pointer); });
+                    area->setOnKeyDown([open](const auto &key) {
+                        if (key.sym == XKB_KEY_Return || key.sym == XKB_KEY_space ||
+                            contextKey(key))
+                            open({});
+                    });
+                }
+            }
             if (focusRebound && !entry.label.empty() && row.entranceStarted >= 0 &&
                 std::ranges::binary_search(c.arrivals, index))
                 mark.status = SendStatus::Queued;
@@ -5793,10 +5877,10 @@ struct TranscriptView::Impl {
         return true;
     }
 
-    void paintFuseCheck(Slot::FuseCheck &mark, const Message &entry, bool highlighted,
-                        bool inViewport) {
+    void paintFuseCheck(Slot::FuseCheck &mark, const Buffer &buffer, const Message &entry,
+                        bool highlighted, bool inViewport) {
         const auto status = entry.sendStatus;
-        const auto *description = sendIndicator(entry);
+        const auto *description = sendDescription(model, buffer, entry);
         if (!description)
             return;
         const auto &settings = model.settings;
@@ -5806,8 +5890,23 @@ struct TranscriptView::Impl {
                 mark.started = model.now;
             mark.status = status;
             mark.area->setTooltip(description);
+        } else if (status == SendStatus::Waiting)
+            mark.area->setTooltip(description);
+        const bool queued = status == SendStatus::Queued || status == SendStatus::Waiting;
+        const bool spin = mark.spinner && queued && inViewport && !settings.reducedMotion &&
+                          settings.fx != FxLevel::Off;
+        const bool failed = outboxFailure(entry);
+        if (mark.spinner) {
+            mark.spinner->setVisible(spin);
+            if (spin) {
+                mark.spinner->setColor(mark.ink[highlighted]);
+                mark.spinner->start();
+            } else
+                mark.spinner->stop();
+            mark.error->setVisible(failed);
+            if (failed)
+                mark.error->setColor(themeForegroundColor("error"));
         }
-        const bool queued = status == SendStatus::Queued;
         if (queued || !inViewport || settings.reducedMotion || settings.fx == FxLevel::Off)
             mark.started = -1;
         const double duration = full ? .10 : .08;
@@ -5816,7 +5915,7 @@ struct TranscriptView::Impl {
             mark.started = -1;
         const float size = mark.arc->width(), s = size / 12;
         const auto ink = mark.ink[highlighted];
-        mark.clip->setOpacity(queued ? 1 : 0);
+        mark.clip->setOpacity(queued && !spin ? 1 : 0);
         if (queued) {
             RoundedRectStyle arc{};
             arc.fillMode = FillMode::None;
@@ -5825,7 +5924,7 @@ struct TranscriptView::Impl {
             arc.borderWidth = .13f * size;
             mark.arc->setStyle(arc);
         }
-        const float progress = queued ? 0 : .08f + .92f * fx::smooth(t);
+        const float progress = queued || failed ? 0 : .08f + .92f * fx::smooth(t);
         const auto arm = [&](RectNode *stroke, float length, float amount, bool glint) {
             const float visible = std::clamp(amount, 0.f, 1.f);
             stroke->setFrameSize(stroke->height() + length * visible * s, stroke->height());
@@ -5853,6 +5952,8 @@ struct TranscriptView::Impl {
         slot.mark.started = -1;
         if (slot.breach)
             slot.breach->setVisible(false);
+        if (slot.mark.spinner)
+            slot.mark.spinner->stop();
         if (slot.focusIdentity == breachRow)
             breachRow = 0;
         if (cache && slot.buffer == active && slot.index < cache->rows.size() &&
@@ -6086,7 +6187,7 @@ struct TranscriptView::Impl {
                 cancelMessagePresses(*slot.area);
             slot.area->setExcludeSubtreeFromTabOrder(!inViewport || !slot.area->hitTestVisible());
             if (slot.mark.area)
-                paintFuseCheck(slot.mark, entry, highlighted, inViewport);
+                paintFuseCheck(slot.mark, *buffer, entry, highlighted, inViewport);
             const bool focused = inViewport && (nativeFocus(*slot.area) || sourceJump);
             slot.focusRing->setVisible(focused);
             if (focused) {

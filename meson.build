@@ -361,6 +361,7 @@ if get_option('tests')
     include_directories: src_inc, dependencies: [irc_dep] + storage_deps, cpp_args: check_args)
   test('storage', python_test, args: keyring_fixture + [storage_check])
   test('storage_history_anchor', storage_check, args: ['--history-anchor'])
+  test('storage_outbox', storage_check, args: ['--outbox'])
   test('fool_storage', storage_check, args: ['--fool-rules'])
   test('credentials', python_test, args: keyring_fixture + [storage_check, '--keyring'])
 

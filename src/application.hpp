@@ -71,6 +71,11 @@ class Application {
         set<string> written{}; // Completed no-echo writes, distinct from server acknowledgements.
         std::optional<SendHandoff> handoff{};
     };
+    struct WaitingSend {
+        string label, buffer, target, profile, text, raw, reply, fallbackNick;
+        double deadline;
+        bool action;
+    };
     struct HistoryPage {
         HistoryRequest request;
         HistoryCursor gapBoundary; // Canonical edge captured before wire selector normalization.
@@ -149,6 +154,7 @@ class Application {
     map<string, PresenceGroup> presenceGroups_;
     map<string, Pending> pending_;
     map<string, QueuedSend> queuedSends_;
+    std::deque<WaitingSend> waitingSends_;
     map<string, double> failedLabels_, failedSubmissions_;
     map<string, string> activeHistory_;
     map<string, string> initialHistory_;
@@ -264,7 +270,8 @@ class Application {
     void clearLoaded(Buffer &, bool preserveRecovery);
     void action(const Action &);
     void dispatchActions();
-    void command(Buffer &, const string &, std::optional<SendHandoff> handoff = {});
+    void command(Buffer &, const string &, std::optional<SendHandoff> handoff = {},
+                 const string &submission = {});
     void enqueueCommand(const Buffer &, const string &, const string &channelQuery = "",
                         const string &channelTarget = "", char listMode = '\0');
     void finishChannelQuery(const string &, const string &);
@@ -279,7 +286,12 @@ class Application {
     void send(Buffer &, const string &, const string &reply = "", bool action = false,
               const string &origin = "", const string &fallbackNick = "",
               std::optional<TypedFormatting> formatting = {}, const string &commandText = "",
-              std::optional<SendHandoff> handoff = {});
+              std::optional<SendHandoff> handoff = {}, const string &submission = "");
+    void flushWaitingSends();
+    void waitingSendAction(Buffer &, const Action &);
+    void outboxGhost(Buffer &, Event &, const string &submission);
+    void outboxNotSent(const Event &);
+    bool keepUncertainSends(const Event &);
     bool recoverQueuedSends(const Event &, const string &reason);
     string confirmQueuedSend(const Buffer &, const string &label);
     bool failedSubmission(const string &label) const;

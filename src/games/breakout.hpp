@@ -20,7 +20,7 @@ enum class BreakoutKind : std::uint8_t {
     Other
 };
 enum class BallKind : std::uint8_t { Spark, Heavy, Ember };
-enum class BreakoutTokenKind : std::uint8_t { Damage, Ignite, Split };
+enum class BreakoutTokenKind : std::uint8_t { Damage, Ignite, Split, Grow };
 enum class BreakoutEventKind : std::uint8_t {
     Serve,
     Impact,
@@ -28,7 +28,10 @@ enum class BreakoutEventKind : std::uint8_t {
     Ignite,
     Collect,
     Split,
-    Lost
+    Lost,
+    AsteroidHit,
+    AsteroidPrime,
+    Explosion
 };
 
 struct BreakoutElement {
@@ -48,7 +51,7 @@ struct BreakoutBall {
     float radius = 0;
     BallKind kind = BallKind::Spark;
     int damage = 1;
-    bool ignites = false;
+    bool ignites = false, grown = false;
 };
 struct BreakoutToken {
     Point position;
@@ -60,6 +63,12 @@ struct BreakoutEvent {
     float age = 0;
     BreakoutEventKind kind = BreakoutEventKind::Impact;
     BreakoutTokenKind token = BreakoutTokenKind::Damage;
+    float radius = 0;
+};
+struct BreakoutAsteroid {
+    std::uint64_t id = 0;
+    Point position;
+    float radius = 0, fuse = 0, flash = 0;
 };
 struct BreakoutScene {
     Rect paddle;
@@ -67,14 +76,17 @@ struct BreakoutScene {
     std::span<const BreakoutBall> balls;
     std::span<const BreakoutToken> tokens;
     std::span<const BreakoutEvent> events;
+    std::span<const BreakoutAsteroid> asteroids;
 };
 
 class Breakout {
   public:
     static constexpr std::size_t elementCapacity = 4096, ballCapacity = 12, tokenCapacity = 48,
-                                 eventCapacity = 64;
+                                 eventCapacity = 64, asteroidCapacity = 12, asteroidWaveSize = 3;
     static constexpr double tokenArmSeconds = .35, tokenLifetimeSeconds = 12.,
-                            eventLifetimeSeconds = .45, burnSeconds = 2., flashSeconds = .18;
+                            eventLifetimeSeconds = .45, burnSeconds = 2., flashSeconds = .18,
+                            asteroidFuseSeconds = .65;
+    static constexpr float growScale = 1.5f, asteroidBlastRadius = 48.f;
     Breakout(float width, float height, std::span<const BreakoutElement> elements);
     ~Breakout();
     Breakout(Breakout &&) noexcept;
@@ -86,6 +98,7 @@ class Breakout {
     void setPaddle(float centerX);
     std::optional<BreakoutBall> preview(BallKind kind, Point target) const;
     bool serve(BallKind kind, Point target);
+    std::size_t spawnAsteroids();
     bool advance(double seconds);
     bool active() const;
     void reset();

@@ -44,6 +44,7 @@ const vec3 white = vec3(1.,.992,.895);
 const vec3 gold = vec3(1.,.765,.204);
 const vec3 ember = vec3(1.,.315,.105);
 const vec3 mint = vec3(.45,1.,.62);
+const vec3 growth = vec3(.49,.65,1.);
 float fill(float dist) { return 1.-smoothstep(-.55,.55,dist); }
 float stroke(float dist, float r) { return fill(abs(dist)-r); }
 float capsule(vec2 p, vec2 h, float radius) {
@@ -58,7 +59,7 @@ vec3 ballInk(float kind) {
     return kind < .5 ? vec3(.14,.94,1.) : kind < 1.5 ? vec3(.77,.60,1.) : ember;
 }
 vec3 tokenInk(float kind) {
-    return kind < .5 ? gold : kind < 1.5 ? vec3(1.,.37,.31) : mint;
+    return kind < .5 ? gold : kind < 1.5 ? vec3(1.,.37,.31) : kind < 2.5 ? mint : growth;
 }
 vec4 paddle(vec2 p) {
     vec2 halfSize = Box.zw - 1.;
@@ -102,16 +103,26 @@ vec4 ball(vec2 p) {
     vec3 face = mix(ink,mix(body,white,rim),fill(d+.85));
     float tail = dot(-p,heading);
     float side = abs(dot(p,vec2(-heading.y,heading.x)));
-    float span = kind < .5 ? 19. : kind < 1.5 ? 9. : 15.;
+    float span = (kind < .5 ? 19. : kind < 1.5 ? 9. : 15.) + 4.*Detail.w;
     float tip = clamp((tail - .5*radius)/span,0.,1.);
     float taper = radius*(1.-tip)*.72;
-    float trail = Frame.z*Detail.w*step(0.,tail)*fill(side-taper)*(1.-tip)*.78;
+    float trail = Frame.z*dot(heading,heading)*step(0.,tail)*fill(side-taper)*(1.-tip)*.78;
     float arc = stroke(d-1.6,.67)*step(.30,abs(q.x));
     float damage = step(.5,boost)*stroke(d-1.9,.75)*step(.4,abs(q.y));
     damage = max(damage,step(1.5,boost)*stroke(d-3.7,.73)*step(.65,abs(q.y)));
     vec3 outline = hot ? ember : hue;
     float edge = max(hot ? arc : 0., damage);
     vec3 glow = mix(outline,gold,damage);
+    if (Detail.w > .5) {
+        // Four reinforced shoulders repeat the Grow token corners. Leave the sides
+        // open for the independent ignition and damage arcs.
+        float corners = smoothstep(.40,.58,min(abs(q.x),abs(q.y)));
+        float band = stroke(d-2.6,1.35)*corners;
+        float glint = stroke(d-2.15,.59)*corners;
+        glow = mix(glow,mix(growth,white,glint),band);
+        edge = max(edge,band);
+        face = mix(face,growth,stroke(d+1.23,.54)*.82);
+    }
     float aura = .22*(1.-smoothstep(0.,4.,d));
     return vec4(mix(glow,face,fill(d)),max(fill(d),max(edge,max(trail,aura))));
 }
@@ -133,10 +144,23 @@ vec4 prize(vec2 p) {
         float taper = fill(abs(p.x+tip*(1.-2.*tip))-.37*radius*(1.-tip));
         icon = max(fire,taper*step(p.y,1.)*step(-.65*radius,p.y));
         icon *= 1.-fill(length(p-vec2(.5,2.1))-1.22);
-    } else {
+    } else if (kind < 2.5) {
         d = capsule(p,vec2(1.05,.86)*radius,.40*radius);
         vec2 pair = vec2(abs(p.x)-.36*radius,p.y);
         icon = fill(length(pair)-.25*radius);
+    } else {
+        // A sphere expanding into four open brackets, not another round projectile.
+        vec2 corner = abs(p);
+        float bracket = max(abs(max(corner.x,corner.y)-radius),
+                            .45*radius-min(corner.x,corner.y));
+        float r = length(p);
+        float ready = smoothstep(.72,1.,arm);
+        float halo = fill(bracket-2.15);
+        float core = fill(r-.78*radius);
+        float sphere = fill(r-radius*mix(.32,.54,ready));
+        vec3 face = mix(ink,growth,fill(bracket-1.08));
+        face = mix(face,mix(growth,white,fill(r-.31*radius)),sphere);
+        return vec4(face,max(halo,core)*Detail.x);
     }
     float pulse = Frame.z*(.5+.5*sin(Frame.x*4. + Detail.y));
     float ready = smoothstep(.72,1.,arm);
@@ -184,6 +208,10 @@ vec4 feedback(vec2 p) {
     float r = length(p);
     float moving = mix(.38,t,Frame.z);
     float alpha = 1.-smoothstep(.17,1.,t);
+    if (event > 6.5) {
+        float spokes = stroke(abs(abs(p.x)-abs(p.y))*.707,.86);
+        return vec4(event > 7.5 ? ember : white,spokes*stroke(r-2.-10.*moving,2.)*alpha);
+    }
     if (event > 5.5) {
         // Losing a ball points back up from the drain, rather than flashing the chat.
         float up = stroke(abs(p.x)*.68 - p.y - 6.*moving,.93)*fill(abs(p.x)-5.);
@@ -200,6 +228,69 @@ vec4 feedback(vec2 p) {
     float fleck = stroke(ray,.79)*stroke(r-2.5-travel*moving,1.7-.85*t);
     return vec4(event > 2.5 ? ember : mix(white,gold,t),fleck*alpha);
 }
+vec4 asteroid(vec2 p) {
+    float radius = Shape.y, fuse = Shape.z;
+    vec2 axis = Detail.xy;
+    vec2 q = vec2(dot(p,axis),dot(p,vec2(-axis.y,axis.x)));
+    vec2 skew = vec2(.84*q.x+.54*q.y,.84*q.y-.54*q.x);
+    // Plane cuts stay close to the physical circle. The seed orients both the
+    // exposed facets and their inclusions, but lighting stays above the field.
+    float r = length(p);
+    float cut = max(max(q.x,-q.x-.06*radius),abs(q.y)-.035*radius);
+    cut = max(cut,max(abs(skew.x)-.09*radius,abs(skew.y)-.04*radius));
+    float d = max(r-radius,cut-.89*radius);
+    float facet = step(abs(skew.x),abs(skew.y))*.11 -
+                  step(0.,q.x+.28*q.y)*.13 + step(.53*radius,cut)*.11;
+    float light = clamp(.48-dot(p/radius,vec2(.26,.39))+facet,0.,1.);
+    vec3 stone = mix(vec3(.09,.095,.17),vec3(.48,.54,.67),light);
+    float crater = min(hex(q-vec2(-.29,-.20)*radius)-.24*radius,
+                       hex(skew-vec2(.39,.21)*radius)-.16*radius);
+    stone = mix(stone,ink,fill(crater)*.84);
+    stone = mix(stone,vec3(.74,.80,.85),stroke(crater-.55,.36)*.38);
+    float crack = abs(q.x + .54*abs(q.y-.16*radius) - .29*radius);
+    crack = min(crack,max(abs(q.y+.21*q.x)-.1,-q.x));
+    stone = mix(stone,ink,stroke(crack,.62)*.83);
+    vec3 rim = mix(vec3(.45,.53,.69),white,light*.67);
+    float alpha = fill(d);
+    vec3 color = mix(ink,mix(stone,rim,stroke(d+1.25,.56)),fill(d+.8));
+    color = mix(color,white,Shape.w*.62);
+    if (fuse > 0.) {
+        float heat = 1.-fuse;
+        float line = stroke(crack,.48+heat*1.12);
+        float glow = (1.-smoothstep(0.,radius*.48,crack))*(.45+.35*heat);
+        color = mix(color,ember,glow);
+        color = mix(color,mix(gold,white,heat),line);
+        // This is a fuse gauge, not a decorative pulse. Keep it in Reduced Motion.
+        if (r > radius) {
+            float turn = fract(atan(p.x,-p.y)*.15915494+1.);
+            float arc = stroke(r-radius-2.25,.91);
+            color = mix(ink,mix(ember,gold,step(turn,fuse)),arc);
+            alpha = max(alpha,stroke(r-radius-2.25,1.68)*mix(.35,1.,step(turn,fuse)));
+        }
+    }
+    return vec4(color,alpha);
+}
+vec4 detonation(vec2 p) {
+    float t = Shape.y, radius = Shape.z;
+    float r = length(p);
+    float spread = 1.-(1.-t)*(1.-t)*(1.-t);
+    float distanceOut = mix(1.,spread,Frame.z)*radius;
+    float rim = stroke(r-distanceOut,1.35-.76*t);
+    float inner = stroke(r-.81*distanceOut,.65);
+    vec3 heat = mix(gold,ember,t);
+    float debris = 0.;
+    if (Frame.z > .5) {
+        // Small angular shards radiate out of the rock, distinct from closed pickups.
+        vec2 v = abs(p);
+        float spoke = min(abs(v.x-v.y)*.707,min(v.x,v.y));
+        float radiusNow = (mod(step(v.x,v.y)+step(0.,p.x),2.)*.19+.53)*distanceOut;
+        debris = fill(spoke+.42*abs(r-radiusNow)-2.4*(1.-t));
+    }
+    float flash = Frame.z*(1.-smoothstep(.0,.32,t))*fill(r-11.);
+    vec3 color = mix(heat,white,max(rim*.73,flash));
+    float a = max(max(rim,.36*inner),max(debris,flash));
+    return vec4(color,a*(1.-smoothstep(.12,1.,t)));
+}
 void main() {
     vec2 p = Box.xy;
     vec4 outColor;
@@ -208,6 +299,8 @@ void main() {
     else if (Shape.x < 2.5) outColor = prize(p);
     else if (Shape.x < 3.5) outColor = scorch(p);
     else if (Shape.x < 4.5) outColor = feedback(p);
+    else if (Shape.x > 6.5) outColor = detonation(p);
+    else if (Shape.x > 5.5) outColor = asteroid(p);
     else {
         float d = length(p);
         outColor = vec4(mix(ink,ballInk(Shape.y),fill(d-1.25)),fill(d-2.15)*Shape.z);
@@ -216,7 +309,7 @@ void main() {
 }
 )glsl";
 
-enum class Layer { Paddle, Ball, Token, Damage, Event, Guide };
+enum class Layer { Paddle, Ball, Token, Damage, Event, Guide, Asteroid, Detonation };
 using Vec4 = std::array<float, 4>;
 
 class BreakoutGpu final : public RenderExtension {
@@ -297,11 +390,11 @@ Point direction(const BreakoutBall &ball) {
     return {ball.velocity.x / speed, ball.velocity.y / speed};
 }
 void orb(Batch &batch, const BreakoutBall &ball, bool trail) {
-    const auto heading = direction(ball);
-    const int base = ball.kind == BallKind::Heavy ? 2 : 1;
-    batch.add(around(ball.position, ball.radius + (trail ? 20.f : 5.f)), Layer::Ball,
+    const auto heading = trail ? direction(ball) : Point{};
+    const int base = (ball.kind == BallKind::Heavy ? 2 : 1) + int(ball.grown);
+    batch.add(around(ball.position, ball.radius + (trail ? 24.f : 5.f)), Layer::Ball,
               float(ball.kind), ball.radius, float(ball.damage - base),
-              {heading.x, heading.y, float(ball.ignites), float(trail)});
+              {heading.x, heading.y, float(ball.ignites), float(ball.grown)});
 }
 } // namespace
 
@@ -354,6 +447,11 @@ void BreakoutNode::draw(RenderBackend &backend, const CustomDrawContext &context
         batch.add(part.bounds, Layer::Damage, damage, part.burn, flash,
                   {float(part.id % 37), 0, 0, 0});
     }
+    for (const auto &rock : scene.asteroids) {
+        const float angle = float(rock.id % 1024) * 2.3999632f;
+        batch.add(around(rock.position, rock.radius + 5), Layer::Asteroid, rock.radius, rock.fuse,
+                  reduced_ ? 0.f : rock.flash, {std::cos(angle), std::sin(angle), 0, 0});
+    }
     const auto &paddle = scene.paddle;
     batch.add({paddle.x - 1, paddle.y - 1, paddle.width + 2, paddle.height + 2}, Layer::Paddle,
               float(ball_));
@@ -375,14 +473,19 @@ void BreakoutNode::draw(RenderBackend &backend, const CustomDrawContext &context
             orb(batch, *serve, false);
     }
     for (const auto &event : scene.events) {
+        const float progress = float(event.age / Breakout::eventLifetimeSeconds);
+        if (event.kind == BreakoutEventKind::Explosion) {
+            batch.add(around(event.position, event.radius + 2), Layer::Detonation, progress,
+                      event.radius);
+            continue;
+        }
         if (reduced_ && event.kind != BreakoutEventKind::Collect &&
             event.kind != BreakoutEventKind::Lost && event.kind != BreakoutEventKind::Split)
             continue;
         auto point = event.position;
         if (event.kind == BreakoutEventKind::Lost)
             point.y = context.height - 11;
-        batch.add(around(point, 23), Layer::Event, float(event.kind),
-                  float(event.age / Breakout::eventLifetimeSeconds), float(event.token));
+        batch.add(around(point, 23), Layer::Event, float(event.kind), progress, float(event.token));
     }
     for (const auto &token : scene.tokens) {
         const float arm = std::min(1.f, float(token.age / Breakout::tokenArmSeconds));

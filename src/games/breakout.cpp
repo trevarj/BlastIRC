@@ -47,6 +47,7 @@ struct Impact {
     float t = std::numeric_limits<float>::infinity(), push = separation;
     Point normal{};
     std::size_t group = std::numeric_limits<std::size_t>::max();
+    std::size_t asteroid = std::numeric_limits<std::size_t>::max();
     bool paddle = false;
 };
 void candidate(Impact &best, float t, Point normal, Point delta, float push = separation) {
@@ -103,11 +104,34 @@ Impact sweep(Point origin, Point delta, float radius, Rect r) {
     }
     return best;
 }
-bool crosses(Point start, Point delta, Point center, float radius) {
+float crossing(Point start, Point delta, Point center, float radius) {
     const Point relative{start.x - center.x, start.y - center.y};
-    const float a = dot(delta, delta);
-    const float t = a > 0 ? std::clamp(-dot(relative, delta) / a, 0.f, 1.f) : 0.f;
-    return dot(add(relative, scale(delta, t)), add(relative, scale(delta, t))) <= radius * radius;
+    const float c = dot(relative, relative) - radius * radius;
+    if (c <= 0)
+        return 0;
+    const float a = dot(delta, delta), b = dot(relative, delta), d = b * b - a * c;
+    if (a <= 0 || b >= 0 || d < 0)
+        return std::numeric_limits<float>::infinity();
+    const float t = (-b - std::sqrt(d)) / a;
+    return t >= 0 && t <= 1 ? t : std::numeric_limits<float>::infinity();
+}
+bool overlaps(Rect rect, Point center, float radius) {
+    const float dx = center.x - std::clamp(center.x, rect.x, rect.x + rect.width);
+    const float dy = center.y - std::clamp(center.y, rect.y, rect.y + rect.height);
+    return dx * dx + dy * dy < radius * radius;
+}
+Impact sweepCircle(Point origin, Point delta, float radius, Point center, float otherRadius) {
+    const Point offset{origin.x - center.x, origin.y - center.y};
+    const float distance = length(offset), combined = radius + otherRadius;
+    Impact result;
+    if (distance < combined)
+        candidate(result, 0, unit(offset), delta, combined - distance + separation);
+    else {
+        const float t = crossing(origin, delta, center, combined);
+        if (std::isfinite(t))
+            candidate(result, t, unit(add(offset, scale(delta, t))), delta);
+    }
+    return result;
 }
 } // namespace
 
@@ -117,6 +141,7 @@ struct Breakout::Impl {
         Rect bounds{};
         int health = 0, maximum = 0, burn = 0, elapsed = 0, flash = 0;
         bool spread = false;
+        std::uint64_t lastBlast = 0;
     };
     float width, height;
     Rect paddle{};
@@ -127,6 +152,9 @@ struct Breakout::Impl {
     std::vector<BreakoutBall> balls;
     std::vector<BreakoutToken> tokens;
     std::vector<BreakoutEvent> events;
+    std::vector<BreakoutAsteroid> asteroids;
+    std::uint64_t nextAsteroidId = 1, blastSerial = 0;
+    std::size_t asteroidWave = 0;
 
     Impl(float w, float h, std::span<const BreakoutElement> input)
         : width(std::max(24.f, w)), height(std::max(32.f, h)) {
@@ -136,6 +164,7 @@ struct Breakout::Impl {
         balls.reserve(ballCapacity);
         tokens.reserve(tokenCapacity);
         events.reserve(eventCapacity);
+        asteroids.reserve(asteroidCapacity);
         std::unordered_map<std::uint64_t, std::size_t> index;
         index.reserve(std::min(input.size(), elementCapacity));
         for (const auto &item : input) {
@@ -172,12 +201,52 @@ struct Breakout::Impl {
         paddle.height = 8;
         paddle.x = (width - paddle.width) * .5f;
         paddle.y = height - 18;
+        spawnAsteroids();
+    }
+    std::size_t spawnAsteroids() {
+        constexpr std::array<float, 8> columns{.3f, .7f, .18f, .82f, .39f, .61f, .1f, .9f};
+        constexpr std::array<float, 10> rows{.48f, .27f, .65f, .13f, .37f,
+                                             .57f, .2f,  .7f,  .33f, .54f};
+        constexpr std::size_t candidates = columns.size() * rows.size();
+        std::size_t added = 0;
+        for (std::size_t n = 0;
+             n < candidates && added < asteroidWaveSize && asteroids.size() < asteroidCapacity;
+             ++n) {
+            const auto candidate = (n + asteroidWave * 13) % candidates;
+            const Point position{width * columns[candidate % columns.size()],
+                                 height * rows[candidate / columns.size()]};
+            const float radius = 10.f + float(mix(nextAsteroidId) % 3);
+            if (position.x < radius + 2 || position.x > width - radius - 2 ||
+                position.y < radius + 2 || position.y > height - radius - 22 ||
+                std::abs(position.x - width * .5f) < radius + 9 ||
+                overlaps(paddle, position, radius + 8))
+                continue;
+            bool blocked = false;
+            for (std::size_t i = 0; i < elements.size() && !blocked; ++i)
+                blocked =
+                    groups[owners[i]].health && overlaps(elements[i].bounds, position, radius + 6);
+            for (const auto &rock : asteroids)
+                blocked |= length({position.x - rock.position.x, position.y - rock.position.y}) <
+                           radius + rock.radius + 8;
+            for (const auto &ball : balls)
+                blocked |= length({position.x - ball.position.x, position.y - ball.position.y}) <
+                           radius + ball.radius + 8;
+            for (const auto &token : tokens)
+                blocked |= length({position.x - token.position.x, position.y - token.position.y}) <
+                           radius + token.radius + 8;
+            if (!blocked) {
+                asteroids.push_back({nextAsteroidId++, position, radius});
+                ++added;
+            }
+        }
+        ++asteroidWave;
+        return added;
     }
     void event(BreakoutEventKind kind, Point at,
-               BreakoutTokenKind token = BreakoutTokenKind::Damage) {
+               BreakoutTokenKind token = BreakoutTokenKind::Damage, float radius = 0) {
         if (events.size() == eventCapacity)
             events.erase(events.begin());
-        events.push_back({at, 0, kind, token});
+        events.push_back({at, 0, kind, token, radius});
     }
     void refresh() {
         for (std::size_t i = 0; i < elements.size(); ++i) {
@@ -208,7 +277,7 @@ struct Breakout::Impl {
         group.burn = 0;
         event(BreakoutEventKind::Destroy, at);
         if (tokens.size() < tokenCapacity) {
-            const auto kind = static_cast<BreakoutTokenKind>(mix(group.id) % 3);
+            const auto kind = static_cast<BreakoutTokenKind>(mix(group.id) % 4);
             tokens.push_back({{std::clamp(at.x, 7.f, width - 7), std::clamp(at.y, 7.f, height - 7)},
                               6,
                               0,
@@ -233,39 +302,112 @@ struct Breakout::Impl {
             }
         }
     }
-    void collect(BreakoutBall &ball, Point from, Point delta) {
-        for (std::size_t i = 0; i < tokens.size();) {
-            const auto token = tokens[i];
-            if (token.age < tokenArmSeconds ||
-                !crosses(from, delta, token.position, ball.radius + token.radius)) {
-                ++i;
-                continue;
-            }
-            tokens.erase(tokens.begin() + i);
-            event(BreakoutEventKind::Collect, token.position, token.kind);
-            if (token.kind == BreakoutTokenKind::Damage) {
-                const int base = ball.kind == BallKind::Heavy ? 2 : 1;
-                ball.damage = std::min(ball.damage + 1, base + 2);
-            } else if (token.kind == BreakoutTokenKind::Ignite) {
-                ball.ignites = true;
-            } else if (balls.size() < ballCapacity) {
-                auto next = ball;
-                const float angle = .62f, c = std::cos(angle), s = std::sin(angle);
-                next.velocity = {ball.velocity.x * c - ball.velocity.y * s,
-                                 ball.velocity.x * s + ball.velocity.y * c};
-                next.position = add(ball.position, scale(unit(next.velocity), ball.radius * 2 + 1));
-                next.position.x = std::clamp(next.position.x, next.radius, width - next.radius);
-                next.position.y = std::clamp(next.position.y, next.radius, height - next.radius);
-                balls.push_back(next);
-                event(BreakoutEventKind::Split, token.position, token.kind);
+    void explode(std::size_t index) {
+        const Point center = asteroids[index].position;
+        asteroids.erase(asteroids.begin() + index);
+        event(BreakoutEventKind::Explosion, center, BreakoutTokenKind::Damage, asteroidBlastRadius);
+        const auto serial = ++blastSerial;
+        for (std::size_t i = 0; i < elements.size(); ++i) {
+            auto &group = groups[owners[i]];
+            if (group.health && group.lastBlast != serial &&
+                overlaps(elements[i].bounds, center, asteroidBlastRadius)) {
+                group.lastBlast = serial;
+                const auto bounds = elements[i].bounds;
+                damage(owners[i], 2,
+                       {std::clamp(center.x, bounds.x, bounds.x + bounds.width),
+                        std::clamp(center.y, bounds.y, bounds.y + bounds.height)});
             }
         }
+    }
+    bool fits(Point position, float radius) const {
+        if (position.x < radius || position.x > width - radius || position.y < radius ||
+            position.y > height - radius || overlaps(paddle, position, radius))
+            return false;
+        for (std::size_t i = 0; i < elements.size(); ++i)
+            if (groups[owners[i]].health && overlaps(elements[i].bounds, position, radius))
+                return false;
+        for (const auto &rock : asteroids)
+            if (length({position.x - rock.position.x, position.y - rock.position.y}) <
+                radius + rock.radius)
+                return false;
+        return true;
+    }
+    bool clearPath(Point from, Point to, float radius) const {
+        const Point delta{to.x - from.x, to.y - from.y};
+        if (std::isfinite(sweep(from, delta, radius, paddle).t))
+            return false;
+        for (std::size_t i = 0; i < elements.size(); ++i)
+            if (groups[owners[i]].health &&
+                std::isfinite(sweep(from, delta, radius, elements[i].bounds).t))
+                return false;
+        for (const auto &rock : asteroids)
+            if (std::isfinite(sweepCircle(from, delta, radius, rock.position, rock.radius).t))
+                return false;
+        return true;
+    }
+    bool grow(BreakoutBall &ball) {
+        if (ball.grown)
+            return true;
+        const float radius = ball.radius * growScale;
+        Point position = ball.position;
+        bool found = fits(position, radius);
+        constexpr std::array<Point, 8> directions{Point{0, -1},
+                                                  Point{-1, 0},
+                                                  Point{1, 0},
+                                                  Point{0, 1},
+                                                  Point{-.7071f, -.7071f},
+                                                  Point{.7071f, -.7071f},
+                                                  Point{-.7071f, .7071f},
+                                                  Point{.7071f, .7071f}};
+        for (int ring = 1; !found && ring <= 8; ++ring)
+            for (const auto direction : directions) {
+                const auto next = add(ball.position, scale(direction, float(ring * 4)));
+                if (fits(next, radius) && clearPath(ball.position, next, ball.radius)) {
+                    position = next;
+                    found = true;
+                    break;
+                }
+            }
+        if (!found)
+            return false;
+        ball.position = position;
+        ball.radius = radius;
+        ball.grown = true;
+        ++ball.damage;
+        return true;
+    }
+    bool collect(BreakoutBall &ball, std::size_t index) {
+        const auto token = tokens[index];
+        if (token.kind == BreakoutTokenKind::Grow && !grow(ball))
+            return false;
+        tokens.erase(tokens.begin() + index);
+        event(BreakoutEventKind::Collect, token.position, token.kind);
+        if (token.kind == BreakoutTokenKind::Damage) {
+            const int base = ball.kind == BallKind::Heavy ? 2 : 1;
+            ball.damage = std::min(ball.damage + 1, base + 2 + int(ball.grown));
+        } else if (token.kind == BreakoutTokenKind::Ignite) {
+            ball.ignites = true;
+        } else if (token.kind == BreakoutTokenKind::Split && balls.size() < ballCapacity) {
+            auto next = ball;
+            const float angle = .62f, c = std::cos(angle), s = std::sin(angle);
+            next.velocity = {ball.velocity.x * c - ball.velocity.y * s,
+                             ball.velocity.x * s + ball.velocity.y * c};
+            next.position = add(ball.position, scale(unit(next.velocity), ball.radius * 2 + 1));
+            next.position.x = std::clamp(next.position.x, next.radius, width - next.radius);
+            next.position.y = std::clamp(next.position.y, next.radius, height - next.radius);
+            if (!fits(next.position, next.radius))
+                next.position = ball.position;
+            balls.push_back(next);
+            event(BreakoutEventKind::Split, token.position, token.kind);
+        }
+        return true;
     }
     void moveBall(std::size_t index) {
         auto &ball = balls[index];
         float remaining = float(stepSeconds);
-        std::array<std::size_t, 12> hitGroups{};
-        std::size_t hitCount = 0;
+        std::array<std::size_t, 12> hitGroups{}, ignoredTokens{};
+        std::array<std::uint64_t, 12> hitAsteroids{};
+        std::size_t hitCount = 0, ignoredCount = 0, asteroidHits = 0;
         for (int impact = 0; impact < 12 && remaining > 1e-6f; ++impact) {
             const Point delta = scale(ball.velocity, remaining);
             Impact best;
@@ -302,10 +444,46 @@ struct Breakout::Impl {
                     best.group = group;
                 }
             }
+            for (std::size_t i = 0; i < asteroids.size(); ++i) {
+                const auto &rock = asteroids[i];
+                if (std::find(hitAsteroids.begin(), hitAsteroids.begin() + asteroidHits, rock.id) !=
+                    hitAsteroids.begin() + asteroidHits)
+                    continue;
+                auto next =
+                    sweepCircle(ball.position, delta, ball.radius, rock.position, rock.radius);
+                if (next.t < best.t) {
+                    best = next;
+                    best.asteroid = i;
+                }
+            }
+            auto pickup = tokens.size();
+            float pickupTime = std::min(best.t, 1.f) + 1e-6f;
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                if (tokens[i].age < tokenArmSeconds ||
+                    std::find(ignoredTokens.begin(), ignoredTokens.begin() + ignoredCount, i) !=
+                        ignoredTokens.begin() + ignoredCount)
+                    continue;
+                const float t = crossing(ball.position, delta, tokens[i].position,
+                                         ball.radius + tokens[i].radius);
+                if (t <= 1 && t < pickupTime) {
+                    pickup = i;
+                    pickupTime = t;
+                }
+            }
+            if (pickup != tokens.size()) {
+                ball.position = add(ball.position, scale(delta, pickupTime));
+                remaining *= 1 - pickupTime;
+                if (collect(ball, pickup)) {
+                    for (std::size_t i = 0; i < ignoredCount; ++i)
+                        if (ignoredTokens[i] > pickup)
+                            --ignoredTokens[i];
+                } else {
+                    ignoredTokens[ignoredCount++] = pickup;
+                }
+                continue;
+            }
             const float t = std::min(best.t, 1.f);
-            const Point segment = scale(delta, t);
-            collect(ball, ball.position, segment);
-            ball.position = add(ball.position, segment);
+            ball.position = add(ball.position, scale(delta, t));
             if (!std::isfinite(best.t))
                 break;
             if (best.group != std::numeric_limits<std::size_t>::max()) {
@@ -314,6 +492,19 @@ struct Breakout::Impl {
                 damage(best.group, ball.damage, ball.position);
                 if (ball.ignites)
                     ignite(best.group, ball.position, true);
+            } else if (best.asteroid != std::numeric_limits<std::size_t>::max()) {
+                auto &rock = asteroids[best.asteroid];
+                hitAsteroids[asteroidHits++] = rock.id;
+                rock.flash = 1;
+                event(BreakoutEventKind::AsteroidHit, rock.position);
+                if (ball.ignites) {
+                    if (!rock.fuse) {
+                        rock.fuse = 1;
+                        event(BreakoutEventKind::AsteroidPrime, rock.position);
+                    }
+                } else if (ball.kind == BallKind::Heavy) {
+                    explode(best.asteroid);
+                }
             } else if (best.paddle) {
                 event(BreakoutEventKind::Impact, ball.position);
             }
@@ -339,6 +530,18 @@ struct Breakout::Impl {
             effect.age += float(stepSeconds);
         std::erase_if(events,
                       [](const auto &effect) { return effect.age >= eventLifetimeSeconds; });
+        for (std::size_t i = 0; i < asteroids.size();) {
+            auto &rock = asteroids[i];
+            rock.flash = std::max(0.f, rock.flash - float(stepSeconds / flashSeconds));
+            if (rock.fuse > 0) {
+                rock.fuse = std::max(0.f, rock.fuse - float(stepSeconds / asteroidFuseSeconds));
+                if (rock.fuse == 0) {
+                    explode(i);
+                    continue;
+                }
+            }
+            ++i;
+        }
         for (std::size_t i = 0; i < groups.size(); ++i) {
             auto &group = groups[i];
             if (group.flash)
@@ -375,7 +578,7 @@ Breakout::Breakout(Breakout &&) noexcept = default;
 Breakout &Breakout::operator=(Breakout &&) noexcept = default;
 BreakoutScene Breakout::scene() const {
     const auto &s = *impl_;
-    return {s.paddle, s.elements, s.balls, s.tokens, s.events};
+    return {s.paddle, s.elements, s.balls, s.tokens, s.events, s.asteroids};
 }
 void Breakout::setPaddle(float centerX) {
     if (std::isfinite(centerX))
@@ -404,6 +607,7 @@ bool Breakout::serve(BallKind kind, Point target) {
     impl_->event(BreakoutEventKind::Serve, ball->position);
     return true;
 }
+std::size_t Breakout::spawnAsteroids() { return impl_->spawnAsteroids(); }
 bool Breakout::advance(double seconds) {
     auto &s = *impl_;
     if (!active() || !std::isfinite(seconds) || seconds <= 0)
@@ -424,7 +628,9 @@ bool Breakout::active() const {
     const auto &s = *impl_;
     return !s.balls.empty() || !s.tokens.empty() || !s.events.empty() ||
            std::ranges::any_of(s.groups,
-                               [](const auto &group) { return group.burn || group.flash; });
+                               [](const auto &group) { return group.burn || group.flash; }) ||
+           std::ranges::any_of(s.asteroids,
+                               [](const auto &rock) { return rock.fuse > 0 || rock.flash > 0; });
 }
 void Breakout::reset() {
     auto &s = *impl_;
@@ -432,13 +638,19 @@ void Breakout::reset() {
     s.balls.clear();
     s.tokens.clear();
     s.events.clear();
+    s.asteroids.clear();
+    s.nextAsteroidId = 1;
+    s.blastSerial = 0;
+    s.asteroidWave = 0;
     for (auto &group : s.groups) {
         group.health = group.maximum;
         group.burn = group.elapsed = group.flash = 0;
         group.spread = false;
+        group.lastBlast = 0;
     }
     s.refresh();
     s.paddle.x = (s.width - s.paddle.width) * .5f;
+    s.spawnAsteroids();
 }
 
 } // namespace blast::games

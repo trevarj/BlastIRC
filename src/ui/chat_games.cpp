@@ -585,16 +585,36 @@ struct FurnaceSurface::Impl {
     BreakoutNode *breakoutPaint = nullptr;
     FurnaceArtNode *art = nullptr;
     std::array<Button *, breakoutNames.size()> ballButtons{};
+    Button *asteroidButton = nullptr;
     Label *breakoutHud = nullptr;
     struct BreakoutHud {
-        enum class Cue { Ready, Aiming, Running, Full, Cleared, Lost, Damage, Ignite, Split };
+        enum class Cue {
+            Ready,
+            Aiming,
+            Running,
+            Full,
+            Cleared,
+            Lost,
+            Damage,
+            Ignite,
+            Split,
+            Grow,
+            Added,
+            NoRoom,
+            RockCap,
+            HotRock,
+            Burst
+        };
         Cue cue = Cue::Ready;
-        std::size_t balls = 0, left = 0;
+        std::size_t balls = 0, left = 0, rocks = 0;
         bool pad = false;
         bool operator==(const BreakoutHud &) const = default;
     };
     std::optional<BreakoutHud> breakoutStatus;
-    bool mouseServe = false, serveKey = false, resetKey = false, shortBreakoutHud = false;
+    std::optional<BreakoutHud::Cue> asteroidNotice;
+    double asteroidNoticeUntil = 0;
+    bool mouseServe = false, serveKey = false, resetKey = false, asteroidKey = false,
+         shortBreakoutHud = false;
     float serveAngle = 0;
     Button *back = nullptr, *clear = nullptr, *restart = nullptr;
     Button *previousTools = nullptr, *nextTools = nullptr;
@@ -774,7 +794,7 @@ struct FurnaceSurface::Impl {
         });
         field->setOnFocusLoss([this] {
             if (breakout()) {
-                left = right = serveKey = resetKey = mouseServe = false;
+                left = right = serveKey = resetKey = asteroidKey = mouseServe = false;
                 updateBreakoutHud();
             }
             if (tankInput == TankInput::Keyboard) {
@@ -923,6 +943,10 @@ struct FurnaceSurface::Impl {
             item->inputArea()->setTabFocusKey(std::string("blast-breakout:") + breakoutNames[i]);
             ballButtons[i] = item;
         }
+        asteroidButton = button("Asteroids", [this] { spawnBreakoutAsteroids(); });
+        asteroidButton->setGlyph("meteor");
+        asteroidButton->setFontSize(11);
+        asteroidButton->inputArea()->setTabFocusKey("blast-breakout:asteroids");
         for (std::size_t i = 0; i < tankCategories.size(); ++i) {
             auto *tab = button(tankCategories[i].name, [this, i] { chooseTank(lastTools[i]); });
             tab->setPadding(1, 5);
@@ -1486,6 +1510,7 @@ struct FurnaceSurface::Impl {
         next.pad = showPadHints;
         next.balls = scene.balls.size();
         next.left = breakoutDamage.size() - std::size_t(std::ranges::count(breakoutDamage, true));
+        next.rocks = scene.asteroids.size();
         if (mouseServe)
             next.cue = C::Aiming;
         else if (next.balls == games::Breakout::ballCapacity)
@@ -1494,6 +1519,9 @@ struct FurnaceSurface::Impl {
             next.cue = C::Cleared;
         else if (next.balls)
             next.cue = C::Running;
+        if (!mouseServe &&
+            std::ranges::any_of(scene.asteroids, [](const auto &rock) { return rock.fuse > 0; }))
+            next.cue = C::HotRock;
         for (auto event = scene.events.rbegin(); !mouseServe && event != scene.events.rend();
              ++event) {
             if (event->kind == games::BreakoutEventKind::Collect) {
@@ -1507,7 +1535,14 @@ struct FurnaceSurface::Impl {
                 case games::BreakoutTokenKind::Split:
                     next.cue = C::Split;
                     break;
+                case games::BreakoutTokenKind::Grow:
+                    next.cue = C::Grow;
+                    break;
                 }
+                break;
+            }
+            if (event->kind == games::BreakoutEventKind::Explosion) {
+                next.cue = C::Burst;
                 break;
             }
             if (event->kind == games::BreakoutEventKind::Lost && !next.balls) {
@@ -1515,8 +1550,23 @@ struct FurnaceSurface::Impl {
                 break;
             }
         }
+        if (asteroidNotice && (next.cue == C::Ready || next.cue == C::Running ||
+                               next.cue == C::Full || next.cue == C::Cleared))
+            next.cue = *asteroidNotice;
         if (!force && next == breakoutStatus)
             return;
+        const auto waveLimit = [](C cue) -> std::string_view {
+            return cue == C::NoRoom    ? " · No open space"
+                   : cue == C::RockCap ? " · Limit reached"
+                                       : "";
+        };
+        if (!breakoutStatus || breakoutStatus->rocks != next.rocks ||
+            waveLimit(breakoutStatus->cue) != waveLimit(next.cue)) {
+            asteroidButton->setTooltip(
+                "Spawn asteroids (M or gamepad Y) · " + std::to_string(next.rocks) + "/" +
+                std::to_string(games::Breakout::asteroidCapacity) + " in play" +
+                std::string(waveLimit(next.cue)) + " · Spark bounces, Core bursts, Ember primes");
+        }
         breakoutStatus = next;
         std::string caption;
         switch (next.cue) {
@@ -1549,6 +1599,24 @@ struct FurnaceSurface::Impl {
             break;
         case C::Split:
             caption = shortBreakoutHud ? "Split" : "Split collected";
+            break;
+        case C::Grow:
+            caption = shortBreakoutHud ? "Grow!" : "Grow collected · bigger and stronger";
+            break;
+        case C::Added:
+            caption = shortBreakoutHud ? "Rocks added" : "Asteroids added";
+            break;
+        case C::NoRoom:
+            caption = shortBreakoutHud ? "No space" : "No room for more asteroids";
+            break;
+        case C::RockCap:
+            caption = shortBreakoutHud ? "Rock limit" : "Asteroid limit reached";
+            break;
+        case C::HotRock:
+            caption = shortBreakoutHud ? "Primed!" : "Asteroid primed";
+            break;
+        case C::Burst:
+            caption = shortBreakoutHud ? "Blast!" : "Asteroid exploded";
             break;
         }
         breakoutHud->setText(caption);
@@ -1589,8 +1657,19 @@ struct FurnaceSurface::Impl {
         else
             updateBreakoutHud();
     }
+    void spawnBreakoutAsteroids() {
+        auto *game = breakout();
+        using C = BreakoutHud::Cue;
+        const auto count = game->scene().asteroids.size();
+        asteroidNotice = game->spawnAsteroids()                       ? C::Added
+                         : count == games::Breakout::asteroidCapacity ? C::RockCap
+                                                                      : C::NoRoom;
+        asteroidNoticeUntil = last + 1.15;
+        drawBreakout();
+    }
     void resetBreakout() {
         mouseServe = false;
+        asteroidNotice.reset();
         serveAngle = 0;
         session->breakoutTime = 0;
         breakout()->reset();
@@ -1633,6 +1712,11 @@ struct FurnaceSurface::Impl {
                 resetBreakout();
             resetKey = key.pressed;
             break;
+        case XKB_KEY_m:
+            if (key.pressed && !asteroidKey)
+                spawnBreakoutAsteroids();
+            asteroidKey = key.pressed;
+            break;
         default:
             return false;
         }
@@ -1640,7 +1724,8 @@ struct FurnaceSurface::Impl {
     }
     void releaseInput() {
         cancelTankInput();
-        mouseServe = serveKey = resetKey = false;
+        mouseServe = serveKey = resetKey = asteroidKey = false;
+        asteroidNotice.reset();
         keyboardUse = false;
         pumpKeysHeld.fill(false);
         tankKeysHeld.fill(false);
@@ -2090,6 +2175,8 @@ struct FurnaceSurface::Impl {
             }
             if (action)
                 serveBreakout();
+            if (pad.button(SDL_GAMEPAD_BUTTON_NORTH))
+                spawnBreakoutAsteroids();
             if (pad.button(SDL_GAMEPAD_BUTTON_START))
                 resetBreakout();
         } else if (auto *run = climb()) {
@@ -2681,10 +2768,15 @@ void FurnaceSurface::attach(const Model &model, Node *hudHost) {
     v.freezeTank->setVisible(aquarium);
     v.stepTank->setVisible(aquarium);
     v.restart->setVisible(!aquarium);
+    for (auto *button : {v.back, v.restart}) {
+        button->setPadding(2, 7);
+        button->setFontSize(12);
+    }
     v.restart->setTooltip(breakout ? "Restore the Breakout board (R)"
                                    : "Restart this Fuse Climb course (R)");
     v.breakoutPaint->setVisible(breakout);
     v.breakoutHud->setVisible(breakout);
+    v.asteroidButton->setVisible(breakout);
     v.breakoutStatus.reset();
     for (auto *ball : v.ballButtons)
         ball->setVisible(breakout);
@@ -2886,8 +2978,13 @@ void FurnaceSurface::sync(double now, bool quiet) {
         }
         if (game->active())
             v.session->breakoutTime += float(dt);
+        const bool cueExpired = v.asteroidNotice && now >= v.asteroidNoticeUntil;
+        if (cueExpired)
+            v.asteroidNotice.reset();
         if (game->advance(dt) || changedMotion)
             v.drawBreakout();
+        else if (cueExpired)
+            v.updateBreakoutHud();
     } else if (auto *aquarium = v.tank()) {
         const auto at = v.toolPoint(v.tankInput);
         bool repaint = changedMotion;
@@ -3113,29 +3210,43 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     if (actionGame()) {
         const auto *host = v.hud->parent();
         const auto hudWidth = host->width(), hudHeight = host == this ? 30.f : host->height();
-        const auto y = (hudHeight - 27) * .5f;
         v.hud->setPosition(0, host == this ? std::max(0.f, h - hudHeight) : 0);
         v.hud->setSize(hudWidth, hudHeight);
         v.back->setText(hudWidth < 235 ? "Back" : "Back to chat");
+        if (v.breakout()) {
+            const bool tight = hudWidth < 235;
+            for (auto *button : {v.back, v.restart}) {
+                button->setPadding(2, tight ? 3 : 7);
+                button->setFontSize(tight ? 11 : 12);
+            }
+        }
         const auto back = buttonWidth(*v.back), reset = buttonWidth(*v.restart);
         const auto resetX = hudWidth - back - reset - 12;
+        constexpr float inset = 4, badge = 20;
+        const float room = std::max(1.f, resetX - inset - 5);
+        const bool breakoutBelow = v.breakout() && room < 162 && hudHeight >= 44;
+        const auto y = (hudHeight - (breakoutBelow ? 44 : 27)) * .5f;
         v.back->arrange(renderer, {resetX + reset + 6, y, back, 27});
         v.restart->arrange(renderer, {resetX, y, reset, 27});
         v.title->setVisible(false);
-        constexpr float inset = 4, badge = 20;
-        const float room = std::max(1.f, resetX - inset - 5);
         if (v.breakout()) {
-            const bool iconsOnly = room < 230;
+            const bool iconsOnly = room < 275;
             float x = inset;
-            const float iconWidth = std::clamp((room - 4) / 3.f, 19.f, 27.f);
-            for (std::size_t i = 0; i < v.ballButtons.size(); ++i) {
-                auto &ball = *v.ballButtons[i];
-                ball.setText(iconsOnly ? "" : breakoutNames[i]);
-                const float button = iconsOnly ? iconWidth : buttonWidth(ball);
-                ball.arrange(renderer, {x, y, button, 27});
-                x += button + 2;
-            }
-            const float labelWidth = resetX - x - 5;
+            constexpr float gap = 2;
+            const auto count = v.ballButtons.size() + 1;
+            const float iconWidth = std::clamp((room - (count - 1) * gap) / count, 1.f, 27.f);
+            const auto placeBreakoutButton = [&](Button &button, const char *name) {
+                button.setText(iconsOnly ? "" : name);
+                button.setPadding(1, iconsOnly ? 1 : 4);
+                button.setGlyphSize(iconsOnly ? 12 : 13);
+                const float seat = iconsOnly ? iconWidth : buttonWidth(button);
+                button.arrange(renderer, {x, y, seat, 27});
+                x += seat + gap;
+            };
+            for (std::size_t i = 0; i < v.ballButtons.size(); ++i)
+                placeBreakoutButton(*v.ballButtons[i], breakoutNames[i]);
+            placeBreakoutButton(*v.asteroidButton, "Asteroids");
+            const float labelWidth = breakoutBelow ? hudWidth - 2 * inset : resetX - x - 5;
             v.breakoutHud->setFontFamily(themeUiFont().family);
             v.breakoutHud->setFontSize(11);
             v.breakoutHud->setColor(themeForegroundColor("on_surface"));
@@ -3145,7 +3256,8 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
                 v.updateBreakoutHud(true);
             if (v.breakoutHud->visible()) {
                 v.breakoutHud->setMaxWidth(labelWidth);
-                v.breakoutHud->arrange(renderer, {x, y + 6, labelWidth, 16});
+                v.breakoutHud->arrange(renderer, {breakoutBelow ? inset : x,
+                                                  y + (breakoutBelow ? 28 : 6), labelWidth, 16});
             }
             v.field->layout(renderer);
             return;

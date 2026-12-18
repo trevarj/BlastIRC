@@ -12710,8 +12710,34 @@ void breakoutNativeCheck(Renderer &renderer) {
            ink->paintExclusion()->width <= 18.1f);
     assert(game.handleKey({.sym = XKB_KEY_r, .pressed = true}));
     assert(!ink->paintExclusion());
+    auto *rocks = areaWithKey(*game.controls(), "blast-breakout:asteroids");
+    assert(rocks && visible(*rocks));
+    click(input, *rocks);
+    assert(visibleLabelContaining(*game.controls(), "Rocks added"));
+    for (int repeat = 0; repeat < 8; ++repeat)
+        assert(game.handleKey({.sym = XKB_KEY_m, .pressed = true}));
+    assert(visibleLabelContaining(*game.controls(), "Rocks added"));
+    assert(game.handleKey({.sym = XKB_KEY_m, .pressed = false}));
     assert(game.handleKey({.sym = XKB_KEY_Escape, .pressed = true}));
     assert(restored && !game.playing());
+
+    FurnaceSnapshot narrow;
+    narrow.width = 180;
+    narrow.height = 236;
+    game.setSize(narrow.width, narrow.height);
+    game.open(sessions, model, buffer, FurnaceGame::Breakout, std::move(narrow));
+    game.layout(renderer);
+    auto *reset = visibleLabelContaining(*game.controls(), "Reset");
+    assert(reset && visible(*rocks));
+    Button *resetButton = nullptr;
+    for (auto *parent = reset->parent(); parent && !resetButton; parent = parent->parent())
+        resetButton = dynamic_cast<Button *>(parent);
+    assert(resetButton);
+    float rockX, rockY, resetX, resetY;
+    Node::absolutePosition(rocks, rockX, rockY);
+    Node::absolutePosition(resetButton->inputArea(), resetX, resetY);
+    assert(rocks->width() >= 17);
+    assert(rockX + rocks->width() <= resetX);
     input.setSceneRoot(nullptr);
 }
 

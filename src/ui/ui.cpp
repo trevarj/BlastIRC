@@ -451,7 +451,7 @@ std::string bindingStroke(const InputArea::KeyData &key) {
 }
 namespace {
 bool workspaceCommand(std::string_view name) {
-    if (name == "insert-text")
+    if (name == "insert-text" || (name.starts_with('/') && !furnaceCommand(name.substr(1)).empty()))
         return true;
     const auto command = bindingCommands().find(name);
     return command != bindingCommands().end() &&
@@ -4422,6 +4422,11 @@ void Ui::Impl::runFurnace(FurnaceGame game, std::string_view boundBuffer) {
     }
     if (!boundBuffer.empty() && boundBuffer != pane.pane.buffer)
         return;
+    if (auto *current = pane.transcript->gameSurface();
+        game == FurnaceGame::Aquarium && current && current->playing() && !current->climbing()) {
+        dispatcher->setFocus(current->inputArea());
+        return;
+    }
     pauseFurnace();
     retireSubtreePointerCapture(*pane.transcript);
     if (pane.transcript->startGame(game)) {
@@ -4439,9 +4444,7 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
         const auto route = std::string_view(command).substr(1);
         const auto split = route.find('\n');
         if (const auto local = furnaceCommand(route.substr(0, split)); !local.empty()) {
-            const auto mode = local == "aquarium"    ? FurnaceGame::Aquarium
-                              : local == "glassfall" ? FurnaceGame::Glassfall
-                                                     : FurnaceGame::FuseClimb;
+            const auto mode = local == "aquarium" ? FurnaceGame::Aquarium : FurnaceGame::FuseClimb;
             runFurnace(mode, split == route.npos ? std::string_view{} : route.substr(split + 1));
             return;
         }

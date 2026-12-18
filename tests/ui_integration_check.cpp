@@ -1,5 +1,6 @@
 #include "../src/application.hpp"
 #include "../src/desktop_model.hpp"
+#include "../src/games/aquarium.hpp"
 #include "../src/key_bindings.hpp"
 #include "../src/model.hpp"
 #include "../src/render/graphics.hpp"
@@ -12493,16 +12494,17 @@ void runFurnaceUiCheck() {
     wide.height = 260;
     wide.plates.push_back({{12, 44, 500, 140}, {}, {}, LayoutRect{24, 58, 180, 95}});
     const auto fixtures = glassfallFixtures(wide);
-    games::Glassfall paint(wide.width, wide.height, fixtures);
+    games::Aquarium tank(wide.width, wide.height, 1, 4, fixtures);
+    const auto &paint = tank.materials();
     const auto hasPaint = [&](games::Point at) {
         const auto x = int(at.x / paint.cellWidth()), y = int(at.y / paint.cellHeight());
         return paint.pixels()[std::size_t(y * paint.columns() + x)].a != 0;
     };
     const games::Point photo{114, 100}, gutter{440, 100}, below{114, 170};
     for (const auto p : {photo, gutter, below})
-        paint.stroke(p, p, 6, games::Material::Stone);
+        tank.paint(p, p, 6, games::Material::Stone);
     assert(!hasPaint(photo) && hasPaint(gutter) && hasPaint(below));
-    paint.stroke(gutter, gutter, 6, games::Material::Stone, true);
+    tank.paint(gutter, gutter, 6, games::Material::Stone, true);
     assert(!hasPaint(gutter) && hasPaint(below));
     codecs::installImageDecoder();
     auto model = edgeModel();
@@ -12555,7 +12557,7 @@ void runFurnaceUiCheck() {
     auto *field = areaWithKey(ui.root(), "blast-furnace:field");
     assert(field && dispatcher.focusedArea() == field);
     auto *game = dynamic_cast<FurnaceSurface *>(field->parent());
-    assert(game && game->playing() && visibleLabelContaining(*game, "Sand"));
+    assert(game && game->playing() && visibleLabelContaining(*game, "Pour water"));
     nativeKey(ui, dispatcher, XKB_KEY_8, 0, '8');
     frame();
     assert(visibleLabelContaining(*game, "Steam"));
@@ -12568,14 +12570,15 @@ void runFurnaceUiCheck() {
         assert(!ui.handlePointerButton(BTN_LEFT, false, point[0], point[1]));
         pointerButton(dispatcher, point, BTN_LEFT, false);
     };
-    auto *stone = areaWithKey(*game, "blast-furnace:Stone");
+    auto *stone = areaWithKey(*game, "blast-aquarium:Stone");
     assert(stone);
     const auto palettePoint = pointerPoint(*stone);
     press(palettePoint);
     release(palettePoint);
     frame();
     assert(visibleLabelContaining(*game, "Stone"));
-    auto point = pointerPoint(*field);
+    const auto materialPoint = pointerPoint(*field);
+    auto point = materialPoint;
     assert(dispatcher.inputAreaAt(point[0], point[1]) == field);
     press(point);
     assert(dispatcher.capturedArea() == field);
@@ -12591,6 +12594,36 @@ void runFurnaceUiCheck() {
     nativeKey(ui, dispatcher, XKB_KEY_exclam, 0, '!');
     assert(composer->value().size() == std::string_view(edgeDrafts[0]).size() + 1 &&
            composer->value().find('!') != std::string::npos);
+    const std::string aquarium = "/aquarium\n" + buffer.id;
+    ui.execute(aquarium);
+    frame();
+    assert(game->playing() && visibleLabelContaining(*game, "Stone"));
+    nativeKey(ui, dispatcher, XKB_KEY_m, 0, 'm');
+    frame();
+    press(materialPoint);
+    std::array<float, 2> outside;
+    Node::mapToScene(field, -30, field->height() / 2, outside[0], outside[1]);
+    ui.handlePointerMotion(outside[0], outside[1], false);
+    dispatcher.pointerMotion(outside[0], outside[1], 0);
+    release(outside);
+    frame();
+    assert(visibleLabelContaining(*game, "Could not move here"));
+    nativeKey(ui, dispatcher, XKB_KEY_Escape);
+    frame();
+
+    hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Alt);
+    frame();
+    for (const char ch : std::string_view("glassfall"))
+        hostKey(ui, dispatcher, ch, 0, ch);
+    frame();
+    assert(visibleLabelContaining(ui.root(), "/aquarium · Aquarium Creator") &&
+           !visibleLabelContaining(ui.root(), "/glassfall"));
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    assert(game->playing() && dispatcher.focusedArea() == field &&
+           visibleLabelContaining(*game, "Move"));
+    nativeKey(ui, dispatcher, XKB_KEY_Escape);
+    frame();
 
     model.settings.messageLayouts[buffer.id] = MessageLayout::Irc;
     frame();
@@ -12682,29 +12715,133 @@ void runFurnaceUiCheck() {
     assert(!containsText(containsText, *game, "hidden.invalid"));
     game->pause();
 
-    ui.execute("/aquarium\n" + buffer.id);
+    ui.execute(aquarium);
     updateGame();
     assert(game->playing() && !game->climbing() && dispatcher.focusedArea() == field);
     assert(visibleLabelContaining(*game, "Aquarium Creator") &&
-           visibleLabelContaining(*game, "Pour water"));
+           visibleLabelContaining(*game, "Move"));
     const auto selectAquarium = [&](std::string_view key, std::string_view name) {
         auto *tool = areaWithKey(*game, key);
-        assert(tool && tool->visible());
+        assert(tool && visible(*tool));
         const auto at = pointerPoint(*tool);
         press(at);
         release(at);
         updateGame();
         assert(visibleLabelContaining(*game, name));
     };
+    const float tankY = field->y(), tankHeight = field->height();
+    selectAquarium("blast-aquarium:Decor", "Rock");
+    assert(!visible(*areaWithKey(*game, "blast-aquarium:Fire")));
+    selectAquarium("blast-aquarium:Animals", "Fish");
+    assert(!visible(*areaWithKey(*game, "blast-aquarium:Rock")));
+    selectAquarium("blast-aquarium:Materials", "Stone");
     selectAquarium("blast-aquarium:Drain water", "Drain water");
     nativeKey(ui, dispatcher, XKB_KEY_bracketright, 0, ']');
     updateGame();
-    assert(visibleLabelContaining(*game, "Move") && composer->value() == draft);
+    assert(visibleLabelContaining(*game, "Erase") && field->y() == tankY &&
+           field->height() == tankHeight && composer->value() == draft);
+    nativeKey(ui, dispatcher, XKB_KEY_m, 0, 'm');
+    updateGame();
     const auto tankPoint = pointerPoint(*field);
     press(tankPoint);
     release(tankPoint);
     updateGame();
     assert(visibleLabelContaining(*game, "Grab an animal"));
+
+    const auto at = [&](float x, float y) {
+        std::array<float, 2> point;
+        Node::mapToScene(field, x * field->width(), y * field->height(), point[0], point[1]);
+        return point;
+    };
+    const auto tapField = [&](const std::array<float, 2> &where) {
+        press(where);
+        release(where);
+        updateGame();
+    };
+    selectAquarium("blast-aquarium:Pour water", "Pour water");
+    const auto intake = at(.83f, .985f), outlet = at(.76f, .42f);
+    for (const float y : {.85f, .96f}) {
+        press(at(.60f, y));
+        release(at(.96f, y));
+        frame();
+    }
+    selectAquarium("blast-aquarium:Flow", "Place intake");
+    assert(field->y() == tankY && field->height() == tankHeight);
+    selectAquarium("blast-aquarium:Probe", "Probe");
+    press(intake);
+    frame();
+    assert(visibleLabelContaining(*game, "Depth "));
+    release(intake);
+    press(outlet);
+    frame();
+    assert(visibleLabelContaining(*game, "Dry · no water"));
+    release(outlet);
+    selectAquarium("blast-aquarium:Pump", "Place intake");
+    tapField(intake);
+    assert(visibleLabelContaining(*game, "Place outlet"));
+    tapField(outlet);
+    assert(visibleLabelContaining(*game, "Pump running"));
+    auto *power = areaWithKey(*game, "blast-aquarium:pump-power");
+    assert(power && visible(*power));
+    dispatcher.setFocus(power);
+    nativeKey(ui, dispatcher, XKB_KEY_Return);
+    updateGame();
+    assert(visibleLabelContaining(*game, "Pump paused"));
+    dispatcher.setFocus(field);
+    nativeKey(ui, dispatcher, XKB_KEY_v, 0, 'v');
+    for (int i = 0; i < 10; ++i)
+        updateGame();
+    nativeKey(ui, dispatcher, XKB_KEY_p, 0, 'p');
+    updateGame();
+    assert(visibleLabelContaining(*game, "Intake dry"));
+    nativeKey(ui, dispatcher, XKB_KEY_equal, 0, '=');
+    updateGame();
+    assert(visibleLabelContaining(*game, "3×"));
+
+    selectAquarium("blast-aquarium:Probe", "Probe");
+    assert(!visibleLabelContaining(*game, "Depth "));
+    press(outlet);
+    frame();
+    assert(visibleLabelContaining(*game, "Dry · no water"));
+    ui.handlePointerMotion(intake[0], intake[1], false);
+    dispatcher.pointerMotion(intake[0], intake[1], 0);
+    frame();
+    assert(visibleLabelContaining(*game, "Depth ") && visibleLabelContaining(*game, "Current "));
+    release(intake);
+    frame();
+    assert(!visibleLabelContaining(*game, "Depth ") && !visibleLabelContaining(*game, "Current "));
+    nativeKey(ui, dispatcher, XKB_KEY_Left);
+    assert(ui.handleKey({.sym = XKB_KEY_space, .utf32 = ' ', .pressed = true}));
+    frame();
+    assert(visibleLabelContaining(*game, "Depth "));
+    dispatcher.setFocus(power);
+    frame();
+    assert(!visibleLabelContaining(*game, "Depth "));
+    if (!ui.handleKey({.sym = XKB_KEY_space, .utf32 = ' ', .pressed = false}))
+        dispatcher.keyEvent(XKB_KEY_space, ' ', 0, false);
+    dispatcher.setFocus(field);
+    assert(!visibleLabelContaining(*game, "Depth "));
+
+    selectAquarium("blast-aquarium:Air stone", "Air stone");
+    tapField(intake);
+    tapField(intake);
+    pointerButton(dispatcher, intake, BTN_RIGHT, true);
+    pointerButton(dispatcher, intake, BTN_RIGHT, false);
+    selectAquarium("blast-aquarium:Dye", "Dye");
+    tapField(intake);
+    pointerButton(dispatcher, intake, BTN_RIGHT, true);
+    pointerButton(dispatcher, intake, BTN_RIGHT, false);
+    selectAquarium("blast-aquarium:Probe", "Probe");
+    press(intake);
+    frame();
+    assert(visibleLabelContaining(*game, "Depth "));
+    release(intake);
+    selectAquarium("blast-aquarium:Pump", "Intake dry");
+    auto *unlink = areaWithKey(*game, "blast-aquarium:pump-unlink");
+    assert(unlink && visible(*unlink));
+    click(dispatcher, *unlink);
+    updateGame();
+    assert(visibleLabelContaining(*game, "Place intake"));
     nativeKey(ui, dispatcher, XKB_KEY_Escape);
     updateGame();
     assert(!game->playing() && composer->value() == draft);
@@ -12712,16 +12849,16 @@ void runFurnaceUiCheck() {
     FurnaceSessions compactSessions;
     FurnaceSurface compact([](bool) {});
     constexpr float narrowWidth = 180, fieldHeight = 230;
-    const auto header = FurnaceSurface::barHeight(narrowWidth, FurnaceGame::Glassfall);
+    const auto header = FurnaceSurface::barHeight(narrowWidth, FurnaceGame::Aquarium);
     compact.setSize(narrowWidth, fieldHeight + header);
     FurnaceSnapshot narrowScene;
     narrowScene.width = narrowWidth;
     narrowScene.height = fieldHeight;
-    compact.open(compactSessions, model, buffer, FurnaceGame::Glassfall, std::move(narrowScene));
+    compact.open(compactSessions, model, buffer, FurnaceGame::Aquarium, std::move(narrowScene));
     compact.layout(renderer);
-    auto *tool = visibleLabelContaining(compact, "Sand");
-    auto *back = visibleLabelContaining(compact, "Back to chat");
-    assert(tool && back && !visibleLabelContaining(compact, "Glassfall ·"));
+    auto *tool = visibleLabelContaining(compact, "Pour");
+    auto *back = visibleLabelContaining(compact, "Back");
+    assert(tool && back && !visibleLabelContaining(compact, "Aquarium Creator"));
     float toolX, toolY, backX, backY;
     Node::absolutePosition(tool, toolX, toolY);
     Node::absolutePosition(back, backX, backY);
@@ -12729,6 +12866,37 @@ void runFurnaceUiCheck() {
                                           tool->textAlign(), tool->ellipsize(), false);
     assert(tool->width() >= ink.width && toolX + tool->width() <= backX &&
            backX + back->width() <= narrowWidth);
+    InputDispatcher compactInput;
+    compactInput.setSceneRoot(&compact);
+    auto *next = areaWithKey(compact, "blast-aquarium:next-tools");
+    auto *nextSand = areaWithKey(compact, "blast-aquarium:Sand");
+    assert(next && nextSand && visible(*next) && !visible(*nextSand));
+    click(compactInput, *next);
+    compact.layout(renderer);
+    assert(visible(*nextSand));
+    const auto *move = areaWithKey(compact, "blast-aquarium:Move");
+    assert(move && visible(*move) && move->parent()->x() + move->parent()->width() <= narrowWidth);
+    auto *flow = areaWithKey(compact, "blast-aquarium:Flow");
+    auto *flowPage = areaWithKey(compact, "blast-aquarium:flow-page");
+    assert(flow && flowPage && visible(*flow) &&
+           flow->parent()->x() + flow->parent()->width() <= move->parent()->x());
+    click(compactInput, *flow);
+    compact.layout(renderer);
+    auto *dye = areaWithKey(compact, "blast-aquarium:Dye");
+    auto *rate = areaWithKey(compact, "blast-aquarium:pump-rate");
+    assert(dye && rate && visible(*dye) && !visible(*rate) && visible(*flowPage));
+    assert(dye->parent()->x() + dye->parent()->width() <= flowPage->parent()->x());
+    click(compactInput, *flowPage);
+    compact.layout(renderer);
+    assert(!visible(*dye) && visible(*rate) && visible(*move));
+    click(compactInput, *rate);
+    compact.layout(renderer);
+    const auto *rateLabel = visibleLabelContaining(compact, "3×");
+    assert(rateLabel &&
+           renderer.measureText(rateLabel->text(), rateLabel->fontSize(), rateLabel->font(), 0, 1,
+                                rateLabel->textAlign(), rateLabel->ellipsize(), false)
+                   .width <= rateLabel->width());
+    compactInput.setSceneRoot(nullptr);
 
     FurnaceSnapshot narrowFuse;
     narrowFuse.width = narrowWidth;

@@ -1,6 +1,7 @@
 #pragma once
 
-#include <cstdint>
+#include "../games/chat_games.hpp"
+#include <optional>
 #include <render/scene/custom_draw_node.h>
 
 namespace blast {
@@ -8,18 +9,17 @@ namespace games {
 class Aquarium;
 }
 
-// Both modes borrow their simulation until detached. No transcript or window texture is captured.
+// Borrows the channel's simulation until detached; never samples a transcript or window texture.
 class AquariumNode final : public CustomDrawNode {
   public:
-    void setGrid(const std::uint8_t *rgba, int columns, int rows, LayoutRect dirty);
     void setScene(games::Aquarium *tank, float visualTime, bool reducedMotion);
+    void setProbe(std::optional<games::Point> point);
     void draw(RenderBackend &, const CustomDrawContext &) const override;
 
   private:
     const games::Aquarium *tank_ = nullptr;
-    const std::uint8_t *pixels_ = nullptr;
-    int columns_ = 0, rows_ = 0;
-    mutable LayoutRect dirty_{};
+    std::optional<games::Point> probe_;
+    mutable LayoutRect dirty_{}, flowDirty_{};
     float time_ = 0;
     bool reduced_ = false;
 };

@@ -10,7 +10,7 @@ namespace blast::games {
 namespace {
 constexpr double stepSeconds = 1. / 30.;
 constexpr float pi = 3.14159265358979323846f;
-constexpr std::size_t eventCapacity = 32;
+constexpr std::size_t eventCapacity = 32, wakeCapacity = 64;
 
 bool contains(Rect r, Point p) {
     return p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.y < r.y + r.height;
@@ -27,6 +27,11 @@ float distance2(Point a, Point b) {
 Rect centered(Point p, float w, float h) { return {p.x - w * .5f, p.y - h * .5f, w, h}; }
 bool swimmer(Species species) {
     return species == Species::Fish || species == Species::Predator || species == Species::Turtle;
+}
+bool rigid(SceneryKind kind) { return kind == SceneryKind::Rock || kind == SceneryKind::Driftwood; }
+bool solidMaterial(Material material) {
+    return material == Material::Sand || material == Material::Wood ||
+           material == Material::Stone || material == Material::Ice || material == Material::TNT;
 }
 Point animalSize(Species species) {
     switch (species) {
@@ -66,22 +71,54 @@ struct Aquarium::Impl {
     std::vector<AquariumScenery> scenery;
     std::vector<AquariumFood> food;
     std::vector<AquariumEvent> events;
+    std::vector<AquariumAirStone> airStones;
+    std::vector<AquariumBubble> bubbles;
+    std::vector<AquariumWake> wakes;
+    AquariumPump pump;
+    std::uint64_t tick = 0;
     double accumulator = 0;
     enum class GrabKind { None, Animal, Scenery, Food, Material };
     GrabKind grab = GrabKind::None;
     std::uint64_t grabbed = 0;
     Rect original{};
-    Point offset{}, source{}, destination{};
+    Point offset{}, source{}, destination{}, originalVelocity{};
+    bool originalFalling = false;
 
     Impl(float w, float h, std::uint64_t seed, float cellSize,
          std::span<const GlassfallFixture> fixtures)
         : width(std::max(w, 1.f)), height(std::max(h, 1.f)),
           grid(width, height, fixtures, cellSize), initialRandom(seed ? seed : 1),
           random(initialRandom) {
+        grid.enableFluidDynamics();
         animals.reserve(Aquarium::animalCapacity);
         scenery.reserve(Aquarium::sceneryCapacity);
         food.reserve(Aquarium::foodCapacity);
         events.reserve(eventCapacity);
+        airStones.reserve(Aquarium::airStoneCapacity);
+        bubbles.reserve(Aquarium::bubbleCapacity);
+        wakes.reserve(wakeCapacity);
+    }
+    PumpStatus pumpStatus() const {
+        if (!pump.inlet || !pump.outlet)
+            return PumpStatus::Incomplete;
+        if (!pump.enabled)
+            return PumpStatus::Off;
+        const int ix = int(pump.inlet->x / grid.cellWidth());
+        const int iy = int(pump.inlet->y / grid.cellHeight());
+        const int ox = int(pump.outlet->x / grid.cellWidth());
+        const int oy = int(pump.outlet->y / grid.cellHeight());
+        if (ix == ox && iy == oy)
+            return PumpStatus::SameCell;
+        const auto in = grid.inspect(*pump.inlet);
+        if (in.state == WaterState::Solid)
+            return PumpStatus::IntakeBlocked;
+        if (in.state != WaterState::Wet)
+            return PumpStatus::IntakeDry;
+        const auto out = grid.inspect(*pump.outlet);
+        const auto material = grid.materialAt(*pump.outlet);
+        if (out.state == WaterState::Solid || (material && *material != Material::Water))
+            return PumpStatus::OutletBlocked;
+        return PumpStatus::Running;
     }
     float sample() {
         random ^= random << 13;
@@ -107,15 +144,21 @@ struct Aquarium::Impl {
                 if (grid.obstacle(x, y))
                     return true;
                 const auto p = pixels[y * grid.columns() + x];
-                if (p.a && p.r != std::uint8_t(Material::Water))
+                if (p.a && solidMaterial(static_cast<Material>(p.r)))
                     return true;
             }
         return false;
     }
-    bool clearOfScenery(Rect r, std::uint64_t except = 0) const {
+    bool clearOfScenery(Rect r, std::uint64_t except = 0, bool rigidOnly = true) const {
         return std::ranges::none_of(scenery, [&](const AquariumScenery &item) {
-            return item.id != except && overlaps(item.bounds, r);
+            return item.id != except && (!rigidOnly || rigid(item.kind)) &&
+                   overlaps(item.bounds, r);
         });
+    }
+    void wakeScenery() {
+        for (auto &item : scenery)
+            if (rigid(item.kind) && !(grab == GrabKind::Scenery && grabbed == item.id))
+                item.falling = true;
     }
     bool wet(Point p) const { return grid.materialAt(p) == Material::Water; }
     bool visible(Point from, Point to) const {
@@ -127,8 +170,9 @@ struct Aquarium::Impl {
             const float t = float(i) / steps;
             const Point p{from.x + dx * t, from.y + dy * t};
             if (solid({p.x - .25f, p.y - .25f, .5f, .5f}) ||
-                std::ranges::any_of(
-                    scenery, [&](const AquariumScenery &item) { return contains(item.bounds, p); }))
+                std::ranges::any_of(scenery, [&](const AquariumScenery &item) {
+                    return rigid(item.kind) && contains(item.bounds, p);
+                }))
                 return false;
         }
         return true;
@@ -179,11 +223,92 @@ struct Aquarium::Impl {
     bool step() {
         constexpr float dt = float(stepSeconds);
         bool changed = false;
+        ++tick;
+        if (grab != GrabKind::Material && pumpStatus() == PumpStatus::Running &&
+            tick % (4 - pump.rate) == 0) {
+            const float dx = pump.outlet->x - pump.inlet->x, dy = pump.outlet->y - pump.inlet->y;
+            const float length = std::hypot(dx, dy);
+            const float speed = 5.f + 5.f * pump.rate;
+            changed |= grid.transferWater(*pump.inlet, *pump.outlet,
+                                          {dx / length * speed, dy / length * speed});
+        }
+        for (auto &wake : wakes)
+            wake.age += dt;
+        if (!wakes.empty())
+            changed = true;
+        std::erase_if(wakes, [](const AquariumWake &wake) { return wake.age >= .6f; });
+        if (tick % 8 == 0)
+            for (const auto &stone : airStones)
+                if (stone.enabled && wet(stone.position) &&
+                    bubbles.size() < Aquarium::bubbleCapacity) {
+                    bubbles.push_back({stone.position, 2.f + float(stone.id % 3) * .5f});
+                    grid.disturb(stone.position, {0, -3}, grid.cellWidth() * 2);
+                    changed = true;
+                }
+        for (auto &bubble : bubbles) {
+            const auto probe = grid.inspect(bubble.position);
+            if (probe.state != WaterState::Wet) {
+                bubble.radius = 0;
+                continue;
+            }
+            const Point next{
+                bubble.position.x + std::clamp(probe.velocity.x * .15f, -8.f, 8.f) * dt,
+                bubble.position.y - (20.f - std::clamp(probe.velocity.y * .15f, -6.f, 6.f)) * dt};
+            if (!wet(next))
+                bubble.radius = 0;
+            else
+                bubble.position = next;
+            changed = true;
+        }
+        std::erase_if(bubbles, [](const AquariumBubble &bubble) { return bubble.radius == 0; });
         for (auto &item : events)
             item.age += dt;
         if (!events.empty())
             changed = true;
         std::erase_if(events, [](const AquariumEvent &item) { return item.age >= .8f; });
+        bool sceneryMoved = false;
+        for (auto &item : scenery) {
+            if (!rigid(item.kind) || !item.falling ||
+                (grab == GrabKind::Scenery && grabbed == item.id))
+                continue;
+            const auto &r = item.bounds;
+            const bool inWater = wet({r.x - grid.cellWidth(), r.y + r.height * .5f}) ||
+                                 wet({r.x + r.width + grid.cellWidth(), r.y + r.height * .5f}) ||
+                                 wet({r.x + r.width * .5f, r.y + r.height + grid.cellHeight()});
+            const float gravity = item.kind == SceneryKind::Driftwood && inWater ? 35.f : 160.f;
+            const float maxSpeed = item.kind == SceneryKind::Driftwood && inWater ? 24.f : 120.f;
+            item.velocity.y = std::min(maxSpeed, item.velocity.y + gravity * dt);
+            const float travel = item.velocity.y * dt;
+            auto next = item.bounds;
+            float remaining = travel;
+            while (remaining > .001f) {
+                const float increment = std::min(1.f, remaining);
+                auto candidate = next;
+                candidate.y += increment;
+                if (solid(candidate) || !clearOfScenery(candidate, item.id))
+                    break;
+                next = candidate;
+                remaining -= increment;
+            }
+            if (next.y != item.bounds.y && grid.setPropObstacle(item.id, next)) {
+                item.bounds = next;
+                sceneryMoved = changed = true;
+                if (inWater)
+                    grid.disturb(center(next), {0, std::min(35.f, item.velocity.y * .35f)},
+                                 std::max(next.width, next.height) * 1.5f);
+            } else if (next.y != item.bounds.y) {
+                remaining = travel;
+            }
+            if (remaining > .001f) {
+                if (inWater && item.velocity.y > 12)
+                    grid.disturb(center(item.bounds), {0, std::min(60.f, item.velocity.y * .5f)},
+                                 std::max(item.bounds.width, item.bounds.height) * 2);
+                item.velocity = {};
+                item.falling = false;
+            }
+        }
+        if (sceneryMoved)
+            wakeScenery();
         for (auto &item : food) {
             if (grab == GrabKind::Food && grabbed == item.id)
                 continue;
@@ -284,6 +409,7 @@ struct Aquarium::Impl {
                     }
                 }
             }
+            const auto before = center(animal.bounds);
             auto next = animal.bounds;
             next.x += animal.velocity.x * dt;
             if (animalPosition(animal, next))
@@ -298,6 +424,22 @@ struct Aquarium::Impl {
                 animal.velocity.y = -animal.velocity.y;
             if (std::abs(animal.velocity.x) > .1f)
                 animal.facingRight = animal.velocity.x > 0;
+            if (aquatic && (tick + animal.id * 7) % 15 == 0 &&
+                distance2(before, center(animal.bounds)) > .01f) {
+                const Point tail{animal.facingRight ? animal.bounds.x
+                                                    : animal.bounds.x + animal.bounds.width,
+                                 animal.bounds.y + animal.bounds.height * .5f};
+                const auto probe = grid.inspect(tail);
+                if (probe.state == WaterState::Wet && probe.depth <= animal.bounds.height + 8) {
+                    const float radius = std::max(8.f, animal.bounds.width * .4f);
+                    const Point impulse{-animal.velocity.x * .22f * animal.growth,
+                                        -animal.velocity.y * .22f * animal.growth};
+                    grid.disturb(tail, impulse, radius);
+                    if (wakes.size() == wakeCapacity)
+                        wakes.erase(wakes.begin());
+                    wakes.push_back({tail, animal.velocity, radius, 0});
+                }
+            }
             changed = true;
             if (animal.hunger > .25f) {
                 const float reach = animal.bounds.width * .5f + 3.f;
@@ -349,18 +491,91 @@ Glassfall &Aquarium::materials() { return impl_->grid; }
 const Glassfall &Aquarium::materials() const { return impl_->grid; }
 AquariumScene Aquarium::scene() const {
     const auto &s = *impl_;
-    return {s.animals, s.scenery, s.food, s.events, s.grabbed};
+    auto pump = s.pump;
+    pump.status = s.pumpStatus();
+    return {s.animals, s.scenery,   s.food,    s.events, s.grabbed,
+            pump,      s.airStones, s.bubbles, s.wakes};
 }
 std::size_t Aquarium::pour(Point from, Point to, float radius) {
-    return impl_->grid.pour(from, to, radius, Material::Water);
+    auto &s = *impl_;
+    const auto count = s.grid.pour(from, to, radius, Material::Water);
+    s.grid.disturb(to, {0, 40}, radius * 2);
+    return count;
 }
 std::size_t Aquarium::drain(Point from, Point to, float radius) {
-    return impl_->grid.drain(from, to, radius, Material::Water);
+    auto &s = *impl_;
+    const auto count = s.grid.drain(from, to, radius, Material::Water);
+    if (count) {
+        s.grid.disturb(to, {0, -30}, radius * 2);
+        s.wakeScenery();
+    }
+    return count;
 }
-std::size_t Aquarium::paintSubstrate(Point from, Point to, float radius, Material material) {
-    if (material != Material::Sand && material != Material::Stone && material != Material::Wood)
-        return 0;
-    return impl_->grid.pour(from, to, radius, material);
+void Aquarium::paint(Point from, Point to, float radius, Material material, bool erase) {
+    auto &s = *impl_;
+    s.grid.stroke(from, to, radius, material, erase);
+    if (material == Material::Water || erase)
+        s.grid.disturb(to, {0, erase ? -30.f : 40.f}, radius * 2);
+    s.wakeScenery();
+}
+bool Aquarium::setIntake(Point at) {
+    auto &s = *impl_;
+    if (at.x < 0 || at.y < 0 || at.x >= s.width || at.y >= s.height)
+        return false;
+    const bool complete = s.pump.inlet && s.pump.outlet;
+    s.pump.inlet = at;
+    if (!complete && s.pump.outlet)
+        s.pump.enabled = true;
+    return true;
+}
+bool Aquarium::setOutlet(Point at) {
+    auto &s = *impl_;
+    if (at.x < 0 || at.y < 0 || at.x >= s.width || at.y >= s.height)
+        return false;
+    const bool complete = s.pump.inlet && s.pump.outlet;
+    s.pump.outlet = at;
+    if (!complete && s.pump.inlet)
+        s.pump.enabled = true;
+    return true;
+}
+void Aquarium::togglePump() { impl_->pump.enabled = !impl_->pump.enabled; }
+void Aquarium::reversePump() { std::swap(impl_->pump.inlet, impl_->pump.outlet); }
+void Aquarium::clearPump() { impl_->pump = {}; }
+void Aquarium::cyclePumpRate() { impl_->pump.rate = impl_->pump.rate % 3 + 1; }
+WaterProbe Aquarium::inspect(Point at) const { return impl_->grid.inspect(at); }
+bool Aquarium::addAirStone(Point at) {
+    auto &s = *impl_;
+    if (at.x < 0 || at.y < 0 || at.x >= s.width || at.y >= s.height ||
+        s.airStones.size() >= airStoneCapacity ||
+        std::ranges::any_of(
+            s.airStones,
+            [&](const AquariumAirStone &stone) { return distance2(stone.position, at) < 144.f; }))
+        return false;
+    s.airStones.push_back({s.nextId++, at, true});
+    return true;
+}
+bool Aquarium::toggleAirStone(Point at) {
+    auto &s = *impl_;
+    const auto stone = std::ranges::find_if(s.airStones, [&](const AquariumAirStone &item) {
+        return distance2(item.position, at) < 144.f;
+    });
+    if (stone == s.airStones.end())
+        return false;
+    stone->enabled = !stone->enabled;
+    return true;
+}
+bool Aquarium::removeAirStone(Point at) {
+    auto &s = *impl_;
+    const auto stone = std::ranges::find_if(s.airStones, [&](const AquariumAirStone &item) {
+        return distance2(item.position, at) < 144.f;
+    });
+    if (stone == s.airStones.end())
+        return false;
+    s.airStones.erase(stone);
+    return true;
+}
+void Aquarium::dye(Point from, Point to, float radius, bool erase) {
+    impl_->grid.dye(from, to, radius, erase);
 }
 bool Aquarium::addAnimal(Species species, Point at) {
     auto &s = *impl_;
@@ -386,11 +601,13 @@ bool Aquarium::addScenery(SceneryKind kind, Point at) {
         return false;
     const auto size = scenerySize(kind);
     const auto bounds = centered(at, size.x, size.y);
-    if (s.solid(bounds) || !s.clearOfScenery(bounds) ||
+    if (s.solid(bounds) || !s.clearOfScenery(bounds, 0, false) ||
         std::ranges::any_of(
             s.animals, [&](const AquariumAnimal &item) { return overlaps(bounds, item.bounds); }))
         return false;
-    s.scenery.push_back({s.nextId++, kind, bounds});
+    if (rigid(kind) && !s.grid.setPropObstacle(s.nextId, bounds))
+        return false;
+    s.scenery.push_back({s.nextId++, kind, bounds, {}, rigid(kind)});
     return true;
 }
 bool Aquarium::feed(Point at) {
@@ -418,8 +635,15 @@ bool Aquarium::beginGrab(Point at) {
             }
         return false;
     };
-    if (select(s.animals, Impl::GrabKind::Animal) || select(s.scenery, Impl::GrabKind::Scenery) ||
-        select(s.food, Impl::GrabKind::Food))
+    if (select(s.animals, Impl::GrabKind::Animal))
+        return true;
+    if (select(s.scenery, Impl::GrabKind::Scenery)) {
+        const auto item = std::ranges::find(s.scenery, s.grabbed, &AquariumScenery::id);
+        s.originalVelocity = item->velocity;
+        s.originalFalling = item->falling;
+        return true;
+    }
+    if (select(s.food, Impl::GrabKind::Food))
         return true;
     if (!s.grid.materialAt(at))
         return false;
@@ -446,10 +670,20 @@ bool Aquarium::endGrab() {
             const auto animal = std::ranges::find(s.animals, s.grabbed, &AquariumAnimal::id);
             accepted = animal != s.animals.end() && s.animalPosition(*animal, *r);
         } else if (s.grab == Impl::GrabKind::Scenery) {
-            accepted = !s.solid(*r) && s.clearOfScenery(*r, s.grabbed) &&
+            const auto item = std::ranges::find(s.scenery, s.grabbed, &AquariumScenery::id);
+            accepted = item != s.scenery.end() && !s.solid(*r) &&
+                       s.clearOfScenery(*r, s.grabbed, false) &&
                        std::ranges::none_of(s.animals, [&](const AquariumAnimal &animal) {
                            return overlaps(animal.bounds, *r);
                        });
+            if (accepted && rigid(item->kind))
+                accepted = s.grid.setPropObstacle(item->id, *r);
+            if (item != s.scenery.end()) {
+                item->velocity = accepted ? Point{} : s.originalVelocity;
+                item->falling = accepted ? rigid(item->kind) : s.originalFalling;
+                if (accepted)
+                    s.wakeScenery();
+            }
         } else {
             accepted = !s.solid(*r) && s.clearOfScenery(*r);
         }
@@ -464,6 +698,13 @@ void Aquarium::cancelGrab() {
     auto &s = *impl_;
     if (auto *r = s.grabbedBounds())
         *r = s.original;
+    if (s.grab == Impl::GrabKind::Scenery) {
+        const auto item = std::ranges::find(s.scenery, s.grabbed, &AquariumScenery::id);
+        if (item != s.scenery.end()) {
+            item->velocity = s.originalVelocity;
+            item->falling = s.originalFalling;
+        }
+    }
     s.grab = Impl::GrabKind::None;
     s.grabbed = 0;
 }
@@ -477,16 +718,25 @@ bool Aquarium::advance(double seconds) {
     bool changed = false;
     while (s.accumulator >= stepSeconds) {
         s.accumulator -= stepSeconds;
-        if (s.grab != Impl::GrabKind::Material)
-            changed |= s.grid.advance(stepSeconds);
+        if (s.grab != Impl::GrabKind::Material && s.grid.advance(stepSeconds)) {
+            s.wakeScenery();
+            changed = true;
+        }
         changed |= s.step();
     }
     return changed;
 }
 bool Aquarium::active() const {
     const auto &s = *impl_;
-    if ((s.grid.active() && s.grab != Impl::GrabKind::Material) || !s.events.empty())
+    if ((s.grid.active() && s.grab != Impl::GrabKind::Material) || !s.events.empty() ||
+        !s.wakes.empty() || !s.bubbles.empty() || s.pumpStatus() == PumpStatus::Running)
         return true;
+    for (const auto &stone : s.airStones)
+        if (stone.enabled && s.wet(stone.position))
+            return true;
+    for (const auto &item : s.scenery)
+        if (item.falling && !(s.grab == Impl::GrabKind::Scenery && s.grabbed == item.id))
+            return true;
     for (const auto &animal : s.animals)
         if (!(s.grab == Impl::GrabKind::Animal && s.grabbed == animal.id) &&
             (!swimmer(animal.species) || s.wet(center(animal.bounds))))
@@ -508,6 +758,11 @@ void Aquarium::clear() {
     s.scenery.clear();
     s.food.clear();
     s.events.clear();
+    s.airStones.clear();
+    s.bubbles.clear();
+    s.wakes.clear();
+    s.pump = {};
+    s.tick = 0;
     s.grab = Impl::GrabKind::None;
     s.grabbed = 0;
     s.accumulator = 0;

@@ -19,7 +19,7 @@ struct Model;
 struct Buffer;
 struct Message;
 
-enum class FurnaceGame { Glassfall, FuseClimb, Aquarium };
+enum class FurnaceGame { Aquarium, FuseClimb };
 
 struct FurnaceSource {
     std::string id;
@@ -112,9 +112,7 @@ class FurnaceSessions {
 class FurnaceSurface final : public InputArea {
   public:
     static constexpr float barHeight(float width, FurnaceGame game) {
-        if (game == FurnaceGame::Aquarium)
-            return width < 410 ? 96 : 68;
-        return game == FurnaceGame::Glassfall ? (width < 310 ? 100 : 68) : 0;
+        return game == FurnaceGame::Aquarium ? (width < 600 ? 96 : 68) : 0;
     }
     explicit FurnaceSurface(std::function<void(bool restoreComposer)> leave);
     ~FurnaceSurface() override;

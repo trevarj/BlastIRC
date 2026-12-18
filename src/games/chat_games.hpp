@@ -20,6 +20,12 @@ struct Rect {
 struct Pixel {
     std::uint8_t r = 0, g = 0, b = 0, a = 0;
 };
+enum class WaterState { OutOfBounds, Solid, Dry, Wet };
+struct WaterProbe {
+    WaterState state = WaterState::OutOfBounds;
+    float depth = 0;
+    Point velocity{};
+};
 enum class Material : std::uint8_t {
     Sand = 1,
     Water,
@@ -68,13 +74,16 @@ class Glassfall {
     Glassfall(const Glassfall &) = delete;
     Glassfall &operator=(const Glassfall &) = delete;
 
-    // Row-major RGBA: R is Material, G is age/phase, B is zero; alpha zero is empty.
-    // Chat obstacles are separate.
+    // Row-major RGBA: R is Material, G is age/phase or Water dye, B is scratch; alpha zero is
+    // empty. Chat obstacles are separate.
     int columns() const;
     int rows() const;
     float cellWidth() const;
     float cellHeight() const;
     std::span<const Pixel> pixels() const;
+    // R/G velocity, B depth (255 for dry solids); A is vertical offset, or 0 for an optically
+    // submerged prop.
+    std::span<const Pixel> flow() const;
     std::span<const GlassfallFixtureState> fixtures() const;
     bool obstacle(int column, int row) const;
     // A stroke interpolates both endpoints; erase removes loose material.
@@ -82,7 +91,13 @@ class Glassfall {
     std::size_t pour(Point from, Point to, float radius, Material material);
     std::size_t drain(Point from, Point to, float radius, Material material);
     std::optional<Material> materialAt(Point at) const;
+    WaterProbe inspect(Point at) const;
+    bool transferWater(Point from, Point to, Point impulse);
+    void dye(Point from, Point to, float radius, bool erase = false);
     bool moveMaterial(Point from, Point to, float radius);
+    void enableFluidDynamics();
+    void disturb(Point at, Point impulse, float radius);
+    bool setPropObstacle(std::uint64_t id, Rect bounds);
     void clear();
     // Fixed 30 Hz; returns true when pixels changed. While active() is false the
     // host can stop requesting frames until input changes the simulation.
@@ -90,6 +105,7 @@ class Glassfall {
     bool active() const;
     // Dirty bounds are grid-cell coordinates, empty when no upload is needed.
     Rect takeDirty();
+    Rect takeFlowDirty();
 
   private:
     enum class Brush { Paint, Erase, Pour, Drain };

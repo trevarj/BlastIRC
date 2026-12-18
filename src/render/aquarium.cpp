@@ -4,11 +4,13 @@
 #include <GLES2/gl2.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <core/files/resource_paths.h>
-#include <cstring>
+#include <cstdint>
 #include <render/backend/render_backend.h>
 #include <render/codecs/codecs.h>
 #include <render/core/shader_program.h>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -16,15 +18,15 @@
 
 namespace blast {
 namespace {
-// Grid is a nearest-sampled simulation, never a picture. Art is either the repeating
-// material atlas (rows in Material order) or one transparent, linearly sampled subject.
+// One two-plane texture: sample categorical material IDs at cell centres, solver data
+// continuously. The other sampler holds either the atlas or an individual creature.
 constexpr const char *lagoonShader = R"glsl(
 precision highp float;
 varying vec2 uv;
 uniform sampler2D Grid, Art;
 uniform vec2 Extent, Origin;
 uniform vec4 Field; // logical extent, grid extent
-uniform vec4 Style; // time in seconds, opacity, motion, lagoon
+uniform vec3 Style; // time in seconds, opacity, motion
 uniform vec4 Pose;  // articulation, phase, horizontal flip, selected
 
 vec3 tile(float type, vec2 st) {
@@ -33,77 +35,231 @@ vec3 tile(float type, vec2 st) {
     return texture2D(Art, (cell * 130. + 1. + fract(st) * 128.) / vec2(650., 260.)).rgb;
 }
 float same(float x, float y) { return 1. - step(.002, abs(x - y)); }
+vec4 plane(vec2 p, float layer) {
+    vec2 st = clamp(p, vec2(.5), Field.zw - .5) / Field.zw;
+    return texture2D(Grid, vec2(st.x, (st.y + layer) * .5));
+}
+vec2 current(vec4 flow) { return (flow.rg * 255. - 128.) / 127.; }
+float wet(float id) { return same(id, 2./255.); }
+// A=0 is reserved for submerged prop interiors. Only exact cell-centre samples
+// can distinguish it from real water with a small downward/upward residual.
+float optical(float alpha) { return 1. - step(.5/255., alpha); }
+
+// Render an isocontour of the four adjacent wet samples, not a row of exposed tile
+// edges. Their bilinear gradient is the local surface normal in grid coordinates.
+vec4 water(vec2 grid, vec2 centre, vec2 d, vec4 mask, vec4 dye) {
+    vec4 local = plane(centre, 1.);
+    vec4 flow = plane(grid, 1.);
+    vec2 dir = sign(grid - centre);
+    if (dot(mask, vec4(1.)) < 3.5) {
+        vec4 bridge = vec4(optical(local.a),
+                           optical(plane(centre + vec2(dir.x,0.), 1.).a),
+                           optical(plane(centre + vec2(0.,dir.y), 1.).a),
+                           optical(plane(centre + dir, 1.).a));
+        mask = max(mask, bridge);
+        if (mask.x == 0. && local.b > .999) discard; // dry fixture, not open air
+        // Undo the sentinel's contribution to the filtered displacement only.
+        vec2 weights = mix(bridge.xz, bridge.yw, d.x);
+        flow.a += (128./255.) * mix(weights.x, weights.y, d.y);
+    }
+    vec2 vertical = mix(mask.xz, mask.yw, d.x);
+    float coverage = mix(vertical.x, vertical.y, d.y);
+    if (coverage < .10) discard;
+    vec2 speed = current(flow) * Style.z;
+    vec2 grad = dir *
+                vec2(mix(mask.y-mask.x, mask.w-mask.z, d.y), vertical.y-vertical.x);
+    // G is tracer concentration only on water. Interpolate the transported samples,
+    // bending fine filaments along the local current without inventing any new dye.
+    vec2 sampleAt = clamp(d - dir * speed * .12, 0., 1.);
+    vec2 ink = mix(dye.xz, dye.yw, sampleAt.x);
+    float tracer = sqrt(mix(ink.x, ink.y, sampleAt.y));
+    float residual = (flow.a * 255. - 128.) / 254.;
+    coverage -= grad.y * residual;
+    float edge = smoothstep(.34, .66, coverage);
+    vec2 cellSize = Field.xy / Field.zw;
+    float column = local.b * 255. + grid.y - centre.y + .5;
+    // Keep interpolation against the reserved dry/solid depth out of the optical path.
+    float depth = mask.x * max(0., clamp(flow.b*255. + .5, column-.5, column+.5) -
+                                   residual) * cellSize.y;
+    vec2 p = grid * cellSize;
+    // The water tile stores signed fine slopes and diffuse light, not painted caustics.
+    // Sample at two unrelated scales and angles, advected locally by the solved flow.
+    vec2 light = p - 6.*speed;
+    vec3 wide = tile(2., (light + Style.x*vec2(2.9,-.6)) / vec2(537.,239.)) - .5;
+    vec3 fine = tile(2., (mat2(.84,.54,-.54,.84)*light + Style.x*vec2(-1.3,1.8)) /
+                         vec2(257.,401.)) - .5;
+    vec2 slope = .12*wide.rg + .07*fine.rg + .15*speed;
+    vec3 normal = normalize(vec3(slope - grad * cellSize.y / cellSize, .20));
+    // Air to water, n=1.333: normal incidence reflectance is about 2%. Fresnel
+    // becomes dominant only on the thin grazing-angle surface facing the viewer.
+    float grazing = 1. - normal.z;
+    float fresnel = .02037 + .97963*grazing*grazing*grazing*grazing*grazing;
+    float lip = 1. - smoothstep(.035,.31,abs(coverage-.62));
+    vec3 transmitted = exp(-vec3(.014,.007,.0048) * depth);
+    vec3 rgb = mix(vec3(.016,.16,.28), vec3(.19,.82,.84), transmitted);
+    float lightBand = .19*wide.b + .11*fine.b;
+    rgb += vec3(.39,.89,.95) * transmitted * lightBand;
+    vec3 stain = mix(vec3(.56,.26,.88), vec3(1.,.43,.68), tracer);
+    rgb = mix(rgb, stain, .91*tracer);
+    float facing = max(0., -normal.y);
+    float freeSurface = 1. - smoothstep(.8, 1.6, depth / cellSize.y);
+    float gleam = fresnel * lip * freeSurface * (.45 + 1.8*facing);
+    rgb = mix(rgb, vec3(.85,1.,.99), min(.96, gleam));
+    float opacity = .61 + .17*(1.-transmitted.g) + .27*gleam + .18*tracer;
+    return vec4(clamp(rgb,0.,1.), edge*min(.98,opacity));
+}
+
 vec4 material() {
     vec2 grid = uv * Field.zw;
     vec2 i = min(floor(grid), Field.zw - 1.);
-    vec2 texel = 1. / Field.zw;
-    vec2 at = (i + .5) * texel;
-    vec4 cell = texture2D(Grid, at);
-    if (cell.a == 0.) discard;
-
-    // Reconstruct local coverage rather than bilinearly interpolating material IDs.
-    // A compact drop rounds off, adjacent like cells join without an internal bevel.
-    vec2 f = grid - i, delta = f - .5;
-    vec2 stepUV = sign(delta) * texel;
-    vec4 x = texture2D(Grid, at + vec2(stepUV.x, 0.));
-    vec4 y = texture2D(Grid, at + vec2(0., stepUV.y));
-    vec4 xy = texture2D(Grid, at + stepUV);
+    vec2 at = i + .5;
+    vec4 cell = plane(at, 0.);
+    if (cell.a < .5 && plane(grid, 0.).a < .10 && optical(plane(at, 1.).a) == 0.) discard;
+    vec2 f = grid - i, delta = grid - at;
+    vec2 stepUV = sign(delta);
+    vec4 x = plane(at + vec2(stepUV.x, 0.), 0.);
+    vec4 y = plane(at + vec2(0., stepUV.y), 0.);
+    vec4 xy = plane(at + stepUV, 0.);
     vec2 d = abs(delta);
+    float type = floor(cell.r * 255. + .5);
+    if (type == 2. || cell.a < .5) {
+        vec4 mask = vec4(wet(cell.r), wet(x.r), wet(y.r), wet(xy.r));
+        return water(grid, at, d, mask, mask * vec4(cell.g, x.g, y.g, xy.g));
+    }
+
     float cover = mix(mix(1., x.a, d.x), mix(y.a, xy.a, d.x), d.y);
     float alpha = smoothstep(.44, .64, cover);
     float height = mix(mix(1., same(x.r,cell.r), d.x),
                        mix(same(y.r,cell.r), same(xy.r,cell.r), d.x), d.y);
-    vec4 above = texture2D(Grid, at - vec2(0., texel.y));
+    vec4 above = plane(at - vec2(0., 1.), 0.);
     float exposed = 1. - step(.5, i.y) * same(above.r, cell.r);
     float rim = exposed * (1. - smoothstep(.05, .49, f.y));
-    float type = floor(cell.r * 255. + .5);
     vec2 p = uv * Field.xy;
-    float t = Style.x;
-    vec3 rgb;
-    if (type == 2.) {
-        // Only refract the tank's own light map. The scene and native ink are not inputs.
-        float ripple = sin(p.x*.071 + t*1.6) + .52*sin(p.x*.16 - t*1.9);
-        vec2 drift = vec2(sin(p.y*.058+t), ripple) * 1.7 + vec2(3.*t, -1.2*t);
-        vec3 sun = tile(2., (p + drift) / vec2(219., 131.));
-        float depth = smoothstep(.04, 1., uv.y);
-        vec3 shallow = mix(vec3(.10,.52,.86), vec3(.16,.83,.80), Style.w);
-        vec3 deep = mix(vec3(.05,.19,.53), vec3(.02,.23,.33), Style.w);
-        float shaft = max(0., sin(p.x*.046 + p.y*.02 + t*.21 + .18*ripple));
-        rgb = mix(shallow, deep, depth) + .65*(sun - vec3(.10,.64,.68)) +
-              vec3(.08,.14,.12)*shaft*shaft*(1. - .6*depth);
-        float lip = exposed * (1. - smoothstep(.04, .36, abs(f.y - .20 - .086*ripple)));
-        rgb = mix(rgb, vec3(.79,1.,.98), lip*.88);
-        alpha *= .60 + .20*Style.w + .18*lip;
-    } else {
-        vec2 st = p / 90.;
-        if (type == 3. || type == 8.) st.y += cell.g * 1.75;
-        if (type == 10.) st = p / 48.;
-        rgb = tile(type, st);
-        if (type == 1. || type == 4. || type == 5.) {
-            float wet = same(above.r, 2./255.);
-            rgb *= 1. - .14*wet;
-            rgb += wet * vec3(.03,.10,.11) * rim;
-        } else if (type == 3.) {
-            rgb *= 1.16 - .40*cell.g*5.;
-            alpha *= .87;
-        } else if (type == 6.) {
-            alpha *= .83;
-        } else if (type == 7.) {
-            alpha *= .86;
-        } else if (type == 8.) {
-            alpha *= .58 * (1. - min(.60, cell.g*1.85));
-        } else if (type == 10. && cell.g > 0.) {
-            rgb = mix(rgb, vec3(1.,.94,.53), .64);
-        }
-        rgb *= .60 + .4*height;
-        rgb += rim * vec3(.20,.17,.13);
+    vec2 st = p / 90.;
+    if (type == 3. || type == 8.) st.y += cell.g * 1.75;
+    if (type == 10.) st = p / 48.;
+    vec3 rgb = tile(type, st);
+    if (type == 1. || type == 4. || type == 5.) {
+        float damp = wet(above.r);
+        rgb *= 1. - .14*damp;
+        rgb += damp * vec3(.03,.10,.11) * rim;
+    } else if (type == 3.) {
+        rgb *= 1.16 - .40*cell.g*5.;
+        alpha *= .87;
+    } else if (type == 6.) {
+        alpha *= .83;
+    } else if (type == 7.) {
+        alpha *= .86;
+    } else if (type == 8.) {
+        alpha *= .58 * (1. - min(.60, cell.g*1.85));
+    } else if (type == 10. && cell.g > 0.) {
+        rgb = mix(rgb, vec3(1.,.94,.53), .64);
     }
+    rgb *= .60 + .4*height;
+    rgb += rim * vec3(.20,.17,.13);
     return vec4(clamp(rgb,0.,1.), alpha);
 }
 
 float bubble(vec2 p, float radius) {
     return 1. - smoothstep(.35, 1.12, abs(length(p) - radius));
 }
+// Equipment is drawn in logical pixels, inside the existing scissored field.
+// The pump link is a rotated narrow strip; its basis also locates chat obstacles.
+float stroke(float dist, float width) {
+    return 1. - smoothstep(width-.5, width+.5, abs(dist));
+}
+vec4 instrument() {
+    float part = Pose.x, signal = Pose.y;
+    vec2 axis = Pose.zw, p = (uv - .5) * Extent;
+    vec2 local = uv * Extent;
+    if (part == 10.) local = mat2(axis, vec2(-axis.y,axis.x)) * local;
+    vec2 centre = floor((Origin + local) * Field.zw / Field.xy) + .5;
+    vec4 cell = plane(centre, 0.);
+    if (cell.a < .5 && plane(centre, 1.).b > .999) discard;
+    vec3 navy = vec3(.045,.15,.22), amber = vec3(1.,.74,.31);
+    vec3 mint = vec3(.42,.99,.89), white = vec3(.93,1.,1.);
+    if (part == 10.) { // Pump: bright arrows travel only when actually running.
+        float run = max(0., signal);
+        float s = mod(uv.x*Extent.x - Style.x*run*10., 23.) - 11.5;
+        float edge = abs(p.y);
+        float arrow = stroke(s + edge, .96) * (1.-smoothstep(2.5,3.8,edge));
+        float wire = stroke(edge, .82) * (signal > 0. ? .69 : .38);
+        vec3 hue = signal > 0. ? mix(amber,mint,uv.x) : vec3(.69,.78,.81);
+        return vec4(hue, max(wire, arrow * (signal > 0. ? .95 : .49)));
+    }
+    if (part == 8. || part == 9.) { // Intake grille / directional outlet
+        bool intake = part == 8.;
+        bool fault = signal < -3.;
+        vec3 accent = intake ? amber : mint;
+        if (fault) accent = vec3(1.,.39,.26);
+        float r = length(p);
+        vec3 shell = mix(navy, accent, stroke(r-7.5, 1.28));
+        vec2 q = vec2(dot(p,axis), dot(p,vec2(-axis.y,axis.x)));
+        float mark;
+        if (fault) {
+            mark = max(stroke(p.x,1.1)*stroke(p.y+1.6,2.7), stroke(length(p-vec2(0.,3.)),1.2));
+        } else if (signal < 0.) {
+            mark = stroke(abs(p.x)-2.,.96)*stroke(p.y,3.6);
+        } else if (intake) {
+            mark = max(stroke(p.x,.78),stroke(abs(p.x)-3.,.78))*stroke(r,4.35);
+        } else {
+            mark = max(stroke(q.x+abs(q.y)-3.4,1.27)*stroke(q.y,3.9),
+                       stroke(q.y,.94)*stroke(q.x+1.,3.8));
+        }
+        float lamp = min(abs(signal),3.);
+        vec2 pip = vec2(p.x-clamp(floor(p.x/4.+.5),-1.,1.)*4., p.y-11.);
+        float level = signal > 0. ? 1. : .45;
+        float lit = stroke(length(pip),1.22)*step(p.x,4.*lamp-6.);
+        shell = mix(shell, signal > 0. ? white : accent, mark);
+        shell = mix(shell, mix(navy,accent,lit*level), step(9.4,p.y));
+        float meter = stroke(length(pip),1.9) * (signal != 0. && !fault ? 1. : 0.);
+        return vec4(shell, max(stroke(r,9.7),meter));
+    }
+    if (part == 11.) { // Air stone
+        float d = length(vec2(max(0.,abs(p.x)-6.),p.y));
+        vec3 ceramic = mix(vec3(.17,.37,.45), vec3(.75,.95,.94), clamp(.50-.10*p.y,0.,1.));
+        vec3 shell = mix(navy, ceramic, stroke(d,4.2));
+        float hole = length(vec2(p.x-clamp(floor(p.x/5.+.5),-1.,1.)*5.,p.y));
+        vec3 led = signal > 0. ? mint : (signal < 0. ? amber : navy);
+        shell = mix(shell,navy,stroke(hole,1.9));
+        shell = mix(shell,led,stroke(hole,1.12));
+        return vec4(mix(shell,amber,Pose.z*.45),stroke(d,5.5));
+    }
+    if (part == 12.) { // Solver bubble, not an always-on emitter.
+        if (wet(cell.r) < .5) discard;
+        float rim = bubble(p,signal);
+        float bead = stroke(length(p+signal*vec2(.34,.44)),.77);
+        return vec4(mix(mint,white,bead),max(.71*rim,bead));
+    }
+    if (part == 13.) { // Short paired wake arcs, opening astern.
+        if (wet(cell.r) < .5) discard;
+        vec2 q = vec2(-dot(p,axis),dot(p,vec2(-axis.y,axis.x)));
+        float extent = Extent.x*.46;
+        float t = q.x/extent;
+        float arc = stroke(abs(q.y)-extent*(.09+.18*signal+.33*t*t),.78);
+        return vec4(mint, arc * smoothstep(.0,.26,t) * (1.-smoothstep(.72,1.,t))
+                          * .63 * (1.-smoothstep(.14,1.,signal)));
+    }
+    if (part == 14.) { // Depth to the local free surface.
+        float tick = max(stroke(local.y-1.,.7), stroke(mod(local.y,16.)-8.,.63));
+        float ruler = max(stroke(p.x,.64),tick);
+        return vec4(mix(navy,white,ruler),max(ruler*.83,stroke(p.x,1.4)*.69));
+    }
+    // Held probe: still water gets a ring only. Never suggest a direction in dry air.
+    float ring = stroke(length(p)-6.,1.);
+    float arrow = 0.;
+    if (signal > .1) {
+        vec2 q = vec2(dot(p,axis),dot(p,vec2(-axis.y,axis.x)));
+        float tip = min(30., 12.+signal*.15);
+        float shaft = stroke(q.y,.92)*step(6.,q.x)*step(q.x,tip);
+        arrow = max(shaft,stroke(q.x+abs(q.y)-tip,1.22)*stroke(q.y,3.9));
+    }
+    float halo = stroke(length(p)-6.,2.);
+    float reticle = max(ring,stroke(length(p),1.6));
+    return vec4(mix(navy,signal < 0. ? amber : white,max(reticle,arrow)),
+                max(max(reticle,arrow),.85*halo));
+}
+
 vec4 subject() {
     float phase = Pose.y;
     vec2 q = uv;
@@ -121,8 +277,16 @@ vec4 subject() {
         return vec4(.85,1.,.97, min(1., rings) * (1. - smoothstep(.35, .8, age)));
     }
     vec2 world = Origin + uv * Extent;
-    float wet = same(texture2D(Grid, world / Field.xy).r, 2./255.);
+    vec2 grid = world * Field.zw / Field.xy;
+    vec2 at = floor(grid) + .5;
+    float submerged = max(wet(plane(at, 0.).r), optical(plane(at, 1.).a));
     float motion = Style.z * (1. - Pose.w);
+    vec4 flow = plane(grid, 1.);
+    // Refract the transparent subject inside its own bounds, never the chat behind it.
+    vec2 drift = current(flow) * submerged * motion;
+    vec3 lens = normalize(vec3(.54 * drift, 1.));
+    vec2 bend = refract(vec3(0.,0.,-1.), lens, 1./1.333).xy;
+    q += bend * vec2(Pose.z > .5 ? -1. : 1., 1.) * 7. / Extent;
     if (Pose.x == 1.) {
         float tail = 1. - smoothstep(.02,.68,q.x);
         q.y += motion * .055 * tail * sin(phase*3. + 5.*q.x);
@@ -135,24 +299,43 @@ vec4 subject() {
         q.y += motion * .037 * sin(phase*3. + 17.*q.x) * smoothstep(.48,.85,q.y);
         q.x += motion * .016 * sin(phase*2.) * (1. - q.y);
     } else if (Pose.x == 4.) {
-        q.x += motion * wet * .052 * sin(Style.x*1.16 + phase + q.y*2.) * (1. - q.y);
+        q.x += motion * submerged * (.038 * sin(Style.x*1.16 + phase + q.y*2.) -
+                                      .10 * drift.x) * (1. - q.y);
     }
     if (min(q.x,q.y) < 0. || max(q.x,q.y) > 1.) discard;
     vec4 color = texture2D(Art, q);
-    float caustic = max(0., sin(world.x*.13 + world.y*.23 + Style.x*1.4));
-    color.rgb += vec3(.025,.069,.069) * wet * caustic*caustic;
+    float tint = submerged * min(.16, flow.b * .75);
+    color.rgb = mix(color.rgb, vec3(.1,.62,.70), tint);
     color.rgb = mix(color.rgb, vec3(1.,.94,.65), .36*Pose.w);
     return color;
 }
 void main() {
     vec4 color;
     if (Pose.x < .5) color = material();
+    else if (Pose.x > 7.5) color = instrument();
     else color = subject();
     gl_FragColor = vec4(color.rgb,1.) * (color.a * Style.y);
 }
 )glsl";
 
-enum class Part { Field, Fin, Paddle, Legs, Leaf, Still, Feed, Bubbles };
+enum class Part {
+    Field,
+    Fin,
+    Paddle,
+    Legs,
+    Leaf,
+    Still,
+    Feed,
+    Bubbles,
+    Inlet,
+    Outlet,
+    Link,
+    AirStone,
+    Bubble,
+    Wake,
+    Depth,
+    Probe
+};
 struct Subject {
     const char *file;
     Part part;
@@ -200,7 +383,7 @@ class AquariumGpu final : public RenderExtension {
     std::array<GLuint, subjects.size()> images{};
     int columns = 0, rows = 0;
     std::uint64_t owner = 0;
-    std::vector<std::uint8_t> upload;
+    std::vector<games::Pixel> upload;
 
     void initialize() {
         if (quad)
@@ -225,29 +408,36 @@ class AquariumGpu final : public RenderExtension {
         glGenBuffers(1, &quad);
         glBindBuffer(GL_ARRAY_BUFFER, quad);
         glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
-        newTexture(grid, GL_NEAREST);
+        newTexture(grid, GL_LINEAR);
     }
-    void update(std::uint64_t id, const std::uint8_t *pixels, int w, int h, LayoutRect dirty) {
-        glBindTexture(GL_TEXTURE_2D, grid);
-        if (owner != id || columns != w || rows != h) {
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-            owner = id;
-            columns = w;
-            rows = h;
-        } else if (dirty.width > 0 && dirty.height > 0) {
-            const int x = int(dirty.x), y = int(dirty.y), width = int(dirty.width),
-                      height = int(dirty.height);
-            const auto *data = pixels + (y * w + x) * 4;
-            if (width != w && height > 1) {
-                // GLES2 doesn't expose UNPACK_ROW_LENGTH. Pack only the changed rows.
-                const auto stride = std::size_t(width) * 4;
-                upload.resize(stride * height);
-                for (int row = 0; row < height; ++row)
-                    std::memcpy(upload.data() + row * stride, data + row * w * 4, stride);
-                data = upload.data();
-            }
-            glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    void updatePlane(std::span<const games::Pixel> pixels, LayoutRect dirty, int offset) {
+        if (dirty.width <= 0 || dirty.height <= 0)
+            return;
+        const int x = int(dirty.x), y = int(dirty.y), w = int(dirty.width), h = int(dirty.height);
+        const auto *data = pixels.data() + y * columns + x;
+        if (w != columns && h > 1) {
+            // GLES2 doesn't expose UNPACK_ROW_LENGTH. Reuse scratch space across both planes.
+            upload.resize(w * h);
+            for (int row = 0; row < h; ++row)
+                std::copy_n(data + row * columns, w, upload.data() + row * w);
+            data = upload.data();
         }
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, offset + y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    }
+    void update(std::uint64_t id, const games::Glassfall &fieldGrid, LayoutRect dirty,
+                LayoutRect flowDirty) {
+        glBindTexture(GL_TEXTURE_2D, grid);
+        if (columns != fieldGrid.columns() || rows != fieldGrid.rows()) {
+            columns = fieldGrid.columns();
+            rows = fieldGrid.rows();
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, columns, rows * 2, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                         nullptr);
+            dirty = flowDirty = {0, 0, float(columns), float(rows)};
+        } else if (owner != id)
+            dirty = flowDirty = {0, 0, float(columns), float(rows)};
+        owner = id;
+        updatePlane(fieldGrid.pixels(), dirty, 0);
+        updatePlane(fieldGrid.flow(), flowDirty, rows);
     }
     void destroy() override {
         glDeleteTextures(1, &grid);
@@ -267,36 +457,34 @@ class AquariumGpu final : public RenderExtension {
 };
 } // namespace
 
-void AquariumNode::setGrid(const std::uint8_t *rgba, int columns, int rows, LayoutRect dirty) {
-    tank_ = nullptr;
-    time_ = 0;
-    if (pixels_ != rgba || columns_ != columns || rows_ != rows) {
-        dirty_ = {0, 0, float(columns), float(rows)};
-    } else if (dirty.width > 0 && dirty.height > 0) {
-        if (dirty_.width <= 0)
-            dirty_ = dirty;
-        else {
-            const float x = std::min(dirty_.x, dirty.x), y = std::min(dirty_.y, dirty.y);
-            dirty_ = {x, y, std::max(dirty_.x + dirty_.width, dirty.x + dirty.width) - x,
-                      std::max(dirty_.y + dirty_.height, dirty.y + dirty.height) - y};
-        }
-    } else
+void AquariumNode::setProbe(std::optional<games::Point> point) {
+    if (!point && !probe_)
         return;
-    pixels_ = rgba;
-    columns_ = columns;
-    rows_ = rows;
+    probe_ = point;
     markPaintDirty();
 }
 
 void AquariumNode::setScene(games::Aquarium *tank, float visualTime, bool reducedMotion) {
-    if (!tank) {
-        setGrid(nullptr, 0, 0, {});
-        return;
+    if (tank) {
+        auto &grid = tank->materials();
+        const auto merge = [&](LayoutRect &pending, games::Rect changed) {
+            if (tank_ != tank)
+                pending = {0, 0, float(grid.columns()), float(grid.rows())};
+            else if (changed.width > 0 && changed.height > 0) {
+                if (pending.width <= 0) {
+                    pending = {changed.x, changed.y, changed.width, changed.height};
+                    return;
+                }
+                const float x = std::min(pending.x, changed.x), y = std::min(pending.y, changed.y);
+                pending = {x, y, std::max(pending.x + pending.width, changed.x + changed.width) - x,
+                           std::max(pending.y + pending.height, changed.y + changed.height) - y};
+            }
+        };
+        merge(dirty_, grid.takeDirty());
+        merge(flowDirty_, grid.takeFlowDirty());
     }
-    auto &grid = tank->materials();
-    const auto dirty = grid.takeDirty();
-    setGrid(reinterpret_cast<const std::uint8_t *>(grid.pixels().data()), grid.columns(),
-            grid.rows(), {dirty.x, dirty.y, dirty.width, dirty.height});
+    if (tank_ != tank)
+        probe_.reset();
     tank_ = tank;
     reduced_ = reducedMotion;
     time_ = reducedMotion ? 0 : visualTime;
@@ -304,18 +492,18 @@ void AquariumNode::setScene(games::Aquarium *tank, float visualTime, bool reduce
 }
 
 void AquariumNode::draw(RenderBackend &backend, const CustomDrawContext &context) const {
-    if (!pixels_ || columns_ <= 0 || rows_ <= 0 || context.opacity <= 0)
+    if (!tank_ || context.opacity <= 0)
         return;
     render_detail::GlState saved(true);
     auto &gpu = backend.extension<AquariumGpu>();
     glActiveTexture(GL_TEXTURE0);
     gpu.initialize();
-    gpu.update(renderIdentity(), pixels_, columns_, rows_, dirty_);
-    dirty_ = {};
+    gpu.update(renderIdentity(), tank_->materials(), dirty_, flowDirty_);
+    dirty_ = flowDirty_ = {};
     glUseProgram(gpu.shader.id());
     glUniform2f(gpu.surface, context.surfaceWidth, context.surfaceHeight);
-    glUniform4f(gpu.field, context.width, context.height, float(columns_), float(rows_));
-    glUniform4f(gpu.style, time_, context.opacity, reduced_ ? 0.f : 1.f, tank_ ? 1.f : 0.f);
+    glUniform4f(gpu.field, context.width, context.height, float(gpu.columns), float(gpu.rows));
+    glUniform3f(gpu.style, time_, context.opacity, reduced_ ? 0.f : 1.f);
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -328,18 +516,48 @@ void AquariumNode::draw(RenderBackend &backend, const CustomDrawContext &context
     glUniform2f(gpu.extent, context.width, context.height);
     glUniform4f(gpu.pose, float(Part::Field), 0, 0, 0);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    if (!tank_)
-        return;
 
     const auto scene = tank_->scene();
-    const auto draw = [&](games::Rect b, Part part, float phase, bool flip, bool selected) {
-        const auto transform = context.transform * Mat3::translation(b.x, b.y);
+    const auto draw = [&](games::Rect box, Part part, float phase, float x, float y) {
+        auto transform = context.transform * Mat3::translation(box.x, box.y);
+        if (part == Part::Link)
+            transform = transform * Mat3{{x, y, 0, -y, x, 0, 0, 0, 1}};
         glUniformMatrix3fv(gpu.transform, 1, GL_FALSE, transform.m.data());
-        glUniform2f(gpu.origin, b.x, b.y);
-        glUniform2f(gpu.extent, b.width, b.height);
-        glUniform4f(gpu.pose, float(part), phase, float(flip), float(selected));
+        glUniform2f(gpu.origin, box.x, box.y);
+        glUniform2f(gpu.extent, box.width, box.height);
+        glUniform4f(gpu.pose, float(part), phase, x, y);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     };
+    const auto centred = [](games::Point at, float w, float h) -> games::Rect {
+        return {at.x - w * .5f, at.y - h * .5f, w, h};
+    };
+    const auto &pump = scene.pump;
+    using Status = games::PumpStatus;
+    const auto status = pump.status;
+    const float rate = status == Status::Running ? float(pump.rate) : -float(pump.rate);
+    games::Point direction{1, 0};
+    if (pump.inlet && pump.outlet) {
+        const float dx = pump.outlet->x - pump.inlet->x, dy = pump.outlet->y - pump.inlet->y;
+        const float distance = std::hypot(dx, dy);
+        if (distance > 0) {
+            direction = {dx / distance, dy / distance};
+            draw({pump.inlet->x + 4 * direction.y, pump.inlet->y - 4 * direction.x, distance, 8},
+                 Part::Link, rate, direction.x, direction.y);
+        }
+    }
+    if (!reduced_) {
+        for (const auto &wake : scene.wakes) {
+            const float size = wake.radius * 2;
+            const float speed = std::hypot(wake.direction.x, wake.direction.y);
+            if (speed > 0)
+                draw(centred(wake.position, size, size), Part::Wake, wake.age / .6f,
+                     wake.direction.x / speed, wake.direction.y / speed);
+        }
+        for (const auto &bubble : scene.bubbles) {
+            const float size = 2 * bubble.radius + 3;
+            draw(centred(bubble.position, size, size), Part::Bubble, bubble.radius, 0, 0);
+        }
+    }
     const auto sprite = [&](std::size_t index, const auto &piece, float phase, bool flip) {
         const auto &art = subjects[index];
         bindArt(gpu.images[index], art.file);
@@ -361,6 +579,37 @@ void AquariumNode::draw(RenderBackend &backend, const CustomDrawContext &context
         const auto kind =
             event.kind == games::AquariumEventKind::Predation ? Part::Bubbles : Part::Feed;
         draw({event.position.x - 16, event.position.y - 16, 32, 32}, kind, event.age, false, false);
+    }
+    for (const auto &stone : scene.airStones) {
+        const float state =
+            !stone.enabled                                                            ? 0.f
+            : tank_->materials().materialAt(stone.position) == games::Material::Water ? 1.f
+                                                                                      : -1.f;
+        draw(centred(stone.position, 25, 13), Part::AirStone, state, stone.id == scene.dragging, 0);
+    }
+    if (pump.inlet) {
+        const bool fault = status == Status::IntakeDry || status == Status::IntakeBlocked ||
+                           status == Status::SameCell;
+        draw(centred(*pump.inlet, 24, 28), Part::Inlet,
+             fault          ? -4.f
+             : !pump.outlet ? 0.f
+                            : rate,
+             direction.x, direction.y);
+    }
+    if (pump.outlet) {
+        const bool fault = status == Status::OutletBlocked || status == Status::SameCell;
+        draw(centred(*pump.outlet, 24, 28), Part::Outlet, fault ? -4.f : rate, direction.x,
+             direction.y);
+    }
+    if (probe_) {
+        const auto probe = tank_->inspect(*probe_);
+        const auto v = probe.velocity;
+        const float speed = probe.state == games::WaterState::Wet ? std::hypot(v.x, v.y) : -1.f;
+        const float depth = std::min(probe.depth, probe_->y);
+        if (speed >= 0 && depth > 6)
+            draw({probe_->x - 3.5f, probe_->y - depth, 7, depth - 6}, Part::Depth, 0, 0, 0);
+        draw(centred(*probe_, 66, 66), Part::Probe, speed, speed > 0 ? v.x / speed : 0,
+             speed > 0 ? v.y / speed : 0);
     }
 }
 } // namespace blast

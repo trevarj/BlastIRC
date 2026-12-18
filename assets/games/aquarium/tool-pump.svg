@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="pipe" x2="0" y2="1">
+      <stop stop-color="#b3fff0"/><stop offset="1" stop-color="#219bac"/>
+    </linearGradient>
+  </defs>
+  <g stroke="#113650" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9 33V17Q9 11 15 11H35" fill="none" stroke-width="15"/>
+    <path d="M9 33V17Q9 11 15 11H35" fill="none" stroke="url(#pipe)" stroke-width="9"/>
+    <path d="M29 2 45 11 29 21Z" fill="#8cf5de" stroke-width="2.5"/>
+    <path d="M3 32H16L18 43H1Z" fill="#ffbc51" stroke-width="2.6"/>
+    <path d="M9 36V40M5 36V40M13 36V40" stroke-width="1.7"/>
+    <circle cx="29" cy="30" r="13" fill="#246a7c" stroke-width="3"/>
+    <path d="M29 30Q19 27 23 22Q29 19 29 30Q31 20 36 25Q40 30 29 30Q40 32 35 37Q29 41 29 30Q27 40 22 35Q18 30 29 30Z" fill="#fff0ad" stroke="none"/>
+    <circle cx="29" cy="30" r="3" fill="#ff9446" stroke-width="1.4"/>
+  </g>
+</svg>

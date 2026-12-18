@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -15,6 +16,12 @@ std::size_t count(const Aquarium &tank, Material type) {
 }
 void fill(Aquarium &tank, float width, float height) {
     tank.pour({0, 0}, {width, height}, width + height);
+}
+int flowAmplitude(const Glassfall &grid) {
+    int result = 0;
+    for (const auto p : grid.flow())
+        result = std::max({result, std::abs(int(p.r) - 128), std::abs(int(p.g) - 128)});
+    return result;
 }
 bool same(Rect a, Rect b) {
     return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
@@ -106,8 +113,9 @@ void materialAndFixtures() {
     assert(std::ranges::count_if(dryGap.pixels(), [](Pixel p) { return p.a != 0; }) == dryVolume);
     const GlassfallFixture fixture{{40, 40, 20, 20}, 7, GlassfallSubstrate::Paper};
     Aquarium tank(160, 120, 1, 4, std::span(&fixture, 1));
-    assert(tank.paintSubstrate({90, 90}, {90, 90}, 9, Material::Stone) > 0);
+    tank.paint({90, 90}, {90, 90}, 9, Material::Stone);
     const auto stone = count(tank, Material::Stone);
+    assert(stone > 0);
     const auto added = tank.pour({0, 0}, {160, 120}, 300);
     assert(added == count(tank, Material::Water));
     assert(stone == count(tank, Material::Stone));
@@ -123,13 +131,13 @@ void materialAndFixtures() {
     Aquarium displacement(80, 80);
     displacement.pour({0, 40}, {80, 79}, 22);
     const auto before = count(displacement, Material::Water);
-    const auto sand = displacement.paintSubstrate({40, 40}, {40, 40}, 3, Material::Sand);
-    assert(sand > 0 && count(displacement, Material::Sand) == sand);
+    displacement.paint({40, 40}, {40, 40}, 3, Material::Sand);
+    assert(count(displacement, Material::Sand) > 0);
     assert(count(displacement, Material::Water) == before);
 }
 void grabbing() {
     Aquarium tank(320, 240);
-    fill(tank, 320, 240);
+    tank.pour({0, 140}, {320, 140}, 100);
     assert(tank.addAnimal(Species::Fish, {90, 90}));
     assert(tank.addScenery(SceneryKind::Plant, {200, 80}));
     assert(tank.addScenery(SceneryKind::Rock, {250, 140}));
@@ -179,8 +187,9 @@ void grabbing() {
         return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
     }));
     tank.clear();
-    assert(tank.paintSubstrate({34, 34}, {34, 34}, 9, Material::Sand) > 0);
+    tank.paint({34, 34}, {34, 34}, 9, Material::Sand);
     const auto sand = count(tank, Material::Sand);
+    assert(sand > 0);
     assert(tank.beginGrab({34, 34}));
     tank.dragGrab({110, 110});
     assert(tank.endGrab() && count(tank, Material::Sand) == sand);
@@ -243,6 +252,338 @@ void feedingAndPredation() {
     assert(tank.scene().animals.size() == 2);
     tank.cancelGrab();
 }
+void gravityAndFlow() {
+    Aquarium dry(240, 180);
+    assert(dry.addScenery(SceneryKind::Rock, {80, 30}));
+    assert(dry.addScenery(SceneryKind::Plant, {150, 30}));
+    assert(std::ranges::none_of(dry.materials().flow(), [](Pixel p) { return p.a == 0; }));
+    const auto start = dry.scene().scenery[0].bounds;
+    const auto plant = dry.scene().scenery[1].bounds;
+    frames(dry, 15);
+    assert(dry.scene().scenery[0].bounds.y > start.y);
+    assert(same(dry.scene().scenery[1].bounds, plant));
+    frames(dry, 150);
+    const auto landed = dry.scene().scenery[0];
+    assert(std::abs(landed.bounds.y + landed.bounds.height - 180) < 1.f);
+    assert(!landed.falling && landed.velocity.y == 0);
+    assert(!dry.active());
+    assert(dry.beginGrab(middle(landed.bounds)));
+    dry.dragGrab({80, 40});
+    frames(dry, 20);
+    const auto held = dry.scene().scenery[0].bounds;
+    assert(std::abs(middle(held).y - 40) < 1.f);
+    dry.dragGrab({-20, -20});
+    assert(!dry.endGrab() && same(dry.scene().scenery[0].bounds, landed.bounds));
+    assert(dry.beginGrab(middle(landed.bounds)));
+    dry.dragGrab({80, 40});
+    assert(dry.endGrab());
+    frames(dry, 15);
+    assert(dry.scene().scenery[0].bounds.y > held.y);
+
+    Aquarium stack(240, 180);
+    assert(stack.addScenery(SceneryKind::Rock, {100, 145}));
+    assert(stack.addScenery(SceneryKind::Rock, {100, 40}));
+    frames(stack, 180);
+    const auto low = stack.scene().scenery[0].bounds;
+    const auto high = stack.scene().scenery[1].bounds;
+    assert(std::abs(low.y + low.height - 180) < 1.f);
+    assert(high.y + high.height <= low.y + .1f);
+    assert(low.y - (high.y + high.height) < 1.1f);
+
+    const GlassfallFixture ledge{{48, 120, 72, 4}, 88, GlassfallSubstrate::Card};
+    Aquarium fixture(200, 180, 1, 4, std::span(&ledge, 1));
+    assert(fixture.addScenery(SceneryKind::Rock, {80, 30}));
+    frames(fixture, 150);
+    const auto onLedge = fixture.scene().scenery[0].bounds;
+    assert(std::abs(onLedge.y + onLedge.height - 120) < 1.f);
+
+    Aquarium terrain(200, 180);
+    terrain.paint({40, 140}, {160, 140}, 2, Material::Stone);
+    assert(terrain.addScenery(SceneryKind::Rock, {80, 30}));
+    frames(terrain, 150);
+    const auto onStone = terrain.scene().scenery[0].bounds;
+    assert(onStone.y + onStone.height < 145);
+    terrain.paint({40, 140}, {160, 140}, 3, Material::Stone, true);
+    frames(terrain, 150);
+    assert(std::abs(terrain.scene().scenery[0].bounds.y + terrain.scene().scenery[0].bounds.height -
+                    180) < 1.f);
+
+    Aquarium immersed(160, 160);
+    for (int y = 20; y < 39; ++y)
+        for (int x = 0; x < immersed.materials().columns(); ++x) {
+            const Point cell{(x + .5f) * 4, (y + .5f) * 4};
+            immersed.materials().stroke(cell, cell, 2, Material::Water);
+        }
+    frames(immersed, 2);
+    const auto immersedMass = count(immersed, Material::Water);
+    assert(immersed.addScenery(SceneryKind::Rock, {80, 45}));
+    const auto aboveWater = immersed.scene().scenery[0].bounds;
+    bool rockFlow = false;
+    for (int i = 0; i < 80; ++i) {
+        immersed.advance(1. / 30.);
+        assert(count(immersed, Material::Water) == immersedMass);
+        rockFlow |= std::ranges::any_of(immersed.materials().flow(),
+                                        [](Pixel p) { return p.r != 128 || p.g != 128; });
+    }
+    assert(immersed.scene().scenery[0].bounds.y > aboveWater.y && rockFlow);
+    const auto &immersedGrid = immersed.materials();
+    const auto physical = immersedGrid.pixels();
+    const auto optical = immersedGrid.flow();
+    const int columns = immersedGrid.columns();
+    bool reconstructed = false;
+    for (int y = 0; y < immersedGrid.rows(); ++y)
+        for (int x = 0; x < columns;) {
+            const int index = y * columns + x;
+            if (optical[index].a != 0) {
+                ++x;
+                continue;
+            }
+            const int start = x;
+            while (x < columns && optical[y * columns + x].a == 0) {
+                const int cell = y * columns + x;
+                assert(physical[cell].a == 0);
+                assert(!immersedGrid.obstacle(x, y));
+                if (y + 1 < immersedGrid.rows()) {
+                    const int below = cell + columns;
+                    if ((physical[below].a &&
+                         physical[below].r == static_cast<std::uint8_t>(Material::Water)) ||
+                        optical[below].a == 0)
+                        assert(optical[below].b == std::min(int(optical[cell].b) + 1, 255));
+                }
+                ++x;
+            }
+            assert(start > 0 && x < columns);
+            const auto left = physical[y * columns + start - 1];
+            const auto right = physical[y * columns + x];
+            assert(left.a && left.r == static_cast<std::uint8_t>(Material::Water));
+            assert(right.a && right.r == static_cast<std::uint8_t>(Material::Water));
+            reconstructed = true;
+        }
+    assert(reconstructed);
+
+    Aquarium pool(160, 120);
+    auto &grid = pool.materials();
+    grid.stroke({0, 80}, {160, 80}, 2, Material::Stone);
+    for (int y = 10; y < 20; ++y)
+        for (int x = 0; x < grid.columns(); ++x) {
+            const Point cell{(x + .5f) * 4, (y + .5f) * 4};
+            grid.stroke(cell, cell, 2, Material::Water);
+        }
+    frames(pool, 2);
+    const auto water = count(pool, Material::Water);
+    assert(water > 0);
+    const auto before = std::vector<Pixel>(grid.pixels().begin(), grid.pixels().end());
+    grid.takeFlowDirty();
+    grid.disturb({80, 42}, {70, -55}, 24);
+    assert(grid.takeFlowDirty().width > 0);
+    const int initialAmplitude = flowAmplitude(grid);
+    assert(initialAmplitude > 0);
+    bool advected = false;
+    for (int i = 0; i < 80; ++i) {
+        pool.advance(1. / 30.);
+        assert(count(pool, Material::Water) == water);
+        advected |= !std::equal(before.begin(), before.end(), grid.pixels().begin(),
+                                [](Pixel a, Pixel b) { return a.r == b.r && a.a == b.a; });
+    }
+    assert(advected);
+    assert(std::ranges::any_of(grid.flow(), [](Pixel p) { return p.b > 0 && p.b < 255; }));
+    frames(pool, 300);
+    assert(count(pool, Material::Water) == water);
+    assert(flowAmplitude(grid) < initialAmplitude);
+    for (int i = 0; i < 900 && pool.active(); ++i)
+        pool.advance(1. / 30.);
+    assert(!pool.active());
+    grid.takeFlowDirty();
+    assert(!pool.advance(1. / 30.) && grid.takeFlowDirty().width == 0);
+    pool.clear();
+    assert(!pool.active());
+
+    const GlassfallFixture wall{{76, 0, 8, 120}, 89, GlassfallSubstrate::Card};
+    Aquarium split(160, 120, 1, 4, std::span(&wall, 1));
+    for (int y = 15; y < 30; ++y)
+        for (int x = 0; x < split.materials().columns(); ++x) {
+            const Point cell{(x + .5f) * 4, (y + .5f) * 4};
+            split.materials().stroke(cell, cell, 2, Material::Water);
+        }
+    frames(split, 2);
+    split.materials().disturb({35, 75}, {90, -40}, 25);
+    for (int i = 0; i < 30; ++i)
+        split.advance(1. / 30.);
+    const auto current = split.materials().flow();
+    for (int y = 15; y < split.materials().rows(); ++y)
+        for (int x = 22; x < split.materials().columns(); ++x) {
+            const auto v = current[y * split.materials().columns() + x];
+            assert(v.r == 128 && v.g == 128);
+        }
+    assert(current[19].b == 255 && current[19].a == 128);
+}
+void unifiedMaterials() {
+    const GlassfallFixture fixture{{92, 48, 12, 12}, 90, GlassfallSubstrate::Paper};
+    Aquarium tank(160, 120, 1, 4, std::span(&fixture, 1));
+    tank.paint({94, 50}, {94, 50}, 3, Material::Fire);
+    frames(tank, 25);
+    assert(tank.materials().fixtures()[0].destroyed);
+    tank.clear();
+    assert(!tank.materials().fixtures()[0].destroyed);
+    assert(tank.materials().obstacle(23, 12));
+    tank.paint({78, 54}, {78, 54}, 2, Material::TNT);
+    tank.paint({74, 54}, {74, 54}, 2, Material::Fire);
+    frames(tank, 30);
+    assert(tank.materials().fixtures()[0].destroyed);
+    tank.clear();
+    assert(tank.materials().obstacle(23, 12));
+}
+
+void flowTools() {
+    Aquarium dry(160, 120);
+    assert(dry.inspect({-1, 2}).state == WaterState::OutOfBounds);
+    assert(dry.inspect({20, 20}).state == WaterState::Dry);
+    assert(!dry.setIntake({160, 10}));
+    assert(dry.setIntake({22, 118}) && dry.setOutlet({122, 42}));
+    assert(dry.scene().pump.enabled && dry.scene().pump.status == PumpStatus::IntakeDry);
+    assert(!dry.active() && !dry.advance(1));
+    dry.togglePump();
+    assert(dry.scene().pump.status == PumpStatus::Off);
+    dry.reversePump();
+    assert(dry.scene().pump.inlet->x == 122 && dry.scene().pump.outlet->x == 22);
+    dry.clearPump();
+    assert(dry.scene().pump.status == PumpStatus::Incomplete);
+    assert(dry.setIntake({22, 118}) && dry.setOutlet({122, 42}));
+    dry.materials().stroke({0, 118}, {160, 118}, 2, Material::Water);
+    assert(dry.scene().pump.status == PumpStatus::Running);
+    const auto initialMass = count(dry, Material::Water);
+    for (int i = 0; i < 4 && dry.materials().materialAt({122, 42}) != Material::Water; ++i)
+        frames(dry, 1);
+    assert(dry.materials().materialAt({122, 42}) == Material::Water);
+    assert(count(dry, Material::Water) == initialMass);
+    assert(dry.scene().pump.status == PumpStatus::IntakeDry);
+    dry.clear();
+    assert(dry.addAirStone({80, 100}) && !dry.active());
+    frames(dry, 60);
+    assert(dry.scene().bubbles.empty());
+    assert(dry.toggleAirStone({80, 100}) && dry.removeAirStone({80, 100}));
+
+    Aquarium blocked(80, 80);
+    blocked.materials().stroke({0, 78}, {80, 78}, 2, Material::Water);
+    blocked.materials().stroke({62, 42}, {62, 42}, 2, Material::Stone);
+    assert(blocked.setIntake({22, 78}) && blocked.setOutlet({62, 42}));
+    frames(blocked, 1);
+    assert(blocked.scene().pump.status == PumpStatus::OutletBlocked && !blocked.active());
+    blocked.materials().stroke({62, 42}, {62, 42}, 2, Material::Stone, true);
+    assert(blocked.scene().pump.status == PumpStatus::Running && blocked.active());
+    const auto blockedMass = count(blocked, Material::Water);
+    for (int i = 0; i < 4 && blocked.materials().materialAt({62, 42}) != Material::Water; ++i)
+        frames(blocked, 1);
+    assert(blocked.materials().materialAt({62, 42}) == Material::Water);
+    assert(count(blocked, Material::Water) == blockedMass);
+
+    const GlassfallFixture wall{{76, 0, 8, 120}, 201, GlassfallSubstrate::Card};
+    Aquarium tank(160, 120, 4, 4, std::span(&wall, 1));
+    auto &grid = tank.materials();
+    grid.stroke({0, 0}, {160, 120}, 300, Material::Water);
+    frames(tank, 1);
+    const auto mass = count(tank, Material::Water);
+    const Point inlet{22, 62}, outlet{138, 62};
+    assert(tank.inspect({78, 62}).state == WaterState::Solid);
+    assert(tank.inspect(inlet).state == WaterState::Wet);
+    assert(tank.inspect({22, 62}).depth > tank.inspect({22, 18}).depth);
+    grid.takeDirty();
+    grid.takeFlowDirty();
+    const auto still = tank.inspect(inlet);
+    assert(still.velocity.x == 0 && still.velocity.y == 0);
+    assert(grid.takeDirty().width == 0 && grid.takeFlowDirty().width == 0);
+    assert(tank.setIntake(inlet) && tank.setOutlet(outlet));
+    tank.togglePump();
+    assert(tank.scene().pump.status == PumpStatus::Off);
+    tank.dye(inlet, inlet, 3);
+    grid.disturb(inlet, {45, 0}, 12);
+    frames(tank, 30);
+    for (int y = 0; y < grid.rows(); ++y)
+        for (int x = 21; x < grid.columns(); ++x)
+            assert(grid.pixels()[y * grid.columns() + x].g == 0);
+    tank.dye(inlet, inlet, 3);
+    tank.togglePump();
+    assert(tank.scene().pump.status == PumpStatus::Running);
+    const int outletIndex =
+        int(outlet.y / grid.cellHeight()) * grid.columns() + int(outlet.x / grid.cellWidth());
+    bool delivered = false;
+    for (int i = 0; i < 20 && !delivered; ++i) {
+        frames(tank, 1);
+        assert(count(tank, Material::Water) == mass);
+        delivered = grid.pixels()[outletIndex].g > 0;
+    }
+    assert(delivered && tank.inspect(outlet).velocity.x > 0);
+    tank.cyclePumpRate();
+    assert(tank.scene().pump.rate == 3);
+    tank.reversePump();
+    frames(tank, 1);
+    assert(tank.inspect(inlet).velocity.x < 0);
+    assert(count(tank, Material::Water) == mass);
+    assert(tank.setOutlet({78, 62}));
+    assert(tank.scene().pump.status == PumpStatus::OutletBlocked);
+    tank.clearPump();
+    tank.dye({0, 0}, {160, 120}, 300, true);
+    for (const auto pixel : grid.pixels())
+        assert(pixel.r != std::uint8_t(Material::Water) || !pixel.g);
+    tank.dye(inlet, inlet, 3);
+    tank.drain(inlet, inlet, 3);
+    const int inletIndex =
+        int(inlet.y / grid.cellHeight()) * grid.columns() + int(inlet.x / grid.cellWidth());
+    assert(!grid.pixels()[inletIndex].a && !grid.pixels()[inletIndex].g);
+    tank.clear();
+    assert(tank.scene().pump.status == PumpStatus::Incomplete && !tank.active());
+
+    Aquarium fallingDye(24, 40);
+    fallingDye.materials().stroke({10, 6}, {10, 6}, 2, Material::Water);
+    fallingDye.dye({10, 6}, {10, 6}, 2);
+    frames(fallingDye, 2);
+    assert(!fallingDye.materials().materialAt({10, 6}));
+    assert(std::ranges::any_of(fallingDye.materials().pixels(), [](Pixel p) {
+        return p.r == std::uint8_t(Material::Water) && p.g > 0;
+    }));
+
+    Aquarium faded(24, 24);
+    faded.materials().stroke({10, 22}, {10, 22}, 2, Material::Water);
+    faded.dye({10, 22}, {10, 22}, 2);
+    frames(faded, 800);
+    assert(!faded.active());
+    assert(std::ranges::none_of(faded.materials().pixels(), [](Pixel p) { return p.g != 0; }));
+
+    Aquarium pond(160, 120);
+    pond.materials().stroke({0, 80}, {160, 80}, 40, Material::Water);
+    frames(pond, 1);
+    assert(pond.addAirStone({100, 105}));
+    assert(!pond.addAirStone({101, 105}));
+    frames(pond, 12);
+    assert(!pond.scene().bubbles.empty());
+    const auto bubble = pond.scene().bubbles.front();
+    frames(pond, 6);
+    assert(!pond.scene().bubbles.empty() &&
+           pond.scene().bubbles.front().position.y < bubble.position.y);
+    assert(pond.toggleAirStone({100, 105}));
+    assert(!pond.scene().airStones.front().enabled);
+    assert(pond.removeAirStone({100, 105}) && pond.scene().airStones.empty());
+    pond.clear();
+    pond.materials().stroke({0, 80}, {160, 80}, 40, Material::Water);
+    frames(pond, 1);
+    assert(flowAmplitude(pond.materials()) == 0);
+    assert(pond.addAnimal(Species::Fish, {60, 55}));
+    bool woke = false, flowing = false;
+    for (int i = 0; i < 40; ++i) {
+        frames(pond, 1);
+        woke |= !pond.scene().wakes.empty();
+        flowing |= flowAmplitude(pond.materials()) > 0;
+    }
+    assert(woke && flowing);
+    const auto animal = pond.scene().animals.front();
+    const auto wakeCount = pond.scene().wakes.size();
+    assert(!pond.advance(0));
+    assert(same(animal.bounds, pond.scene().animals.front().bounds) &&
+           wakeCount == pond.scene().wakes.size());
+    pond.clear();
+    assert(pond.scene().airStones.empty() && pond.scene().bubbles.empty() &&
+           pond.scene().wakes.empty() && !pond.active());
+}
 void pausedAndBounds() {
     Aquarium school(240, 180, 2);
     fill(school, 240, 180);
@@ -276,7 +617,11 @@ void pausedAndBounds() {
     assert(tank.scene().animals.empty() && tank.scene().scenery.empty() &&
            tank.scene().food.empty());
     assert(!tank.active());
-    fill(tank, 240, 180);
+    for (int y = 0; y < tank.materials().rows(); ++y)
+        for (int x = 0; x < tank.materials().columns(); ++x) {
+            const Point cell{(x + .5f) * 4, (y + .5f) * 4};
+            tank.materials().stroke(cell, cell, 2, Material::Water);
+        }
     frames(tank, 1);
     assert(!tank.active());
     assert(tank.addAnimal(Species::Fish, {80, 80}));
@@ -299,5 +644,8 @@ int main() {
     materialAndFixtures();
     grabbing();
     feedingAndPredation();
+    gravityAndFlow();
+    unifiedMaterials();
+    flowTools();
     pausedAndBounds();
 }

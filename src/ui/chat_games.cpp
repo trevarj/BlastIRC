@@ -33,14 +33,21 @@
 namespace blast {
 namespace {
 constexpr double arrivalHold = 1.6;
-constexpr std::array materialNames{"Sand", "Water", "Fire",  "Wood", "Stone",
-                                   "Oil",  "Ice",   "Steam", "Lava", "TNT"};
-using Simulation = std::variant<games::Glassfall, games::FuseClimb, games::Aquarium>;
+using Simulation = std::variant<games::Aquarium, games::FuseClimb>;
 enum class TankTool {
     Pour,
     Drain,
-    Move,
+    Erase,
     Sand,
+    Water,
+    Fire,
+    Wood,
+    Stone,
+    Oil,
+    Ice,
+    Steam,
+    Lava,
+    TNT,
     Rock,
     Plant,
     Coral,
@@ -50,7 +57,25 @@ enum class TankTool {
     Crab,
     Hermit,
     Turtle,
-    Feed
+    Feed,
+    Pump,
+    Probe,
+    Aerator,
+    Dye,
+    Move
+};
+enum class TankGroup : std::size_t { Materials, Decor, Animals, Flow };
+enum class PumpAction { Power, Reverse, Rate, Remove };
+constexpr std::size_t toolIndex(TankTool tool) { return std::size_t(tool); }
+struct TankCategory {
+    const char *name;
+    TankTool first, end;
+};
+constexpr std::array tankCategories{
+    TankCategory{"Materials", TankTool::Pour, TankTool::Rock},
+    TankCategory{"Decor", TankTool::Rock, TankTool::Fish},
+    TankCategory{"Animals", TankTool::Fish, TankTool::Pump},
+    TankCategory{"Flow", TankTool::Pump, TankTool::Move},
 };
 struct TankPaletteItem {
     const char *name;
@@ -58,22 +83,61 @@ struct TankPaletteItem {
     const char *hint;
 };
 constexpr std::array tankPalette{
-    TankPaletteItem{"Pour water", "tool-pour", "Pour water · hold and drag"},
-    TankPaletteItem{"Drain water", "tool-drain", "Drain water · hold and drag"},
-    TankPaletteItem{"Move", "tool-move", "Move animals, decor, food, or loose material"},
-    TankPaletteItem{"Sand", "tool-sand", "Pour sand · hold and drag"},
-    TankPaletteItem{"Rock", "rock", "Place a river rock"},
-    TankPaletteItem{"Plant", "plant", "Place a plant"},
-    TankPaletteItem{"Coral", "coral", "Place coral"},
-    TankPaletteItem{"Driftwood", "wood", "Place driftwood"},
-    TankPaletteItem{"Fish", "fish", "Place a schooling fish in the water"},
-    TankPaletteItem{"Predator", "predator", "Place a predator · eats smaller fish and grows"},
-    TankPaletteItem{"Crab", "crab", "Place a crab near the bottom"},
-    TankPaletteItem{"Hermit crab", "hermit", "Place a hermit crab near the bottom"},
-    TankPaletteItem{"Turtle", "turtle", "Place a turtle"},
-    TankPaletteItem{"Feed", "food", "Drop food for animals"},
+    TankPaletteItem{"Pour water", "aquarium/tool-pour", "Pour a wide stream of water"},
+    TankPaletteItem{"Drain water", "aquarium/tool-drain", "Drain water under the brush"},
+    TankPaletteItem{"Erase", "aquarium/tool-erase",
+                    "Erase loose materials · right drag also erases"},
+    TankPaletteItem{"Sand", "material-sand", "Paint sand"},
+    TankPaletteItem{"Water", "material-water", "Paint water with a small brush"},
+    TankPaletteItem{"Fire", "material-fire", "Burn scenery or light TNT"},
+    TankPaletteItem{"Wood", "material-wood", "Paint combustible wood"},
+    TankPaletteItem{"Stone", "material-stone", "Paint solid stone"},
+    TankPaletteItem{"Oil", "material-oil", "Paint oil · floats and burns"},
+    TankPaletteItem{"Ice", "material-ice", "Paint ice · melts near heat"},
+    TankPaletteItem{"Steam", "material-steam", "Paint steam · rises and condenses"},
+    TankPaletteItem{"Lava", "material-lava", "Paint lava · cools on contact with water"},
+    TankPaletteItem{"TNT", "material-tnt", "Place TNT · light with fire or lava"},
+    TankPaletteItem{"Rock", "aquarium/rock", "Drop a river rock · it sinks"},
+    TankPaletteItem{"Plant", "aquarium/plant", "Place an anchored plant"},
+    TankPaletteItem{"Coral", "aquarium/coral", "Place anchored coral"},
+    TankPaletteItem{"Driftwood", "aquarium/wood", "Drop driftwood · sinks slowly in water"},
+    TankPaletteItem{"Fish", "aquarium/fish", "Place a schooling fish in the water"},
+    TankPaletteItem{"Predator", "aquarium/predator",
+                    "Place a predator · eats smaller fish and grows"},
+    TankPaletteItem{"Crab", "aquarium/crab", "Place a crab near the bottom"},
+    TankPaletteItem{"Hermit crab", "aquarium/hermit", "Place a hermit crab near the bottom"},
+    TankPaletteItem{"Turtle", "aquarium/turtle", "Place a turtle"},
+    TankPaletteItem{"Feed", "aquarium/food", "Drop food for animals"},
+    TankPaletteItem{"Pump", "aquarium/tool-pump",
+                    "Place intake, then outlet · P start/pause · V reverse · Delete unlink"},
+    TankPaletteItem{"Probe", "aquarium/tool-probe",
+                    "Hold click, Space, or A in water to inspect depth and current"},
+    TankPaletteItem{"Air stone", "aquarium/tool-air",
+                    "Click to place or toggle · right click or Delete to remove"},
+    TankPaletteItem{"Dye", "aquarium/tool-dye", "Brush dye into water to trace the current"},
+    TankPaletteItem{"Move", "aquarium/tool-move", "Move animals, decor, food, or loose material"},
 };
-static_assert(tankPalette.size() == std::size_t(TankTool::Feed) + 1);
+static_assert(tankPalette.size() == toolIndex(TankTool::Move) + 1);
+std::string_view pumpCaption(const games::AquariumPump &pump, bool compact) {
+    switch (pump.status) {
+    case games::PumpStatus::Incomplete:
+        return pump.inlet ? (compact ? "Set outlet" : "Place outlet")
+                          : (compact ? "Set intake" : "Place intake");
+    case games::PumpStatus::Off:
+        return compact ? "Paused" : "Pump paused";
+    case games::PumpStatus::Running:
+        return compact ? "Running" : "Pump running";
+    case games::PumpStatus::IntakeDry:
+        return "Intake dry";
+    case games::PumpStatus::IntakeBlocked:
+        return compact ? "Inlet solid" : "Intake blocked";
+    case games::PumpStatus::OutletBlocked:
+        return compact ? "Exit blocked" : "Outlet blocked";
+    case games::PumpStatus::SameCell:
+        return compact ? "Move outlet" : "Separate ends";
+    }
+    return {};
+}
 struct LiveRow {
     FurnaceSnapshot scenery;
     LayoutRect seat;
@@ -151,9 +215,6 @@ std::vector<games::GlassfallFixture> glassfallFixtures(const FurnaceSnapshot &sc
 namespace {
 Simulation gameSimulation(FurnaceGame mode, const FurnaceSnapshot &scene,
                           std::span<const games::GlassfallFixture> fixtures) {
-    if (mode == FurnaceGame::Glassfall)
-        return Simulation(std::in_place_type<games::Glassfall>, scene.width, scene.height,
-                          fixtures);
     if (mode == FurnaceGame::Aquarium)
         return Simulation(std::in_place_type<games::Aquarium>, scene.width, scene.height, 1, 4,
                           fixtures);
@@ -198,7 +259,8 @@ struct Pad {
     static constexpr std::array edgeButtons{
         SDL_GAMEPAD_BUTTON_SOUTH,         SDL_GAMEPAD_BUTTON_WEST,
         SDL_GAMEPAD_BUTTON_EAST,          SDL_GAMEPAD_BUTTON_NORTH,
-        SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER};
+        SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+        SDL_GAMEPAD_BUTTON_DPAD_UP,       SDL_GAMEPAD_BUTTON_DPAD_DOWN};
     std::array<bool, edgeButtons.size()> previous{};
     ~Pad() { close(); }
     void open() {
@@ -400,19 +462,43 @@ struct FurnaceSurface::Impl {
     InputArea *receiptArea = nullptr;
     FurnaceArtNode *receiptArt = nullptr;
     InputArea *field = nullptr;
-    Node *scenery = nullptr, *hud = nullptr;
-    AquariumNode *sandPaint = nullptr;
+    Node *sceneryPlates = nullptr, *scenery = nullptr, *hud = nullptr;
+    AquariumNode *tankPaint = nullptr;
     FurnaceArtNode *art = nullptr;
-    Button *back = nullptr, *erase = nullptr, *clear = nullptr, *restart = nullptr;
-    std::array<Button *, materialNames.size()> materialTools{};
-    std::array<FurnaceArtNode *, materialNames.size()> materialIcons{};
+    Button *back = nullptr, *clear = nullptr, *restart = nullptr;
+    Button *previousTools = nullptr, *nextTools = nullptr;
+    Button *flowPage = nullptr;
+    std::array<Button *, 4> pumpButtons{};
+    RectNode *probeCard = nullptr;
+    Label *probeDepth = nullptr, *probeCurrent = nullptr;
+    struct ProbeReading {
+        games::WaterState state;
+        int depth, speed, direction;
+        bool operator==(const ProbeReading &) const = default;
+    };
+    std::optional<ProbeReading> reading;
+    struct PumpControls {
+        games::PumpStatus status;
+        unsigned rate;
+        bool intake, outlet, enabled;
+        bool operator==(const PumpControls &) const = default;
+    };
+    std::optional<PumpControls> pumpHud;
+    std::array<bool, 4> pumpKeysHeld{};
+    std::array<Button *, tankCategories.size()> categoryTabs{};
     std::array<Button *, tankPalette.size()> tankTools{};
     std::array<Image *, tankPalette.size()> tankIcons{};
     TankTool tankTool = TankTool::Pour;
-    enum class TankInput { None, Pointer, Pad };
+    TankGroup tankGroup = TankGroup::Materials;
+    std::array<TankTool, tankCategories.size()> lastTools{TankTool::Pour, TankTool::Rock,
+                                                          TankTool::Fish, TankTool::Pump};
+    std::size_t pageStart = 0, pageCapacity = tankPalette.size();
+    enum class TankInput { None, Pointer, PointerErase, Keyboard, Pad };
     TankInput tankInput = TankInput::None;
-    bool tankBrush = false, tankGrab = false;
-    bool tankIconsLoaded = false;
+    enum class CursorOwner { Pointer, Keyboard, Pad };
+    CursorOwner cursorOwner = CursorOwner::Pointer;
+    bool tankBrush = false, tankGrab = false, keyboardUse = false, showPumpControls = false;
+    std::array<bool, tankPalette.size()> tankIconLoaded{};
     std::string_view tankHint;
     struct Ink {
         Node *holder = nullptr;
@@ -424,7 +510,8 @@ struct FurnaceSurface::Impl {
     std::vector<Ink> ink;
     std::vector<Node *> liveGroups;
     std::unordered_map<std::uint64_t, Node *> avatarNodes;
-    std::vector<Node *> fixtureNodes;
+    std::vector<std::array<Node *, 2>> fixtureNodes;
+    std::vector<unsigned> fixturePaint;
     struct AvatarUpload {
         Image *image;
         const FurnaceAvatar *spec;
@@ -434,15 +521,15 @@ struct FurnaceSurface::Impl {
     std::vector<Image *> pendingActionMarks;
     std::shared_ptr<Session> session;
     Pad pad;
-    games::Point aim{}, pointer{}, padPoint{};
+    games::Point aim{}, pointer{}, keyboardPoint{}, padPoint{};
     enum class Builder { None, Keyboard, Pad };
     Builder builder = Builder::None;
     bool aimBuild = false;
-    bool dragging = false, erasing = false, dragErase = false, facingLeft = false;
+    bool facingLeft = false;
     bool left = false, right = false, jumpKey = false, fireKey = false, wasGrounded = false;
     bool mouseThrust = false, keyThrust = false, padThrust = false, padReady = false;
     bool suspended = false, quietMotion = false;
-    bool showCursor = false, showPadHints = false, padPour = false;
+    bool showPadHints = false;
     std::optional<games::RunState> hudState;
     bool hudArmorDry = false;
     unsigned arrivalCount = 0, hudArrivals = 0;
@@ -454,7 +541,6 @@ struct FurnaceSurface::Impl {
     };
     std::optional<ArrivalFlight> arrivalFlight;
     games::SupportKind hudReward = games::SupportKind::None;
-    unsigned selection = 0;
     double opened = 0, last = 0, pourAt = 0, landed = -1, dead = -1;
     float padMove = 0;
     std::size_t damage = 0;
@@ -479,24 +565,12 @@ struct FurnaceSurface::Impl {
                 return;
             const games::Point next{event.localX, event.localY};
             if (tank()) {
-                if (event.button == BTN_LEFT)
-                    aquariumButton(TankInput::Pointer, next, event.pressed);
-            } else if (auto *paint = sand()) {
                 aim = next;
-                if (!event.pressed) {
-                    if (dragging && (next.x != pointer.x || next.y != pointer.y)) {
-                        paint->stroke(pointer, next, 7, material(), dragErase || erasing);
-                        upload();
-                    }
-                    dragging = false;
-                    return;
-                }
-                pointer = next;
-                dragging = true;
-                dragErase = event.button == BTN_RIGHT;
-                paint->stroke(next, next, 7, material(), dragErase || erasing);
-                upload();
-                pourAt = last + 1. / 30;
+                if (event.pressed)
+                    tankCursor(CursorOwner::Pointer, next);
+                aquariumButton(event.button == BTN_RIGHT ? TankInput::PointerErase
+                                                         : TankInput::Pointer,
+                               next, event.pressed);
             } else if (event.button == BTN_RIGHT) {
                 mouseThrust = event.pressed;
                 thrust();
@@ -505,26 +579,53 @@ struct FurnaceSurface::Impl {
         });
         field->setOnMotion([this](const auto &event) {
             aim = {event.localX, event.localY};
+            if (tank() && tankInput != TankInput::Keyboard && tankInput != TankInput::Pad) {
+                tankCursor(CursorOwner::Pointer, aim);
+                if (probing())
+                    sampleProbe(aim);
+            }
             if (builder == Builder::Keyboard)
                 aimBuild = true;
         });
-        field->setOnCancel([this] {
-            if (tankInput == TankInput::Pointer)
+        field->setOnFocusLoss([this] {
+            if (tankInput == TankInput::Keyboard) {
                 cancelTankInput();
-            dragging = mouseThrust = false;
+                paintTank();
+            }
+            keyboardUse = false;
+            pumpKeysHeld.fill(false);
+        });
+        field->setOnCancel([this] {
+            if (tankInput == TankInput::Pointer || tankInput == TankInput::PointerErase) {
+                cancelTankInput();
+                paintTank();
+            }
+            mouseThrust = false;
             builder = Builder::None;
             thrust();
         });
         node.setOnAxisHandler([](const auto &) { return true; });
+        sceneryPlates = add.operator()<Node>(*field);
+        sceneryPlates->setHitTestVisible(false);
+        tankPaint = add.operator()<AquariumNode>(*field);
+        tankPaint->setHitTestVisible(false);
         scenery = add.operator()<Node>(*field);
         scenery->setHitTestVisible(false);
-        sandPaint = add.operator()<AquariumNode>(*field);
-        sandPaint->setHitTestVisible(false);
         art = add.operator()<FurnaceArtNode>(*field);
         art->setHitTestVisible(false);
         cursor = add.operator()<Box>(*field);
         cursor->setHitTestVisible(false);
         cursor->setVisible(false);
+        probeCard = add.operator()<RectNode>(*field);
+        probeCard->setHitTestVisible(false);
+        probeCard->setVisible(false);
+        probeDepth = add.operator()<Label>(*probeCard);
+        probeCurrent = add.operator()<Label>(*probeCard);
+        for (auto *label : {probeDepth, probeCurrent}) {
+            label->setHitTestVisible(false);
+            label->setFontSize(11);
+            label->setMaxLines(1);
+        }
         hud = add.operator()<Node>(node);
         hud->setClipChildren(true);
         title = add.operator()<Label>(*hud);
@@ -566,32 +667,60 @@ struct FurnaceSurface::Impl {
         };
         back = button("Back to chat", [this] { node.pause(true); });
         back->setTooltip("Back to chat (Esc)");
-        erase = button("Erase", [this] { setErasing(!erasing); });
-        clear = button("Reset", [this] { resetMaterials(); });
-        clear->setTooltip("Clear materials and restore chat scenery");
+        clear = button("Reset", [this] { resetTank(); });
+        clear->setTooltip("Reset the aquarium and restore chat scenery");
         restart = button("Reset", [this] { resetRun(); });
         restart->setTooltip("Reset Fuse Climb (R)");
-        for (std::size_t i = 0; i < materialTools.size(); ++i) {
-            auto *item = button("", [this, i] { choose(unsigned(i)); });
+        for (std::size_t i = 0; i < tankCategories.size(); ++i) {
+            auto *tab = button(tankCategories[i].name, [this, i] { chooseTank(lastTools[i]); });
+            tab->setPadding(1, 5);
+            tab->setFontSize(11);
+            tab->setTooltip(i == std::size_t(TankGroup::Materials)
+                                ? "Materials · 1–9, 0 · right drag erases"
+                                : tankCategories[i].name);
+            tab->inputArea()->setTabFocusKey(std::string("blast-aquarium:") +
+                                             tankCategories[i].name);
+            categoryTabs[i] = tab;
+        }
+        previousTools = button("‹", [this] { turnToolPage(false); });
+        nextTools = button("›", [this] { turnToolPage(true); });
+        previousTools->setPadding(0);
+        nextTools->setPadding(0);
+        previousTools->setTooltip("Previous tools in this category");
+        nextTools->setTooltip("More tools in this category");
+        previousTools->inputArea()->setTabFocusKey("blast-aquarium:previous-tools");
+        nextTools->inputArea()->setTabFocusKey("blast-aquarium:next-tools");
+        flowPage = button("", [this] {
+            showPumpControls = !showPumpControls;
+            node.markLayoutDirty();
+        });
+        flowPage->setPadding(0);
+        flowPage->inputArea()->setTabFocusKey("blast-aquarium:flow-page");
+        constexpr std::array pumpKeys{"power", "reverse", "rate", "unlink"};
+        constexpr std::array pumpGlyphs{"player-play", "arrows-exchange", "", "link-off"};
+        constexpr std::array pumpHints{"Start or pause the pump (P)", "Reverse current (V)",
+                                       "Cycle pump rate (1–3, =)", "Unlink the pump (Delete)"};
+        for (std::size_t i = 0; i < pumpButtons.size(); ++i) {
+            auto *item = button("", [this, i] { usePump(PumpAction(i)); });
             item->setPadding(0);
-            item->setTooltip(i == materialTools.size() - 1 ? "TNT · ignite with Fire or Lava"
-                                                           : materialNames[i]);
-            item->inputArea()->setTabFocusKey(std::string("blast-furnace:") + materialNames[i]);
-            auto *icon = add.operator()<FurnaceArtNode>(*item);
-            icon->setHitTestVisible(false);
-            icon->setParticipatesInLayout(false);
-            icon->setZIndex(1);
-            icon->setSize(18, 18);
-            icon->frame().push_back(
-                {FurnaceArtNode::Art(FurnaceArtNode::MaterialSand + i), {0, 0, 18, 18}});
-            materialTools[i] = item;
-            materialIcons[i] = icon;
+            if (pumpGlyphs[i][0]) {
+                item->setGlyph(pumpGlyphs[i]);
+                item->setGlyphSize(15);
+            }
+            item->setTooltip(pumpHints[i]);
+            item->inputArea()->setTabFocusKey(std::string("blast-aquarium:pump-") + pumpKeys[i]);
+            pumpButtons[i] = item;
         }
         for (std::size_t i = 0; i < tankPalette.size(); ++i) {
             const auto &tool = tankPalette[i];
-            auto *item = button("", [this, i] { chooseTank(i); });
+            auto *item = button("", [this, i] { chooseTank(TankTool(i)); });
             item->setPadding(0);
-            item->setTooltip(tool.hint);
+            std::string hint(tool.hint);
+            if (i >= toolIndex(TankTool::Sand) && i <= toolIndex(TankTool::TNT)) {
+                hint += " · ";
+                hint += char('0' + (i - toolIndex(TankTool::Sand) + 1) % 10);
+            }
+            item->setTooltip(std::move(hint));
             item->inputArea()->setTabFocusKey(std::string("blast-aquarium:") + tool.name);
             auto *icon = add.operator()<Image>(*item);
             icon->setHitTestVisible(false);
@@ -608,19 +737,11 @@ struct FurnaceSurface::Impl {
         node.setExcludeSubtreeFromTabOrder(true);
         node.setZIndex(20);
     }
-    games::Glassfall *sand() const {
-        return session ? std::get_if<games::Glassfall>(&session->sim) : nullptr;
-    }
     games::Aquarium *tank() const {
         return session ? std::get_if<games::Aquarium>(&session->sim) : nullptr;
     }
     games::FuseClimb *climb() const {
         return session ? std::get_if<games::FuseClimb>(&session->sim) : nullptr;
-    }
-    void setErasing(bool enabled) {
-        erasing = enabled;
-        erase->setSelected(erasing);
-        toolName->setText(erasing ? "Eraser" : materialNames[selection]);
     }
     static void selectTool(std::span<Button *const> tools, std::size_t selected) {
         const auto plate = fixedColorSpec(themeForegroundColor("surface_container_high"));
@@ -638,43 +759,185 @@ struct FurnaceSurface::Impl {
             tools[i]->setSelected(i == selected);
         }
     }
-    void choose(unsigned selected) {
-        selection = selected % materialTools.size();
-        setErasing(false);
-        selectTool(materialTools, selection);
+    const TankCategory &category() const { return tankCategories[std::size_t(tankGroup)]; }
+    void tankCursor(CursorOwner owner, games::Point at) {
+        cursorOwner = owner;
+        cursor->setVisible(owner != CursorOwner::Pointer);
+        if (owner != CursorOwner::Pointer)
+            cursor->setPosition(at.x - 2, at.y - 2);
     }
-    void chooseTank(std::size_t selected) {
-        cancelTankInput();
-        paintTank();
-        selected %= tankPalette.size();
-        tankTool = TankTool(selected);
-        tankHint = {};
-        toolName->setText(tankPalette[selected].name);
-        selectTool(tankTools, selected);
+    games::Point boundAim(games::Point at) const {
+        return {std::clamp(at.x, 0.f, session->scenery.width - 1),
+                std::clamp(at.y, 0.f, session->scenery.height - 1)};
+    }
+    games::Point toolPoint(TankInput input) const {
+        if (input == TankInput::Keyboard)
+            return keyboardPoint;
+        if (input == TankInput::Pad)
+            return padPoint;
+        return aim;
+    }
+    games::Point cursorPoint() const {
+        return cursorOwner == CursorOwner::Pad        ? padPoint
+               : cursorOwner == CursorOwner::Keyboard ? keyboardPoint
+                                                      : aim;
+    }
+    bool probing() const { return tankTool == TankTool::Probe && tankInput != TankInput::None; }
+    void hideProbe() {
+        if (reading) {
+            reading.reset();
+            probeCard->setVisible(false);
+            tankPaint->setProbe({});
+        }
+    }
+    void sampleProbe(games::Point at) {
+        const auto sample = tank()->inspect(at);
+        if (sample.state == games::WaterState::OutOfBounds) {
+            hideProbe();
+            return;
+        }
+        constexpr std::array compass{"E", "SE", "S", "SW", "W", "NW", "N", "NE"};
+        const auto speed = std::lround(std::hypot(sample.velocity.x, sample.velocity.y));
+        constexpr float eighthTurn = .7853981634f;
+        const int angle =
+            speed ? (8 + int(std::lround(std::atan2(sample.velocity.y, sample.velocity.x) /
+                                         eighthTurn))) %
+                        8
+                  : 0;
+        const ProbeReading next{sample.state, int(std::lround(sample.depth)), int(speed), angle};
+        if (reading != next) {
+            reading = next;
+            const bool wet = sample.state == games::WaterState::Wet;
+            probeDepth->setText(wet ? "Depth " + std::to_string(next.depth) + " px"
+                                : sample.state == games::WaterState::Solid ? "Solid obstacle"
+                                                                           : "Dry · no water");
+            probeCurrent->setVisible(wet);
+            if (wet)
+                probeCurrent->setText("Current " + std::to_string(next.speed) + " px/s" +
+                                      (speed ? std::string(" ") + compass[angle] : ""));
+            probeCard->setVisible(true);
+            node.markLayoutDirty();
+        }
+        const float width = probeCard->width();
+        const float height = probeCard->height();
+        const auto &stage = session->scenery;
+        const auto x = at.x + 12 + width <= stage.width ? at.x + 12 : at.x - width - 12;
+        const auto y = at.y >= height + 10 ? at.y - height - 8 : at.y + 12;
+        probeCard->setPosition(std::clamp(x, 0.f, std::max(0.f, stage.width - width)),
+                               std::clamp(y, 0.f, std::max(0.f, stage.height - height)));
+        tankPaint->setProbe(at);
+    }
+    void setTankHint(std::string_view hint) {
+        tankHint = hint;
         updateHud();
     }
-    void paintTank() { sandPaint->setScene(tank(), session->tankTime, quietMotion); }
+    void updatePumpControls() {
+        const auto pump = tank()->scene().pump;
+        const PumpControls next{pump.status, pump.rate, pump.inlet.has_value(),
+                                pump.outlet.has_value(), pump.enabled};
+        if (pumpHud == next)
+            return;
+        pumpHud = next;
+        const bool linked = next.intake && next.outlet;
+        pumpButtons[0]->setGlyph(next.enabled ? "player-pause" : "player-play");
+        pumpButtons[0]->setEnabled(linked);
+        pumpButtons[1]->setEnabled(linked);
+        pumpButtons[2]->setText(std::to_string(next.rate) + "×");
+        pumpButtons[3]->setEnabled(next.intake || next.outlet);
+        if (tankGroup == TankGroup::Flow) {
+            updateHud();
+            node.markLayoutDirty();
+        }
+    }
+    void usePump(PumpAction action) {
+        auto &aquarium = *tank();
+        const auto pump = aquarium.scene().pump;
+        if (((action == PumpAction::Power || action == PumpAction::Reverse) &&
+             (!pump.inlet || !pump.outlet)) ||
+            (action == PumpAction::Remove && !pump.inlet && !pump.outlet))
+            return;
+        switch (action) {
+        case PumpAction::Power:
+            aquarium.togglePump();
+            break;
+        case PumpAction::Reverse:
+            aquarium.reversePump();
+            break;
+        case PumpAction::Rate:
+            aquarium.cyclePumpRate();
+            break;
+        case PumpAction::Remove:
+            aquarium.clearPump();
+            break;
+        }
+        setTankHint({});
+        paintTank();
+    }
+    void chooseTank(TankTool tool) {
+        if (tankInput != TankInput::None) {
+            cancelTankInput();
+            paintTank();
+        }
+        if (tool != TankTool::Move) {
+            tankGroup = tool >= TankTool::Pump   ? TankGroup::Flow
+                        : tool >= TankTool::Fish ? TankGroup::Animals
+                        : tool >= TankTool::Rock ? TankGroup::Decor
+                                                 : TankGroup::Materials;
+            lastTools[std::size_t(tankGroup)] = tool;
+            pageStart =
+                (toolIndex(tool) - toolIndex(category().first)) / pageCapacity * pageCapacity;
+        }
+        tankTool = tool;
+        showPumpControls = false;
+        tankHint = {};
+        selectTool(tankTools, toolIndex(tool));
+        selectTool(categoryTabs, std::size_t(tankGroup));
+        updateHud();
+        node.markLayoutDirty();
+    }
+    void stepTankTool(bool forward) {
+        const auto first = toolIndex(category().first);
+        const auto count = toolIndex(category().end) - first;
+        const auto prior = toolIndex(lastTools[std::size_t(tankGroup)]) - first;
+        chooseTank(TankTool(first + (prior + (forward ? 1 : count - 1)) % count));
+    }
+    void turnToolPage(bool forward) {
+        const auto count = toolIndex(category().end) - toolIndex(category().first);
+        if (forward && pageStart + pageCapacity < count)
+            pageStart += pageCapacity;
+        else if (!forward && pageStart > 0)
+            pageStart -= pageCapacity;
+        node.markLayoutDirty();
+    }
+    void paintTank() {
+        tankPaint->setScene(tank(), session->tankTime, quietMotion);
+        paintFixtures(tank()->materials().fixtures());
+        updatePumpControls();
+    }
     void cancelTankInput() {
         if (tankGrab)
             tank()->cancelGrab();
+        hideProbe();
         tankInput = TankInput::None;
         tankBrush = tankGrab = false;
     }
     void tankStroke(games::Point to) {
         auto &aquarium = *tank();
-        const float waterBrush = std::clamp(session->scenery.width * .045f, 26.f, 38.f);
-        switch (tankTool) {
-        case TankTool::Pour:
-            aquarium.pour(pointer, to, waterBrush);
-            break;
-        case TankTool::Drain:
-            aquarium.drain(pointer, to, waterBrush + 5);
-            break;
-        case TankTool::Sand:
-            aquarium.paintSubstrate(pointer, to, 8, games::Material::Sand);
-            break;
-        default:
-            break;
+        const bool erase = tankInput == TankInput::PointerErase;
+        const auto tool = erase && tankTool != TankTool::Dye ? TankTool::Erase : tankTool;
+        if (tool == TankTool::Dye) {
+            aquarium.dye(pointer, to, 12, erase);
+        } else if (tool == TankTool::Pour || tool == TankTool::Drain) {
+            const float brush = std::clamp(session->scenery.width * .045f, 26.f, 38.f);
+            if (tool == TankTool::Pour)
+                aquarium.pour(pointer, to, brush);
+            else
+                aquarium.drain(pointer, to, brush + 5);
+        } else if (tool == TankTool::Erase) {
+            aquarium.paint(pointer, to, 8, games::Material::Sand, true);
+        } else {
+            const auto material = games::Material(toolIndex(tool) - toolIndex(TankTool::Sand) + 1);
+            aquarium.paint(pointer, to, 7, material);
         }
         pointer = to;
     }
@@ -683,7 +946,7 @@ struct FurnaceSurface::Impl {
         if (!pressed) {
             if (input != tankInput)
                 return;
-            if (tankGrab) {
+            if (std::exchange(tankGrab, false)) {
                 aquarium.dragGrab(at);
                 if (!aquarium.endGrab()) {
                     tankHint = "Could not move here";
@@ -692,17 +955,36 @@ struct FurnaceSurface::Impl {
             } else if (tankBrush && (at.x != pointer.x || at.y != pointer.y)) {
                 tankStroke(at);
             }
-            tankInput = TankInput::None;
-            tankBrush = tankGrab = false;
+            cancelTankInput();
             paintTank();
             return;
         }
         if (tankInput != TankInput::None)
             return;
-        const auto hint = [&](std::string_view text) {
-            tankHint = text;
-            updateHud();
-        };
+        if (input == TankInput::PointerErase && tankTool >= TankTool::Pump &&
+            tankTool < TankTool::Dye) {
+            if (tankTool == TankTool::Pump)
+                usePump(PumpAction::Remove);
+            else if (tankTool == TankTool::Aerator)
+                removeAirStone(at);
+            return;
+        }
+        if (tankTool == TankTool::Probe) {
+            tankInput = input;
+            sampleProbe(at);
+            return;
+        }
+        if (input == TankInput::PointerErase || tankTool <= TankTool::TNT ||
+            tankTool == TankTool::Dye) {
+            tankInput = input;
+            tankBrush = true;
+            aim = pointer = at;
+            tankStroke(at);
+            pourAt = last + 1. / 30;
+            setTankHint({});
+            paintTank();
+            return;
+        }
         bool placed = true;
         constexpr std::array decor{games::SceneryKind::Rock, games::SceneryKind::Plant,
                                    games::SceneryKind::Coral, games::SceneryKind::Driftwood};
@@ -710,22 +992,13 @@ struct FurnaceSurface::Impl {
                                      games::Species::Crab, games::Species::Hermit,
                                      games::Species::Turtle};
         switch (tankTool) {
-        case TankTool::Pour:
-        case TankTool::Drain:
-        case TankTool::Sand:
-            tankInput = input;
-            tankBrush = true;
-            aim = pointer = at;
-            tankStroke(at);
-            pourAt = last + 1. / 30;
-            break;
         case TankTool::Move:
             if (aquarium.beginGrab(at)) {
                 tankInput = input;
                 tankGrab = true;
                 aim = pointer = at;
             } else {
-                hint("Grab an animal, decoration, food, or loose material");
+                setTankHint("Grab an animal, decoration, food, or loose material");
                 return;
             }
             break;
@@ -743,54 +1016,135 @@ struct FurnaceSurface::Impl {
         case TankTool::Turtle:
             if (!aquarium.addAnimal(animals[std::size_t(tankTool) - std::size_t(TankTool::Fish)],
                                     at)) {
-                hint("Try an open spot with enough water");
+                setTankHint("Try an open spot with enough water");
                 return;
             }
             break;
         case TankTool::Feed:
             placed = aquarium.feed(at);
             break;
+        case TankTool::Pump:
+            placed = aquarium.scene().pump.inlet ? aquarium.setOutlet(at) : aquarium.setIntake(at);
+            break;
+        case TankTool::Aerator:
+            placed = aquarium.toggleAirStone(at) || aquarium.addAirStone(at);
+            break;
+        default:
+            return;
         }
-        hint(placed ? std::string_view{} : "Try an open spot in the tank");
+        setTankHint(placed ? std::string_view{} : "Try an open spot in the tank");
         paintTank();
     }
-    games::Material material() const { return games::Material(selection + 1); }
+    void removeAirStone(games::Point at) {
+        const bool changed = tank()->removeAirStone(at);
+        setTankHint(changed ? "" : "No air stone here");
+        if (changed)
+            paintTank();
+    }
+    bool tankKey(const InputArea::KeyData &key) {
+        const auto pressed = key.pressed;
+        games::Point direction{};
+        switch (key.sym) {
+        case XKB_KEY_Left:
+            direction.x = -1;
+            break;
+        case XKB_KEY_Right:
+            direction.x = 1;
+            break;
+        case XKB_KEY_Up:
+            direction.y = -1;
+            break;
+        case XKB_KEY_Down:
+            direction.y = 1;
+            break;
+        default:
+            break;
+        }
+        if (direction.x || direction.y) {
+            if (pressed && (tankInput == TankInput::None || tankInput == TankInput::Keyboard)) {
+                const auto point = cursorPoint();
+                keyboardPoint = boundAim({point.x + 10 * direction.x, point.y + 10 * direction.y});
+                tankCursor(CursorOwner::Keyboard, keyboardPoint);
+                if (probing())
+                    sampleProbe(keyboardPoint);
+            }
+            return true;
+        }
+        if (key.sym == XKB_KEY_space) {
+            if (std::exchange(keyboardUse, pressed) != pressed) {
+                if (pressed) {
+                    if (tankInput != TankInput::None)
+                        return true;
+                    keyboardPoint = boundAim(cursorPoint());
+                    tankCursor(CursorOwner::Keyboard, keyboardPoint);
+                }
+                aquariumButton(TankInput::Keyboard, keyboardPoint, pressed);
+            }
+            return true;
+        }
+        if (tankGroup != TankGroup::Flow) {
+            pumpKeysHeld.fill(false);
+            return false;
+        }
+        const auto action = [&]() -> std::optional<PumpAction> {
+            switch (key.sym) {
+            case XKB_KEY_p:
+                return PumpAction::Power;
+            case XKB_KEY_v:
+                return PumpAction::Reverse;
+            case XKB_KEY_equal:
+                return PumpAction::Rate;
+            case XKB_KEY_Delete:
+                return PumpAction::Remove;
+            default:
+                return {};
+            }
+        }();
+        if (!action)
+            return false;
+        if (!std::exchange(pumpKeysHeld[std::size_t(*action)], pressed) && pressed) {
+            if (*action != PumpAction::Remove || tankTool == TankTool::Pump)
+                usePump(*action);
+            else if (tankTool == TankTool::Aerator)
+                removeAirStone(cursorPoint());
+        }
+        return true;
+    }
     void thrust() {
         if (auto *run = climb())
             run->setThrust(mouseThrust || keyThrust || padThrust);
     }
-    void resetMaterials() {
-        if (auto *aquarium = tank()) {
-            cancelTankInput();
-            aquarium->clear();
-            tankHint = {};
-            updateHud();
-            paintTank();
-        } else if (auto *paint = sand()) {
-            paint->clear();
-            upload();
-        }
+    void resetTank() {
+        cancelTankInput();
+        tank()->clear();
+        tankHint = {};
+        updateHud();
+        paintTank();
     }
-    void upload(bool full = false) {
-        auto *paint = sand();
-        if (!paint)
+    void paintFixtures(std::span<const games::GlassfallFixtureState> view) {
+        bool changed = false;
+        for (const auto &fixture : view) {
+            const auto index = fixture.id - 1;
+            const auto state = unsigned(fixture.integrity) | (unsigned(fixture.burning) << 8) |
+                               (unsigned(fixture.destroyed) << 9);
+            if (std::exchange(fixturePaint[index], state) == state)
+                continue;
+            changed = true;
+            for (auto *piece : fixtureNodes[index]) {
+                if (piece) {
+                    piece->setVisible(!fixture.destroyed);
+                    piece->setOpacity(.40f + .60f * (fixture.integrity / 255.f));
+                }
+            }
+        }
+        if (!changed)
             return;
-        static_assert(sizeof(games::Pixel) == 4);
-        const auto delta = paint->takeDirty();
-        sandPaint->setGrid(reinterpret_cast<const std::uint8_t *>(paint->pixels().data()),
-                           paint->columns(), paint->rows(),
-                           full ? LayoutRect{0, 0, float(paint->columns()), float(paint->rows())}
-                                : gameRect(delta));
         using A = FurnaceArtNode;
         auto &sprites = art->frame();
         const bool hadHeat = !sprites.empty();
         sprites.clear();
-        const auto view = paint->fixtures();
         for (std::size_t i = 0; i < view.size(); ++i) {
             const auto &fixture = view[i];
-            auto *node = fixtureNodes[fixture.id - 1];
-            node->setVisible(!fixture.destroyed);
-            node->setOpacity(.40f + .60f * (fixture.integrity / 255.f));
             if (fixture.burning && !fixture.destroyed && sprites.size() < 48) {
                 const auto b = session->fixtureLayout[i].bounds;
                 const float x = b.x + b.width * .55f, y = std::max(0.f, b.y - 2);
@@ -804,9 +1158,11 @@ struct FurnaceSurface::Impl {
     }
     void releaseInput() {
         cancelTankInput();
+        keyboardUse = false;
+        pumpKeysHeld.fill(false);
         builder = Builder::None;
         mouseThrust = keyThrust = padThrust = padReady = false;
-        left = right = jumpKey = fireKey = dragging = padPour = false;
+        left = right = jumpKey = fireKey = false;
         padMove = 0;
         if (auto *run = climb()) {
             run->setMove(0);
@@ -949,12 +1305,30 @@ struct FurnaceSurface::Impl {
                                 ? "Y build · A jump · X bolt · RT jetpack"
                                 : "B build · Space jump · F / L-click bolt · E / RMB jetpack");
         } else if (tank()) {
-            status->setText(!tankHint.empty() ? tankHint
-                            : showPadHints    ? "Stick aim · A use · LB/RB tools"
-                                              : "Click or drag · [ / ] tools");
-        } else if (sand()) {
-            status->setText(showPadHints ? "Stick aim · A place · X erase · LB/RB material"
-                                         : "Left paint · Right erase · 1–9, 0 TNT · C reset");
+            if (!tankHint.empty()) {
+                status->setText(tankHint);
+                return;
+            }
+            switch (tankTool) {
+            case TankTool::Pump:
+                status->setText(showPadHints ? "A place · ↑ start/pause · ↓ reverse"
+                                             : "Click to place · P start/pause · V reverse");
+                break;
+            case TankTool::Probe:
+                status->setText("Hold click, Space, or A to inspect");
+                break;
+            case TankTool::Aerator:
+                status->setText("Place or toggle · right click removes");
+                break;
+            case TankTool::Dye:
+                status->setText("Brush in water · right drag removes dye only");
+                break;
+            default:
+                status->setText(showPadHints
+                                    ? "Stick aim · A use · X move · Y category · LB/RB tools"
+                                    : "Click or drag · right drag erases · [ / ] tools");
+                break;
+            }
         }
     }
     void controls(double now, double dt) {
@@ -975,11 +1349,8 @@ struct FurnaceSurface::Impl {
             padReady = false;
             if (std::exchange(padThrust, false))
                 thrust();
-            padPour = false;
-            if (showCursor) {
-                showCursor = false;
-                cursor->setVisible(false);
-            }
+            if (cursorOwner == CursorOwner::Pad)
+                tankCursor(CursorOwner::Pointer, aim);
             return;
         }
         if (pad.button(SDL_GAMEPAD_BUTTON_EAST) && !climb()) {
@@ -1012,38 +1383,33 @@ struct FurnaceSurface::Impl {
             if (!pad.held(SDL_GAMEPAD_BUTTON_NORTH))
                 buildInput(Builder::Pad, false);
         } else if (tank()) {
-            padPoint.x = std::clamp(padPoint.x + float(dt) * 245 * x, 0.f, session->scenery.width);
-            padPoint.y = std::clamp(padPoint.y + float(dt) * 245 * pad.axis(SDL_GAMEPAD_AXIS_LEFTY),
-                                    0.f, session->scenery.height);
-            cursor->setPosition(padPoint.x - 2, padPoint.y - 2);
-            cursor->setVisible(true);
-            showCursor = true;
+            const float y = pad.axis(SDL_GAMEPAD_AXIS_LEFTY);
+            if ((x != 0 || y != 0 || action) &&
+                (tankInput == TankInput::None || tankInput == TankInput::Pad)) {
+                padPoint =
+                    boundAim({padPoint.x + float(dt) * 245 * x, padPoint.y + float(dt) * 245 * y});
+                tankCursor(CursorOwner::Pad, padPoint);
+            }
             if (pad.button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))
-                chooseTank(std::size_t(tankTool) + tankPalette.size() - 1);
+                stepTankTool(false);
             if (pad.button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
-                chooseTank(std::size_t(tankTool) + 1);
+                stepTankTool(true);
+            if (tool)
+                chooseTank(TankTool::Move);
+            if (pad.button(SDL_GAMEPAD_BUTTON_NORTH))
+                chooseTank(lastTools[(std::size_t(tankGroup) + 1) % tankCategories.size()]);
+            const bool pumpPower = pad.button(SDL_GAMEPAD_BUTTON_DPAD_UP);
+            const bool pumpReverse = pad.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+            if (tankGroup == TankGroup::Flow) {
+                if (pumpPower)
+                    usePump(PumpAction::Power);
+                if (pumpReverse)
+                    usePump(PumpAction::Reverse);
+            }
             if (action)
                 aquariumButton(TankInput::Pad, padPoint, true);
             else if (!pad.held(SDL_GAMEPAD_BUTTON_SOUTH))
                 aquariumButton(TankInput::Pad, padPoint, false);
-        } else if (auto *paint = sand()) {
-            const auto before = padPoint;
-            padPoint.x = std::clamp(padPoint.x + float(dt) * 245 * x, 0.f, session->scenery.width);
-            padPoint.y = std::clamp(padPoint.y + float(dt) * 245 * pad.axis(SDL_GAMEPAD_AXIS_LEFTY),
-                                    0.f, session->scenery.height);
-            cursor->setPosition(padPoint.x - 2, padPoint.y - 2);
-            cursor->setVisible(true);
-            showCursor = true;
-            if (pad.button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))
-                choose(selection + materialTools.size() - 1);
-            if (pad.button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
-                choose(selection + 1);
-            padPour = action || (padPour && pad.held(SDL_GAMEPAD_BUTTON_SOUTH));
-            if (tool || (padPour && (action || now >= pourAt))) {
-                paint->stroke(before, padPoint, 7, material(), tool || erasing);
-                pourAt = now + 1. / 30;
-                upload();
-            }
         }
     }
     static void clearChildren(Node &target) {
@@ -1055,9 +1421,11 @@ struct FurnaceSurface::Impl {
         liveGroups.clear();
         avatarNodes.clear();
         fixtureNodes.clear();
+        fixturePaint.clear();
         pendingAvatars.clear();
         pendingPreviews.clear();
         pendingActionMarks.clear();
+        clearChildren(*sceneryPlates);
         clearChildren(*scenery);
     }
     Node *paintScenery(const FurnaceSnapshot &snapshot) {
@@ -1067,10 +1435,9 @@ struct FurnaceSurface::Impl {
             rect->setPosition(plate.bounds.x, plate.bounds.y);
             rect->setSize(plate.bounds.width, plate.bounds.height);
             rect->setStyle(plate.style);
-            Node *node;
+            auto *backing = (tank() ? sceneryPlates : group)->addChild(std::move(rect));
+            Node *picture = nullptr;
             if (plate.preview) {
-                auto *card = group->addChild(std::make_unique<Node>());
-                card->addChild(std::move(rect));
                 const auto &spec = *plate.preview;
                 auto image = std::make_unique<Image>();
                 image->setPosition(spec.bounds.x, spec.bounds.y);
@@ -1079,13 +1446,10 @@ struct FurnaceSurface::Impl {
                 image->setRadius(spec.radius);
                 image->setHitTestVisible(false);
                 pendingPreviews.emplace_back(image.get(), &spec);
-                card->addChild(std::move(image));
-                node = card;
-            } else {
-                node = group->addChild(std::move(rect));
+                picture = group->addChild(std::move(image));
             }
-            if (sand())
-                fixtureNodes.push_back(node);
+            if (tank())
+                fixtureNodes.push_back({backing, picture});
         }
         for (const auto &spec : snapshot.avatars) {
             auto *avatar = group->addChild(std::make_unique<Node>());
@@ -1108,8 +1472,8 @@ struct FurnaceSurface::Impl {
                 pendingAvatars.push_back({image.get(), &spec});
                 avatar->addChild(std::move(image));
             }
-            if (sand())
-                fixtureNodes.push_back(avatar);
+            if (tank())
+                fixtureNodes.push_back({avatar, nullptr});
             else
                 avatarNodes.emplace(spec.id, avatar);
         }
@@ -1167,8 +1531,8 @@ struct FurnaceSurface::Impl {
             run.spec = &spec;
             run.whole = static_cast<TextNode *>(holder->addChild(std::move(text)));
             run.holder = group->addChild(std::move(holder));
-            if (sand())
-                fixtureNodes.push_back(run.holder);
+            if (tank())
+                fixtureNodes.push_back({run.holder, nullptr});
         }
         return group;
     }
@@ -1176,7 +1540,8 @@ struct FurnaceSurface::Impl {
         clearScenery();
         ink.reserve(session->runCount);
         paintScenery(session->scenery);
-        if (sand()) {
+        if (tank()) {
+            fixturePaint.resize(fixtureNodes.size(), ~0u);
             art->frame().clear();
             art->markPaintDirty();
         }
@@ -1474,7 +1839,7 @@ bool FurnaceSurface::resume(FurnaceSessions &bank, const Model &model, const Buf
 }
 void FurnaceSurface::attach(const Model &model, Node *hudHost) {
     auto &v = *impl_;
-    const bool glass = v.sand(), lagoon = v.tank(), fuse = !glass && !lagoon;
+    const bool fuse = v.climb();
     Node *destination = fuse && hudHost ? hudHost : this;
     if (destination != v.hud->parent())
         destination->addChild(v.hud->parent()->removeChild(v.hud));
@@ -1485,34 +1850,33 @@ void FurnaceSurface::attach(const Model &model, Node *hudHost) {
     v.arrivalFlight.reset();
     v.wasGrounded = !fuse || v.climb()->scene().grounded;
     v.pourAt = v.landed = v.dead = -1;
-    v.aim = v.padPoint = {v.session->scenery.width * .5f, v.session->scenery.height * .5f};
+    v.aim = v.keyboardPoint =
+        v.padPoint = {v.session->scenery.width * .5f, v.session->scenery.height * .5f};
+    v.pumpHud.reset();
     v.bindScene();
     v.pad.open();
     v.beam->setVisible(!fuse);
-    v.title->setText(lagoon ? "Aquarium Creator ·" : "Glassfall ·");
+    v.title->setText("Aquarium Creator ·");
     v.toolName->setVisible(!fuse);
-    v.sandPaint->setVisible(!fuse);
-    v.sandPaint->setZIndex(lagoon ? -1 : 0);
-    v.art->setVisible(!lagoon);
-    v.erase->setVisible(glass);
+    v.tankPaint->setVisible(!fuse);
     v.clear->setVisible(!fuse);
-    v.clear->setTooltip(lagoon ? "Reset the aquarium" : "Clear materials and restore chat scenery");
     v.restart->setVisible(fuse);
     v.receiptArea->setVisible(false);
     for (auto &meter : v.meters)
         meter.area->setVisible(fuse);
-    for (auto *item : v.materialTools)
-        item->setVisible(glass);
-    for (auto *item : v.tankTools)
-        item->setVisible(lagoon);
-    if (glass) {
-        v.choose(v.selection);
-        v.updateHud();
-        v.upload(true);
-    } else if (lagoon) {
-        v.chooseTank(std::size_t(v.tankTool));
+    for (auto *tab : v.categoryTabs)
+        tab->setVisible(!fuse);
+    if (!fuse) {
+        v.chooseTank(v.tankTool);
         v.paintTank();
     } else {
+        for (auto *item : v.tankTools)
+            item->setVisible(false);
+        v.previousTools->setVisible(false);
+        v.nextTools->setVisible(false);
+        v.flowPage->setVisible(false);
+        for (auto *button : v.pumpButtons)
+            button->setVisible(false);
         v.drawRun(model.now, true, model.settings.reducedMotion);
     }
     setVisible(true);
@@ -1529,13 +1893,13 @@ void FurnaceSurface::close(bool restoreComposer, bool keepArmed) {
         v.session->armed = false;
     if (v.hud->parent() != this)
         addChild(v.hud->parent()->removeChild(v.hud));
-    v.sandPaint->setScene(nullptr, 0, false);
+    v.tankPaint->setScene(nullptr, 0, false);
     v.pad.close();
     v.releaseInput();
     v.clearScenery();
     v.session.reset();
-    v.wasGrounded = v.showCursor = v.showPadHints = false;
-    v.cursor->setVisible(false);
+    v.wasGrounded = v.showPadHints = false;
+    v.tankCursor(Impl::CursorOwner::Pointer, {});
     setVisible(false);
     setExcludeSubtreeFromTabOrder(true);
     v.leave(restoreComposer);
@@ -1589,29 +1953,31 @@ bool FurnaceSurface::handleKey(const InputArea::KeyData &key) {
             pause(true);
         return true;
     }
-    if (v.suspended || (key.pressed && (key.modifiers || (!v.climb() && !v.field->focused()))))
+    if (v.suspended || (!v.climb() && !v.field->focused()) || (key.pressed && key.modifiers))
         return false;
     if (v.tank()) {
         if (key.sym == XKB_KEY_bracketleft || key.sym == XKB_KEY_bracketright) {
             if (key.pressed)
-                v.chooseTank(std::size_t(v.tankTool) +
-                             (key.sym == XKB_KEY_bracketleft ? tankPalette.size() - 1 : 1));
+                v.stepTankTool(key.sym == XKB_KEY_bracketright);
             return true;
         }
-        return false;
-    }
-    if (v.sand()) {
         if (key.sym >= XKB_KEY_0 && key.sym <= XKB_KEY_9) {
             if (key.pressed)
-                v.choose(key.sym == XKB_KEY_0 ? 9 : key.sym - XKB_KEY_1);
+                v.chooseTank(TankTool(toolIndex(TankTool::Sand) +
+                                      (key.sym == XKB_KEY_0 ? 9 : key.sym - XKB_KEY_1)));
+            return true;
+        }
+        if (key.sym == XKB_KEY_m) {
+            if (key.pressed)
+                v.chooseTank(TankTool::Move);
             return true;
         }
         if (key.sym == XKB_KEY_c) {
             if (key.pressed)
-                v.resetMaterials();
+                v.resetTank();
             return true;
         }
-        return false;
+        return v.tankKey(key);
     }
     auto *run = v.climb();
     switch (xkb_keysym_to_lower(key.sym)) {
@@ -1666,7 +2032,7 @@ void FurnaceSurface::sync(double now, bool quiet) {
     const bool changedMotion = std::exchange(v.quietMotion, quiet) != quiet;
     v.controls(now, dt);
     if (auto *aquarium = v.tank()) {
-        const auto at = v.tankInput == Impl::TankInput::Pad ? v.padPoint : v.aim;
+        const auto at = v.toolPoint(v.tankInput);
         bool repaint = changedMotion;
         if (v.tankGrab && (v.pointer.x != at.x || v.pointer.y != at.y)) {
             aquarium->dragGrab(at);
@@ -1681,15 +2047,8 @@ void FurnaceSurface::sync(double now, bool quiet) {
         v.session->tankTime += float(dt);
         if (aquarium->advance(dt) || repaint)
             v.paintTank();
-    } else if (auto *paint = v.sand()) {
-        if (v.dragging && now >= v.pourAt) {
-            paint->stroke(v.pointer, v.aim, 7, v.material(), v.dragErase || v.erasing);
-            v.pointer = v.aim;
-            v.pourAt = now + 1. / 30;
-            v.upload();
-        }
-        if (paint->active() && paint->advance(dt))
-            v.upload();
+        if (v.probing())
+            v.sampleProbe(at);
     } else if (auto *run = v.climb()) {
         run->setMove(v.left != v.right ? (v.left ? -1.f : 1.f) : v.padMove);
         if (v.dead >= 0 && now - v.dead >= .65)
@@ -1834,7 +2193,8 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     v.field->setTransformOrigin(0, 0);
     v.field->setSize(stage.width, stage.height);
     v.field->setScale(scale);
-    for (auto *layer : {static_cast<Node *>(v.sandPaint), static_cast<Node *>(v.art), v.scenery})
+    for (auto *layer :
+         {static_cast<Node *>(v.tankPaint), static_cast<Node *>(v.art), v.scenery, v.sceneryPlates})
         layer->setSize(stage.width, stage.height);
     for (const auto &pending : v.pendingAvatars)
         setFoundryAvatar(*pending.image, renderer, pending.spec->nick, pending.spec->tint,
@@ -1854,11 +2214,26 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     v.cursor->setFill(themeForegroundColor("on_surface"));
     v.cursor->setSize(4, 4);
     v.title->setFontSize(16);
-    v.toolName->setFontSize(16);
     v.status->setFontSize(12);
     for (auto *label : {v.title, v.toolName, v.status, v.receipt}) {
         label->setColor(themeForegroundColor("on_surface"));
         label->setFontFamily(themeUiFont().family);
+    }
+    if (v.tank()) {
+        RoundedRectStyle probeStyle;
+        probeStyle.fill = withAlpha(themeForegroundColor("surface_container_high"), .94f);
+        probeStyle.border = themeForegroundColor("outline_variant");
+        probeStyle.radius = {7, 7, 7, 7};
+        probeStyle.borderWidth = 1.f;
+        v.probeCard->setStyle(probeStyle);
+        v.probeCard->setSize(142, 41);
+        for (auto *label : {v.probeDepth, v.probeCurrent}) {
+            label->setColor(themeForegroundColor("on_surface"));
+            label->setFontFamily(themeUiFont().family);
+            label->setMaxWidth(128);
+        }
+        v.probeDepth->arrange(renderer, {7, 4, 128, 16});
+        v.probeCurrent->arrange(renderer, {7, 20, 128, 16});
     }
     const auto buttonWidth = [&](Button &button) {
         return 2 + std::ceil(button.measure(renderer, LayoutConstraints::unconstrained()).width);
@@ -1927,95 +2302,126 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     }
     v.hud->setPosition(0, 0);
     v.hud->setSize(w, header);
-    if (v.tank()) {
-        v.back->setText(w < 245 ? "Back" : "Back to chat");
-        const auto back = buttonWidth(*v.back), reset = buttonWidth(*v.clear);
-        const float resetX = w - 9 - back - 6 - reset;
-        v.back->arrange(renderer, {w - 9 - back, 4, back, 27});
-        v.clear->arrange(renderer, {resetX, 4, reset, 27});
-        const float room = std::max(1.f, resetX - 18);
-        const auto open = LayoutConstraints::unconstrained();
-        const float prefix = v.title->Node::measure(renderer, open).width;
-        v.toolName->setFontSize(w < 245 ? 13 : 16);
-        const float label = v.toolName->Node::measure(renderer, open).width;
-        const bool showTitle = prefix + label + 5 <= room;
-        v.title->setVisible(showTitle);
-        if (showTitle)
-            v.title->arrange(renderer, {9, 8, prefix, 22});
-        const float offset = showTitle ? prefix + 5 : 0;
-        v.toolName->setMaxWidth(room - offset);
-        v.toolName->arrange(renderer, {9 + offset, 8, room - offset, 22});
+    const bool wide = header == 68;
+    const bool compact = w < 245;
+    const float toolsY = wide ? 34.f : 63.f;
+    v.back->setText(compact ? "Back" : "Back to chat");
+    const auto back = buttonWidth(*v.back), reset = buttonWidth(*v.clear);
+    const float resetX = w - 9 - back - 6 - reset;
+    const float moveX = compact ? w - 37 : resetX - 35;
+    v.back->arrange(renderer, {w - 9 - back, 4, back, 27});
+    v.clear->arrange(renderer, {resetX, 4, reset, 27});
 
-        const auto cols = w < 410 ? std::size_t{7} : tankPalette.size();
-        const float gap = 3;
-        const float size = std::min(28.f, (w - 18 - (cols - 1) * gap) / cols);
-        for (std::size_t i = 0; i < tankPalette.size(); ++i) {
-            v.tankTools[i]->arrange(
-                renderer, {9 + (i % cols) * (size + gap), 34.f + (i / cols) * 29, size, 26});
-            auto &icon = *v.tankIcons[i];
-            const float edge = std::min(21.f, size - 5);
-            icon.setSize(edge, edge);
-            icon.setPosition((size - edge) * .5f, (26 - edge) * .5f);
-            if (!v.tankIconsLoaded) {
-                const auto asset = std::string("games/aquarium/") + tankPalette[i].art + ".svg";
-                icon.setSourceFile(renderer, paths::assetPath(asset).string(), 32);
-            }
-        }
-        v.tankIconsLoaded = true;
-        const auto end = 9 + cols * (size + gap);
-        v.status->setVisible(w - end >= 140);
-        if (v.status->visible()) {
-            v.status->setMaxWidth(w - end - 9);
-            v.status->arrange(renderer, {end, 39, w - end - 9, 20});
-        }
-        v.field->layout(renderer);
-        return;
+    std::array<float, tankCategories.size()> tabWidths{};
+    constexpr std::array shortTabs{"Paint", "Decor", "Life", "Flow"};
+    const float tabGap = compact ? 2 : 3;
+    float tabsWidth = 0;
+    for (std::size_t i = 0; i < tabWidths.size(); ++i) {
+        v.categoryTabs[i]->setText(compact ? shortTabs[i] : tankCategories[i].name);
+        v.categoryTabs[i]->setPadding(1, compact ? 2 : 5);
+        v.categoryTabs[i]->setFontSize(compact ? 10 : 11);
+        tabWidths[i] = buttonWidth(*v.categoryTabs[i]);
+        tabsWidth += tabWidths[i];
     }
-    v.toolName->setMaxWidth(0);
-    v.back->setText("Back to chat");
-    const float back = std::min(buttonWidth(*v.back), w * .48f);
-    const LayoutRect heading{10, 8, std::max(1.f, w - back - 24), 22};
-    {
-        const auto free = LayoutConstraints::unconstrained();
-        const float prefix = v.title->Node::measure(renderer, free).width;
-        const float tool = v.toolName->Node::measure(renderer, free).width;
-        const bool showTitle = prefix + 5 + tool <= heading.width;
-        v.title->setVisible(showTitle);
-        const float offset = showTitle ? prefix + 5 : 0;
-        if (showTitle)
-            v.title->arrange(renderer, {heading.x, heading.y, prefix, heading.height});
-        v.toolName->arrange(
-            renderer, {heading.x + offset, heading.y, heading.width - offset, heading.height});
+    const float tabsGaps = (tabWidths.size() - 1) * tabGap;
+    const float tabsX = wide ? moveX - tabsWidth - tabsGaps - 8 : 9.f;
+    if (compact && tabsWidth + tabsGaps > moveX - tabsX - 4) {
+        const float scale = (moveX - tabsX - 4 - tabsGaps) / tabsWidth;
+        for (float &width : tabWidths)
+            width *= scale;
     }
-    v.back->arrange(renderer, {std::max(0.f, w - back - 9), 4, back, 27});
-    float x = 9;
-    {
-        const float erase = buttonWidth(*v.erase), clear = buttonWidth(*v.clear);
-        const bool compact = header > 68;
-        const float gap = compact ? 2 : 3;
-        const float size = std::min(29.f, (w - 18 - 9 * gap - (compact ? 0 : erase + clear + 8)) /
-                                              float(v.materialTools.size()));
-        for (std::size_t i = 0; i < v.materialTools.size(); ++i) {
-            v.materialTools[i]->arrange(renderer, {x, 34, size, 27});
-            auto *icon = v.materialIcons[i];
-            const float scale = std::min(1.f, (size - 2) / 18);
-            icon->setPosition((size - 18 * scale) * .5f, (27 - 18 * scale) * .5f);
-            icon->setTransformOrigin(0, 0);
-            icon->setScale(scale);
-            x += size + gap;
+    float tabX = tabsX;
+    for (std::size_t i = 0; i < tabWidths.size(); ++i) {
+        v.categoryTabs[i]->arrange(renderer, {tabX, wide ? 4.f : 34.f, tabWidths[i], 26});
+        tabX += tabWidths[i] + tabGap;
+    }
+    const float room = std::max(1.f, (wide ? tabsX : compact ? resetX : moveX) - 16);
+    const auto open = LayoutConstraints::unconstrained();
+    const float prefix = v.title->Node::measure(renderer, open).width;
+    v.toolName->setFontSize(w < 310 ? 11 : 16);
+    v.toolName->setText(v.tankTool == TankTool::Pump ? pumpCaption(v.tank()->scene().pump, compact)
+                        : compact && v.tankTool == TankTool::Pour ? "Pour"
+                        : compact && v.tankTool == TankTool::Drain
+                            ? "Drain"
+                            : tankPalette[toolIndex(v.tankTool)].name);
+    const float label =
+        renderer
+            .measureText(v.toolName->text(), v.toolName->fontSize(), v.toolName->font(), 0, 1,
+                         v.toolName->textAlign(), v.toolName->ellipsize(), false)
+            .width;
+    const bool showTitle = prefix + label + 5 <= room;
+    v.title->setVisible(showTitle);
+    if (showTitle)
+        v.title->arrange(renderer, {9, 8, prefix, 22});
+    const float offset = showTitle ? prefix + 5 : 0;
+    v.toolName->setMaxWidth(room - offset);
+    v.toolName->arrange(renderer, {9 + offset, 8, room - offset, 22});
+
+    const auto placeTool = [&](std::size_t i, float x, float y) {
+        v.tankTools[i]->arrange(renderer, {x, y, 28, 26});
+        auto &icon = *v.tankIcons[i];
+        icon.setSize(20, 20);
+        icon.setPosition(4, 3);
+        if (!v.tankIconLoaded[i]) {
+            const auto asset = std::string("games/") + tankPalette[i].art + ".svg";
+            icon.setSourceFile(renderer, paths::assetPath(asset).string(), 32);
+            v.tankIconLoaded[i] = true;
         }
-        const float y = compact ? 65 : 34;
-        if (compact)
-            x = 9;
-        v.erase->arrange(renderer, {x, y, erase, 27});
-        x += erase + 4;
-        v.clear->arrange(renderer, {x, y, clear, 27});
-        x += clear + 4;
+    };
+    v.tankTools[toolIndex(TankTool::Move)]->setVisible(true);
+    placeTool(toolIndex(TankTool::Move), moveX, compact ? 34.f : 4.f);
+    constexpr float pitch = 31, arrows = 51;
+    const auto first = toolIndex(v.category().first);
+    const auto count = toolIndex(v.category().end) - first;
+    const auto fullCapacity = std::size_t(std::max(1.f, std::floor((w - 15) / pitch)));
+    const bool flow = v.tankGroup == TankGroup::Flow;
+    const bool flowPaged = flow && count + v.pumpButtons.size() > fullCapacity;
+    const bool flowActions = flowPaged && v.showPumpControls;
+    const bool paging = !flow && count > fullCapacity;
+    const auto capacity =
+        paging ? std::size_t(std::max(1.f, std::floor((w - 15 - arrows) / pitch))) : fullCapacity;
+    if (std::exchange(v.pageCapacity, capacity) != capacity) {
+        v.pageStart =
+            (toolIndex(v.lastTools[std::size_t(v.tankGroup)]) - first) / capacity * capacity;
     }
-    const bool describe = w - x >= 155;
-    v.status->setVisible(describe);
-    if (describe)
-        v.status->arrange(renderer, {x, header > 68 ? 70.f : 39.f, std::max(1.f, w - x - 9), 22});
+    const auto start = flow ? first : first + v.pageStart;
+    const auto end = flowActions ? start : std::min(first + count, start + capacity);
+    for (std::size_t i = 0; i < toolIndex(TankTool::Move); ++i) {
+        const bool current = i >= start && i < end;
+        v.tankTools[i]->setVisible(current);
+        if (current)
+            placeTool(i, 9 + (i - start) * pitch, toolsY);
+    }
+    v.previousTools->setVisible(paging);
+    v.nextTools->setVisible(paging);
+    if (paging) {
+        v.previousTools->setEnabled(v.pageStart > 0);
+        v.nextTools->setEnabled(end < first + count);
+        v.previousTools->arrange(renderer, {w - 57, toolsY, 22, 26});
+        v.nextTools->arrange(renderer, {w - 32, toolsY, 22, 26});
+    }
+    v.flowPage->setVisible(flowPaged);
+    if (flowPaged) {
+        v.flowPage->setGlyph(flowActions ? "arrow-left" : "adjustments-horizontal");
+        v.flowPage->setGlyphSize(15);
+        v.flowPage->setTooltip(flowActions ? "Back to Flow tools"
+                                           : "Pump controls: start, reverse, rate, unlink");
+        v.flowPage->arrange(renderer, {w - 37, toolsY, 28, 26});
+    }
+    const bool pumpVisible = flow && (!flowPaged || flowActions);
+    const auto visibleTools = end - start;
+    for (std::size_t i = 0; i < v.pumpButtons.size(); ++i) {
+        auto *button = v.pumpButtons[i];
+        button->setVisible(pumpVisible);
+        if (pumpVisible)
+            button->arrange(renderer, {9 + (visibleTools + i) * pitch, toolsY, 28, 26});
+    }
+    const float statusX = 9 + (visibleTools + (pumpVisible ? v.pumpButtons.size() : 0)) * pitch;
+    v.status->setVisible(!paging && !flowPaged && w - statusX >= 140);
+    if (v.status->visible()) {
+        v.status->setMaxWidth(w - statusX - 9);
+        v.status->arrange(renderer, {statusX, toolsY + 5, w - statusX - 9, 20});
+    }
     v.field->layout(renderer);
 }
 } // namespace blast

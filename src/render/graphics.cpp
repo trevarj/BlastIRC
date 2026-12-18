@@ -327,14 +327,12 @@ void IonBreachNode::draw(RenderBackend &backend, const CustomDrawContext &contex
 
 void FurnaceArtNode::draw(RenderBackend &backend, const CustomDrawContext &context) const {
     constexpr std::array names = {
-        "miner-idle",      "miner-run-a",    "miner-run-b",     "miner-jump",
-        "miner-land",      "miner-death",    "mite-ground",     "mite-fly",
-        "loot-spring",     "loot-shield",    "loot-fuse",       "loot-fuel",
-        "tile-launch",     "tile-exit",      "miner-jet-flame", "material-sand",
-        "material-water",  "material-fire",  "material-wood",   "material-stone",
-        "material-oil",    "material-ice",   "material-steam",  "material-lava",
-        "material-tnt",    "scaffold-joint", "drop-fuel-core",  "drop-shield-core",
-        "drop-scrap-core", "contact-tick",   "impact-burst",    "live-arrival",
+        "miner-idle",     "miner-run-a",      "miner-run-b",     "miner-jump",
+        "miner-land",     "miner-death",      "mite-ground",     "mite-fly",
+        "loot-spring",    "loot-shield",      "loot-fuse",       "loot-fuel",
+        "tile-launch",    "tile-exit",        "miner-jet-flame", "scaffold-joint",
+        "drop-fuel-core", "drop-shield-core", "drop-scrap-core", "contact-tick",
+        "impact-burst",   "live-arrival",
     };
     static_assert(names.size() == Chip);
     auto &gpu = backend.extension<FurnaceGpu>();

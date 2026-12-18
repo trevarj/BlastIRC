@@ -5641,10 +5641,15 @@ void runComposerNativeCheck(bool predictionOnly) {
                 frame();
                 assert(!text->composing() && nativeVisible(*review) && !nativeVisible(*upload) &&
                        text->value() == paste + "\n未");
-                // Editing the retained review is real editing, but invalidates upload consent.
+                // Return in the review editor edits the text rather than uploading it.
                 dispatcher.setFocus(text->inputArea());
-                assert(text->insertText("not yet reviewed"));
+                for (const bool pressed : {true, false}) {
+                    const InputArea::KeyData key{.sym = XKB_KEY_Return, .pressed = pressed};
+                    if (!ui.handleKey(key, KEY_ENTER))
+                        dispatcher.keyEvent(key.sym, 0, 0, pressed);
+                }
                 frame();
+                assert(text->value() == paste + "\n未\n");
                 assert(nativeVisible(*text) && nativeVisible(*review) && !nativeVisible(*upload) &&
                        model.actions.size() == actionsBeforeUpload && input->value().empty() &&
                        buffer.draft.empty());
@@ -5667,10 +5672,41 @@ void runComposerNativeCheck(bool predictionOnly) {
                 assert(model.actions.size() == actionsBeforeUpload + 1 &&
                        model.actions.back().type == "save" && input->value().empty() &&
                        buffer.draft.empty());
-                ui.execute("upload-close");
+                const auto previousCredentialError = model.credentialMigrationError;
+                model.settings.uploads.provider = UploadProvider::Custom;
+                model.settings.uploads.customEndpoint = "https://uploads.invalid/";
+                model.settings.uploads.password = "unused-test-password";
+                model.credentialMigrationError = "Reviewed upload credential is unavailable";
+                const auto chooseCustomHost = [&] {
+                    activate(ui.root(), "Choose host…");
+                    frame();
+                    const auto host = std::string(uploadProviderLabel(UploadProvider::Custom));
+                    assert(uploadMenu.open && uploadMenu.entry(host));
+                    uploadMenu.select(host);
+                    frame();
+                    assert(nativeVisible(*upload) && reviewDisplays("Review attachment"));
+                };
+                chooseCustomHost();
+                input->setValue("Unsent draft");
+                dispatcher.setFocus(input->inputArea());
+                frame();
+                for (const bool pressed : {true, true, false})
+                    assert(
+                        ui.handleKey({.sym = XKB_KEY_KP_Enter, .pressed = pressed}, KEY_KPENTER));
+                frame();
+                assert(reviewDisplays("Upload not completed") &&
+                       reviewDisplays(model.credentialMigrationError) &&
+                       model.actions.size() == actionsBeforeUpload + 1 &&
+                       input->value() == "Unsent draft");
+                chooseCustomHost();
+                dispatcher.setFocus(close->inputArea());
+                for (const bool pressed : {true, true, false})
+                    assert(ui.handleKey({.sym = XKB_KEY_Return, .pressed = pressed}, KEY_ENTER));
                 frame();
                 assert(!nativeVisible(*upload) && !nativeVisible(*makeDefault) &&
-                       !nativeVisible(*text) && text->value().empty());
+                       !nativeVisible(*text) && text->value().empty() &&
+                       input->value() == "Unsent draft");
+                model.credentialMigrationError = previousCredentialError;
                 ui.root().setPopupContext(previousHost);
                 model.actions.pop_back();
                 model.settings.uploads = originalUploads;

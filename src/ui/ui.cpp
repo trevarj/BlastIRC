@@ -5677,6 +5677,22 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
         }
         return false;
     }
+    if (!paletteOpen && !dialogs->active() && uploadStage == UploadStage::Review &&
+        !event.preedit && !event.modifiers && KeySymbol::isEnter(event.sym)) {
+        if (isConsumed())
+            return true;
+        auto *area = dispatcher ? dispatcher->focusedArea() : nullptr;
+        if (withinNode(area, uploadPanel) && nativeInputFor(area))
+            return false;
+        const auto focused = std::ranges::find_if(
+            uploadButtons, [area](const auto *button) { return button->inputArea() == area; });
+        auto *button = focused != uploadButtons.end()          ? *focused
+                       : privateUpload.requiresOriginalConsent ? nullptr
+                                                               : uploadButtons[0];
+        if (button && button->enabled() && visibleWithinNode(button, uploadPanel))
+            button->inputArea()->dispatchKey(event.sym, event.utf32, event.modifiers, true);
+        return consume();
+    }
     if (!paletteOpen && !dialogs->active() &&
         editors.handleCompositionKey(event.sym, event.utf32, event.modifiers, event.preedit,
                                      isConsumed(), bindings))

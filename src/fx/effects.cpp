@@ -395,6 +395,7 @@ struct Effects::Impl {
     MIX_Mixer *mixer = nullptr;
     std::array<MIX_Audio *, std::size(clipNames)> audio{};
     MIX_Track *composerTrack = nullptr;
+    Uint64 composerSeed = 0xb1a57;
     bool composerSoundEnabled = false;
     MIX_Track *previewTrack = nullptr;
     std::optional<std::size_t> previewDirective;
@@ -621,7 +622,7 @@ struct Effects::Impl {
         MIX_PlayTrack(voice->track, 0);
         voice->directive = index;
     }
-    void soundTyping(TypingSound sound) {
+    void soundTyping(TypingSound sound, bool natural) {
         MIX_Audio *clip;
         switch (sound) {
         case TypingSound::Character:
@@ -656,6 +657,10 @@ struct Effects::Impl {
                 return;
             }
         }
+        // Vary ordinary strikes independently of the typed character and event effects.
+        const bool vary = natural && sound == TypingSound::Character;
+        const float ratio = vary ? .98f + .04f * SDL_randf_r(&composerSeed) : 1.f;
+        MIX_SetTrackFrequencyRatio(composerTrack, ratio);
         // Restart the short tap in place; a busy track never queues another tap.
         MIX_PlayTrack(composerTrack, 0);
     }
@@ -989,7 +994,7 @@ void Effects::draw(Model &model) {
         MIX_SetMixerGain(
             p.mixer, model.settings.sound ? std::clamp(model.settings.masterVolume, 0.f, 1.f) : 0);
     if (composerSound && typingPending)
-        p.soundTyping(*typingPending);
+        p.soundTyping(*typingPending, model.settings.pitchVariation == "natural");
     p.updatePreview(model.settings, previewPending, audioEnabled);
     for (auto &voice : p.voices)
         if (voice.track && MIX_TrackPlaying(voice.track)) {

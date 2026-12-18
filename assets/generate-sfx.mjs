@@ -12,14 +12,48 @@ function smooth(t){t=Math.max(0,Math.min(1,t));return t*t*(3-2*t);}
 const output=path.join(path.dirname(fileURLToPath(import.meta.url)),'sfx');
 mkdirSync(output,{recursive:true});
 const ffmpeg=process.argv[2]||process.env.FFMPEG_BIN||'ffmpeg';
-const definitions={boom:1.45,rumble:2.4,ding:1.3,blip:.25,tick:.12,whoosh:.65,click:.13,pop:.3,hush:.7,power_down:1.4,keytap:.032,keytap_space:.036,keytap_delete:.026,keytap_delete_word:.032,felt_send:.084,felt_receive:.114,felt_mention:.210};
+const definitions={boom:1.45,rumble:2.4,ding:1.3,blip:.25,tick:.12,whoosh:.65,click:.13,pop:.3,hush:.7,power_down:1.4,keytap:.042,keytap_space:.048,keytap_delete:.034,keytap_delete_word:.041,felt_send:.084,felt_receive:.114,felt_mention:.210};
 const importedCues=new Set(['ding','tick','click']);
 const typing={
-    keytap:             {pitch:320,sweep:240,body:.42,damping:410,contact:.32,reverse:0},
-    keytap_space:       {pitch:265,sweep:180,body:.39,damping:365,contact:.22,reverse:0},
-    keytap_delete:      {pitch:295,sweep:195,body:.46,damping:560,contact:.30,reverse:.010},
-    keytap_delete_word: {pitch:240,sweep:160,body:.45,damping:430,contact:.27,reverse:.013},
+    keytap:             {board:1570,cap:2160,release:13},
+    keytap_space:       {board:540,cap:1330,release:13,bar:true},
+    keytap_delete:      {board:315,cap:834,release:16,lift:7},
+    keytap_delete_word: {board:218,cap:609,release:21,lift:10},
 };
+// Time in milliseconds. One impact excites several damped, inharmonic modes.
+function mode(t,hz,decay){return Math.sin(tau*.001*hz*t)*Math.exp(-t/decay);}
+function thock(t,{board,cap,release,bar},stem,edge){
+    // Light stem travel, then a short plastic impact over a quieter case resonance.
+    const hit=t-2.3;
+    let x=(.035*stem+.012*edge)*Math.exp(-t/3)+.008*mode(t,1460,1.1);
+    if(hit>=0){
+        x+=(bar ? .125 : .205)*mode(hit,board,bar ? 2.9 : 1)+.28*mode(hit,cap,bar ? 1.15 : .96)
+           -.14*mode(hit,bar ? 985 : 890,1.15)-.27*mode(hit,bar ? 2250 : 2480,.83)
+           +(.10*stem+.14*edge)*Math.exp(-hit/1.1)*smooth(hit/.12)
+           +.025*mode(hit,cap*.72,6.1)+(.038*stem+.015*edge)*Math.exp(-hit/20);
+    }
+    // A softer, delayed stabilizer contact distinguishes the long spacebar.
+    if(bar&&hit>=6.3){
+        const s=hit-6.3;
+        x+=.050*mode(s,cap,1.35)+.033*mode(s,2200,1.1)+.065*edge*Math.exp(-s/1.15)*smooth(s/.15);
+    }
+    const up=t-release;
+    if(up>=0)x+=.014*mode(up,cap*.86,7)+.011*mode(up,1610,8)+.02*edge*Math.exp(-up/8)*smooth(up/.13);
+    return 1.12*x;
+}
+function deleteTap(t,{board,cap,release,lift},stem,edge){
+    // Deletions lift into the contact instead of striking down.
+    const hit=lift-t;
+    let x=(.12*stem+.05*edge)*Math.exp(-t/3)+.055*mode(t,1460,1.1);
+    if(hit>=0){
+        x+=.24*mode(hit,board,5.7)+.13*mode(hit,board*1.63,3.8)
+           +.14*mode(hit,cap,3.4)+.09*mode(hit,cap*1.74,2)+.052*mode(hit,2150,1.25)
+           +(.21*stem+.26*edge)*Math.exp(-hit/1.5)*smooth(hit/.12);
+    }
+    const up=t-release;
+    if(up>=0)x+=.044*mode(up,cap*1.28,2.1)+.033*mode(up,1610,1.7)+.12*edge*Math.exp(-up/1.7)*smooth(up/.13);
+    return .82*x;
+}
 const feltCues={
     felt_send:    {pitch:659.255,attack:.011,damping:58,peak:-11},
     felt_receive: {pitch:523.251,attack:.015,damping:44,peak:-9},
@@ -49,6 +83,7 @@ for(const [name,duration] of Object.entries(definitions)){
         continue;
     }
     const tap=typing[name];
+    const renderTap=tap?.lift ? deleteTap : thock;
     const felt=feltCues[name];
     const mono=new Float64Array(samples);
     if(name==='felt_mention'){
@@ -99,19 +134,11 @@ for(const [name,duration] of Object.entries(definitions)){
         case 'keytap_space':
         case 'keytap_delete':
         case 'keytap_delete_word':
-            // A damped low knock with a much shorter, band-limited contact transient.
-            phase+=tau*(tap.pitch+tap.sweep*Math.exp(-t*820))/rate;
             fast+=(n-fast)*.45;
-            value=Math.sin(phase)*tap.body*Math.exp(-t*tap.damping)+(fast-filtered)*tap.contact*Math.exp(-t*1150);
+            value=renderTap(t*1000,tap,filtered-slow,fast-filtered);
             break;
         }
         mono[i]=value*edge;
-    }
-    if(tap?.reverse){
-        // Reverse just the contact, not the silence that pads the clip.
-        const end=Math.ceil(tap.reverse*rate);
-        mono.subarray(0,end).reverse();
-        mono.fill(0,end);
     }
     // A small stereo room adds space to event cues; typing taps and felt notes stay dry.
     const stereo=Buffer.alloc(samples*8);
@@ -134,7 +161,7 @@ for(const [name,duration] of Object.entries(definitions)){
         stereo.writeFloatLE(Math.tanh(right)*.72*tail,i*8+4);
     }
     const destination=path.join(output,`${name}.ogg`);
-    const result=spawnSync(ffmpeg,['-hide_banner','-loglevel','error','-y','-f','f32le','-ar',String(rate),'-ac','2','-i','pipe:0','-c:a','libvorbis','-q:a','5',...(felt ? ['-fflags','+bitexact'] : []),'-metadata','artist=BlastIRC original synthesis','-metadata','license=CC0-1.0','-metadata',`title=BlastIRC ${name}`,destination],{input:stereo,encoding:'utf8',maxBuffer:1024*1024});
+    const result=spawnSync(ffmpeg,['-hide_banner','-loglevel','error','-y','-f','f32le','-ar',String(rate),'-ac','2','-i','pipe:0','-c:a','libvorbis','-q:a','5',...(tap||felt ? ['-fflags','+bitexact'] : []),'-metadata','artist=BlastIRC original synthesis','-metadata','license=CC0-1.0','-metadata',`title=BlastIRC ${name}`,destination],{input:stereo,encoding:'utf8',maxBuffer:1024*1024});
     if(result.error)throw result.error;
     if(result.status!==0)throw new Error(`${name}: ${result.stderr}`);
     console.log(destination);

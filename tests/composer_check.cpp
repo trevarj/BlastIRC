@@ -2965,6 +2965,7 @@ void checkDesktopProjection() {
 
     presentation.buffers.at(room.id).draft = "First draft";
     presentation.settings.spellcheckLanguage = "en_US";
+    presentation.settings.typingPitch = -6;
     auto first = frontend.collect(presentation);
     const auto firstAck = first.revision;
     projection.apply(core, std::move(first));
@@ -2974,15 +2975,18 @@ void checkDesktopProjection() {
 
     presentation.buffers.at(room.id).draft = "Newer draft";
     presentation.settings.spellcheckLanguage = "fr_FR";
+    presentation.settings.typingPitch = 6;
     auto newer = frontend.collect(presentation);
     frontend.apply(presentation, std::move(stale));
     assert(presentation.buffers.at(room.id).draft == "Newer draft");
-    assert(presentation.settings.spellcheckLanguage == "fr_FR");
+    assert(presentation.settings.spellcheckLanguage == "fr_FR" &&
+           presentation.settings.typingPitch == 6);
     const auto &edited = presentation.buffers.at(room.id).messages;
     assert(edited.size() == 1 && edited.front().text == "Edited");
 
     const auto newerAck = newer.revision;
     projection.apply(core, std::move(newer));
+    assert(core.settings.typingPitch == 6);
     auto &incoming = room.messages.emplace_back();
     incoming.id = "incoming";
     incoming.text = "New message";

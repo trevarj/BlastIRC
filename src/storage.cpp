@@ -853,6 +853,8 @@ void validate(const Settings &settings) {
         if (weight != 300 && weight != 400 && weight != 500 && weight != 600 && weight != 700)
             invalid(name, "300, 400, 500, 600, or 700");
     range(settings.masterVolume, 0, 1, "audio.master_volume");
+    range(settings.typingPitch, -Settings::typingPitchLimit, Settings::typingPitchLimit,
+          "audio.typing_pitch");
     range(settings.gravity, -10000, 10000, "physics.gravity");
     range(settings.drag, 0, 1000, "physics.drag");
     range(settings.shake, 0, 100, "physics.shake");
@@ -1373,6 +1375,7 @@ void parseSettings(const toml::table &document, Settings &settings, bool &migrat
         field(*row, "master_volume", settings.masterVolume);
         field(*row, "pitch_variation", settings.pitchVariation);
         exactField(*row, "typing_sounds", settings.typingSounds);
+        exactField(*row, "typing_pitch", settings.typingPitch);
         if (const auto *cues = table(*row, "cues")) {
             for (const auto &[name, value] : *cues) {
                 if (name.str() == "echo")
@@ -1750,6 +1753,7 @@ toml::table settingsDocument(Settings &settings, PasswordWrites &passwords) {
                               {"master_volume", settings.masterVolume},
                               {"pitch_variation", settings.pitchVariation},
                               {"typing_sounds", settings.typingSounds},
+                              {"typing_pitch", settings.typingPitch},
                               {"cues", std::move(cues)}}},
         {"presence",
          toml::table{{"mode", presenceName(settings.presence)}, {"channels", std::move(channels)}}},

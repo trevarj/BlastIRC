@@ -2924,8 +2924,11 @@ struct Dialogs::Impl {
         label(*master, "Effects Off mutes event sounds; Reduced motion does not.");
         toggle(*master, "Typing sounds", model.settings.typingSounds,
                [this](bool value) { model.settings.typingSounds = value; });
-        label(*master, "Plays short keyboard taps for typing and edits in the composer. "
-                       "Uses Master volume; Effects Off mutes it.");
+        slider(*master, "Typing pitch (semitones)", model.settings.typingPitch,
+               -Settings::typingPitchLimit, Settings::typingPitchLimit, 1,
+               [this](float value) { model.settings.typingPitch = int(value); });
+        label(*master, "Lower pitch for a deeper tap, or raise it for a brighter one. "
+                       "0 keeps the original pitch. Typing sounds use Master volume.");
         auto *cues = section("sounds.cues", "Event cues");
         label(*cues, "Each event has its own switch, volume and pitch. Play previews the selected "
                      "sound even if its event is off. Sound enabled, Effects and volume still apply.");

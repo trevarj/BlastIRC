@@ -1063,6 +1063,16 @@ void settingsTreeControls() {
         named<Select>(dialogs, "Pitch variation")->setSelectedIndex(i);
         assert(model.settings.pitchVariation == pitchIds[i]);
     }
+    auto *typingPitch = named<Slider>(dialogs, "Typing pitch (semitones)");
+    assert(typingPitch->value() == 0);
+    activate(dispatcher, *typingPitch);
+    dialogKey(dialogs, dispatcher, XKB_KEY_Home);
+    assert(model.settings.typingPitch == -6);
+    dialogKey(dialogs, dispatcher, XKB_KEY_Right);
+    assert(model.settings.typingPitch == -5);
+    dialogKey(dialogs, dispatcher, XKB_KEY_End);
+    assert(model.settings.typingPitch == 6 && model.settings.pitchVariation == "fixed" &&
+           !model.settings.typingSounds);
     picker->setSelectedIndex(0);
     frame();
     auto *themeScale = named<Slider>(dialogs, "Interface scale");

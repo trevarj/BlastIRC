@@ -4345,6 +4345,7 @@ int main(int argc, char **argv) {
             s.reducedMotion = true;
             s.sound = true;
             s.typingSounds = index % 2 == 0;
+            s.typingPitch = int(index % 13) - 6;
             for (std::size_t i = 0; i < chatSoundEvents.size(); ++i)
                 s.cues.at(string(chatSoundEvents[i])).sound =
                     sounds[(index + i) % std::size(sounds)].first;
@@ -4359,6 +4360,7 @@ int main(int argc, char **argv) {
             assert(document["cursor"]["smooth_blink_ms"].value_exact<int64_t>() ==
                    s.cursorSmoothBlinkMs);
             assert(document["audio"]["typing_sounds"].value_exact<bool>() == s.typingSounds);
+            assert(document["audio"]["typing_pitch"].value_exact<int64_t>() == s.typingPitch);
             const auto cues = document["audio"]["cues"];
             for (std::size_t i = 0; i < chatSoundEvents.size(); ++i) {
                 const auto [sound, id] = sounds[(index + i) % std::size(sounds)];
@@ -4378,7 +4380,8 @@ int main(int argc, char **argv) {
                    actual.settings.cursorSmoothBlinkMs == s.cursorSmoothBlinkMs &&
                    actual.settings.cursorTrail == s.cursorTrail &&
                    actual.settings.cursorTrailStyle == s.cursorTrailStyle);
-            assert(actual.settings.typingSounds == s.typingSounds);
+            assert(actual.settings.typingSounds == s.typingSounds &&
+                   actual.settings.typingPitch == s.typingPitch);
             for (const auto event : chatSoundEvents)
                 assert(actual.settings.cues.at(string(event)).sound ==
                        s.cues.at(string(event)).sound);
@@ -4389,9 +4392,10 @@ int main(int argc, char **argv) {
                    contents(config / "settings.toml") == saved &&
                    contents(config / "config.toml") == originalConfig);
         }
-        {
+        for (const string source : {"[audio]\ntyping_sounds = 1\n", "[audio]\ntyping_pitch = '2'\n",
+                                    "[audio]\ntyping_pitch = 2.5\n", "[audio]\ntyping_pitch = -7\n",
+                                    "[audio]\ntyping_pitch = 7\n"}) {
             const auto file = config / "settings.toml";
-            const string source = "[audio]\ntyping_sounds = 1\n";
             std::ofstream(file) << source;
             Storage storage;
             Model actual;
@@ -4469,7 +4473,7 @@ int main(int argc, char **argv) {
                    actual.settings.cursorSmoothBlinkMs == 1500 &&
                    actual.settings.cursorTrail == test.trail &&
                    actual.settings.cursorTrailStyle == "classic" && contents(file) == source);
-            assert(!actual.settings.typingSounds);
+            assert(!actual.settings.typingSounds && actual.settings.typingPitch == 0);
             storage.save(actual);
             const auto saved = toml::parse_file(file.string());
             const auto cursor = saved["cursor"];

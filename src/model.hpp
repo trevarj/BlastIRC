@@ -233,6 +233,8 @@ struct Settings {
     bool wordPrediction = false;
     TypedFormatting typedFormatting = TypedFormatting::Off;
     bool typingSounds = false;
+    static constexpr int typingPitchLimit = 6;
+    int typingPitch = 0;
     string cursorShape = "line", cursorBlink = "step";
     int cursorSmoothBlinkMs = 1500;
     bool cursorTrail = false;

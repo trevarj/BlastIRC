@@ -62,6 +62,7 @@ constexpr auto settingsFields = std::tuple{
     &Settings::wordPrediction,
     &Settings::typedFormatting,
     &Settings::typingSounds,
+    &Settings::typingPitch,
     &Settings::cursorShape,
     &Settings::cursorBlink,
     &Settings::cursorSmoothBlinkMs,

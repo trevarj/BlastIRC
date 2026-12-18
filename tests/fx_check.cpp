@@ -329,19 +329,32 @@ class EffectsTestAccess {
                 assert(MIX_GetTrackPlaybackPosition(track) == 100);
             }
         }
-        // A reused track must not carry character detuning into a space or Fixed mode.
+        model.settings.pitchVariation = "fixed";
+        for (const int semitones : {-6, 0, 6}) {
+            model.settings.typingPitch = semitones;
+            const float base = std::exp2(semitones / 12.f);
+            for (const auto &[sound, name] : typingClips) {
+                drawTyping(sound);
+                assert(MIX_GetTrackAudio(track) == findClip(name));
+                assert(MIX_GetTrackFrequencyRatio(track) == base);
+            }
+        }
         model.settings.pitchVariation = "natural";
-        drawTyping(TypingSound::Character);
-        const float firstStrike = MIX_GetTrackFrequencyRatio(track);
-        assert(firstStrike >= .98f && firstStrike <= 1.02f);
-        drawTyping(TypingSound::Character);
-        assert(MIX_GetTrackFrequencyRatio(track) != firstStrike);
-        drawTyping(TypingSound::Space);
-        assert(MIX_GetTrackFrequencyRatio(track) == 1.f);
-        drawTyping(TypingSound::Character);
+        model.settings.typingPitch = -6;
+        const float base = std::sqrt(.5f);
+        const auto variedStrike = [&] {
+            drawTyping(TypingSound::Character);
+            const float ratio = MIX_GetTrackFrequencyRatio(track);
+            assert(ratio >= base * .98f && ratio <= base * 1.02f);
+            return ratio;
+        };
+        const float firstStrike = variedStrike();
+        assert(variedStrike() != firstStrike);
+        drawTyping(TypingSound::DeleteCharacter);
+        assert(MIX_GetTrackFrequencyRatio(track) == base);
         model.settings.pitchVariation = "fixed";
         drawTyping(TypingSound::Character);
-        assert(MIX_GetTrackFrequencyRatio(track) == 1.f);
+        assert(MIX_GetTrackFrequencyRatio(track) == base);
         drawTyping();
         assert(MIX_TrackPlaying(p.composerTrack)); // Idle frames leave the tap alone.
         model.settings.fx = FxLevel::Off;

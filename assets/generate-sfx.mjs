@@ -15,34 +15,34 @@ const ffmpeg=process.argv[2]||process.env.FFMPEG_BIN||'ffmpeg';
 const definitions={boom:1.45,rumble:2.4,ding:1.3,blip:.25,tick:.12,whoosh:.65,click:.13,pop:.3,hush:.7,power_down:1.4,keytap:.042,keytap_space:.048,keytap_delete:.034,keytap_delete_word:.041,felt_send:.084,felt_receive:.114,felt_mention:.210};
 const importedCues=new Set(['ding','tick','click']);
 const typing={
-    keytap:             {board:1570,cap:2160,release:13},
-    keytap_space:       {board:540,cap:1330,release:13,bar:true},
-    keytap_delete:      {board:315,cap:834,release:16,lift:7},
+    keytap:             {board:1570,body:.205,decay:1,cap:2160,damping:.96,low:890,high:2480,release:13},
+    keytap_space:       {board:540,body:.125,decay:2.9,cap:1330,damping:1.15,low:985,high:2250,release:13,wire:6.3},
+    keytap_delete:      {board:800,body:.17,decay:1.6,cap:1580,damping:1.1,low:1030,high:2290,release:12,wire:4.8,wireGain:.55},
     keytap_delete_word: {board:218,cap:609,release:21,lift:10},
 };
 // Time in milliseconds. One impact excites several damped, inharmonic modes.
 function mode(t,hz,decay){return Math.sin(tau*.001*hz*t)*Math.exp(-t/decay);}
-function thock(t,{board,cap,release,bar},stem,edge){
+function thock(t,{board,body,decay,cap,damping,low,high,release,wire,wireGain=1},stem,edge){
     // Light stem travel, then a short plastic impact over a quieter case resonance.
     const hit=t-2.3;
     let x=(.035*stem+.012*edge)*Math.exp(-t/3)+.008*mode(t,1460,1.1);
     if(hit>=0){
-        x+=(bar ? .125 : .205)*mode(hit,board,bar ? 2.9 : 1)+.28*mode(hit,cap,bar ? 1.15 : .96)
-           -.14*mode(hit,bar ? 985 : 890,1.15)-.27*mode(hit,bar ? 2250 : 2480,.83)
+        x+=body*mode(hit,board,decay)+.28*mode(hit,cap,damping)
+           -.14*mode(hit,low,1.15)-.27*mode(hit,high,.83)
            +(.10*stem+.14*edge)*Math.exp(-hit/1.1)*smooth(hit/.12)
            +.025*mode(hit,cap*.72,6.1)+(.038*stem+.015*edge)*Math.exp(-hit/20);
     }
-    // A softer, delayed stabilizer contact distinguishes the long spacebar.
-    if(bar&&hit>=6.3){
-        const s=hit-6.3;
-        x+=.050*mode(s,cap,1.35)+.033*mode(s,2200,1.1)+.065*edge*Math.exp(-s/1.15)*smooth(s/.15);
+    // Backspace has a shorter, lighter stabilizer contact than the spacebar.
+    if(wire&&hit>=wire){
+        const s=hit-wire;
+        x+=wireGain*(.050*mode(s,cap,1.35)+.033*mode(s,2200,1.1)+.065*edge*Math.exp(-s/1.15)*smooth(s/.15));
     }
     const up=t-release;
     if(up>=0)x+=.014*mode(up,cap*.86,7)+.011*mode(up,1610,8)+.02*edge*Math.exp(-up/8)*smooth(up/.13);
     return 1.12*x;
 }
-function deleteTap(t,{board,cap,release,lift},stem,edge){
-    // Deletions lift into the contact instead of striking down.
+function deleteWord(t,{board,cap,release,lift},stem,edge){
+    // Word deletion lifts into the contact instead of striking down.
     const hit=lift-t;
     let x=(.12*stem+.05*edge)*Math.exp(-t/3)+.055*mode(t,1460,1.1);
     if(hit>=0){
@@ -83,7 +83,7 @@ for(const [name,duration] of Object.entries(definitions)){
         continue;
     }
     const tap=typing[name];
-    const renderTap=tap?.lift ? deleteTap : thock;
+    const renderTap=tap?.lift ? deleteWord : thock;
     const felt=feltCues[name];
     const mono=new Float64Array(samples);
     if(name==='felt_mention'){

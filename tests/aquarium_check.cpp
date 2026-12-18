@@ -584,6 +584,163 @@ void flowTools() {
     assert(pond.scene().airStones.empty() && pond.scene().bubbles.empty() &&
            pond.scene().wakes.empty() && !pond.active());
 }
+void freezeFilterAndAnimalProbe() {
+    const auto setup = [](Aquarium &tank) {
+        tank.materials().stroke({0, 80}, {160, 80}, 40, Material::Water);
+        assert(tank.addAnimal(Species::Fish, {60, 55}));
+        assert(tank.addScenery(SceneryKind::Rock, {130, 55}));
+        assert(tank.addAirStone({85, 108}));
+        assert(tank.setIntake({22, 90}) && tank.setOutlet({106, 90}));
+        tank.dye({22, 90}, {22, 90}, 3);
+    };
+    const auto samePixels = [](const Glassfall &a, const Glassfall &b) {
+        return std::equal(
+            a.pixels().begin(), a.pixels().end(), b.pixels().begin(),
+            [](Pixel x, Pixel y) { return x.r == y.r && x.g == y.g && x.b == y.b && x.a == y.a; });
+    };
+    Aquarium frozen(160, 120, 27), reference(160, 120, 27);
+    setup(frozen);
+    setup(reference);
+    frozen.advance(1. / 120.);
+    reference.advance(1. / 120.);
+    frozen.setFrozen(true);
+    reference.setFrozen(true);
+    frozen.paint({18, 18}, {18, 18}, 2, Material::Water);
+    reference.paint({18, 18}, {18, 18}, 2, Material::Water);
+    assert(frozen.frozen() && !frozen.active());
+    const auto fish = frozen.scene().animals.front();
+    const auto rock = frozen.scene().scenery.front();
+    const auto probe = frozen.animalAt(middle(fish.bounds));
+    assert(probe && probe->id == fish.id && probe->species == Species::Fish &&
+           probe->hunger == fish.hunger && probe->growth == fish.growth);
+    assert(!frozen.animalAt({5, 5}));
+    frozen.materials().takeDirty();
+    frozen.materials().takeFlowDirty();
+    assert(frozen.animalAt(middle(fish.bounds)));
+    assert(frozen.materials().takeDirty().width == 0 &&
+           frozen.materials().takeFlowDirty().width == 0);
+    assert(!frozen.advance(60));
+    assert(frozen.materials().materialAt({18, 18}) == Material::Water);
+    assert(same(frozen.scene().animals.front().bounds, fish.bounds) &&
+           same(frozen.scene().scenery.front().bounds, rock.bounds));
+    assert(samePixels(frozen.materials(), reference.materials()));
+    assert(frozen.stepOnce());
+    assert(!frozen.materials().materialAt({18, 18}));
+    reference.setFrozen(false);
+    assert(reference.advance(1. / 30.));
+    reference.setFrozen(true);
+    assert(samePixels(frozen.materials(), reference.materials()));
+    assert(same(frozen.scene().animals.front().bounds, reference.scene().animals.front().bounds));
+    assert(same(frozen.scene().scenery.front().bounds, reference.scene().scenery.front().bounds));
+    frozen.setFrozen(false);
+    assert(!frozen.advance(0));
+    assert(!frozen.stepOnce());
+    assert(frozen.advance(1. / 30.));
+    assert(reference.stepOnce());
+    assert(samePixels(frozen.materials(), reference.materials()));
+    assert(same(frozen.scene().animals.front().bounds, reference.scene().animals.front().bounds));
+
+    Aquarium overlap(160, 120, 2);
+    fill(overlap, 160, 120);
+    assert(overlap.addAnimal(Species::Fish, {80, 60}));
+    assert(overlap.addAnimal(Species::Predator, {80, 60}));
+    const auto top = overlap.animalAt({80, 60});
+    assert(top && top->species == Species::Predator &&
+           top->id == overlap.scene().animals.back().id);
+
+    const Point inlet{22, 62}, outlet{138, 62}, untouched{82, 62};
+    const auto concentration = [](const Aquarium &tank, Point at) {
+        const auto &grid = tank.materials();
+        const int x = int(at.x / grid.cellWidth()), y = int(at.y / grid.cellHeight());
+        return grid.pixels()[y * grid.columns() + x].g;
+    };
+    const auto prepare = [&](Aquarium &tank, bool filtered) {
+        tank.materials().stroke({0, 0}, {160, 120}, 300, Material::Water);
+        assert(tank.setIntake(inlet) && tank.setOutlet(outlet));
+        tank.dye(inlet, inlet, 3);
+        tank.dye(untouched, untouched, 3);
+        if (filtered)
+            tank.togglePumpFilter();
+        tank.setFrozen(true);
+    };
+    Aquarium bypass(160, 120), filter(160, 120);
+    prepare(bypass, false);
+    prepare(filter, true);
+    const auto mass = count(filter, Material::Water);
+    assert(!bypass.scene().pump.filterDye && filter.scene().pump.filterDye);
+    bypass.stepOnce();
+    filter.stepOnce();
+    assert(bypass.stepOnce() && filter.stepOnce());
+    assert(concentration(bypass, outlet) > 0 && concentration(filter, outlet) == 0);
+    assert(concentration(filter, untouched) == 255);
+    assert(count(filter, Material::Water) == mass && count(bypass, Material::Water) == mass);
+    filter.clearPump();
+    assert(filter.scene().pump.filterDye);
+    assert(filter.setIntake(outlet) && filter.setOutlet(inlet));
+    filter.dye(outlet, outlet, 3);
+    filter.stepOnce();
+    assert(filter.stepOnce());
+    assert(concentration(filter, inlet) == 0 && count(filter, Material::Water) == mass);
+    filter.togglePumpFilter();
+    assert(!filter.scene().pump.filterDye);
+    filter.dye(outlet, outlet, 3);
+    filter.stepOnce();
+    assert(filter.stepOnce());
+    assert(concentration(filter, inlet) > 0 && count(filter, Material::Water) == mass);
+
+    Aquarium blocked(160, 120);
+    blocked.materials().stroke(outlet, outlet, 3, Material::Stone);
+    blocked.materials().pour({0, 0}, {160, 120}, 300, Material::Water);
+    assert(blocked.setIntake(inlet) && blocked.setOutlet(outlet));
+    blocked.dye(inlet, inlet, 3);
+    blocked.togglePumpFilter();
+    blocked.setFrozen(true);
+    const auto blockedMass = count(blocked, Material::Water);
+    assert(blocked.scene().pump.status == PumpStatus::OutletBlocked);
+    blocked.stepOnce();
+    blocked.stepOnce();
+    assert(concentration(blocked, inlet) == 255 && count(blocked, Material::Water) == blockedMass);
+    blocked.clear();
+    assert(blocked.frozen() && !blocked.active() && !blocked.scene().pump.filterDye);
+
+    Aquarium air(160, 120);
+    air.materials().stroke({0, 118}, {160, 118}, 2, Material::Water);
+    const Point bottom{22, 118}, sky{122, 42};
+    assert(air.setIntake(bottom) && air.setOutlet(sky));
+    air.dye(bottom, bottom, 3);
+    air.togglePumpFilter();
+    air.setFrozen(true);
+    const auto airMass = count(air, Material::Water);
+    air.stepOnce();
+    air.stepOnce();
+    assert(air.materials().materialAt(sky) == Material::Water);
+    assert(concentration(air, sky) == 0 && count(air, Material::Water) == airMass);
+
+    Aquarium dry(160, 120);
+    dry.materials().stroke({0, 118}, {160, 118}, 2, Material::Water);
+    assert(dry.setIntake({22, 42}) && dry.setOutlet({122, 118}));
+    dry.dye({122, 118}, {122, 118}, 3);
+    dry.togglePumpFilter();
+    dry.setFrozen(true);
+    const auto dryMass = count(dry, Material::Water);
+    assert(dry.scene().pump.status == PumpStatus::IntakeDry);
+    dry.stepOnce();
+    dry.stepOnce();
+    assert(concentration(dry, {122, 118}) == 255 && count(dry, Material::Water) == dryMass);
+
+    Aquarium paused(160, 120);
+    prepare(paused, true);
+    paused.togglePump();
+    assert(paused.scene().pump.status == PumpStatus::Off);
+    paused.stepOnce();
+    paused.stepOnce();
+    assert(concentration(paused, inlet) == 255 && concentration(paused, outlet) == 0);
+    paused.togglePump();
+    paused.stepOnce();
+    paused.stepOnce();
+    assert(concentration(paused, outlet) == 0);
+}
+
 void pausedAndBounds() {
     Aquarium school(240, 180, 2);
     fill(school, 240, 180);
@@ -647,5 +804,6 @@ int main() {
     gravityAndFlow();
     unifiedMaterials();
     flowTools();
+    freezeFilterAndAnimalProbe();
     pausedAndBounds();
 }

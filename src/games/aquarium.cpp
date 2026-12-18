@@ -77,6 +77,7 @@ struct Aquarium::Impl {
     AquariumPump pump;
     std::uint64_t tick = 0;
     double accumulator = 0;
+    bool frozen = false;
     enum class GrabKind { None, Animal, Scenery, Food, Material };
     GrabKind grab = GrabKind::None;
     std::uint64_t grabbed = 0;
@@ -229,8 +230,9 @@ struct Aquarium::Impl {
             const float dx = pump.outlet->x - pump.inlet->x, dy = pump.outlet->y - pump.inlet->y;
             const float length = std::hypot(dx, dy);
             const float speed = 5.f + 5.f * pump.rate;
-            changed |= grid.transferWater(*pump.inlet, *pump.outlet,
-                                          {dx / length * speed, dy / length * speed});
+            changed |=
+                grid.transferWater(*pump.inlet, *pump.outlet,
+                                   {dx / length * speed, dy / length * speed}, pump.filterDye);
         }
         for (auto &wake : wakes)
             wake.age += dt;
@@ -479,6 +481,14 @@ struct Aquarium::Impl {
         }
         return changed;
     }
+    bool advanceTick() {
+        bool changed = false;
+        if (grab != GrabKind::Material && grid.advance(stepSeconds)) {
+            wakeScenery();
+            changed = true;
+        }
+        return step() || changed;
+    }
 };
 
 Aquarium::Aquarium(float width, float height, std::uint64_t seed, float cellSize,
@@ -540,9 +550,21 @@ bool Aquarium::setOutlet(Point at) {
 }
 void Aquarium::togglePump() { impl_->pump.enabled = !impl_->pump.enabled; }
 void Aquarium::reversePump() { std::swap(impl_->pump.inlet, impl_->pump.outlet); }
-void Aquarium::clearPump() { impl_->pump = {}; }
+void Aquarium::clearPump() {
+    const bool filterDye = impl_->pump.filterDye;
+    impl_->pump = {};
+    impl_->pump.filterDye = filterDye;
+}
 void Aquarium::cyclePumpRate() { impl_->pump.rate = impl_->pump.rate % 3 + 1; }
+void Aquarium::togglePumpFilter() { impl_->pump.filterDye = !impl_->pump.filterDye; }
 WaterProbe Aquarium::inspect(Point at) const { return impl_->grid.inspect(at); }
+std::optional<AnimalProbe> Aquarium::animalAt(Point at) const {
+    const auto &animals = impl_->animals;
+    for (auto item = animals.rbegin(); item != animals.rend(); ++item)
+        if (contains(item->bounds, at))
+            return AnimalProbe{item->id, item->species, item->hunger, item->growth};
+    return {};
+}
 bool Aquarium::addAirStone(Point at) {
     auto &s = *impl_;
     if (at.x < 0 || at.y < 0 || at.x >= s.width || at.y >= s.height ||
@@ -708,6 +730,18 @@ void Aquarium::cancelGrab() {
     s.grab = Impl::GrabKind::None;
     s.grabbed = 0;
 }
+bool Aquarium::frozen() const { return impl_->frozen; }
+void Aquarium::setFrozen(bool frozen) {
+    auto &s = *impl_;
+    if (s.frozen != frozen) {
+        s.frozen = frozen;
+        s.accumulator = 0;
+    }
+}
+bool Aquarium::stepOnce() {
+    auto &s = *impl_;
+    return s.frozen && s.advanceTick();
+}
 bool Aquarium::advance(double seconds) {
     auto &s = *impl_;
     if (!active()) {
@@ -718,16 +752,14 @@ bool Aquarium::advance(double seconds) {
     bool changed = false;
     while (s.accumulator >= stepSeconds) {
         s.accumulator -= stepSeconds;
-        if (s.grab != Impl::GrabKind::Material && s.grid.advance(stepSeconds)) {
-            s.wakeScenery();
-            changed = true;
-        }
-        changed |= s.step();
+        changed |= s.advanceTick();
     }
     return changed;
 }
 bool Aquarium::active() const {
     const auto &s = *impl_;
+    if (s.frozen)
+        return false;
     if ((s.grid.active() && s.grab != Impl::GrabKind::Material) || !s.events.empty() ||
         !s.wakes.empty() || !s.bubbles.empty() || s.pumpStatus() == PumpStatus::Running)
         return true;

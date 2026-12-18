@@ -21,6 +21,11 @@ struct AquariumAnimal {
     float growth = 1, hunger = 0, phase = 0;
     bool facingRight = true;
 };
+struct AnimalProbe {
+    std::uint64_t id = 0;
+    Species species = Species::Fish;
+    float hunger = 0, growth = 1;
+};
 struct AquariumScenery {
     std::uint64_t id = 0;
     SceneryKind kind = SceneryKind::Plant;
@@ -48,7 +53,7 @@ enum class PumpStatus {
 };
 struct AquariumPump {
     std::optional<Point> inlet, outlet;
-    bool enabled = false;
+    bool enabled = false, filterDye = false;
     unsigned rate = 2;
     PumpStatus status = PumpStatus::Incomplete;
 };
@@ -102,7 +107,9 @@ class Aquarium {
     void reversePump();
     void clearPump();
     void cyclePumpRate();
+    void togglePumpFilter();
     WaterProbe inspect(Point at) const;
+    std::optional<AnimalProbe> animalAt(Point at) const;
     bool addAirStone(Point at);
     bool toggleAirStone(Point at);
     bool removeAirStone(Point at);
@@ -114,6 +121,9 @@ class Aquarium {
     void dragGrab(Point to);
     bool endGrab();
     void cancelGrab();
+    bool frozen() const;
+    void setFrozen(bool frozen);
+    bool stepOnce();
     bool advance(double seconds);
     bool active() const;
     void clear();

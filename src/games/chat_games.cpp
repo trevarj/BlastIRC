@@ -11,11 +11,12 @@ namespace {
 constexpr double climbStep = 1. / 60.;
 constexpr std::size_t maxTerrain = 4096, maxWords = 512, maxDrops = 12, maxHazards = 8,
                       maxProjectiles = 24, maxFeedback = 24, maxSeen = 512;
-constexpr float playerWidth = 16, playerHeight = 20;
+constexpr float playerWidth = 16, playerHeight = 20, scaffoldReach = 76;
 constexpr int fuelScale = 60, fullTank = 360 * fuelScale,
               maxTank = FuseClimb::fuelCapacity * fuelScale;
 constexpr int boltFuel = 2 * fuelScale, refundFuel = 65 * fuelScale, thrustFuel = 26;
 constexpr int armorFuel = 4 * fuelScale;
+constexpr int jumpGraceTicks = 6;
 constexpr std::size_t maxAvatars = 96, maxSupports = 512;
 constexpr auto noWord = std::numeric_limits<std::size_t>::max();
 
@@ -80,9 +81,15 @@ struct FuseClimb::Impl {
     enum class Recipe { None, Fuel, Jump, Shield, Bomb, Mite };
     float width, height, move = 0, vx = 0, vy = 0;
     double accumulator = 0;
-    bool grounded = false, wantsJump = false, thrust = false, thrusting = false;
+    bool grounded = false, thrust = false, thrusting = false;
+    int jumpBuffer = 0, coyote = 0;
     int fuel = fullTank, shields = 0, jumpBoost = 0, scrap = 0;
     std::size_t scaffolds = 0;
+    std::uint64_t nextScaffoldId = 1, standingScaffoldId = 0, elapsedTicks = 0;
+    std::optional<std::uint64_t> bestTicks;
+    bool started = false, ranked = true, newBest = false, usedThrust = false, usedScaffold = false;
+    bool noThrustMedal = false, noScaffoldMedal = false;
+    bool bestNoThrustMedal = false, bestNoScaffoldMedal = false, courseChangedAfterFinish = false;
     RunState state = RunState::Playing;
     struct Contact {
         SupportKind kind = SupportKind::None;
@@ -186,7 +193,7 @@ struct FuseClimb::Impl {
         if (state != RunState::Playing || !scrap || scaffolds >= FuseClimb::scrapCapacity ||
             !std::isfinite(target.x) || !std::isfinite(target.y) ||
             std::hypot(target.x - player.x - player.width * .5f,
-                       target.y - player.y - player.height * .5f) > 76)
+                       target.y - player.y - player.height * .5f) > scaffoldReach)
             return {};
         const float span = std::min(width, 36.f);
         const Rect seat{std::clamp(std::round(target.x) - span * .5f, 0.f, width - span),
@@ -219,10 +226,34 @@ struct FuseClimb::Impl {
         const auto seat = scaffold(target);
         if (!seat || terrain.size() == maxTerrain)
             return false;
-        terrain.push_back({*seat, 0, noWord, noWord, true, false, true});
+        terrain.push_back({*seat, 0, noWord, noWord, true, false, true, false, SupportKind::None,
+                           nextScaffoldId++});
         --scrap;
         ++scaffolds;
+        started = usedScaffold = true;
         return true;
+    }
+    std::optional<std::size_t> scaffoldAt(Point target) const {
+        if (state != RunState::Playing || !std::isfinite(target.x) || !std::isfinite(target.y))
+            return {};
+        std::optional<std::size_t> closest;
+        float best = 100.f;
+        const float px = player.x + player.width * .5f, py = player.y + player.height * .5f;
+        for (std::size_t i = terrain.size() - scaffolds; i < terrain.size(); ++i) {
+            const auto &r = terrain[i].bounds;
+            const float rx = std::clamp(px, r.x, r.x + r.width) - px;
+            const float ry = std::clamp(py, r.y, r.y + r.height) - py;
+            if (rx * rx + ry * ry > scaffoldReach * scaffoldReach)
+                continue;
+            const float dx = target.x - std::clamp(target.x, r.x, r.x + r.width);
+            const float dy = target.y - std::clamp(target.y, r.y, r.y + r.height);
+            const float distance = dx * dx + dy * dy;
+            if (distance <= best) {
+                best = distance;
+                closest = i;
+            }
+        }
+        return closest;
     }
     unsigned remember(std::string_view text) {
         auto word = normalized(text);
@@ -269,8 +300,19 @@ struct FuseClimb::Impl {
         feedback.push_back({p, 0, kind, support});
     }
     void reset() {
+        if (courseChangedAfterFinish) {
+            bestTicks.reset();
+            bestNoThrustMedal = bestNoScaffoldMedal = false;
+            courseChangedAfterFinish = false;
+        }
         terrain = pristine;
         scaffolds = 0;
+        nextScaffoldId = 1;
+        standingScaffoldId = elapsedTicks = 0;
+        jumpBuffer = coyote = 0;
+        started = newBest = usedThrust = usedScaffold = false;
+        noThrustMedal = noScaffoldMedal = false;
+        ranked = true;
         scrap = std::clamp(int(std::ceil(height / 38)) + 2, 6, FuseClimb::scrapCapacity);
         avatars.clear();
         for (const auto &avatar : avatarSeats)
@@ -290,7 +332,7 @@ struct FuseClimb::Impl {
         shields = jumpBoost = 0;
         grounded = true;
         contact = {};
-        wantsJump = thrust = thrusting = false;
+        thrust = thrusting = false;
         for (auto &arrival : arrivals) {
             arrival.remaining = arrival.initial;
             for (std::size_t i = arrival.firstAvatar; i < arrival.endAvatar; ++i) {
@@ -307,6 +349,7 @@ struct FuseClimb::Impl {
             effect({player.x + player.width * .5f, player.y + player.height * .5f});
         } else {
             state = RunState::Dead;
+            jumpBuffer = coyote = 0;
         }
     }
     bool addLive(std::span<const Word> words, std::span<const AvatarTarget> shownAvatars,
@@ -383,6 +426,14 @@ struct FuseClimb::Impl {
         if (animate)
             arrivals.push_back({start - scaffolds, terrain.size() - scaffolds, firstAvatar,
                                 avatars.size(), lift, lift});
+        if (state == RunState::Won) {
+            courseChangedAfterFinish = true;
+        } else {
+            bestTicks.reset();
+            bestNoThrustMedal = bestNoScaffoldMedal = false;
+            if (started)
+                ranked = false;
+        }
         return true;
     }
     void reveal(std::size_t word, std::uint64_t message, Point impact) {
@@ -469,24 +520,33 @@ struct FuseClimb::Impl {
                reward ? FeedbackKind::Reward : FeedbackKind::Landing, seat.kind);
     }
     void movePlayer(float dt) {
-        vx = move * 150;
-        if (wantsJump && grounded) {
+        const bool wasGrounded = grounded;
+        bool launched = false;
+        const auto launch = [&] {
             vy = jumpBoost ? -350.f : -270.f;
             if (jumpBoost)
                 --jumpBoost;
             grounded = false;
-        }
-        wantsJump = false;
+            jumpBuffer = coyote = 0;
+            standingScaffoldId = 0;
+            started = launched = true;
+        };
+        vx = move * 150;
+        if (jumpBuffer && (grounded || coyote))
+            launch();
         vy = std::min(vy + 650 * dt, 480.f);
         thrusting = thrust && fuel > 0;
         if (thrusting) {
             fuel = std::max(0, fuel - thrustFuel);
+            usedThrust = started = true;
             if (vy > -165)
                 vy = std::max(-165.f, vy - 1000 * dt);
         }
+        const float previousX = player.x;
         player.x = std::clamp(player.x + vx * dt, 0.f, std::max(0.f, width - player.width));
+        started |= player.x != previousX;
         float dy = vy * dt;
-        const bool wasGrounded = std::exchange(grounded, false);
+        grounded = false;
         Contact landing;
         TerrainCell *rewardSource = nullptr;
         bool hitCeiling = false;
@@ -524,6 +584,18 @@ struct FuseClimb::Impl {
         if (grounded && landing.kind != SupportKind::None && (!wasGrounded || landing != contact))
             landOn(landing, rewardSource);
         contact = landing;
+        standingScaffoldId =
+            grounded && rewardSource && rewardSource->scaffold ? rewardSource->supportId : 0;
+        if (grounded && jumpBuffer && !launched)
+            launch();
+        if (!launched) {
+            if (grounded || wasGrounded)
+                coyote = jumpGraceTicks;
+            else if (coyote)
+                --coyote;
+            if (jumpBuffer)
+                --jumpBuffer;
+        }
         if (player.y < 0) {
             player.y = 0;
             vy = 0;
@@ -712,8 +784,25 @@ struct FuseClimb::Impl {
     void step(float dt) {
         stepMoving(dt);
         movePlayer(dt);
-        if (state != RunState::Playing)
+        if (started)
+            ++elapsedTicks;
+        if (state == RunState::Won) {
+            jumpBuffer = coyote = 0;
+            noThrustMedal = !usedThrust;
+            noScaffoldMedal = !usedScaffold;
+            if (ranked && started) {
+                bestNoThrustMedal |= noThrustMedal;
+                bestNoScaffoldMedal |= noScaffoldMedal;
+                if (!bestTicks || elapsedTicks < *bestTicks) {
+                    bestTicks = elapsedTicks;
+                    newBest = true;
+                }
+            }
+        }
+        if (state != RunState::Playing) {
+            jumpBuffer = coyote = 0;
             return;
+        }
         stepProjectiles(dt);
         stepDrops(dt);
         for (auto &item : feedback)
@@ -748,12 +837,16 @@ ClimbScene FuseClimb::scene() const {
             s.grounded,
             s.thrusting && s.state == RunState::Playing,
             s.avatars,
-            s.scrap};
+            s.scrap,
+            {s.elapsedTicks * climbStep,
+             s.bestTicks ? std::optional(*s.bestTicks * climbStep) : std::nullopt, s.started,
+             s.ranked, s.newBest, s.usedThrust, s.usedScaffold, s.noThrustMedal, s.noScaffoldMedal,
+             s.bestNoThrustMedal, s.bestNoScaffoldMedal}};
 }
 void FuseClimb::setMove(float horizontal) { impl_->move = std::clamp(horizontal, -1.f, 1.f); }
 void FuseClimb::jump() {
     if (impl_->state == RunState::Playing)
-        impl_->wantsJump = true;
+        impl_->jumpBuffer = jumpGraceTicks;
 }
 void FuseClimb::fire(Point target) {
     auto &s = *impl_;
@@ -767,6 +860,7 @@ void FuseClimb::fire(Point target) {
     s.projectiles.push_back({origin});
     s.velocities.push_back({dx * 360 / length, dy * 360 / length});
     s.fuel -= boltFuel;
+    s.started = true;
 }
 void FuseClimb::setThrust(bool held) {
     impl_->thrust = held;
@@ -777,6 +871,27 @@ std::optional<Rect> FuseClimb::scaffoldPreview(Point target) const {
     return impl_->scaffold(target);
 }
 bool FuseClimb::buildScaffold(Point target) { return impl_->build(target); }
+std::optional<ScaffoldTarget> FuseClimb::scaffoldAt(Point target) const {
+    const auto &s = *impl_;
+    const auto index = s.scaffoldAt(target);
+    if (!index)
+        return {};
+    const auto &seat = s.terrain[*index];
+    return ScaffoldTarget{seat.bounds, !s.grounded || seat.supportId != s.standingScaffoldId};
+}
+ReclaimResult FuseClimb::reclaimScaffold(Point target) {
+    auto &s = *impl_;
+    const auto index = s.scaffoldAt(target);
+    if (!index)
+        return ReclaimResult::Missing;
+    if (s.grounded && s.terrain[*index].supportId == s.standingScaffoldId)
+        return ReclaimResult::InUse;
+    s.terrain.erase(s.terrain.begin() + *index);
+    --s.scaffolds;
+    s.scrap = std::min(s.scrap + 1, scrapCapacity);
+    s.started = true;
+    return ReclaimResult::Recovered;
+}
 bool FuseClimb::addLiveWords(std::span<const Word> words, std::span<const AvatarTarget> avatars,
                              std::span<const SceneSupport> supports, bool animate) {
     return impl_->addLive(words, avatars, supports, animate);

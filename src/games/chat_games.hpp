@@ -92,7 +92,7 @@ class Glassfall {
     std::size_t drain(Point from, Point to, float radius, Material material);
     std::optional<Material> materialAt(Point at) const;
     WaterProbe inspect(Point at) const;
-    bool transferWater(Point from, Point to, Point impulse);
+    bool transferWater(Point from, Point to, Point impulse, bool filterDye);
     void dye(Point from, Point to, float radius, bool erase = false);
     bool moveMaterial(Point from, Point to, float radius);
     void enableFluidDynamics();
@@ -164,6 +164,19 @@ struct Feedback {
     FeedbackKind kind = FeedbackKind::Spark;
     SupportKind supportKind = SupportKind::None;
 };
+enum class ReclaimResult { Missing, InUse, Recovered };
+struct ScaffoldTarget {
+    Rect bounds;
+    bool reclaimable = false;
+};
+struct ClimbProgress {
+    double elapsedSeconds = 0;
+    std::optional<double> bestSeconds;
+    bool started = false, ranked = true, newBest = false;
+    bool usedThrust = false, usedScaffold = false;
+    bool noThrustMedal = false, noScaffoldMedal = false;
+    bool bestNoThrustMedal = false, bestNoScaffoldMedal = false;
+};
 struct ClimbScene {
     Rect player, goal;
     std::span<const TerrainCell> terrain;
@@ -178,6 +191,7 @@ struct ClimbScene {
     bool thrusting = false;
     std::span<const AvatarState> avatars{};
     int scrap = 0;
+    ClimbProgress progress{};
 };
 
 class FuseClimb {
@@ -201,6 +215,8 @@ class FuseClimb {
     // pair must identify one word; duplicate words and over-cap additions fail.
     std::optional<Rect> scaffoldPreview(Point target) const;
     bool buildScaffold(Point target);
+    std::optional<ScaffoldTarget> scaffoldAt(Point target) const;
+    ReclaimResult reclaimScaffold(Point target);
     bool addLiveWords(std::span<const Word> words, std::span<const AvatarTarget> avatars = {},
                       std::span<const SceneSupport> supports = {}, bool animate = true);
     // Fixed 60 Hz. Host pauses by not calling advance(); no elapsed catch-up.

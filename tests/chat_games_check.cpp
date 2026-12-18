@@ -688,8 +688,14 @@ void pickupsAndBomb() {
     assert(bomb.scene().hazards.size() == 1);
     tick(bomb, 80);
     assert(bomb.scene().state == RunState::Dead);
+    const auto stopped = bomb.scene().progress.elapsedSeconds;
+    bomb.jump();
+    tick(bomb, 8);
+    assert(bomb.scene().progress.elapsedSeconds == stopped);
     bomb.reset();
-    assert(bomb.scene().state == RunState::Playing && bomb.scene().hazards.empty());
+    tick(bomb, 1);
+    assert(bomb.scene().state == RunState::Playing && bomb.scene().hazards.empty() &&
+           bomb.scene().grounded);
 }
 void blockedThenCut() {
     Word barrier = word(33, "abcdefgh", 84, 160, 8);
@@ -802,6 +808,52 @@ void buildAndClimb() {
     assert(std::ranges::any_of(landed.terrain, [&](const auto &cell) {
         return cell.scaffold && cell.solid && std::abs(cell.bounds.y - ghost->y) < .01f;
     }));
+    const auto selected = basic.scaffoldAt(target);
+    assert(selected && !selected->reclaimable);
+    assert(basic.reclaimScaffold(target) == ReclaimResult::InUse);
+    assert(basic.scene().scrap == initial.scrap - 1);
+    basic.jump();
+    tick(basic, 1);
+    assert(basic.scaffoldAt(target)->reclaimable);
+    assert(basic.reclaimScaffold(target) == ReclaimResult::Recovered);
+    assert(basic.scene().scrap == initial.scrap);
+    assert(basic.reclaimScaffold(target) == ReclaimResult::Missing);
+    assert(basic.reclaimScaffold({5, 192}) == ReclaimResult::Missing);
+    assert(basic.scene().scrap == initial.scrap && basic.scene().progress.usedScaffold);
+
+    const std::array neighbor{SceneSupport{{110, 154, 20, 4}, 333, SupportKind::Preview}};
+    FuseClimb mixed(200, 200, {}, 1, {}, neighbor);
+    assert(mixed.buildScaffold({92, 154}));
+    mixed.jump();
+    tick(mixed, 10);
+    mixed.setMove(1);
+    tick(mixed, 4);
+    mixed.setMove(0);
+    for (int i = 0; i < 120 && !mixed.scene().grounded; ++i)
+        tick(mixed, 1);
+    assert(mixed.scene().grounded);
+    assert(mixed.scaffoldAt({92, 154})->reclaimable);
+    assert(mixed.reclaimScaffold({92, 154}) == ReclaimResult::Recovered);
+    assert(std::ranges::any_of(mixed.scene().terrain, [](const auto &cell) {
+        return cell.support && cell.supportId == 333 && cell.solid;
+    }));
+
+    FuseClimb reach(400, 200, {}, 1);
+    const Point distant{200, 154};
+    const int reachScrap = reach.scene().scrap;
+    assert(reach.buildScaffold(distant));
+    reach.setMove(1);
+    tick(reach, 50);
+    reach.setMove(0);
+    assert(!reach.scaffoldAt(distant));
+    assert(reach.reclaimScaffold(distant) == ReclaimResult::Missing);
+    assert(reach.scene().scrap == reachScrap - 1);
+    reach.setMove(-1);
+    tick(reach, 50);
+    reach.setMove(0);
+    assert(reach.scaffoldAt(distant)->reclaimable);
+    assert(reach.reclaimScaffold(distant) == ReclaimResult::Recovered);
+    assert(reach.scene().scrap == reachScrap);
 
     FuseClimb tall(200, 1600, {}, 1);
     for (int i = 0; i < 50 && tall.scene().state == RunState::Playing; ++i) {
@@ -824,6 +876,163 @@ void buildAndClimb() {
     const auto exhausted = empty.scene();
     assert(exhausted.state == RunState::Playing && exhausted.scrap == 0);
     assert(!empty.buildScaffold(pointAbove(exhausted)) && empty.scene().scrap == 0);
+}
+
+void jumpGraceAndBuffer() {
+    const auto leaveSeat = [] {
+        FuseClimb game(200, 200, {}, 1);
+        assert(game.buildScaffold({100, 154}));
+        game.jump();
+        bool landed = false;
+        for (int i = 0; i < 120; ++i) {
+            tick(game, 1);
+            const auto scene = game.scene();
+            if (scene.grounded && std::abs(scene.player.y + scene.player.height - 154) < .01f) {
+                landed = true;
+                break;
+            }
+        }
+        assert(landed);
+        game.setMove(1);
+        for (int i = 0; i < 30 && game.scene().grounded; ++i)
+            tick(game, 1);
+        assert(!game.scene().grounded);
+        game.setMove(0);
+        return game;
+    };
+
+    auto grace = leaveSeat();
+    tick(grace, 5);
+    grace.jump();
+    tick(grace, 1);
+    assert(grace.scene().velocity.y < 0);
+
+    auto expired = leaveSeat();
+    tick(expired, 6);
+    expired.jump();
+    tick(expired, 1);
+    assert(expired.scene().velocity.y > 0);
+
+    auto buffered = leaveSeat();
+    tick(buffered, 7);
+    for (int i = 0; i < 60 && 192 - buffered.scene().player.y - buffered.scene().player.height > 8;
+         ++i)
+        tick(buffered, 1);
+    assert(!buffered.scene().grounded);
+    buffered.jump();
+    bool bounced = false;
+    for (int i = 0; i < 6; ++i) {
+        tick(buffered, 1);
+        if (buffered.scene().velocity.y < 0) {
+            bounced = true;
+            break;
+        }
+    }
+    assert(bounced && !buffered.scene().grounded);
+
+    auto early = leaveSeat();
+    tick(early, 7);
+    early.jump();
+    for (int i = 0; i < 90 && !early.scene().grounded; ++i)
+        tick(early, 1);
+    assert(early.scene().grounded);
+    tick(early, 2);
+    assert(early.scene().grounded && early.scene().velocity.y == 0);
+
+    FuseClimb single(200, 200, {}, 1);
+    single.jump();
+    tick(single, 1);
+    const auto firstVelocity = single.scene().velocity.y;
+    single.jump();
+    tick(single, 1);
+    assert(single.scene().velocity.y > firstVelocity);
+    for (int i = 0; i < 120 && !single.scene().grounded; ++i)
+        tick(single, 1);
+    assert(single.scene().grounded);
+    tick(single, 2);
+    assert(single.scene().grounded);
+    single.reset();
+    tick(single, 1);
+    assert(single.scene().grounded && single.scene().velocity.y == 0);
+}
+
+void runRecords() {
+    const auto finishJump = [](FuseClimb &game) {
+        game.jump();
+        for (int i = 0; i < 120 && game.scene().state == RunState::Playing; ++i)
+            tick(game, 1);
+        assert(game.scene().state == RunState::Won);
+    };
+
+    FuseClimb game(200, 48, {}, 1);
+    tick(game, 120);
+    assert(!game.scene().progress.started && game.scene().progress.elapsedSeconds == 0);
+    game.setMove(1);
+    tick(game, 2);
+    game.setMove(0);
+    finishJump(game);
+    const auto slow = game.scene().progress;
+    assert(slow.started && slow.ranked && slow.newBest && slow.bestSeconds &&
+           slow.elapsedSeconds == *slow.bestSeconds);
+    assert(slow.noThrustMedal && slow.noScaffoldMedal && slow.bestNoThrustMedal &&
+           slow.bestNoScaffoldMedal);
+    tick(game, 10);
+    assert(game.scene().progress.elapsedSeconds == slow.elapsedSeconds);
+    game.reset();
+    assert(!game.scene().progress.started && game.scene().progress.bestSeconds == slow.bestSeconds);
+    finishJump(game);
+    const auto fast = game.scene().progress;
+    assert(fast.newBest && fast.bestSeconds && *fast.bestSeconds < *slow.bestSeconds);
+    game.reset();
+    finishJump(game);
+    assert(!game.scene().progress.newBest && game.scene().progress.bestSeconds == fast.bestSeconds);
+
+    const std::array late{word(500, "late", 20, 20)};
+    const auto finished = game.scene().progress;
+    assert(game.addLiveWords(late, {}, {}, false));
+    assert(game.scene().progress.bestSeconds == finished.bestSeconds &&
+           game.scene().progress.noThrustMedal == finished.noThrustMedal &&
+           game.scene().progress.newBest == finished.newBest);
+    game.reset();
+    assert(!game.scene().progress.bestSeconds && !game.scene().progress.bestNoThrustMedal &&
+           game.scene().progress.ranked);
+    finishJump(game);
+    const auto currentBest = game.scene().progress.bestSeconds;
+    assert(currentBest);
+    game.reset();
+    game.setMove(1);
+    tick(game, 1);
+    game.setMove(0);
+    assert(!game.addLiveWords(late, {}, {}, false));
+    assert(game.scene().progress.ranked && game.scene().progress.bestSeconds == currentBest);
+    const std::array newer{word(501, "new", 30, 20)};
+    assert(game.addLiveWords(newer, {}, {}, false));
+    assert(!game.scene().progress.ranked && !game.scene().progress.bestSeconds);
+    finishJump(game);
+    const auto unranked = game.scene().progress;
+    assert(!unranked.ranked && !unranked.bestSeconds && !unranked.newBest &&
+           unranked.noThrustMedal && unranked.noScaffoldMedal);
+    game.reset();
+    assert(game.scene().progress.ranked);
+    finishJump(game);
+    assert(game.scene().progress.bestSeconds);
+    game.reset();
+    const std::array beforeStart{word(502, "more", 40, 20)};
+    assert(game.addLiveWords(beforeStart, {}, {}, false));
+    assert(!game.scene().progress.started && game.scene().progress.ranked &&
+           !game.scene().progress.bestSeconds);
+    finishJump(game);
+    assert(game.scene().progress.bestSeconds);
+
+    FuseClimb aided(200, 100, {}, 1);
+    assert(aided.buildScaffold({100, 54}));
+    assert(aided.reclaimScaffold({100, 54}) == ReclaimResult::Recovered);
+    aided.setThrust(true);
+    for (int i = 0; i < 120 && aided.scene().state == RunState::Playing; ++i)
+        tick(aided, 1);
+    assert(aided.scene().state == RunState::Won);
+    assert(aided.scene().progress.usedScaffold && aided.scene().progress.usedThrust &&
+           !aided.scene().progress.noScaffoldMedal && !aided.scene().progress.noThrustMedal);
 }
 
 void avatarArmorAndDrops() {
@@ -1040,6 +1249,8 @@ int main() {
     blockedThenCut();
     floorAndThrust();
     buildAndClimb();
+    jumpGraceAndBuffer();
+    runRecords();
     avatarArmorAndDrops();
     climbAndLiveBounds();
 }

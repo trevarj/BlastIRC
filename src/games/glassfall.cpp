@@ -961,7 +961,7 @@ WaterProbe Glassfall::inspect(Point at) const {
         return {WaterState::Solid};
     return {WaterState::Dry};
 }
-bool Glassfall::transferWater(Point from, Point to, Point impulse) {
+bool Glassfall::transferWater(Point from, Point to, Point impulse, bool filterDye) {
     auto &s = *impl_;
     if (!s.fluidEnabled || from.x < 0 || from.y < 0 || from.x >= s.width || from.y >= s.height ||
         to.x < 0 || to.y < 0 || to.x >= s.width || to.y >= s.height)
@@ -972,7 +972,10 @@ bool Glassfall::transferWater(Point from, Point to, Point impulse) {
         (!s.is(tx, ty, Material::Water) && !s.vacant(tx, ty)))
         return false;
     const int source = y * s.columns + x, target = ty * s.columns + tx;
-    const auto input = s.pixels[source], output = s.pixels[target];
+    auto input = s.pixels[source];
+    const auto output = s.pixels[target];
+    if (filterDye)
+        input.g = 0;
     s.set(x, y, output);
     s.set(tx, ty, input);
     if (!output.a) {

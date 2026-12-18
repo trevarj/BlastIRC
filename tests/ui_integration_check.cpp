@@ -115,6 +115,8 @@ static void furnaceVirtualPadCheck(Renderer &renderer) {
         desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
         desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
         desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
         desc.name = "Blast Furnace virtual pad";
         virtualId = SDL_AttachVirtualJoystick(&desc);
         assert(virtualId != 0);
@@ -144,6 +146,35 @@ static void furnaceVirtualPadCheck(Renderer &renderer) {
         update(false, .125);
         update(true, .15);
         assert(fuel() && fuel() != once);
+        using A = FurnaceArtNode;
+        const auto scrap = [&] {
+            const auto *bar = furnaceMeter(scene, A::ScrapCore);
+            assert(bar);
+            const auto fill = std::ranges::find(bar->frame(), A::ScrapInk, &A::Sprite::art);
+            assert(fill != bar->frame().end());
+            return fill->bounds.width;
+        };
+        double now = .15;
+        const auto button = [&](SDL_GamepadButton key, bool pressed) {
+            assert(SDL_SetJoystickVirtualButton(stick, key, pressed));
+            now += .03;
+            scene.sync(now, false);
+            scene.layout(renderer);
+        };
+        const auto initialScrap = scrap();
+        button(SDL_GAMEPAD_BUTTON_NORTH, true);
+        button(SDL_GAMEPAD_BUTTON_NORTH, false);
+        const auto built = scrap();
+        assert(built < initialScrap);
+        assert(SDL_SetJoystickVirtualAxis(stick, SDL_GAMEPAD_AXIS_RIGHTX, 32767));
+        button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+        button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false);
+        assert(scrap() == built);
+        assert(SDL_SetJoystickVirtualAxis(stick, SDL_GAMEPAD_AXIS_RIGHTX, 0));
+        assert(SDL_SetJoystickVirtualAxis(stick, SDL_GAMEPAD_AXIS_RIGHTY, -32768));
+        button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+        button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false);
+        assert(scrap() == initialScrap);
         SDL_CloseJoystick(stick);
         assert(SDL_DetachVirtualJoystick(virtualId));
     }
@@ -12485,10 +12516,137 @@ void runFindAnythingCheck() {
     codecs::installImageDecoder();
     findAnythingNativeCheck();
 }
+void furnaceScaffoldRecapCheck(Renderer &renderer) {
+    using namespace blast;
+    using A = FurnaceArtNode;
+    Model model;
+    Buffer buffer;
+    buffer.id = "preview:#scaffold";
+    buffer.kind = "channel";
+    FurnaceSessions sessions;
+    FurnaceSurface game([](bool) {});
+    InputDispatcher dispatcher;
+    dispatcher.setSceneRoot(&game);
+    double now = model.now;
+    const auto ticks = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            now += 1. / 60. + 1e-8;
+            game.sync(now, true);
+        }
+        game.layout(renderer);
+    };
+    const auto key = [&](std::uint32_t sym, bool pressed) {
+        assert(game.handleKey({.sym = sym, .pressed = pressed}));
+    };
+    const auto tap = [&](std::uint32_t sym) {
+        key(sym, true);
+        key(sym, false);
+    };
+    const auto open = [&](FurnaceSnapshot scene) {
+        model.now = now;
+        model.settings.reducedMotion = true;
+        game.setSize(scene.width, scene.height);
+        game.open(sessions, model, buffer, FurnaceGame::FuseClimb, std::move(scene));
+        game.layout(renderer);
+    };
+    FurnaceSnapshot course;
+    course.width = 480;
+    course.height = 240;
+    open(std::move(course));
+    const auto findBeam = [&]() -> std::optional<LayoutRect> {
+        for (const auto &node : game.inputArea()->children())
+            if (const auto *art = dynamic_cast<const A *>(node.get()))
+                for (const auto &sprite : art->frame())
+                    if (sprite.art == A::ScaffoldBeam)
+                        return sprite.bounds;
+        return {};
+    };
+    const auto scrap = [&] {
+        const auto *bar = furnaceMeter(game, A::ScrapCore);
+        assert(bar);
+        const auto filled = std::ranges::find(bar->frame(), A::ScrapInk, &A::Sprite::art);
+        assert(filled != bar->frame().end());
+        return filled->bounds.width;
+    };
+    const float full = scrap();
+    tap(XKB_KEY_b);
+    ticks(1);
+    const auto beam = findBeam();
+    assert(beam && scrap() < full);
+    const auto aim = [&](float x, float y) {
+        std::array<float, 2> at{};
+        Node::mapToScene(game.inputArea(), x, y, at[0], at[1]);
+        dispatcher.pointerMotion(at[0], at[1], 0);
+    };
+    aim(15, 20);
+    tap(XKB_KEY_x);
+    ticks(1);
+    assert(findBeam() && visibleLabelContaining(*game.controls(), "No scaffold"));
+    const auto anchor = [&] { aim(beam->x + beam->width / 2, beam->y); };
+    anchor();
+    key(XKB_KEY_x, true);
+    game.setSuspended(true);
+    game.setSuspended(false);
+    ticks(1);
+    key(XKB_KEY_x, false);
+    assert(findBeam());
+    tap(XKB_KEY_space);
+    ticks(55);
+    anchor();
+    tap(XKB_KEY_x);
+    ticks(1);
+    assert(findBeam() && visibleLabelContaining(*game.controls(), "Step off first"));
+    tap(XKB_KEY_space);
+    ticks(2);
+    tap(XKB_KEY_x);
+    ticks(1);
+    assert(!findBeam() && scrap() == full);
+    assert(visibleLabelContaining(*game.controls(), "Scaffold reclaimed") ||
+           visibleLabelContaining(*game.controls(), "Reclaimed"));
+
+    FurnaceSnapshot compact;
+    compact.width = 180;
+    compact.height = 148;
+    compact.supports = {{{65, 98, 50, 3}, 41, games::SupportKind::Quote},
+                        {{65, 55, 50, 3}, 42, games::SupportKind::Quote}};
+    open(std::move(compact));
+    auto *result = areaWithKey(*game.controls(), "blast-furnace:result");
+    assert(result && !visible(*result));
+    const auto clear = [&] {
+        for (int jump = 0; jump < 3; ++jump) {
+            tap(XKB_KEY_space);
+            ticks(54);
+        }
+        assert(visible(*result));
+    };
+    clear();
+    auto *time = visibleLabelContaining(*result, ":");
+    auto *best = visibleLabelContaining(*game.controls(), "New best");
+    auto *medal = labelWithText(*game.controls(), "2");
+    auto *reset = visibleLabelContaining(*game.controls(), "Reset");
+    assert(time && best && medal && visible(*medal) && reset);
+    assert(result->x() + result->width() <= reset->parent()->x() &&
+           time->width() <= result->width() && best->width() + medal->width() <= result->width());
+    const auto timeText = time->text();
+    const auto digits = timeText.find_first_of("0123456789");
+    assert(digits != std::string_view::npos && timeText.find('.') != std::string_view::npos);
+    const std::string firstTime(timeText.substr(digits));
+    tap(XKB_KEY_r);
+    ticks(1);
+    assert(!visible(*result));
+    tap(XKB_KEY_f);
+    ticks(21);
+    clear();
+    assert(visibleLabelContaining(*game.controls(), "PB " + firstTime) &&
+           !visibleLabelContaining(*game.controls(), "New best"));
+    dispatcher.setSceneRoot(nullptr);
+}
+
 void runFurnaceUiCheck() {
     using namespace blast;
     PangoRenderer renderer;
     furnaceVirtualPadCheck(renderer);
+    furnaceScaffoldRecapCheck(renderer);
     FurnaceSnapshot wide;
     wide.width = 560;
     wide.height = 260;
@@ -12797,6 +12955,14 @@ void runFurnaceUiCheck() {
     nativeKey(ui, dispatcher, XKB_KEY_equal, 0, '=');
     updateGame();
     assert(visibleLabelContaining(*game, "3×"));
+    auto *filter = areaWithKey(*game, "blast-aquarium:pump-filter");
+    assert(filter && visible(*filter));
+    click(dispatcher, *filter);
+    updateGame();
+    assert(visibleLabelContaining(*game, "Filter dye on"));
+    nativeKey(ui, dispatcher, XKB_KEY_g, 0, 'g');
+    updateGame();
+    assert(visibleLabelContaining(*game, "Filter dye off"));
 
     selectAquarium("blast-aquarium:Probe", "Probe");
     assert(!visibleLabelContaining(*game, "Depth "));
@@ -12842,6 +13008,50 @@ void runFurnaceUiCheck() {
     click(dispatcher, *unlink);
     updateGame();
     assert(visibleLabelContaining(*game, "Place intake"));
+    auto *freeze = areaWithKey(*game, "blast-aquarium:freeze");
+    auto *step = areaWithKey(*game, "blast-aquarium:step");
+    assert(freeze && step && visible(*freeze) && visible(*step) && !step->enabled());
+    click(dispatcher, *freeze);
+    updateGame();
+    assert(visibleLabelContaining(*game, "Resume") && step->enabled());
+    const auto fish = at(.82f, .8f);
+    selectAquarium("blast-aquarium:Materials", "Pour water");
+    tapField(fish);
+    selectAquarium("blast-aquarium:Animals", "Fish");
+    tapField(fish);
+    selectAquarium("blast-aquarium:Flow", "Place intake");
+    selectAquarium("blast-aquarium:Probe", "Probe");
+    press(fish);
+    frame();
+    assert(visibleLabelContaining(*game, "Depth ") &&
+           visibleLabelContaining(*game, "Hunger 45% · Growth 1.00×"));
+    for (int i = 0; i < 10; ++i)
+        updateGame();
+    assert(visibleLabelContaining(*game, "Hunger 45% · Growth 1.00×"));
+    release(fish);
+    frame();
+    assert(!visibleLabelContaining(*game, "Hunger "));
+    click(dispatcher, *step);
+    updateGame();
+    nativeKey(ui, dispatcher, XKB_KEY_period, 0, '.');
+    updateGame();
+    press(fish);
+    frame();
+    assert(visibleLabelContaining(*game, "Hunger 46% · Growth 1.00×"));
+    release(fish);
+    nativeKey(ui, dispatcher, XKB_KEY_Escape);
+    updateGame();
+    assert(!game->playing() && composer->value() == draft);
+    ui.execute("/glassfall\n" + buffer.id);
+    updateGame();
+    assert(game->playing() && visibleLabelContaining(*game, "Resume") && step->enabled());
+    press(fish);
+    frame();
+    assert(visibleLabelContaining(*game, "Hunger 46% · Growth 1.00×"));
+    release(fish);
+    click(dispatcher, *freeze);
+    updateGame();
+    assert(visibleLabelContaining(*game, "Freeze") && !step->enabled());
     nativeKey(ui, dispatcher, XKB_KEY_Escape);
     updateGame();
     assert(!game->playing() && composer->value() == draft);
@@ -12889,6 +13099,25 @@ void runFurnaceUiCheck() {
     click(compactInput, *flowPage);
     compact.layout(renderer);
     assert(!visible(*dye) && visible(*rate) && visible(*move));
+    auto *compactFilter = areaWithKey(compact, "blast-aquarium:pump-filter");
+    auto *compactFreeze = areaWithKey(compact, "blast-aquarium:freeze");
+    auto *compactStep = areaWithKey(compact, "blast-aquarium:step");
+    assert(compactFilter && compactFreeze && compactStep && visible(*compactFilter) &&
+           visible(*compactFreeze) && visible(*compactStep));
+    assert(compactFilter->parent()->x() + compactFilter->parent()->width() <=
+               flowPage->parent()->x() &&
+           compactFreeze->parent()->x() + compactFreeze->parent()->width() <=
+               compactStep->parent()->x());
+    click(compactInput, *compactFreeze);
+    compact.layout(renderer);
+    assert(compactStep->enabled());
+    for (const auto name : {"Resume", "Step"}) {
+        const auto *label = visibleLabelContaining(compact, name);
+        assert(label);
+        const auto text = renderer.measureText(name, label->fontSize(), label->font(), 0, 1,
+                                               label->textAlign(), label->ellipsize(), false);
+        assert(label->width() >= text.width);
+    }
     click(compactInput, *rate);
     compact.layout(renderer);
     const auto *rateLabel = visibleLabelContaining(compact, "3×");

@@ -33,6 +33,18 @@
 namespace blast {
 namespace {
 constexpr double arrivalHold = 1.6;
+constexpr double reclaimHold = 1.2;
+std::string climbTime(double seconds, bool precise) {
+    const auto ticks =
+        static_cast<std::uint64_t>(precise ? std::round(seconds * 100) : std::floor(seconds) * 100);
+    const auto two = [](std::uint64_t value) {
+        return (value < 10 ? "0" : "") + std::to_string(value);
+    };
+    auto text = std::to_string(ticks / 6000) + ':' + two(ticks / 100 % 60);
+    if (precise)
+        text += '.' + two(ticks % 100);
+    return text;
+}
 using Simulation = std::variant<games::Aquarium, games::FuseClimb>;
 enum class TankTool {
     Pour,
@@ -65,7 +77,8 @@ enum class TankTool {
     Move
 };
 enum class TankGroup : std::size_t { Materials, Decor, Animals, Flow };
-enum class PumpAction { Power, Reverse, Rate, Remove };
+enum class PumpAction { Power, Reverse, Rate, Remove, Filter };
+enum class TankAction { Freeze, Step };
 constexpr std::size_t toolIndex(TankTool tool) { return std::size_t(tool); }
 struct TankCategory {
     const char *name;
@@ -260,7 +273,9 @@ struct Pad {
         SDL_GAMEPAD_BUTTON_SOUTH,         SDL_GAMEPAD_BUTTON_WEST,
         SDL_GAMEPAD_BUTTON_EAST,          SDL_GAMEPAD_BUTTON_NORTH,
         SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
-        SDL_GAMEPAD_BUTTON_DPAD_UP,       SDL_GAMEPAD_BUTTON_DPAD_DOWN};
+        SDL_GAMEPAD_BUTTON_DPAD_UP,       SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+        SDL_GAMEPAD_BUTTON_START,         SDL_GAMEPAD_BUTTON_BACK,
+        SDL_GAMEPAD_BUTTON_RIGHT_STICK};
     std::array<bool, edgeButtons.size()> previous{};
     ~Pad() { close(); }
     void open() {
@@ -452,6 +467,15 @@ struct FurnaceSurface::Impl {
     std::function<void(bool)> leave;
     Box *beam = nullptr, *cursor = nullptr;
     Label *title = nullptr, *toolName = nullptr, *status = nullptr, *receipt = nullptr;
+    Label *clock = nullptr, *clearTime = nullptr, *bestTime = nullptr, *medals = nullptr;
+    InputArea *resultArea = nullptr;
+    Glyph *medalMark = nullptr;
+    Label *medalCount = nullptr;
+    struct Recap {
+        std::string time, best, earned;
+        unsigned count = 0;
+    } recap;
+    int clockSecond = -1;
     struct Meter {
         InputArea *area = nullptr;
         FurnaceArtNode *art = nullptr;
@@ -467,24 +491,29 @@ struct FurnaceSurface::Impl {
     FurnaceArtNode *art = nullptr;
     Button *back = nullptr, *clear = nullptr, *restart = nullptr;
     Button *previousTools = nullptr, *nextTools = nullptr;
-    Button *flowPage = nullptr;
-    std::array<Button *, 4> pumpButtons{};
+    Button *flowPage = nullptr, *freezeTank = nullptr, *stepTank = nullptr;
+    std::array<Button *, 5> pumpButtons{};
+    std::optional<bool> frozenHud;
+    std::array<bool, 2> tankKeysHeld{};
     RectNode *probeCard = nullptr;
-    Label *probeDepth = nullptr, *probeCurrent = nullptr;
+    Label *probeDepth = nullptr, *probeCurrent = nullptr, *probeAnimal = nullptr,
+          *probeAnimalStats = nullptr;
     struct ProbeReading {
         games::WaterState state;
         int depth, speed, direction;
+        std::optional<games::Species> species;
+        int hunger = 0, growth = 0;
         bool operator==(const ProbeReading &) const = default;
     };
     std::optional<ProbeReading> reading;
     struct PumpControls {
         games::PumpStatus status;
         unsigned rate;
-        bool intake, outlet, enabled;
+        bool intake, outlet, enabled, filterDye;
         bool operator==(const PumpControls &) const = default;
     };
     std::optional<PumpControls> pumpHud;
-    std::array<bool, 4> pumpKeysHeld{};
+    std::array<bool, 5> pumpKeysHeld{};
     std::array<Button *, tankCategories.size()> categoryTabs{};
     std::array<Button *, tankPalette.size()> tankTools{};
     std::array<Image *, tankPalette.size()> tankIcons{};
@@ -523,8 +552,13 @@ struct FurnaceSurface::Impl {
     Pad pad;
     games::Point aim{}, pointer{}, keyboardPoint{}, padPoint{};
     enum class Builder { None, Keyboard, Pad };
-    Builder builder = Builder::None;
-    bool aimBuild = false;
+    Builder builder = Builder::None, reclaimer = Builder::None;
+    bool aimBuild = false, buildKey = false, reclaimKey = false;
+    std::optional<games::Point> mouseAim, padAim;
+    RectNode *reclaimOutline = nullptr;
+    enum class ReclaimCue { None, Aiming, Ready, Occupied, Missing, Recovered };
+    ReclaimCue reclaimCue = ReclaimCue::None, hudReclaimCue = ReclaimCue::None;
+    double reclaimUntil = -1;
     bool facingLeft = false;
     bool left = false, right = false, jumpKey = false, fireKey = false, wasGrounded = false;
     bool mouseThrust = false, keyThrust = false, padThrust = false, padReady = false;
@@ -571,11 +605,14 @@ struct FurnaceSurface::Impl {
                 aquariumButton(event.button == BTN_RIGHT ? TankInput::PointerErase
                                                          : TankInput::Pointer,
                                next, event.pressed);
-            } else if (event.button == BTN_RIGHT) {
-                mouseThrust = event.pressed;
-                thrust();
-            } else if (event.pressed && event.button == BTN_LEFT)
-                fire(next);
+            } else {
+                mouseAim = next;
+                if (event.button == BTN_RIGHT) {
+                    mouseThrust = event.pressed;
+                    thrust();
+                } else if (event.pressed && event.button == BTN_LEFT)
+                    fire(next);
+            }
         });
         field->setOnMotion([this](const auto &event) {
             aim = {event.localX, event.localY};
@@ -584,8 +621,26 @@ struct FurnaceSurface::Impl {
                 if (probing())
                     sampleProbe(aim);
             }
-            if (builder == Builder::Keyboard)
-                aimBuild = true;
+            if (climb()) {
+                mouseAim = aim;
+                if (builder == Builder::Keyboard)
+                    aimBuild = true;
+                if (reclaimer == Builder::Keyboard)
+                    refreshReclaim();
+            }
+        });
+        field->setOnEnter([this](const auto &event) {
+            if (climb()) {
+                mouseAim = games::Point{event.localX, event.localY};
+                if (reclaimer == Builder::Keyboard)
+                    refreshReclaim();
+            }
+        });
+        field->setOnLeave([this] {
+            if (mouseAim)
+                mouseAim = games::Point{-1, -1};
+            if (reclaimer == Builder::Keyboard)
+                refreshReclaim();
         });
         field->setOnFocusLoss([this] {
             if (tankInput == TankInput::Keyboard) {
@@ -594,6 +649,11 @@ struct FurnaceSurface::Impl {
             }
             keyboardUse = false;
             pumpKeysHeld.fill(false);
+            tankKeysHeld.fill(false);
+            if (reclaimer != Builder::None) {
+                reclaimer = Builder::None;
+                showReclaim({}, ReclaimCue::None);
+            }
         });
         field->setOnCancel([this] {
             if (tankInput == TankInput::Pointer || tankInput == TankInput::PointerErase) {
@@ -601,7 +661,8 @@ struct FurnaceSurface::Impl {
                 paintTank();
             }
             mouseThrust = false;
-            builder = Builder::None;
+            builder = reclaimer = Builder::None;
+            showReclaim({}, ReclaimCue::None);
             thrust();
         });
         node.setOnAxisHandler([](const auto &) { return true; });
@@ -613,6 +674,9 @@ struct FurnaceSurface::Impl {
         scenery->setHitTestVisible(false);
         art = add.operator()<FurnaceArtNode>(*field);
         art->setHitTestVisible(false);
+        reclaimOutline = add.operator()<RectNode>(*field);
+        reclaimOutline->setHitTestVisible(false);
+        reclaimOutline->setVisible(false);
         cursor = add.operator()<Box>(*field);
         cursor->setHitTestVisible(false);
         cursor->setVisible(false);
@@ -621,11 +685,14 @@ struct FurnaceSurface::Impl {
         probeCard->setVisible(false);
         probeDepth = add.operator()<Label>(*probeCard);
         probeCurrent = add.operator()<Label>(*probeCard);
-        for (auto *label : {probeDepth, probeCurrent}) {
+        probeAnimal = add.operator()<Label>(*probeCard);
+        probeAnimalStats = add.operator()<Label>(*probeCard);
+        for (auto *label : {probeDepth, probeCurrent, probeAnimal, probeAnimalStats}) {
             label->setHitTestVisible(false);
             label->setFontSize(11);
             label->setMaxLines(1);
         }
+        probeAnimalStats->setFontSize(10);
         hud = add.operator()<Node>(node);
         hud->setClipChildren(true);
         title = add.operator()<Label>(*hud);
@@ -640,9 +707,11 @@ struct FurnaceSurface::Impl {
             return area;
         };
         constexpr std::array meterNames{"Fuel", "Scaffold scrap", "Shield"};
+        constexpr std::array meterHints{"Fuel", "Scaffold scrap · B build · X or LB reclaim",
+                                        "Shield"};
         for (std::size_t i = 0; i < meters.size(); ++i) {
             auto &meter = meters[i];
-            meter.area = indicator(meterNames[i], std::string("blast-furnace:") + meterNames[i]);
+            meter.area = indicator(meterHints[i], std::string("blast-furnace:") + meterNames[i]);
             meter.art = add.operator()<FurnaceArtNode>(*meter.area);
             meter.art->setHitTestVisible(false);
         }
@@ -650,7 +719,21 @@ struct FurnaceSurface::Impl {
         receiptArt = add.operator()<FurnaceArtNode>(*receiptArea);
         receiptArt->setHitTestVisible(false);
         receipt = add.operator()<Label>(*receiptArea);
-        for (auto *label : {title, toolName, status, receipt}) {
+        clock = add.operator()<Label>(*hud);
+        resultArea = indicator("Fuse Climb result", "blast-furnace:result");
+        resultArea->setFocusable(true);
+        resultArea->setTabStop(true);
+        resultArea->setVisible(false);
+        clearTime = add.operator()<Label>(*resultArea);
+        bestTime = add.operator()<Label>(*resultArea);
+        medals = add.operator()<Label>(*resultArea);
+        medalMark = add.operator()<Glyph>(*resultArea);
+        medalMark->setHitTestVisible(false);
+        medalMark->setGlyph("trophy");
+        medalMark->setGlyphSize(12);
+        medalCount = add.operator()<Label>(*resultArea);
+        for (auto *label :
+             {title, toolName, status, receipt, clock, clearTime, bestTime, medals, medalCount}) {
             label->setHitTestVisible(false);
             label->setMaxLines(1);
         }
@@ -669,8 +752,19 @@ struct FurnaceSurface::Impl {
         back->setTooltip("Back to chat (Esc)");
         clear = button("Reset", [this] { resetTank(); });
         clear->setTooltip("Reset the aquarium and restore chat scenery");
+        freezeTank = button("Freeze", [this] { useTankAction(TankAction::Freeze); });
+        freezeTank->setPadding(1, 4);
+        freezeTank->setFontSize(11);
+        freezeTank->inputArea()->setTabFocusKey("blast-aquarium:freeze");
+        stepTank = button("Step", [this] { useTankAction(TankAction::Step); });
+        stepTank->setPadding(1, 4);
+        stepTank->setFontSize(11);
+        stepTank->setGlyph("player-skip-forward");
+        stepTank->setGlyphSize(13);
+        stepTank->setTooltip("Advance the frozen tank by one tick (. or gamepad Back)");
+        stepTank->inputArea()->setTabFocusKey("blast-aquarium:step");
         restart = button("Reset", [this] { resetRun(); });
-        restart->setTooltip("Reset Fuse Climb (R)");
+        restart->setTooltip("Restart this Fuse Climb course (R)");
         for (std::size_t i = 0; i < tankCategories.size(); ++i) {
             auto *tab = button(tankCategories[i].name, [this, i] { chooseTank(lastTools[i]); });
             tab->setPadding(1, 5);
@@ -696,10 +790,11 @@ struct FurnaceSurface::Impl {
         });
         flowPage->setPadding(0);
         flowPage->inputArea()->setTabFocusKey("blast-aquarium:flow-page");
-        constexpr std::array pumpKeys{"power", "reverse", "rate", "unlink"};
-        constexpr std::array pumpGlyphs{"player-play", "arrows-exchange", "", "link-off"};
+        constexpr std::array pumpKeys{"power", "reverse", "rate", "unlink", "filter"};
+        constexpr std::array pumpGlyphs{"player-play", "arrows-exchange", "", "link-off", "filter"};
         constexpr std::array pumpHints{"Start or pause the pump (P)", "Reverse current (V)",
-                                       "Cycle pump rate (1–3, =)", "Unlink the pump (Delete)"};
+                                       "Cycle pump rate (1–3, =)", "Unlink the pump (Delete)",
+                                       "Filter dye through the pump (G or right stick click)"};
         for (std::size_t i = 0; i < pumpButtons.size(); ++i) {
             auto *item = button("", [this, i] { usePump(PumpAction(i)); });
             item->setPadding(0);
@@ -804,7 +899,13 @@ struct FurnaceSurface::Impl {
                                          eighthTurn))) %
                         8
                   : 0;
-        const ProbeReading next{sample.state, int(std::lround(sample.depth)), int(speed), angle};
+        const auto animal = tank()->animalAt(at);
+        ProbeReading next{sample.state, int(std::lround(sample.depth)), int(speed), angle, {}};
+        if (animal) {
+            next.species = animal->species;
+            next.hunger = std::lround(animal->hunger * 100);
+            next.growth = std::lround(animal->growth * 100);
+        }
         if (reading != next) {
             reading = next;
             const bool wet = sample.state == games::WaterState::Wet;
@@ -815,6 +916,20 @@ struct FurnaceSurface::Impl {
             if (wet)
                 probeCurrent->setText("Current " + std::to_string(next.speed) + " px/s" +
                                       (speed ? std::string(" ") + compass[angle] : ""));
+            probeAnimal->setVisible(animal.has_value());
+            probeAnimalStats->setVisible(animal.has_value());
+            if (animal) {
+                constexpr std::array species{"Fish", "Predator", "Crab", "Hermit crab", "Turtle"};
+                probeAnimal->setText(std::string(species[std::size_t(*next.species)]) +
+                                     (next.hunger >= 75 ? " · Hungry" : ""));
+                const auto growth = std::to_string(next.growth / 100) + '.' +
+                                    (next.growth % 100 < 10 ? "0" : "") +
+                                    std::to_string(next.growth % 100);
+                probeAnimalStats->setText("Hunger " + std::to_string(next.hunger) + "% · Growth " +
+                                          growth + "×");
+            }
+            probeCard->setSize(std::min(animal ? 170.f : 142.f, session->scenery.width),
+                               25 + (wet ? 16 : 0) + (animal ? 29 : 0));
             probeCard->setVisible(true);
             node.markLayoutDirty();
         }
@@ -833,8 +948,9 @@ struct FurnaceSurface::Impl {
     }
     void updatePumpControls() {
         const auto pump = tank()->scene().pump;
-        const PumpControls next{pump.status, pump.rate, pump.inlet.has_value(),
-                                pump.outlet.has_value(), pump.enabled};
+        const PumpControls next{
+            pump.status,  pump.rate,     pump.inlet.has_value(), pump.outlet.has_value(),
+            pump.enabled, pump.filterDye};
         if (pumpHud == next)
             return;
         pumpHud = next;
@@ -844,6 +960,10 @@ struct FurnaceSurface::Impl {
         pumpButtons[1]->setEnabled(linked);
         pumpButtons[2]->setText(std::to_string(next.rate) + "×");
         pumpButtons[3]->setEnabled(next.intake || next.outlet);
+        auto *filter = pumpButtons[std::size_t(PumpAction::Filter)];
+        filter->setSelected(next.filterDye);
+        filter->setTooltip(next.filterDye ? "Filter dye on (G or right stick click)"
+                                          : "Filter dye off (G or right stick click)");
         if (tankGroup == TankGroup::Flow) {
             updateHud();
             node.markLayoutDirty();
@@ -869,9 +989,42 @@ struct FurnaceSurface::Impl {
         case PumpAction::Remove:
             aquarium.clearPump();
             break;
+        case PumpAction::Filter:
+            aquarium.togglePumpFilter();
+            break;
         }
-        setTankHint({});
+        setTankHint(action != PumpAction::Filter      ? ""
+                    : aquarium.scene().pump.filterDye ? "Filter dye on"
+                                                      : "Filter dye off");
         paintTank();
+    }
+    void updateFreezeControls(bool frozen) {
+        if (frozenHud == frozen)
+            return;
+        frozenHud = frozen;
+        freezeTank->setText(frozen ? "Resume" : "Freeze");
+        freezeTank->setGlyph(frozen ? "player-play" : "player-pause");
+        freezeTank->setGlyphSize(13);
+        freezeTank->setSelected(frozen);
+        freezeTank->setTooltip(
+            frozen ? "Resume the whole tank (Z or gamepad Start)"
+                   : "Freeze the whole tank; tools still work (Z or gamepad Start)");
+        stepTank->setEnabled(frozen);
+        node.markLayoutDirty();
+    }
+    void useTankAction(TankAction action) {
+        auto &aquarium = *tank();
+        if (action == TankAction::Freeze) {
+            aquarium.setFrozen(!aquarium.frozen());
+        } else {
+            if (!aquarium.frozen())
+                return;
+            aquarium.stepOnce();
+            session->tankTime += 1.f / 30;
+        }
+        paintTank();
+        if (probing())
+            sampleProbe(toolPoint(tankInput));
     }
     void chooseTank(TankTool tool) {
         if (tankInput != TankInput::None) {
@@ -913,6 +1066,7 @@ struct FurnaceSurface::Impl {
         tankPaint->setScene(tank(), session->tankTime, quietMotion);
         paintFixtures(tank()->materials().fixtures());
         updatePumpControls();
+        updateFreezeControls(tank()->frozen());
     }
     void cancelTankInput() {
         if (tankGrab)
@@ -1082,6 +1236,12 @@ struct FurnaceSurface::Impl {
             }
             return true;
         }
+        if (key.sym == XKB_KEY_z || key.sym == XKB_KEY_period) {
+            const auto action = key.sym == XKB_KEY_z ? TankAction::Freeze : TankAction::Step;
+            if (!std::exchange(tankKeysHeld[std::size_t(action)], pressed) && pressed)
+                useTankAction(action);
+            return true;
+        }
         if (tankGroup != TankGroup::Flow) {
             pumpKeysHeld.fill(false);
             return false;
@@ -1094,6 +1254,8 @@ struct FurnaceSurface::Impl {
                 return PumpAction::Reverse;
             case XKB_KEY_equal:
                 return PumpAction::Rate;
+            case XKB_KEY_g:
+                return PumpAction::Filter;
             case XKB_KEY_Delete:
                 return PumpAction::Remove;
             default:
@@ -1160,9 +1322,13 @@ struct FurnaceSurface::Impl {
         cancelTankInput();
         keyboardUse = false;
         pumpKeysHeld.fill(false);
-        builder = Builder::None;
+        tankKeysHeld.fill(false);
+        builder = reclaimer = Builder::None;
+        reclaimUntil = -1;
+        showReclaim({}, ReclaimCue::None);
+        padAim.reset();
         mouseThrust = keyThrust = padThrust = padReady = false;
-        left = right = jumpKey = fireKey = false;
+        left = right = jumpKey = fireKey = buildKey = reclaimKey = false;
         padMove = 0;
         if (auto *run = climb()) {
             run->setMove(0);
@@ -1171,7 +1337,12 @@ struct FurnaceSurface::Impl {
     }
     void resetRun() {
         if (auto *run = climb()) {
+            const auto held = std::array{jumpKey, fireKey, buildKey, reclaimKey};
             releaseInput();
+            jumpKey = held[0];
+            fireKey = held[1];
+            buildKey = held[2];
+            reclaimKey = held[3];
             if (pad.handle)
                 std::ranges::transform(Pad::edgeButtons, pad.previous.begin(),
                                        [this](auto button) { return pad.held(button); });
@@ -1213,15 +1384,207 @@ struct FurnaceSurface::Impl {
     void buildInput(Builder source, bool down) {
         auto *run = climb();
         if (down) {
-            if (builder == Builder::None && run->scene().state == games::RunState::Playing) {
+            if (builder == Builder::None && reclaimer == Builder::None &&
+                run->scene().state == games::RunState::Playing) {
                 builder = source;
                 aimBuild = false;
             }
             return;
         }
         if (builder == source) {
+            const auto target = buildTarget();
             builder = Builder::None;
-            run->buildScaffold(buildTarget());
+            run->buildScaffold(target);
+        }
+    }
+    std::optional<games::Point> reclaimTarget() const {
+        if (reclaimer == Builder::Keyboard && mouseAim)
+            return mouseAim;
+        const bool aimed = reclaimer == Builder::Pad && padAim.has_value();
+        const float length = aimed ? std::hypot(padAim->x, padAim->y) : 1;
+        const games::Point ray =
+            aimed ? games::Point{padAim->x / length, padAim->y / length} : games::Point{};
+        const auto *run = climb();
+        const auto scene = run->scene();
+        const games::Point feet{scene.player.x + scene.player.width * .5f,
+                                scene.player.y + scene.player.height};
+        std::optional<games::Point> target;
+        float distance = std::numeric_limits<float>::max();
+        bool available = false;
+        for (auto cell = scene.terrain.rbegin(); cell != scene.terrain.rend() && cell->scaffold;
+             ++cell) {
+            const auto &r = cell->bounds;
+            const games::Point point{r.x + r.width * .5f, r.y + r.height * .5f};
+            const auto option = run->scaffoldAt(point);
+            if (!option || (!aimed && available && !option->reclaimable))
+                continue;
+            const float dx = point.x - feet.x, dy = point.y - feet.y;
+            float next = dx * dx + dy * dy;
+            if (aimed) {
+                const float along = dx * ray.x + dy * ray.y;
+                const float across = std::abs(dx * ray.y - dy * ray.x);
+                const float halfSeat =
+                    .5f * (std::abs(ray.y) * r.width + std::abs(ray.x) * r.height);
+                if (along <= 0 || across > halfSeat + 2 + along * .10f)
+                    continue;
+                next = along;
+            }
+            if (next < distance || (!aimed && option->reclaimable && !available)) {
+                target = point;
+                distance = next;
+                available = option->reclaimable;
+            }
+        }
+        return target;
+    }
+    void showReclaim(std::optional<games::ScaffoldTarget> target, ReclaimCue cue) {
+        reclaimOutline->setVisible(target.has_value());
+        if (target) {
+            const auto &r = target->bounds;
+            reclaimOutline->setPosition(r.x - 1, r.y - 1);
+            reclaimOutline->setSize(r.width + 2, r.height + 2);
+            RoundedRectStyle ring;
+            ring.radius = {3, 3, 3, 3};
+            ring.border =
+                withAlpha(themeForegroundColor(target->reclaimable ? "tertiary" : "error"), .95f);
+            ring.borderWidth = 1.5f;
+            reclaimOutline->setStyle(ring);
+        }
+        if (std::exchange(reclaimCue, cue) != cue && climb())
+            updateHud();
+    }
+    void refreshReclaim() {
+        const auto at = reclaimTarget();
+        const auto target = at ? climb()->scaffoldAt(*at) : std::nullopt;
+        showReclaim(target, !target               ? ReclaimCue::Aiming
+                            : target->reclaimable ? ReclaimCue::Ready
+                                                  : ReclaimCue::Occupied);
+    }
+    void reclaimInput(Builder source, bool down) {
+        auto *run = climb();
+        if (down) {
+            if (builder == Builder::None && reclaimer == Builder::None &&
+                run->scene().state == games::RunState::Playing) {
+                reclaimer = source;
+                reclaimUntil = -1;
+                refreshReclaim();
+            }
+            return;
+        }
+        if (reclaimer != source)
+            return;
+        const auto at = reclaimTarget();
+        reclaimer = Builder::None;
+        const auto result = at ? run->reclaimScaffold(*at) : games::ReclaimResult::Missing;
+        reclaimUntil = last + reclaimHold;
+        showReclaim({}, result == games::ReclaimResult::Recovered ? ReclaimCue::Recovered
+                        : result == games::ReclaimResult::InUse   ? ReclaimCue::Occupied
+                                                                  : ReclaimCue::Missing);
+        if (result == games::ReclaimResult::Recovered)
+            drawRun(last, false, quietMotion);
+    }
+    std::string_view reclaimCaption(bool compact) const {
+        constexpr std::array full{"",
+                                  "Aim at scaffold",
+                                  "Release to reclaim",
+                                  "Step off first",
+                                  "No scaffold in reach",
+                                  "Scaffold reclaimed"};
+        constexpr std::array shortLabels{
+            "", "Aim at beam", "Release X/LB", "Step off first", "No scaffold", "Reclaimed"};
+        return (compact ? shortLabels : full)[std::size_t(reclaimCue)];
+    }
+    void updateRecap(const games::ClimbProgress &progress) {
+        const auto earnedMedals = [](bool jetpack, bool scaffold) {
+            if (jetpack && scaffold)
+                return "No jetpack · No scaffold";
+            return jetpack ? "No jetpack" : scaffold ? "No scaffold" : "";
+        };
+        recap.time = climbTime(progress.elapsedSeconds, true);
+        recap.best = !progress.ranked       ? "Course changed"
+                     : progress.newBest     ? "New best"
+                     : progress.bestSeconds ? "PB " + climbTime(*progress.bestSeconds, true)
+                                            : "";
+        recap.earned = earnedMedals(progress.noThrustMedal, progress.noScaffoldMedal);
+        recap.count = unsigned(progress.noThrustMedal) + unsigned(progress.noScaffoldMedal);
+        std::string details = "Clear " + recap.time;
+        if (progress.ranked && progress.bestSeconds)
+            details += "\nSame-course best " + climbTime(*progress.bestSeconds, true);
+        else if (!progress.ranked)
+            details += "\nCourse changed · reset to compare";
+        if (!recap.earned.empty())
+            details += "\nEarned: " + recap.earned;
+        const std::string_view unlocked =
+            earnedMedals(progress.bestNoThrustMedal, progress.bestNoScaffoldMedal);
+        if (!unlocked.empty() && unlocked != recap.earned) {
+            details += "\nCourse medals: ";
+            details += unlocked;
+        }
+        resultArea->setTooltip(std::move(details));
+    }
+    void layoutRecap(Renderer &renderer, float x, float width, float height) {
+        resultArea->setPosition(x, 0);
+        resultArea->setSize(width, height);
+        const auto font = themeUiFont().family;
+        const auto ink = themeForegroundColor("on_surface");
+        const auto muted = themeForegroundColor("on_surface_variant");
+        const auto highlight = themeForegroundColor("primary");
+        for (auto *label : {clearTime, bestTime, medals, medalCount}) {
+            label->setFontFamily(font);
+            label->setColor(label == clearTime ? highlight : label == medals ? ink : muted);
+        }
+        medalMark->setColor(fixedColorSpec(themeForegroundColor("tertiary")));
+        const auto place = [&](Label *label, float left, float y, float room) {
+            label->setMaxWidth(room);
+            label->arrange(renderer, {left, y, room, 16});
+        };
+        const auto measure = [&](const Label &label, std::string_view text) {
+            return std::ceil(
+                       renderer.measureText(text, label.fontSize(), label.font(), 0, 1).width) +
+                   1;
+        };
+        const auto heading = "Clear " + recap.time;
+        clearTime->setFontSize(14);
+        bestTime->setFontSize(12);
+        medals->setFontSize(12);
+        const float gap = 9;
+        const float head = measure(*clearTime, heading);
+        const float best = recap.best.empty() ? 0 : measure(*bestTime, recap.best) + gap;
+        const float earned = recap.earned.empty() ? 0 : measure(*medals, recap.earned) + gap;
+        if (head + best + earned <= width) {
+            const float top = (height - 16) * .5f;
+            clearTime->setText(heading);
+            bestTime->setText(recap.best);
+            medals->setText(recap.earned);
+            place(clearTime, 0, top, head);
+            bestTime->setVisible(best > 0);
+            if (best > 0)
+                place(bestTime, head + gap, top, best - gap);
+            medals->setVisible(earned > 0);
+            if (earned > 0)
+                place(medals, head + best + gap, top, earned - gap);
+            medalMark->setVisible(false);
+            medalCount->setVisible(false);
+            return;
+        }
+        const float top = std::max(0.f, (height - 29) * .5f);
+        clearTime->setFontSize(12);
+        clearTime->setText(measure(*clearTime, heading) <= width ? heading : recap.time);
+        place(clearTime, 0, top, width);
+        const float badge = recap.count && width >= 50 ? 25 : 0;
+        bestTime->setFontSize(10);
+        bestTime->setText(recap.best);
+        bestTime->setVisible(!recap.best.empty());
+        place(bestTime, 0, top + 14, width - badge);
+        medals->setVisible(false);
+        medalMark->setVisible(badge != 0);
+        medalCount->setVisible(badge != 0);
+        if (badge > 0) {
+            medalMark->setPosition(width - badge + 2, top + 15);
+            medalMark->setSize(12, 12);
+            medalCount->setFontSize(10);
+            medalCount->setText(std::to_string(recap.count));
+            place(medalCount, width - 9, top + 14, 9);
         }
     }
     void paintMeter(std::size_t index) {
@@ -1283,27 +1646,43 @@ struct FurnaceSurface::Impl {
             for (std::size_t i = 0; i < meters.size(); ++i)
                 if (std::exchange(meters[i].value, values[i]) != values[i])
                     paintMeter(i);
+            const bool won = scene.state == games::RunState::Won;
+            const int second = scene.state == games::RunState::Playing && scene.progress.started
+                                   ? static_cast<int>(scene.progress.elapsedSeconds)
+                                   : -1;
+            const int previousSecond = std::exchange(clockSecond, second);
+            if (previousSecond != second) {
+                clock->setText(second < 0 ? "" : climbTime(second, false));
+                if (previousSecond < 0 || second < 0)
+                    node.markLayoutDirty();
+            }
             if (hudState == scene.state && hudArmorDry == low && hudArrivals == arrivalCount &&
-                hudReward == perk)
+                hudReward == perk && hudReclaimCue == reclaimCue)
                 return;
+            if (hudState != scene.state || hudReclaimCue != reclaimCue)
+                node.markLayoutDirty();
+            if (won && hudState != scene.state)
+                updateRecap(scene.progress);
+            resultArea->setVisible(won);
+            hudReclaimCue = reclaimCue;
             hudState = scene.state;
             hudArmorDry = low;
             if (std::exchange(hudArrivals, arrivalCount) != arrivalCount)
                 node.markLayoutDirty();
             hudReward = perk;
-            receiptArea->setVisible(arrivalCount != 0);
+            receiptArea->setVisible(!won && reclaimCue == ReclaimCue::None && arrivalCount != 0);
             if (arrivalCount)
                 receipt->setText(arrivalCount > 1 ? "New messages " + std::to_string(arrivalCount)
                                                   : "New message");
-            status->setText(scene.state == games::RunState::Won    ? "Furnace clear!"
-                            : scene.state == games::RunState::Dead ? "Restarting…"
-                            : low                                  ? "Not enough fuel for armor"
-                            : perk == games::SupportKind::Clock    ? "Clock: fuel restored"
-                            : perk == games::SupportKind::Quote    ? "Quote: scrap recovered"
-                            : perk == games::SupportKind::Reaction ? "Reaction: boosted jump"
-                            : showPadHints
-                                ? "Y build · A jump · X bolt · RT jetpack"
-                                : "B build · Space jump · F / L-click bolt · E / RMB jetpack");
+            status->setText(
+                scene.state == games::RunState::Dead   ? "Restarting…"
+                : reclaimCue != ReclaimCue::None       ? reclaimCaption(false)
+                : low                                  ? "Not enough fuel for armor"
+                : perk == games::SupportKind::Clock    ? "Clock: fuel restored"
+                : perk == games::SupportKind::Quote    ? "Quote: scrap recovered"
+                : perk == games::SupportKind::Reaction ? "Reaction: boosted jump"
+                : showPadHints ? "Y build · LB reclaim · R-stick aim · A jump · X bolt · RT jetpack"
+                               : "B build · X reclaim · Space jump · F bolt · E jetpack");
         } else if (tank()) {
             if (!tankHint.empty()) {
                 status->setText(tankHint);
@@ -1346,6 +1725,11 @@ struct FurnaceSurface::Impl {
             }
             if (builder == Builder::Pad)
                 builder = Builder::None;
+            if (reclaimer == Builder::Pad) {
+                reclaimer = Builder::None;
+                showReclaim({}, ReclaimCue::None);
+            }
+            padAim.reset();
             padReady = false;
             if (std::exchange(padThrust, false))
                 thrust();
@@ -1378,10 +1762,18 @@ struct FurnaceSurface::Impl {
             }
             if (tool)
                 shootAbove();
+            const games::Point direction{pad.axis(SDL_GAMEPAD_AXIS_RIGHTX),
+                                         pad.axis(SDL_GAMEPAD_AXIS_RIGHTY)};
+            if (direction.x != 0 || direction.y != 0)
+                padAim = direction;
             if (pad.button(SDL_GAMEPAD_BUTTON_NORTH))
                 buildInput(Builder::Pad, true);
             if (!pad.held(SDL_GAMEPAD_BUTTON_NORTH))
                 buildInput(Builder::Pad, false);
+            if (pad.button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))
+                reclaimInput(Builder::Pad, true);
+            if (!pad.held(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))
+                reclaimInput(Builder::Pad, false);
         } else if (tank()) {
             const float y = pad.axis(SDL_GAMEPAD_AXIS_LEFTY);
             if ((x != 0 || y != 0 || action) &&
@@ -1398,13 +1790,20 @@ struct FurnaceSurface::Impl {
                 chooseTank(TankTool::Move);
             if (pad.button(SDL_GAMEPAD_BUTTON_NORTH))
                 chooseTank(lastTools[(std::size_t(tankGroup) + 1) % tankCategories.size()]);
+            if (pad.button(SDL_GAMEPAD_BUTTON_START))
+                useTankAction(TankAction::Freeze);
+            if (pad.button(SDL_GAMEPAD_BUTTON_BACK))
+                useTankAction(TankAction::Step);
             const bool pumpPower = pad.button(SDL_GAMEPAD_BUTTON_DPAD_UP);
             const bool pumpReverse = pad.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+            const bool pumpFilter = pad.button(SDL_GAMEPAD_BUTTON_RIGHT_STICK);
             if (tankGroup == TankGroup::Flow) {
                 if (pumpPower)
                     usePump(PumpAction::Power);
                 if (pumpReverse)
                     usePump(PumpAction::Reverse);
+                if (pumpFilter)
+                    usePump(PumpAction::Filter);
             }
             if (action)
                 aquariumButton(TankInput::Pad, padPoint, true);
@@ -1853,6 +2252,11 @@ void FurnaceSurface::attach(const Model &model, Node *hudHost) {
     v.aim = v.keyboardPoint =
         v.padPoint = {v.session->scenery.width * .5f, v.session->scenery.height * .5f};
     v.pumpHud.reset();
+    v.frozenHud.reset();
+    v.mouseAim.reset();
+    v.clockSecond = -1;
+    v.clock->setVisible(false);
+    v.resultArea->setVisible(false);
     v.bindScene();
     v.pad.open();
     v.beam->setVisible(!fuse);
@@ -1860,6 +2264,8 @@ void FurnaceSurface::attach(const Model &model, Node *hudHost) {
     v.toolName->setVisible(!fuse);
     v.tankPaint->setVisible(!fuse);
     v.clear->setVisible(!fuse);
+    v.freezeTank->setVisible(!fuse);
+    v.stepTank->setVisible(!fuse);
     v.restart->setVisible(fuse);
     v.receiptArea->setVisible(false);
     for (auto &meter : v.meters)
@@ -1997,7 +2403,12 @@ bool FurnaceSurface::handleKey(const InputArea::KeyData &key) {
         v.jumpKey = key.pressed;
         break;
     case XKB_KEY_b:
-        v.buildInput(Impl::Builder::Keyboard, key.pressed);
+        if (std::exchange(v.buildKey, key.pressed) != key.pressed)
+            v.buildInput(Impl::Builder::Keyboard, key.pressed);
+        break;
+    case XKB_KEY_x:
+        if (std::exchange(v.reclaimKey, key.pressed) != key.pressed)
+            v.reclaimInput(Impl::Builder::Keyboard, key.pressed);
         break;
     case XKB_KEY_e:
         v.keyThrust = key.pressed;
@@ -2044,7 +2455,8 @@ void FurnaceSurface::sync(double now, bool quiet) {
             v.pourAt = now + 1. / 30;
             repaint = true;
         }
-        v.session->tankTime += float(dt);
+        if (!aquarium->frozen())
+            v.session->tankTime += float(dt);
         if (aquarium->advance(dt) || repaint)
             v.paintTank();
         if (v.probing())
@@ -2053,8 +2465,18 @@ void FurnaceSurface::sync(double now, bool quiet) {
         run->setMove(v.left != v.right ? (v.left ? -1.f : 1.f) : v.padMove);
         if (v.dead >= 0 && now - v.dead >= .65)
             v.resetRun();
-        if (run->advance(dt) || (v.arrivalCount && now >= v.arrivalUntil))
+        if (run->advance(dt) || changedMotion || (v.arrivalCount && now >= v.arrivalUntil))
             v.drawRun(now, false, quiet);
+        if (v.reclaimer != Impl::Builder::None) {
+            if (run->scene().state == games::RunState::Playing)
+                v.refreshReclaim();
+            else {
+                v.reclaimer = Impl::Builder::None;
+                v.showReclaim({}, Impl::ReclaimCue::None);
+            }
+        } else if (v.reclaimCue != Impl::ReclaimCue::None && now >= v.reclaimUntil) {
+            v.showReclaim({}, Impl::ReclaimCue::None);
+        }
     }
 }
 void FurnaceSurface::validatePresentation(std::string_view presentation) {
@@ -2226,14 +2648,18 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
         probeStyle.radius = {7, 7, 7, 7};
         probeStyle.borderWidth = 1.f;
         v.probeCard->setStyle(probeStyle);
-        v.probeCard->setSize(142, 41);
-        for (auto *label : {v.probeDepth, v.probeCurrent}) {
-            label->setColor(themeForegroundColor("on_surface"));
+        const float width = std::max(1.f, v.probeCard->width() - 14);
+        float y = 4;
+        for (auto *label : {v.probeDepth, v.probeCurrent, v.probeAnimal, v.probeAnimalStats}) {
+            label->setColor(
+                themeForegroundColor(label == v.probeAnimal ? "primary" : "on_surface"));
             label->setFontFamily(themeUiFont().family);
-            label->setMaxWidth(128);
+            label->setMaxWidth(width);
+            if (label->visible()) {
+                label->arrange(renderer, {7, y, width, 16});
+                y += 16;
+            }
         }
-        v.probeDepth->arrange(renderer, {7, 4, 128, 16});
-        v.probeCurrent->arrange(renderer, {7, 20, 128, 16});
     }
     const auto buttonWidth = [&](Button &button) {
         return 2 + std::ceil(button.measure(renderer, LayoutConstraints::unconstrained()).width);
@@ -2251,8 +2677,19 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
         v.restart->arrange(renderer, {resetX, y, reset, 27});
         v.title->setVisible(false);
         constexpr float inset = 4, badge = 20;
-        const float room = resetX - inset - 5;
+        const float room = std::max(1.f, resetX - inset - 5);
+        if (v.resultArea->visible()) {
+            v.status->setVisible(false);
+            v.clock->setVisible(false);
+            for (auto &meter : v.meters)
+                meter.area->setVisible(false);
+            v.layoutRecap(renderer, inset, room, hudHeight);
+            v.field->layout(renderer);
+            return;
+        }
         const bool compact = room < 230;
+        const bool reclaiming = v.reclaimCue != Impl::ReclaimCue::None;
+        const bool showMeters = !reclaiming || !compact;
         const bool restyled = std::exchange(v.compactMeters, compact) != compact;
         const float gap = compact ? 3 : 8;
         const float meterY = (hudHeight - 22) * .5f;
@@ -2262,6 +2699,9 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
         float x = inset;
         for (std::size_t i = 0; i < v.meters.size(); ++i) {
             auto &meter = v.meters[i];
+            meter.area->setVisible(showMeters);
+            if (!showMeters)
+                continue;
             meter.area->setPosition(x, meterY);
             meter.area->setSize(widths[i], 22);
             if (restyled || meter.art->width() != widths[i]) {
@@ -2270,8 +2710,21 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
             }
             x += widths[i] + gap;
         }
+        const bool showClock =
+            v.clockSecond >= 0 && !reclaiming && !v.receiptArea->visible() && resetX - x >= 54;
+        v.clock->setVisible(showClock);
+        if (showClock) {
+            v.clock->setFontFamily(themeUiFont().family);
+            v.clock->setFontSize(11);
+            v.clock->setColor(themeForegroundColor("on_surface_variant"));
+            v.clock->setMaxWidth(44);
+            v.clock->arrange(renderer, {x, y + 6, 44, 21});
+            x += 48;
+        }
         const float remaining = std::max(1.f, resetX - x - 5);
-        v.status->setVisible(!v.receiptArea->visible() && remaining >= 100);
+        if (reclaiming)
+            v.status->setText(v.reclaimCaption(remaining < 120));
+        v.status->setVisible(!v.receiptArea->visible() && (reclaiming || remaining >= 100));
         if (v.status->visible()) {
             v.status->setMaxWidth(remaining);
             v.status->setClipChildren(true);
@@ -2303,12 +2756,19 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     v.hud->setPosition(0, 0);
     v.hud->setSize(w, header);
     const bool wide = header == 68;
+    const bool stackedControls = header > 96;
     const bool compact = w < 245;
     const float toolsY = wide ? 34.f : 63.f;
     v.back->setText(compact ? "Back" : "Back to chat");
     const auto back = buttonWidth(*v.back), reset = buttonWidth(*v.clear);
     const float resetX = w - 9 - back - 6 - reset;
-    const float moveX = compact ? w - 37 : resetX - 35;
+    const auto freezeWidth = buttonWidth(*v.freezeTank), stepWidth = buttonWidth(*v.stepTank);
+    constexpr float stepGap = 5;
+    const float freezeX = stackedControls ? 9 : resetX - freezeWidth - stepWidth - stepGap - 6;
+    const float controlsY = stackedControls ? 92 : 4;
+    v.freezeTank->arrange(renderer, {freezeX, controlsY, freezeWidth, 26});
+    v.stepTank->arrange(renderer, {freezeX + freezeWidth + stepGap, controlsY, stepWidth, 26});
+    const float moveX = compact ? w - 37 : (stackedControls ? resetX : freezeX) - 35;
     v.back->arrange(renderer, {w - 9 - back, 4, back, 27});
     v.clear->arrange(renderer, {resetX, 4, reset, 27});
 
@@ -2405,16 +2865,18 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
         v.flowPage->setGlyph(flowActions ? "arrow-left" : "adjustments-horizontal");
         v.flowPage->setGlyphSize(15);
         v.flowPage->setTooltip(flowActions ? "Back to Flow tools"
-                                           : "Pump controls: start, reverse, rate, unlink");
+                                           : "Pump controls: start, reverse, rate, unlink, filter");
         v.flowPage->arrange(renderer, {w - 37, toolsY, 28, 26});
     }
     const bool pumpVisible = flow && (!flowPaged || flowActions);
     const auto visibleTools = end - start;
+    const float pumpPitch = flowActions && w < 220 ? 26.f : pitch;
     for (std::size_t i = 0; i < v.pumpButtons.size(); ++i) {
         auto *button = v.pumpButtons[i];
         button->setVisible(pumpVisible);
         if (pumpVisible)
-            button->arrange(renderer, {9 + (visibleTools + i) * pitch, toolsY, 28, 26});
+            button->arrange(renderer,
+                            {9 + visibleTools * pitch + i * pumpPitch, toolsY, pumpPitch - 2, 26});
     }
     const float statusX = 9 + (visibleTools + (pumpVisible ? v.pumpButtons.size() : 0)) * pitch;
     v.status->setVisible(!paging && !flowPaged && w - statusX >= 140);

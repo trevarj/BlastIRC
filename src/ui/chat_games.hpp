@@ -112,7 +112,7 @@ class FurnaceSessions {
 class FurnaceSurface final : public InputArea {
   public:
     static constexpr float barHeight(float width, FurnaceGame game) {
-        return game == FurnaceGame::Aquarium ? (width < 600 ? 96 : 68) : 0;
+        return game == FurnaceGame::Aquarium ? (width < 420 ? 124 : width < 700 ? 96 : 68) : 0;
     }
     explicit FurnaceSurface(std::function<void(bool restoreComposer)> leave);
     ~FurnaceSurface() override;

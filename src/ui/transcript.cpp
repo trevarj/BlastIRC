@@ -852,6 +852,9 @@ struct Geometry {
     float statusSize() const { return 12 * scale; }
     float markSize() const { return 10 * scale; }
     float statusGap() const { return 4 * scale; }
+    bool failureBelow(const Message &entry, bool grouped) const {
+        return !bubbles && grouped && outboxFailure(entry);
+    }
     bool footerVisible(const Message &entry, bool showClock) const {
         return bubbles && !entry.presence && (showClock || sendIndicator(entry));
     }
@@ -5345,7 +5348,7 @@ struct TranscriptView::Impl {
         if (!row.reactions.empty())
             bodyEnd += g.reaction;
         row.contentEnd = bodyEnd;
-        if (!g.bubbles && row.grouped && outboxIndicator(entry))
+        if (g.failureBelow(entry, row.grouped))
             bodyEnd += g.markSize() + g.footerGap();
         if (!collapsed && g.stackedPrefix(row.grouped, entry.presence) && g.avatars)
             bodyEnd =
@@ -6296,8 +6299,8 @@ struct TranscriptView::Impl {
             auto &mark = slot.mark;
             auto area = std::make_unique<InputArea>();
             mark.area = area.get();
-            const bool continuation = !g.bubbles && row.grouped;
-            const bool gutter = !g.bubbles && !stacked && !continuation;
+            const bool failureBelow = g.failureBelow(entry, row.grouped);
+            const bool gutter = !g.bubbles && !stacked && !failureBelow;
             const float size = gutter ? std::min(g.markSize(), x - 9 * g.scale) : g.markSize();
             const float extent = g.bubbles ? g.statusSize() : size;
             const float inset = (extent - size) * .5f;
@@ -6305,7 +6308,7 @@ struct TranscriptView::Impl {
                 const float statusTop = row.footerStacked ? row.clockHeight + g.statusGap()
                                                           : (row.footerHeight - extent) * .5f;
                 area->setPosition(x + row.contentWidth - extent, row.footerOffset + statusTop);
-            } else if (continuation) {
+            } else if (failureBelow) {
                 area->setPosition(x, row.contentEnd + g.footerGap() * .5f);
             } else if (stacked) {
                 const float end = clusterEnd + (row.showClock ? row.clockWidth + 8 * g.scale : 0);

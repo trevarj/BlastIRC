@@ -2867,17 +2867,40 @@ void bubbleConversation(TranscriptTestRenderer &renderer, float zoom, const char
         }
         near(row.content.opacity(), 1);
     }
-    model.settings.messageLayouts[buffer.id] = blast::MessageLayout::Stacked;
-    const auto groupedLabel = std::string(blast::outboxLabelPrefix) + "grouped";
     auto &groupedMessage = buffer.messages[3];
-    groupedMessage.label = groupedLabel;
-    groupedMessage.sendStatus = blast::SendStatus::Waiting;
+    groupedMessage.label = std::string(blast::outboxLabelPrefix) + "grouped";
     ++buffer.messagesRevision;
-    view.sync();
-    view.arrange(renderer, wide);
-    auto waiting = body(view, "OutgoingGrouped");
-    auto *waitMark = sendMark(waiting.content);
-    assert(waitMark && waitMark->acceptedButtons() == 0 && find<Spinner>(*waitMark));
+    model.settings.reducedMotion = false;
+    model.settings.fx = blast::FxLevel::Subtle;
+    for (const auto layout : {blast::MessageLayout::Irc, blast::MessageLayout::Stacked}) {
+        model.settings.messageLayouts[buffer.id] = layout;
+        const LayoutRect viewport{wide.x, wide.y,
+                                  layout == blast::MessageLayout::Irc ? 240 * zoom : wide.width,
+                                  wide.height};
+        groupedMessage.sendStatus = blast::SendStatus::Confirmed;
+        view.sync();
+        view.arrange(renderer, viewport);
+        const auto settled = body(view, "OutgoingGrouped");
+        const auto settledHeight = settled.row.height();
+        assert(!sendMark(settled.content));
+        for (const auto status : {blast::SendStatus::Waiting, blast::SendStatus::Queued}) {
+            groupedMessage.sendStatus = status;
+            view.sync();
+            view.arrange(renderer, viewport);
+            const auto pending = body(view, "OutgoingGrouped");
+            auto *mark = sendMark(pending.content);
+            assert(mark && mark->acceptedButtons() == 0);
+            auto *spinner = find<Spinner>(*mark);
+            assert(spinner && spinner->visible());
+            const auto track = sceneBounds(*spinner);
+            const auto line = sceneBounds(pending.fragment);
+            assert(track.x + track.width < line.x);
+            near(track.y + track.height * .5f, line.y + line.height * .5f);
+            near(pending.row.height(), settledHeight);
+        }
+    }
+    model.settings.reducedMotion = true;
+    model.settings.fx = blast::FxLevel::Off;
     groupedMessage.sendStatus = blast::SendStatus::Failed;
     view.sync();
     view.arrange(renderer, wide);

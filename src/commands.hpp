@@ -14,6 +14,7 @@ inline constexpr std::array commandCatalog{
     CommandInfo{"clear", "Clear this buffer", "", true},
     CommandInfo{"aquarium", "Aquarium Creator — aquarium and Glassfall sandbox", "", true},
     CommandInfo{"fuse-climb", "Play Fuse Climb locally in this channel", "", true},
+    CommandInfo{"breakout", "Blast Breakout — play Brick Breaker in this channel", "", true},
     CommandInfo{"messagestyle", "Change conversation display", "[default|bubbles|irc|stacked]",
                 true},
     CommandInfo{"quit", "Quit BlastIRC", "[reason]", true},
@@ -83,7 +84,7 @@ inline bool commandEqual(std::string_view a, std::string_view b) {
 inline std::string_view furnaceCommand(std::string_view command) {
     if (commandEqual(command, "glassfall"))
         return "aquarium";
-    for (auto name : {std::string_view("aquarium"), std::string_view("fuse-climb")})
+    for (std::string_view name : {"aquarium", "fuse-climb", "breakout"})
         if (commandEqual(command, name))
             return name;
     return {};

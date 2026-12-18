@@ -19,7 +19,7 @@ struct Model;
 struct Buffer;
 struct Message;
 
-enum class FurnaceGame { Aquarium, FuseClimb };
+enum class FurnaceGame { Aquarium, FuseClimb, Breakout };
 
 struct FurnaceSource {
     std::string id;
@@ -41,6 +41,8 @@ struct FurnaceRun {
     std::optional<float> inkCenterY{};
     std::optional<LayoutRect> clip{}; // Field-local, like origin and the terrain cells.
     LayoutRect extent{};
+    games::SupportKind role = games::SupportKind::None;
+    std::optional<std::size_t> plate{};
 };
 struct FurnacePreview {
     std::uint64_t id;
@@ -54,6 +56,8 @@ struct FurnacePlate {
     RoundedRectStyle style;
     std::optional<FurnacePreview> preview{};
     std::optional<LayoutRect> collision{};
+    games::SupportKind role = games::SupportKind::None;
+    std::optional<std::size_t> parent{};
 };
 struct FurnaceMark {
     LayoutRect bounds;
@@ -124,6 +128,7 @@ class FurnaceSurface final : public InputArea {
     void setSuspended(bool suspended);
     void pause(bool restoreComposer = false);
     bool playing() const;
+    bool actionGame() const;
     bool owns(const Node *) const;
     InputArea *inputArea() const;
     Node *controls() const;

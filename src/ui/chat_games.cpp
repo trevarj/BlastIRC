@@ -1,7 +1,9 @@
 #include "chat_games.hpp"
 #include "../games/aquarium.hpp"
+#include "../games/breakout.hpp"
 #include "../model.hpp"
 #include "../render/aquarium.hpp"
+#include "../render/breakout.hpp"
 #include "../render/graphics.hpp"
 #include "../theme/theme.hpp"
 #include "foundry_avatar.hpp"
@@ -45,7 +47,11 @@ std::string climbTime(double seconds, bool precise) {
         text += '.' + two(ticks % 100);
     return text;
 }
-using Simulation = std::variant<games::Aquarium, games::FuseClimb>;
+using Simulation = std::variant<games::Aquarium, games::FuseClimb, games::Breakout>;
+constexpr std::array breakoutNames{"Spark", "Core", "Ember"};
+constexpr std::array breakoutGlyphs{"bolt", "hexagon", "flame"};
+constexpr std::array breakoutHints{"Spark · fast and light (1)", "Core · heavy impact (2)",
+                                   "Ember · ignites on contact (3)"};
 enum class TankTool {
     Pour,
     Drain,
@@ -226,8 +232,90 @@ std::vector<games::GlassfallFixture> glassfallFixtures(const FurnaceSnapshot &sc
     return fixtures;
 }
 namespace {
+struct BreakoutPiece {
+    enum class Part { Word, Run, Plate, Avatar };
+    Part part;
+    std::size_t index, word = 0;
+    bool operator==(const BreakoutPiece &) const = default;
+};
+struct BreakoutLayout {
+    std::vector<games::BreakoutElement> elements;
+    std::vector<BreakoutPiece> pieces;
+};
+
+BreakoutLayout makeBreakoutLayout(const FurnaceSnapshot &stage) {
+    using Kind = games::BreakoutKind;
+    using Role = games::SupportKind;
+    using Part = BreakoutPiece::Part;
+    const auto kind = [](Role role) {
+        switch (role) {
+        case Role::Author:
+            return Kind::Author;
+        case Role::Clock:
+            return Kind::Timestamp;
+        case Role::Reaction:
+            return Kind::Reaction;
+        case Role::Avatar:
+            return Kind::Avatar;
+        case Role::Preview:
+            return Kind::Preview;
+        default:
+            return Kind::Other;
+        }
+    };
+    const auto overlap = [](LayoutRect a, LayoutRect b) -> LayoutRect {
+        const float x = std::max(a.x, b.x), y = std::max(a.y, b.y);
+        return {x, y, std::min(a.x + a.width, b.x + b.width) - x,
+                std::min(a.y + a.height, b.y + b.height) - y};
+    };
+    const LayoutRect field{0, 0, stage.width, stage.height};
+    BreakoutLayout layout;
+    const auto add = [&](BreakoutPiece piece, LayoutRect rect, Kind type) {
+        rect = overlap(field, rect);
+        if (rect.width <= .5f || rect.height <= .5f ||
+            layout.elements.size() == games::Breakout::elementCapacity)
+            return;
+        if (layout.pieces.empty() || layout.pieces.back() != piece)
+            layout.pieces.push_back(piece);
+        layout.elements.push_back(
+            {layout.pieces.size(), {rect.x, rect.y, rect.width, rect.height}, type});
+    };
+    for (std::size_t i = 0; i < stage.avatars.size(); ++i)
+        add({Part::Avatar, i}, stage.avatars[i].bounds, Kind::Avatar);
+    for (std::size_t i = 0; i < stage.plates.size(); ++i) {
+        const auto &plate = stage.plates[i];
+        if (plate.preview) {
+            add({Part::Plate, i}, plate.collision.value_or(plate.preview->bounds), Kind::Preview);
+        } else if (plate.role != Role::None && plate.role != Role::Bubble) {
+            add({Part::Plate, i}, plate.bounds, kind(plate.role));
+        }
+    }
+    for (std::size_t i = 0; i < stage.runs.size(); ++i) {
+        const auto &run = stage.runs[i];
+        if (!run.plate && run.role != Role::None && run.ink.a > 0) {
+            const auto bounds = run.clip ? overlap(run.extent, *run.clip) : run.extent;
+            add({Part::Run, i}, bounds, kind(run.role));
+        }
+    }
+    for (std::size_t i = 0; i < stage.words.size(); ++i) {
+        const auto index = stage.wordRuns[i];
+        const auto &run = stage.runs[index];
+        const auto clip = run.clip.value_or(field);
+        if (run.ink.a > 0)
+            for (const auto &cell : stage.words[i].graphemes) {
+                const auto &r = cell.bounds;
+                add({Part::Word, index, i}, overlap({r.x, r.y, r.width, r.height}, clip),
+                    Kind::Glyph);
+            }
+    }
+    return layout;
+}
+
 Simulation gameSimulation(FurnaceGame mode, const FurnaceSnapshot &scene,
-                          std::span<const games::GlassfallFixture> fixtures) {
+                          std::span<const games::GlassfallFixture> fixtures,
+                          std::span<const games::BreakoutElement> breakout) {
+    if (mode == FurnaceGame::Breakout)
+        return Simulation(std::in_place_type<games::Breakout>, scene.width, scene.height, breakout);
     if (mode == FurnaceGame::Aquarium)
         return Simulation(std::in_place_type<games::Aquarium>, scene.width, scene.height, 1, 4,
                           fixtures);
@@ -240,22 +328,28 @@ struct Session {
     FurnaceGame game;
     FurnaceSnapshot scenery;
     std::vector<games::GlassfallFixture> fixtureLayout;
+    BreakoutLayout breakoutLayout;
     Simulation sim;
+    games::BallKind ball = games::BallKind::Spark;
     std::deque<LiveRow> live;
     std::size_t runCount = 0;
     std::uint64_t used = 0, messages = 0, content = 0;
     std::string mapping;
     bool valid = true, armed = false;
     bool proxied = false;
-    float tankTime = 0;
+    float tankTime = 0, breakoutTime = 0;
 
     Session(const Buffer &b, FurnaceGame mode, FurnaceSnapshot scene)
         : buffer(b.id), server(b.server), target(b.target), game(mode), scenery(std::move(scene)),
-          fixtureLayout(mode == FurnaceGame::FuseClimb ? std::vector<games::GlassfallFixture>{}
-                                                       : glassfallFixtures(scenery)),
-          sim(gameSimulation(mode, scenery, fixtureLayout)), runCount(scenery.runs.size()),
-          messages(b.messagesRevision), content(b.messagesContentRevision) {
+          fixtureLayout(mode == FurnaceGame::Aquarium ? glassfallFixtures(scenery)
+                                                      : std::vector<games::GlassfallFixture>{}),
+          breakoutLayout(mode == FurnaceGame::Breakout ? makeBreakoutLayout(scenery)
+                                                       : BreakoutLayout{}),
+          sim(gameSimulation(mode, scenery, fixtureLayout, breakoutLayout.elements)),
+          runCount(scenery.runs.size()), messages(b.messagesRevision),
+          content(b.messagesContentRevision) {
         std::vector<games::Word>().swap(scenery.words);
+        std::vector<games::BreakoutElement>().swap(breakoutLayout.elements);
     }
 };
 std::size_t sourceRevision(const Message &m) { return std::hash<std::string>{}(m.text); }
@@ -488,7 +582,20 @@ struct FurnaceSurface::Impl {
     InputArea *field = nullptr;
     Node *sceneryPlates = nullptr, *scenery = nullptr, *hud = nullptr;
     AquariumNode *tankPaint = nullptr;
+    BreakoutNode *breakoutPaint = nullptr;
     FurnaceArtNode *art = nullptr;
+    std::array<Button *, breakoutNames.size()> ballButtons{};
+    Label *breakoutHud = nullptr;
+    struct BreakoutHud {
+        enum class Cue { Ready, Aiming, Running, Full, Cleared, Lost, Damage, Ignite, Split };
+        Cue cue = Cue::Ready;
+        std::size_t balls = 0, left = 0;
+        bool pad = false;
+        bool operator==(const BreakoutHud &) const = default;
+    };
+    std::optional<BreakoutHud> breakoutStatus;
+    bool mouseServe = false, serveKey = false, resetKey = false, shortBreakoutHud = false;
+    float serveAngle = 0;
     Button *back = nullptr, *clear = nullptr, *restart = nullptr;
     Button *previousTools = nullptr, *nextTools = nullptr;
     Button *flowPage = nullptr, *freezeTank = nullptr, *stepTank = nullptr;
@@ -541,6 +648,9 @@ struct FurnaceSurface::Impl {
     std::unordered_map<std::uint64_t, Node *> avatarNodes;
     std::vector<std::array<Node *, 2>> fixtureNodes;
     std::vector<unsigned> fixturePaint;
+    std::vector<std::array<Node *, 2>> breakoutPlates;
+    std::vector<Node *> breakoutAvatars;
+    std::vector<bool> breakoutDamage;
     struct AvatarUpload {
         Image *image;
         const FurnaceAvatar *spec;
@@ -605,6 +715,17 @@ struct FurnaceSurface::Impl {
                 aquariumButton(event.button == BTN_RIGHT ? TankInput::PointerErase
                                                          : TankInput::Pointer,
                                next, event.pressed);
+            } else if (breakout()) {
+                if (event.button != BTN_LEFT)
+                    return;
+                if (event.pressed) {
+                    moveBreakoutPaddle(next.x);
+                    mouseServe = true;
+                    setBreakoutAim(next);
+                } else if (std::exchange(mouseServe, false)) {
+                    setBreakoutAim(next);
+                    serveBreakout();
+                }
             } else {
                 mouseAim = next;
                 if (event.button == BTN_RIGHT) {
@@ -621,6 +742,11 @@ struct FurnaceSurface::Impl {
                 if (probing())
                     sampleProbe(aim);
             }
+            if (breakout() && !suspended) {
+                if (!mouseServe)
+                    moveBreakoutPaddle(aim.x);
+                setBreakoutAim(aim);
+            }
             if (climb()) {
                 mouseAim = aim;
                 if (builder == Builder::Keyboard)
@@ -630,6 +756,10 @@ struct FurnaceSurface::Impl {
             }
         });
         field->setOnEnter([this](const auto &event) {
+            if (breakout() && !suspended && !mouseServe) {
+                moveBreakoutPaddle(event.localX);
+                setBreakoutAim({event.localX, event.localY});
+            }
             if (climb()) {
                 mouseAim = games::Point{event.localX, event.localY};
                 if (reclaimer == Builder::Keyboard)
@@ -643,6 +773,10 @@ struct FurnaceSurface::Impl {
                 refreshReclaim();
         });
         field->setOnFocusLoss([this] {
+            if (breakout()) {
+                left = right = serveKey = resetKey = mouseServe = false;
+                updateBreakoutHud();
+            }
             if (tankInput == TankInput::Keyboard) {
                 cancelTankInput();
                 paintTank();
@@ -656,6 +790,10 @@ struct FurnaceSurface::Impl {
             }
         });
         field->setOnCancel([this] {
+            if (breakout()) {
+                mouseServe = false;
+                updateBreakoutHud();
+            }
             if (tankInput == TankInput::Pointer || tankInput == TankInput::PointerErase) {
                 cancelTankInput();
                 paintTank();
@@ -674,6 +812,9 @@ struct FurnaceSurface::Impl {
         scenery->setHitTestVisible(false);
         art = add.operator()<FurnaceArtNode>(*field);
         art->setHitTestVisible(false);
+        breakoutPaint = add.operator()<BreakoutNode>(*field);
+        breakoutPaint->setHitTestVisible(false);
+        breakoutPaint->setVisible(false);
         reclaimOutline = add.operator()<RectNode>(*field);
         reclaimOutline->setHitTestVisible(false);
         reclaimOutline->setVisible(false);
@@ -698,6 +839,9 @@ struct FurnaceSurface::Impl {
         title = add.operator()<Label>(*hud);
         toolName = add.operator()<Label>(*hud);
         status = add.operator()<Label>(*hud);
+        breakoutHud = add.operator()<Label>(*hud);
+        breakoutHud->setMaxLines(1);
+        breakoutHud->setHitTestVisible(false);
         const auto indicator = [&](std::string tooltip, std::string key) {
             auto *area = add.operator()<InputArea>(*hud);
             area->setAcceptedButtons(0);
@@ -763,8 +907,22 @@ struct FurnaceSurface::Impl {
         stepTank->setGlyphSize(13);
         stepTank->setTooltip("Advance the frozen tank by one tick (. or gamepad Back)");
         stepTank->inputArea()->setTabFocusKey("blast-aquarium:step");
-        restart = button("Reset", [this] { resetRun(); });
-        restart->setTooltip("Restart this Fuse Climb course (R)");
+        restart = button("Reset", [this] {
+            if (breakout())
+                resetBreakout();
+            else
+                resetRun();
+        });
+        for (std::size_t i = 0; i < ballButtons.size(); ++i) {
+            auto *item = button(breakoutNames[i], [this, i] { chooseBall(games::BallKind(i)); });
+            item->setGlyph(breakoutGlyphs[i]);
+            item->setGlyphSize(13);
+            item->setPadding(1, 4);
+            item->setFontSize(11);
+            item->setTooltip(breakoutHints[i]);
+            item->inputArea()->setTabFocusKey(std::string("blast-breakout:") + breakoutNames[i]);
+            ballButtons[i] = item;
+        }
         for (std::size_t i = 0; i < tankCategories.size(); ++i) {
             auto *tab = button(tankCategories[i].name, [this, i] { chooseTank(lastTools[i]); });
             tab->setPadding(1, 5);
@@ -837,6 +995,9 @@ struct FurnaceSurface::Impl {
     }
     games::FuseClimb *climb() const {
         return session ? std::get_if<games::FuseClimb>(&session->sim) : nullptr;
+    }
+    games::Breakout *breakout() const {
+        return session ? std::get_if<games::Breakout>(&session->sim) : nullptr;
     }
     static void selectTool(std::span<Button *const> tools, std::size_t selected) {
         const auto plate = fixedColorSpec(themeForegroundColor("surface_container_high"));
@@ -1318,8 +1479,168 @@ struct FurnaceSurface::Impl {
         if (hadHeat || !sprites.empty())
             art->markPaintDirty();
     }
+    void updateBreakoutHud(bool force = false) {
+        const auto scene = breakout()->scene();
+        using C = BreakoutHud::Cue;
+        BreakoutHud next;
+        next.pad = showPadHints;
+        next.balls = scene.balls.size();
+        next.left = breakoutDamage.size() - std::size_t(std::ranges::count(breakoutDamage, true));
+        if (mouseServe)
+            next.cue = C::Aiming;
+        else if (next.balls == games::Breakout::ballCapacity)
+            next.cue = C::Full;
+        else if (!next.left && !scene.elements.empty())
+            next.cue = C::Cleared;
+        else if (next.balls)
+            next.cue = C::Running;
+        for (auto event = scene.events.rbegin(); !mouseServe && event != scene.events.rend();
+             ++event) {
+            if (event->kind == games::BreakoutEventKind::Collect) {
+                switch (event->token) {
+                case games::BreakoutTokenKind::Damage:
+                    next.cue = C::Damage;
+                    break;
+                case games::BreakoutTokenKind::Ignite:
+                    next.cue = C::Ignite;
+                    break;
+                case games::BreakoutTokenKind::Split:
+                    next.cue = C::Split;
+                    break;
+                }
+                break;
+            }
+            if (event->kind == games::BreakoutEventKind::Lost && !next.balls) {
+                next.cue = C::Lost;
+                break;
+            }
+        }
+        if (!force && next == breakoutStatus)
+            return;
+        breakoutStatus = next;
+        std::string caption;
+        switch (next.cue) {
+        case C::Ready:
+            caption = shortBreakoutHud ? "Serve"
+                      : next.pad       ? "Stick move · R-stick aim · A serve"
+                                       : "Move paddle · drag to aim · release or Space to serve";
+            break;
+        case C::Aiming:
+            caption = shortBreakoutHud ? "Release" : "Release to serve";
+            break;
+        case C::Running:
+            caption = std::to_string(next.balls) + (shortBreakoutHud ? " in play" : " in play · ") +
+                      (shortBreakoutHud ? "" : std::to_string(next.left) + " targets left");
+            break;
+        case C::Full:
+            caption = shortBreakoutHud ? "Full" : "All balls in play";
+            break;
+        case C::Cleared:
+            caption = shortBreakoutHud ? "Clear!" : "Board cleared · Reset to replay";
+            break;
+        case C::Lost:
+            caption = "Serve again";
+            break;
+        case C::Damage:
+            caption = shortBreakoutHud ? "Damage +" : "Damage collected";
+            break;
+        case C::Ignite:
+            caption = shortBreakoutHud ? "Ignite" : "Ignition collected";
+            break;
+        case C::Split:
+            caption = shortBreakoutHud ? "Split" : "Split collected";
+            break;
+        }
+        breakoutHud->setText(caption);
+    }
+    void drawBreakout() {
+        const auto *game = breakout();
+        const auto scene = game->scene();
+        paintBreakoutDamage(scene);
+        breakoutPaint->setScene(game, session->breakoutTime, quietMotion);
+        updateBreakoutHud();
+    }
+    void moveBreakoutPaddle(float x) {
+        auto *game = breakout();
+        const auto before = game->scene().paddle.x;
+        game->setPaddle(x);
+        if (before != game->scene().paddle.x)
+            breakoutPaint->markPaintDirty();
+    }
+    void setBreakoutAim(games::Point target) {
+        aim = boundAim(target);
+        breakoutPaint->setAim(aim);
+        if (mouseServe)
+            updateBreakoutHud();
+    }
+    void keyboardBreakoutAim() {
+        const auto b = breakout()->scene().paddle;
+        const float reach = std::min(session->scenery.height * .45f, 160.f);
+        setBreakoutAim({b.x + b.width * .5f + reach * serveAngle, b.y - reach});
+    }
+    void chooseBall(games::BallKind ball) {
+        session->ball = ball;
+        selectTool(ballButtons, std::size_t(ball));
+        breakoutPaint->setBall(ball);
+    }
+    void serveBreakout() {
+        if (breakout()->serve(session->ball, aim))
+            drawBreakout();
+        else
+            updateBreakoutHud();
+    }
+    void resetBreakout() {
+        mouseServe = false;
+        serveAngle = 0;
+        session->breakoutTime = 0;
+        breakout()->reset();
+        keyboardBreakoutAim();
+        drawBreakout();
+    }
+    bool breakoutKey(const InputArea::KeyData &key) {
+        switch (xkb_keysym_to_lower(key.sym)) {
+        case XKB_KEY_a:
+        case XKB_KEY_Left:
+            left = key.pressed;
+            break;
+        case XKB_KEY_d:
+        case XKB_KEY_Right:
+            right = key.pressed;
+            break;
+        case XKB_KEY_q:
+        case XKB_KEY_e:
+            if (key.pressed) {
+                serveAngle = std::clamp(
+                    serveAngle + (xkb_keysym_to_lower(key.sym) == XKB_KEY_q ? -.23f : .23f), -1.f,
+                    1.f);
+                keyboardBreakoutAim();
+            }
+            break;
+        case XKB_KEY_1:
+        case XKB_KEY_2:
+        case XKB_KEY_3:
+            if (key.pressed)
+                chooseBall(games::BallKind(key.sym - XKB_KEY_1));
+            break;
+        case XKB_KEY_space:
+        case XKB_KEY_Return:
+            if (key.pressed && !serveKey)
+                serveBreakout();
+            serveKey = key.pressed;
+            break;
+        case XKB_KEY_r:
+            if (key.pressed && !resetKey)
+                resetBreakout();
+            resetKey = key.pressed;
+            break;
+        default:
+            return false;
+        }
+        return true;
+    }
     void releaseInput() {
         cancelTankInput();
+        mouseServe = serveKey = resetKey = false;
         keyboardUse = false;
         pumpKeysHeld.fill(false);
         tankKeysHeld.fill(false);
@@ -1733,7 +2054,7 @@ struct FurnaceSurface::Impl {
             padReady = false;
             if (std::exchange(padThrust, false))
                 thrust();
-            if (cursorOwner == CursorOwner::Pad)
+            if (tank() && cursorOwner == CursorOwner::Pad)
                 tankCursor(CursorOwner::Pointer, aim);
             return;
         }
@@ -1748,7 +2069,30 @@ struct FurnaceSurface::Impl {
             x = -1;
         if (pad.held(SDL_GAMEPAD_BUTTON_DPAD_RIGHT))
             x = 1;
-        if (auto *run = climb()) {
+        if (auto *game = breakout()) {
+            const auto paddle = game->scene().paddle;
+            const float paddleCenter = paddle.x + paddle.width * .5f;
+            const bool previous = pad.button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+            const bool next = pad.button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+            if (previous != next)
+                chooseBall(games::BallKind((std::size_t(session->ball) + (previous ? 2 : 1)) %
+                                           breakoutNames.size()));
+            const float rx = pad.axis(SDL_GAMEPAD_AXIS_RIGHTX);
+            const float ry = pad.axis(SDL_GAMEPAD_AXIS_RIGHTY);
+            if (x != 0 && !mouseServe)
+                moveBreakoutPaddle(paddleCenter + x * float(dt) * 460);
+            if (rx != 0 || ry != 0) {
+                const auto b = game->scene().paddle;
+                const float reach = std::min(session->scenery.height * .45f, 160.f);
+                setBreakoutAim({b.x + b.width * .5f + rx * reach, b.y - reach * (1.f - ry * .5f)});
+            } else if (x != 0 && !mouseServe) {
+                keyboardBreakoutAim();
+            }
+            if (action)
+                serveBreakout();
+            if (pad.button(SDL_GAMEPAD_BUTTON_START))
+                resetBreakout();
+        } else if (auto *run = climb()) {
             const bool trigger = pad.axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > .15f;
             padReady |= !trigger && x == 0;
             padMove = padReady ? x : 0;
@@ -1821,6 +2165,9 @@ struct FurnaceSurface::Impl {
         avatarNodes.clear();
         fixtureNodes.clear();
         fixturePaint.clear();
+        breakoutPlates.clear();
+        breakoutAvatars.clear();
+        breakoutDamage.clear();
         pendingAvatars.clear();
         pendingPreviews.clear();
         pendingActionMarks.clear();
@@ -1849,6 +2196,8 @@ struct FurnaceSurface::Impl {
             }
             if (tank())
                 fixtureNodes.push_back({backing, picture});
+            else if (breakout())
+                breakoutPlates.push_back({backing, picture});
         }
         for (const auto &spec : snapshot.avatars) {
             auto *avatar = group->addChild(std::make_unique<Node>());
@@ -1873,6 +2222,8 @@ struct FurnaceSurface::Impl {
             }
             if (tank())
                 fixtureNodes.push_back({avatar, nullptr});
+            else if (breakout())
+                breakoutAvatars.push_back(avatar);
             else
                 avatarNodes.emplace(spec.id, avatar);
         }
@@ -1947,6 +2298,63 @@ struct FurnaceSurface::Impl {
         for (const auto &row : session->live)
             liveGroups.push_back(paintScenery(row.scenery));
         damage = 0;
+        if (breakout())
+            breakoutDamage.resize(session->breakoutLayout.pieces.size());
+    }
+    void paintBreakoutDamage(const games::BreakoutScene &scene) {
+        using Part = BreakoutPiece::Part;
+        bool changed = false;
+        for (const auto &element : scene.elements) {
+            const auto i = element.id - 1;
+            const bool broken = element.health <= 0;
+            if (breakoutDamage[i] != broken) {
+                breakoutDamage[i] = broken;
+                changed = true;
+            }
+        }
+        if (!changed)
+            return;
+        for (auto &run : ink)
+            run.holes.clear();
+        for (const auto &element : scene.elements) {
+            if (element.health > 0)
+                continue;
+            const auto &piece = session->breakoutLayout.pieces[element.id - 1];
+            if (piece.part == Part::Word) {
+                auto &run = ink[piece.index];
+                run.holes.emplace_back(element.bounds.x, element.bounds.x + element.bounds.width);
+            }
+        }
+        paintHoles();
+        const auto plates = std::span(session->scenery.plates);
+        const auto setPlate = [&](std::size_t index, bool intact) {
+            for (auto *node : breakoutPlates[index])
+                if (node)
+                    node->setVisible(intact);
+        };
+        for (std::size_t i = 0; i < breakoutDamage.size(); ++i) {
+            const auto &piece = session->breakoutLayout.pieces[i];
+            const bool intact = !breakoutDamage[i];
+            switch (piece.part) {
+            case Part::Word:
+                break;
+            case Part::Run:
+                ink[piece.index].holder->setVisible(intact);
+                break;
+            case Part::Plate:
+                setPlate(piece.index, intact);
+                break;
+            case Part::Avatar:
+                breakoutAvatars[piece.index]->setVisible(intact);
+                break;
+            }
+        }
+        for (std::size_t i = 0; i < plates.size(); ++i)
+            if (plates[i].parent)
+                setPlate(i, breakoutPlates[*plates[i].parent][0]->visible());
+        for (auto &run : ink)
+            if (run.spec->plate)
+                run.holder->setVisible(breakoutPlates[*run.spec->plate][0]->visible());
     }
     void paintDamage(const games::ClimbScene &scene) {
         const auto &wordRuns = session->scenery.wordRuns;
@@ -1972,6 +2380,9 @@ struct FurnaceSurface::Impl {
             if (!cell.solid && mapped(cell))
                 ink[wordRuns[cell.word]].holes.emplace_back(cell.bounds.x,
                                                             cell.bounds.x + cell.bounds.width);
+        paintHoles();
+    }
+    void paintHoles() {
         for (auto &run : ink) {
             const auto &spec = *run.spec;
             const float width = run.holder->width(), height = run.holder->height();
@@ -2211,8 +2622,11 @@ void FurnaceSurface::open(FurnaceSessions &bank, const Model &model, const Buffe
     bank.validate(model);
     auto &v = *impl_;
     v.session = bank.impl_->acquire(buffer, mode, std::move(shot));
+    for (const auto &entry : bank.impl_->entries)
+        if (entry != v.session && entry->buffer == buffer.id)
+            entry->armed = false;
     v.session->proxied = usesNetworkProxy(model, buffer.server);
-    v.session->armed = mode == FurnaceGame::FuseClimb;
+    v.session->armed = mode != FurnaceGame::Aquarium;
     attach(model, hudHost);
 }
 bool FurnaceSurface::resume(FurnaceSessions &bank, const Model &model, const Buffer &buffer,
@@ -2238,8 +2652,8 @@ bool FurnaceSurface::resume(FurnaceSessions &bank, const Model &model, const Buf
 }
 void FurnaceSurface::attach(const Model &model, Node *hudHost) {
     auto &v = *impl_;
-    const bool fuse = v.climb();
-    Node *destination = fuse && hudHost ? hudHost : this;
+    const bool fuse = v.climb(), breakout = v.breakout(), aquarium = v.tank();
+    Node *destination = !aquarium && hudHost ? hudHost : this;
     if (destination != v.hud->parent())
         destination->addChild(v.hud->parent()->removeChild(v.hud));
     v.opened = v.last = model.now;
@@ -2259,20 +2673,27 @@ void FurnaceSurface::attach(const Model &model, Node *hudHost) {
     v.resultArea->setVisible(false);
     v.bindScene();
     v.pad.open();
-    v.beam->setVisible(!fuse);
+    v.beam->setVisible(aquarium);
     v.title->setText("Aquarium Creator ·");
-    v.toolName->setVisible(!fuse);
-    v.tankPaint->setVisible(!fuse);
-    v.clear->setVisible(!fuse);
-    v.freezeTank->setVisible(!fuse);
-    v.stepTank->setVisible(!fuse);
-    v.restart->setVisible(fuse);
+    v.toolName->setVisible(aquarium);
+    v.tankPaint->setVisible(aquarium);
+    v.clear->setVisible(aquarium);
+    v.freezeTank->setVisible(aquarium);
+    v.stepTank->setVisible(aquarium);
+    v.restart->setVisible(!aquarium);
+    v.restart->setTooltip(breakout ? "Restore the Breakout board (R)"
+                                   : "Restart this Fuse Climb course (R)");
+    v.breakoutPaint->setVisible(breakout);
+    v.breakoutHud->setVisible(breakout);
+    v.breakoutStatus.reset();
+    for (auto *ball : v.ballButtons)
+        ball->setVisible(breakout);
     v.receiptArea->setVisible(false);
     for (auto &meter : v.meters)
         meter.area->setVisible(fuse);
     for (auto *tab : v.categoryTabs)
-        tab->setVisible(!fuse);
-    if (!fuse) {
+        tab->setVisible(aquarium);
+    if (aquarium) {
         v.chooseTank(v.tankTool);
         v.paintTank();
     } else {
@@ -2283,7 +2704,15 @@ void FurnaceSurface::attach(const Model &model, Node *hudHost) {
         v.flowPage->setVisible(false);
         for (auto *button : v.pumpButtons)
             button->setVisible(false);
-        v.drawRun(model.now, true, model.settings.reducedMotion);
+        if (breakout) {
+            v.status->setVisible(false);
+            v.serveAngle = 0;
+            v.keyboardBreakoutAim();
+            v.chooseBall(v.session->ball);
+            v.drawBreakout();
+        } else {
+            v.drawRun(model.now, true, model.settings.reducedMotion);
+        }
     }
     setVisible(true);
     setExcludeSubtreeFromTabOrder(false);
@@ -2300,6 +2729,7 @@ void FurnaceSurface::close(bool restoreComposer, bool keepArmed) {
     if (v.hud->parent() != this)
         addChild(v.hud->parent()->removeChild(v.hud));
     v.tankPaint->setScene(nullptr, 0, false);
+    v.breakoutPaint->setScene(nullptr, 0, false);
     v.pad.close();
     v.releaseInput();
     v.clearScenery();
@@ -2312,7 +2742,7 @@ void FurnaceSurface::close(bool restoreComposer, bool keepArmed) {
 }
 void FurnaceSurface::setSuspended(bool suspended) {
     auto &v = *impl_;
-    if (!climbing() || v.suspended == suspended)
+    if (!actionGame() || v.suspended == suspended)
         return;
     v.suspended = suspended;
     if (suspended) {
@@ -2321,13 +2751,17 @@ void FurnaceSurface::setSuspended(bool suspended) {
         v.arrivalCount = 0;
         v.arrivalFlight.reset();
         v.dead = -1;
-        v.drawRun(v.last, true, v.quietMotion);
+        if (v.breakout())
+            v.updateBreakoutHud();
+        else
+            v.drawRun(v.last, true, v.quietMotion);
     } else {
         v.last = -1;
         v.pad.open();
     }
 }
 bool FurnaceSurface::playing() const { return impl_->session && impl_->session->valid; }
+bool FurnaceSurface::actionGame() const { return playing() && !impl_->tank(); }
 bool FurnaceSurface::owns(const Node *target) const {
     while (target) {
         if (target == this || target == impl_->hud)
@@ -2359,7 +2793,7 @@ bool FurnaceSurface::handleKey(const InputArea::KeyData &key) {
             pause(true);
         return true;
     }
-    if (v.suspended || (!v.climb() && !v.field->focused()) || (key.pressed && key.modifiers))
+    if (v.suspended || (v.tank() && !v.field->focused()) || (key.pressed && key.modifiers))
         return false;
     if (v.tank()) {
         if (key.sym == XKB_KEY_bracketleft || key.sym == XKB_KEY_bracketright) {
@@ -2385,6 +2819,8 @@ bool FurnaceSurface::handleKey(const InputArea::KeyData &key) {
         }
         return v.tankKey(key);
     }
+    if (v.breakout())
+        return v.breakoutKey(key);
     auto *run = v.climb();
     switch (xkb_keysym_to_lower(key.sym)) {
     case XKB_KEY_a:
@@ -2442,7 +2878,17 @@ void FurnaceSurface::sync(double now, bool quiet) {
     const double dt = previous < 0 ? 0 : std::clamp(now - previous, 0., .05);
     const bool changedMotion = std::exchange(v.quietMotion, quiet) != quiet;
     v.controls(now, dt);
-    if (auto *aquarium = v.tank()) {
+    if (auto *game = v.breakout()) {
+        if (v.left != v.right && !v.mouseServe) {
+            const auto bar = game->scene().paddle;
+            v.moveBreakoutPaddle(bar.x + bar.width * .5f + float(dt) * (v.left ? -460 : 460));
+            v.keyboardBreakoutAim();
+        }
+        if (game->active())
+            v.session->breakoutTime += float(dt);
+        if (game->advance(dt) || changedMotion)
+            v.drawBreakout();
+    } else if (auto *aquarium = v.tank()) {
         const auto at = v.toolPoint(v.tankInput);
         bool repaint = changedMotion;
         if (v.tankGrab && (v.pointer.x != at.x || v.pointer.y != at.y)) {
@@ -2615,8 +3061,8 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     v.field->setTransformOrigin(0, 0);
     v.field->setSize(stage.width, stage.height);
     v.field->setScale(scale);
-    for (auto *layer :
-         {static_cast<Node *>(v.tankPaint), static_cast<Node *>(v.art), v.scenery, v.sceneryPlates})
+    for (auto *layer : {static_cast<Node *>(v.tankPaint), static_cast<Node *>(v.breakoutPaint),
+                        static_cast<Node *>(v.art), v.scenery, v.sceneryPlates})
         layer->setSize(stage.width, stage.height);
     for (const auto &pending : v.pendingAvatars)
         setFoundryAvatar(*pending.image, renderer, pending.spec->nick, pending.spec->tint,
@@ -2664,7 +3110,7 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     const auto buttonWidth = [&](Button &button) {
         return 2 + std::ceil(button.measure(renderer, LayoutConstraints::unconstrained()).width);
     };
-    if (v.climb()) {
+    if (actionGame()) {
         const auto *host = v.hud->parent();
         const auto hudWidth = host->width(), hudHeight = host == this ? 30.f : host->height();
         const auto y = (hudHeight - 27) * .5f;
@@ -2678,6 +3124,32 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
         v.title->setVisible(false);
         constexpr float inset = 4, badge = 20;
         const float room = std::max(1.f, resetX - inset - 5);
+        if (v.breakout()) {
+            const bool iconsOnly = room < 230;
+            float x = inset;
+            const float iconWidth = std::clamp((room - 4) / 3.f, 19.f, 27.f);
+            for (std::size_t i = 0; i < v.ballButtons.size(); ++i) {
+                auto &ball = *v.ballButtons[i];
+                ball.setText(iconsOnly ? "" : breakoutNames[i]);
+                const float button = iconsOnly ? iconWidth : buttonWidth(ball);
+                ball.arrange(renderer, {x, y, button, 27});
+                x += button + 2;
+            }
+            const float labelWidth = resetX - x - 5;
+            v.breakoutHud->setFontFamily(themeUiFont().family);
+            v.breakoutHud->setFontSize(11);
+            v.breakoutHud->setColor(themeForegroundColor("on_surface"));
+            v.breakoutHud->setVisible(labelWidth >= 48);
+            const bool shortHud = labelWidth < 255;
+            if (std::exchange(v.shortBreakoutHud, shortHud) != shortHud)
+                v.updateBreakoutHud(true);
+            if (v.breakoutHud->visible()) {
+                v.breakoutHud->setMaxWidth(labelWidth);
+                v.breakoutHud->arrange(renderer, {x, y + 6, labelWidth, 16});
+            }
+            v.field->layout(renderer);
+            return;
+        }
         if (v.resultArea->visible()) {
             v.status->setVisible(false);
             v.clock->setVisible(false);

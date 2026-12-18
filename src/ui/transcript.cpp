@@ -2369,16 +2369,21 @@ struct TranscriptView::Impl {
                 return;
             if (color.a > 0)
                 support(scene, kind, run.extent, run.clip);
+            run.role = kind;
             scene.runs.push_back(std::move(run));
         }
 
         void labelInk(FurnaceSnapshot &scene, const Label *label, std::optional<Color> color = {},
-                      Kind kind = Kind::None) const {
+                      Kind kind = Kind::None, std::optional<std::size_t> plate = {}) const {
             if (label && label->visible())
                 for (const auto &child : label->children())
                     if (const auto *text = dynamic_cast<const TextNode *>(child.get());
-                        text && text->visible())
+                        text && text->visible()) {
+                        const auto prior = scene.runs.size();
                         fixedInk(scene, *text, color.value_or(text->color()), kind);
+                        if (scene.runs.size() != prior)
+                            scene.runs.back().plate = plate;
+                    }
         }
         struct Preview {
             FurnacePlate plate;
@@ -2406,8 +2411,8 @@ struct TranscriptView::Impl {
                 inkBounds.y += (image.height - inkBounds.height) * .5f;
             }
             scene.previewBytes += card->still->pixels.size();
-            labelInk(scene, card->site);
-            labelInk(scene, card->caption);
+            labelInk(scene, card->site, {}, Kind::Preview);
+            labelInk(scene, card->caption, {}, Kind::Preview);
             return Preview{{plate, card->backing->style(),
                             FurnacePreview{identity, image, card->still, card->radius, card->cover},
                             inkBounds},
@@ -2418,7 +2423,7 @@ struct TranscriptView::Impl {
             const auto plate = [&](LayoutRect box, const RoundedRectStyle &style, Kind kind) {
                 if (style.fill.a <= 0 && (style.borderWidth <= 0 || style.border.a <= 0))
                     return false;
-                scene.plates.push_back({box, style});
+                scene.plates.push_back({box, style, {}, {}, kind});
                 if (kind == Kind::Bubble) {
                     scene.plates.back().collision = previewCoverage;
                     // The painted rim is a ledge, not a wall in front of the message.
@@ -2450,12 +2455,16 @@ struct TranscriptView::Impl {
                     plate(box, style, Kind::Bubble);
                 }
             }
-            if (slot.nickChip && slot.nickChip->visible())
-                plate(bounds(slot.nickChip), slot.nickChip->style(), Kind::Author);
+            std::optional<std::size_t> nickPlate, quotePlate;
+            if (slot.nickChip && slot.nickChip->visible() &&
+                plate(bounds(slot.nickChip), slot.nickChip->style(), Kind::Author))
+                nickPlate = scene.plates.size() - 1;
             if (quoteVisible && slot.quoteCard && slot.quoteCard->visible()) {
-                plate(bounds(slot.quoteCard), slot.quoteCard->style(), Kind::Quote);
-                if (slot.quoteRail && slot.quoteRail->visible())
-                    plate(bounds(slot.quoteRail), slot.quoteRail->style(), Kind::None);
+                if (plate(bounds(slot.quoteCard), slot.quoteCard->style(), Kind::Quote))
+                    quotePlate = scene.plates.size() - 1;
+                if (slot.quoteRail && slot.quoteRail->visible() &&
+                    plate(bounds(slot.quoteRail), slot.quoteRail->style(), Kind::None))
+                    scene.plates.back().parent = quotePlate;
             }
             if (slot.avatarBackground && slot.avatarBackground->visible()) {
                 const auto box = bounds(slot.avatarBackground);
@@ -2478,7 +2487,9 @@ struct TranscriptView::Impl {
                 else
                     plate(box, style, Kind::Avatar);
             }
-            labelInk(scene, slot.nickChipText);
+            labelInk(scene, slot.nickChipText, {},
+                     mode == FurnaceGame::Breakout && !nickPlate ? Kind::Author : Kind::None,
+                     nickPlate);
             Color authorInk = slot.avatarColor;
             for (const auto &[label, colors] : slot.labelInk) {
                 const bool quote = label == slot.quoteAuthor || label == slot.quoteExcerpt;
@@ -2491,7 +2502,8 @@ struct TranscriptView::Impl {
                 labelInk(scene, label, colors[0],
                          quote   ? Kind::None
                          : clock ? Kind::Clock
-                                 : Kind::Author);
+                                 : Kind::Author,
+                         quote ? quotePlate : std::nullopt);
             }
             for (const auto &reaction : slot.reactions) {
                 const auto *button = reaction.button;
@@ -2503,13 +2515,14 @@ struct TranscriptView::Impl {
                         box && box->visible())
                         backed |= plate(bounds(box), box->style(), Kind::Reaction);
                 labelInk(scene, button->label(), button->foregroundColor(),
-                         backed ? Kind::None : Kind::Reaction);
+                         backed ? Kind::None : Kind::Reaction,
+                         backed ? std::optional{scene.plates.size() - 1} : std::nullopt);
             }
             for (const auto *clock : {slot.channelTime, slot.bubbleTime})
                 if (clock && clock->visible())
                     fixedInk(scene, *clock, row.metadataInk[0], Kind::Clock);
 
-            if (mode != FurnaceGame::FuseClimb)
+            if (mode == FurnaceGame::Aquarium)
                 return;
             if (slot.mentionRail && slot.mentionRail->visible()) {
                 plate(bounds(slot.mentionRail), slot.mentionRail->style(), Kind::None);
@@ -2637,7 +2650,7 @@ struct TranscriptView::Impl {
                     continue;
                 const auto color = piece.color[0].value_or(row.bodyInk[0]);
                 if (!fragment.nick.empty() ||
-                    (mode != FurnaceGame::FuseClimb && !fragment.url.empty())) {
+                    (mode == FurnaceGame::Aquarium && !fragment.url.empty())) {
                     placed.fixedInk(result, *text, color, GameRow::Kind::Author);
                     continue;
                 }
@@ -2689,7 +2702,8 @@ struct TranscriptView::Impl {
                         ++point;
                     }
                     if (!word.graphemes.empty()) {
-                        word.text = body.substr(begin, *point - begin);
+                        if (mode != FurnaceGame::Breakout)
+                            word.text = body.substr(begin, *point - begin);
                         result.wordRuns.push_back(result.runs.size());
                         result.words.push_back(std::move(word));
                     }
@@ -6995,7 +7009,7 @@ struct TranscriptView::Impl {
         auto *buffer = current();
         if (game) {
             if (!buffer || active != pane.buffer || buffer->archived) {
-                if (game->climbing() && active != pane.buffer)
+                if (game->actionGame() && active != pane.buffer)
                     game->shelve();
                 else
                     game->pause();
@@ -8158,7 +8172,7 @@ bool TranscriptView::startGame(FurnaceGame mode) {
     v.game->setPosition(v.scroll->x(), v.scroll->y());
     v.game->setSize(v.scroll->width(), v.scroll->height());
     v.game->open(*v.gameBank, v.model, *buffer, mode, std::move(snapshot), v.gameHud);
-    v.gameHud->setVisible(mode == FurnaceGame::FuseClimb);
+    v.gameHud->setVisible(mode != FurnaceGame::Aquarium);
     v.setGameTranscript(true);
     setReadEligible(false);
     return true;
@@ -8170,7 +8184,7 @@ void TranscriptView::setFurnaceContext(bool present, bool windowActive) {
     v.gameWindowActive = windowActive;
     if (v.game && changed) {
         if (!present) {
-            if (v.game->climbing())
+            if (v.game->actionGame())
                 v.game->shelve();
             else
                 v.game->pause();

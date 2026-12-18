@@ -1750,11 +1750,11 @@ struct Ui::Impl::PaneView final : Node {
     ~PaneView() override { ui.editors.setReplyHost(pane.id, nullptr); }
     void syncGameChrome() {
         const auto *game = transcript->gameSurface();
-        const bool fuse = game && game->climbing();
+        const bool action = game && game->actionGame();
         for (auto *part : {composer, replyHost}) {
-            part->setOpacity(fuse ? 0.f : 1.f);
-            part->setHitTestVisible(!fuse);
-            part->setExcludeSubtreeFromTabOrder(fuse);
+            part->setOpacity(action ? 0.f : 1.f);
+            part->setHitTestVisible(!action);
+            part->setExcludeSubtreeFromTabOrder(action);
         }
     }
     const ServerConfig *onboardingProfile() const {
@@ -1993,7 +1993,7 @@ struct Ui::Impl::PaneView final : Node {
                                ui.uploadStage == UploadStage::Closed && !ui.media->modalActive();
         transcript->setFurnaceContext(gamePane, gameInput);
         if (!gameInput)
-            if (auto *game = transcript->gameSurface(); game && !game->climbing())
+            if (auto *game = transcript->gameSurface(); game && !game->actionGame())
                 game->pause();
         transcript->setVisible(exists && !guide);
         transcript->setReadEligible(!guide && !readOnly && ui.windowActive &&
@@ -3923,7 +3923,7 @@ void Ui::Impl::focus(std::uint64_t id, bool focusComposer) {
     if (!workspace.panes.contains(id))
         return;
     if (auto *game = activeFurnace(); game && game->playing()) {
-        if (!game->climbing())
+        if (!game->actionGame())
             game->pause();
         else if (id != workspace.focused)
             game->shelve();
@@ -3950,7 +3950,7 @@ void Ui::Impl::changeBuffer(std::string_view id) {
     if (!model.buffers.contains(std::string(id)))
         return;
     if (auto *game = activeFurnace(); game && game->playing()) {
-        if (!game->climbing())
+        if (!game->actionGame())
             game->pause();
         else if (workspace.panes.at(workspace.focused).buffer != id)
             game->shelve();
@@ -4423,7 +4423,7 @@ void Ui::Impl::runFurnace(FurnaceGame game, std::string_view boundBuffer) {
     if (!boundBuffer.empty() && boundBuffer != pane.pane.buffer)
         return;
     if (auto *current = pane.transcript->gameSurface();
-        game == FurnaceGame::Aquarium && current && current->playing() && !current->climbing()) {
+        game == FurnaceGame::Aquarium && current && current->playing() && !current->actionGame()) {
         dispatcher->setFocus(current->inputArea());
         return;
     }
@@ -4444,7 +4444,9 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
         const auto route = std::string_view(command).substr(1);
         const auto split = route.find('\n');
         if (const auto local = furnaceCommand(route.substr(0, split)); !local.empty()) {
-            const auto mode = local == "aquarium" ? FurnaceGame::Aquarium : FurnaceGame::FuseClimb;
+            const auto mode = local == "aquarium"     ? FurnaceGame::Aquarium
+                              : local == "fuse-climb" ? FurnaceGame::FuseClimb
+                                                      : FurnaceGame::Breakout;
             runFurnace(mode, split == route.npos ? std::string_view{} : route.substr(split + 1));
             return;
         }
@@ -5504,7 +5506,7 @@ bool Ui::Impl::key(const InputArea::KeyData &event, std::uint32_t physicalKey) {
         return true;
     };
     auto *game = activeFurnace();
-    if (game && game->climbing() && event.pressed) {
+    if (game && game->actionGame() && event.pressed) {
         auto *area = dispatcher ? dispatcher->focusedArea() : nullptr;
         if (!event.preedit && dispatcher && KeySymbol::isTab(event.sym)) {
             dispatcher->cycleTabFocusInSubtree(game->controls(),
@@ -5993,7 +5995,7 @@ void Ui::setInputDispatcher(InputDispatcher &dispatcher) {
                 impl_->conversationFocus = 0;
                 return;
             }
-            if (game->climbing())
+            if (game->actionGame())
                 return;
             game->pause();
         }
@@ -6042,7 +6044,7 @@ void Ui::setInputDispatcher(InputDispatcher &dispatcher) {
     impl_->dialogs->setInputDispatcher(dispatcher);
 }
 void Ui::setWindowActive(bool active) {
-    if (auto *game = impl_->activeFurnace(); game && game->climbing())
+    if (auto *game = impl_->activeFurnace(); game && game->actionGame())
         game->setSuspended(!active);
     else if (!active && impl_->windowActive)
         impl_->pauseFurnace();
@@ -6186,7 +6188,7 @@ bool Ui::handlePointerButton(std::uint32_t button, bool pressed, float x, float 
             auto *hit = impl_->dispatcher->inputAreaAt(x, y);
             if (game->owns(hit))
                 return false;
-            if (game->climbing()) {
+            if (game->actionGame()) {
                 const bool windowControl =
                     hit == impl_->titleMove || withinNode(hit, impl_->windowButtons.back()) ||
                     std::ranges::find(impl_->resizeEdges, hit) != impl_->resizeEdges.end();

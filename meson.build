@@ -157,12 +157,14 @@ app_core_sources = application_sources + files(
   'src/games/chat_games.cpp',
   'src/games/glassfall.cpp',
   'src/games/aquarium.cpp',
+  'src/games/breakout.cpp',
   'src/ui/foundry_avatar.cpp',
   'src/ui/media_preview.cpp',
   'src/ui/media_player.cpp',
   'src/ui/presentation.cpp',
   'src/render/graphics.cpp',
   'src/render/aquarium.cpp',
+  'src/render/breakout.cpp',
   'src/theme/theme.cpp',
   'src/fx/effects.cpp',
 )
@@ -357,6 +359,10 @@ if get_option('tests')
     'tests/aquarium_check.cpp', 'src/games/aquarium.cpp', 'src/games/glassfall.cpp',
     include_directories: src_inc, override_options: check_driver_options, cpp_args: check_args)
   test('aquarium', aquarium_check)
+  breakout_check = executable('blastirc-breakout-check',
+    'tests/breakout_check.cpp', 'src/games/breakout.cpp',
+    include_directories: src_inc, override_options: check_driver_options, cpp_args: check_args)
+  test('breakout', breakout_check)
   test('native_furnace_check', native_ui_check, args: ['furnace'])
   test('native_palette_check', native_ui_check, args: ['palette'])
   test('native_settings_check', python_test, args: keyring_fixture + [native_ui_check, 'settings'])

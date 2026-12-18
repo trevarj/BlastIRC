@@ -38,6 +38,7 @@
 #include <render/animation/animation_manager.h>
 #include <render/animation/motion_service.h>
 #include <render/codecs/codecs.h>
+#include <render/core/image_decoder.h>
 #include <render/core/texture_manager.h>
 #include <render/scene/image_node.h>
 #include <render/scene/input_dispatcher.h>
@@ -12642,11 +12643,84 @@ void furnaceScaffoldRecapCheck(Renderer &renderer) {
     dispatcher.setSceneRoot(nullptr);
 }
 
+void breakoutNativeCheck(Renderer &renderer) {
+    using namespace blast;
+    Model model;
+    model.settings.reducedMotion = true;
+    Buffer buffer;
+    buffer.id = "preview:#breakout";
+    buffer.kind = "channel";
+    FurnaceSessions sessions;
+    bool restored = false;
+    FurnaceSurface game([&](bool restore) { restored |= restore; });
+    FurnaceSnapshot board;
+    board.width = 480;
+    board.height = 236;
+    FurnaceRun letters;
+    letters.markup = "LEFT        RIGHT";
+    letters.ink = {1, 1, 1, 1};
+    letters.origin = {70, 55};
+    letters.size = 13;
+    letters.extent = {70, 48, 114, 16};
+    board.runs.push_back(std::move(letters));
+    board.wordRuns = {0, 0};
+    for (const float x : {70.f, 164.f}) {
+        auto &word = board.words.emplace_back();
+        word.graphemes = {{{x, 48, 9, 16}, 0, 1}, {{x + 9, 48, 9, 16}, 1, 2}};
+    }
+    auto still = std::make_shared<DecodedRasterImage>();
+    still->width = still->height = 1;
+    still->pixels = {32, 96, 188, 255};
+    RoundedRectStyle card;
+    card.fill = {.14f, .18f, .2f, 1};
+    board.plates.push_back({{12, 108, 442, 52},
+                            card,
+                            FurnacePreview{4, {18, 110, 75, 48}, std::move(still), 0, true},
+                            LayoutRect{18, 110, 75, 48}});
+    game.setSize(board.width, board.height);
+    game.open(sessions, model, buffer, FurnaceGame::Breakout, std::move(board));
+    game.layout(renderer);
+    auto *field = game.inputArea();
+    assert(field->y() == 0 && field->height() == 236);
+    const auto text = [](const auto &self, const Node &node) -> const TextNode * {
+        if (const auto *label = dynamic_cast<const TextNode *>(&node);
+            label && label->text() == "LEFT        RIGHT")
+            return label;
+        for (const auto &child : node.children())
+            if (const auto *found = self(self, *child))
+                return found;
+        return nullptr;
+    };
+    const auto *ink = text(text, *field);
+    assert(ink && !ink->paintExclusion());
+    InputDispatcher input;
+    input.setSceneRoot(&game);
+    const auto pick = areaWithKey(*game.controls(), "blast-breakout:Core");
+    assert(pick && visible(*pick));
+    click(input, *pick);
+    std::array<float, 2> at{};
+    Node::mapToScene(field, 173, 42, at[0], at[1]);
+    input.pointerMotion(at[0], at[1], 0);
+    pointerButton(input, at, BTN_LEFT, true);
+    assert(visibleLabelContaining(*game.controls(), "Release"));
+    pointerButton(input, at, BTN_LEFT, false);
+    for (int tick = 1; tick <= 240 && !ink->paintExclusion(); ++tick)
+        game.sync(tick / 120., true);
+    assert(ink->paintExclusion() && ink->paintExclusion()->x > 85 &&
+           ink->paintExclusion()->width <= 18.1f);
+    assert(game.handleKey({.sym = XKB_KEY_r, .pressed = true}));
+    assert(!ink->paintExclusion());
+    assert(game.handleKey({.sym = XKB_KEY_Escape, .pressed = true}));
+    assert(restored && !game.playing());
+    input.setSceneRoot(nullptr);
+}
+
 void runFurnaceUiCheck() {
     using namespace blast;
     PangoRenderer renderer;
     furnaceVirtualPadCheck(renderer);
     furnaceScaffoldRecapCheck(renderer);
+    breakoutNativeCheck(renderer);
     FurnaceSnapshot wide;
     wide.width = 560;
     wide.height = 260;
@@ -13055,6 +13129,25 @@ void runFurnaceUiCheck() {
     nativeKey(ui, dispatcher, XKB_KEY_Escape);
     updateGame();
     assert(!game->playing() && composer->value() == draft);
+    ui.execute("/breakout\n" + buffer.id);
+    updateGame();
+    assert(game->actionGame() && !game->climbing());
+    const auto composerHidden = [&] {
+        for (const Node *node = composer; node; node = node->parent())
+            if (node->opacity() == 0)
+                return true;
+        return false;
+    };
+    assert(composerHidden());
+    const auto breakoutFieldY = field->y(), breakoutFieldHeight = field->height();
+    nativeKey(ui, dispatcher, XKB_KEY_3, 0, '3');
+    nativeKey(ui, dispatcher, XKB_KEY_space, 0, ' ');
+    updateGame();
+    assert(visibleLabelContaining(*game->controls(), "in play") && field->y() == breakoutFieldY &&
+           field->height() == breakoutFieldHeight);
+    nativeKey(ui, dispatcher, XKB_KEY_Escape);
+    updateGame();
+    assert(!game->playing() && !composerHidden() && composer->value() == draft);
 
     FurnaceSessions compactSessions;
     FurnaceSurface compact([](bool) {});

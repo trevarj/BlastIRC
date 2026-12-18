@@ -339,9 +339,7 @@ void FurnaceArtNode::draw(RenderBackend &backend, const CustomDrawContext &conte
     auto &textures = backend.textureManager();
     for (const auto &sprite : sprites_) {
         const auto &b = sprite.bounds;
-        const float x = std::round(b.x * context.pixelScaleX) / context.pixelScaleX;
-        const float y = std::round(b.y * context.pixelScaleY) / context.pixelScaleY;
-        auto transform = context.transform * Mat3::translation(x, y);
+        auto transform = context.transform * Mat3::translation(b.x, b.y);
         if (sprite.art >= Chip) {
             RoundedRectStyle style;
             const float alpha = context.opacity * sprite.opacity;

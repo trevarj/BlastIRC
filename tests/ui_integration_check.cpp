@@ -246,49 +246,56 @@ class PangoRenderer final : public Renderer {
     TextMetrics measureText(std::string_view value, float size, const TextFont &font, float width,
                             int lines, TextAlign align, TextEllipsize ellipsize,
                             bool markup) override {
-        return metrics(
-            text.measure(1.f, value, size, font, width, lines, align, ellipsize, markup));
+        return metrics(text.measure(measurementScale(), value, size, font, width, lines, align,
+                                    ellipsize, markup));
     }
     TextMetrics measureFont(float size, const TextFont &font) override {
-        return metrics(text.measureFont(1.f, size, font));
+        return metrics(text.measureFont(measurementScale(), size, font));
     }
     void measureTextCursorStops(std::string_view value, float size,
                                 const std::vector<std::size_t> &offsets, std::vector<float> &stops,
                                 const TextFont &font) override {
-        text.measureCursorStops(1.f, value, size, offsets, stops, font);
+        text.measureCursorStops(measurementScale(), value, size, offsets, stops, font);
     }
     void measureTextCursorStopsWrapped(std::string_view value, float size,
                                        const std::vector<std::size_t> &offsets, float width,
                                        std::vector<TextCursorStop> &stops, const TextFont &font,
                                        bool useMarkup) override {
-        text.measureCursorStopsWrapped(1.f, value, size, offsets, width, stops, font, false,
-                                       useMarkup);
+        text.measureCursorStopsWrapped(measurementScale(), value, size, offsets, width, stops, font,
+                                       false, useMarkup);
     }
     void measureTextCaretStops(std::string_view value, float size,
                                const std::vector<std::size_t> &offsets, float width,
                                std::vector<TextCursorStop> &stops, const TextFont &font,
                                bool useMarkup) override {
-        text.measureCursorStopsWrapped(1.f, value, size, offsets, width, stops, font, true,
-                                       useMarkup);
+        text.measureCursorStopsWrapped(measurementScale(), value, size, offsets, width, stops, font,
+                                       true, useMarkup);
     }
     void measureTextCharSpans(std::string_view value, float size,
                               const std::vector<std::size_t> &offsets,
                               std::vector<TextCharSpan> &spans, const TextFont &font) override {
-        text.measureCharSpans(1.f, value, size, offsets, spans, font);
+        text.measureCharSpans(measurementScale(), value, size, offsets, spans, font);
     }
     TextMetrics measureGlyph(char32_t codepoint, float size) override {
         assert(g_unichar_validate(codepoint));
         char utf8[6];
         const int length = g_unichar_to_utf8(codepoint, utf8);
-        return metrics(text.measure(1.f, std::string_view(utf8, length), size));
+        return metrics(text.measure(measurementScale(), std::string_view(utf8, length), size));
     }
     TextureManager &textureManager() override { return textures; }
-    float renderScale() const noexcept override { return 1.f; }
+    float renderScale() const noexcept override { return density; }
+    void setDensity(float value, bool hintLayout = false) {
+        density = value;
+        scaledMetrics = hintLayout;
+    }
     std::uint32_t uploadCount() const { return textures.uploadCount(); }
 
   private:
     CpuTextureUploadSink textures;
     CairoTextRenderer text;
+    float measurementScale() const { return scaledMetrics ? density : 1.f; }
+    float density = 1;
+    bool scaledMetrics = false;
     static TextMetrics metrics(const CairoTextRenderer::TextMetrics &m) {
         return {.width = m.width,
                 .left = m.left,
@@ -12551,9 +12558,11 @@ void furnaceScaffoldRecapCheck(Renderer &renderer) {
         game.layout(renderer);
     };
     FurnaceSnapshot course;
-    course.width = 480;
-    course.height = 240;
+    course.scale = {1.4f, 1.25f};
+    course.width = 600;
+    course.height = 300;
     open(std::move(course));
+    assert(game.inputArea()->width() == 480);
     const auto findBeam = [&]() -> std::optional<LayoutRect> {
         for (const auto &node : game.inputArea()->children())
             if (const auto *art = dynamic_cast<const A *>(node.get()))
@@ -12653,30 +12662,34 @@ void breakoutNativeCheck(Renderer &renderer) {
     FurnaceSessions sessions;
     bool restored = false;
     FurnaceSurface game([&](bool restore) { restored |= restore; });
+    constexpr float zoom = 1.25f;
     FurnaceSnapshot board;
-    board.width = 480;
-    board.height = 236;
+    board.scale = {1.4f, zoom};
+    board.width = 480 * zoom;
+    board.height = 236 * zoom;
     FurnaceRun letters;
     letters.markup = "LEFT        RIGHT";
     letters.ink = {1, 1, 1, 1};
-    letters.origin = {70, 55};
-    letters.size = 13;
-    letters.extent = {70, 48, 114, 16};
+    letters.origin = {70 * zoom, 55 * zoom};
+    letters.size = 13 * zoom;
+    letters.extent = {70 * zoom, 48 * zoom, 114 * zoom, 16 * zoom};
     board.runs.push_back(std::move(letters));
     board.wordRuns = {0, 0};
     for (const float x : {70.f, 164.f}) {
         auto &word = board.words.emplace_back();
-        word.graphemes = {{{x, 48, 9, 16}, 0, 1}, {{x + 9, 48, 9, 16}, 1, 2}};
+        word.graphemes = {{{x * zoom, 48 * zoom, 9 * zoom, 16 * zoom}, 0, 1},
+                          {{(x + 9) * zoom, 48 * zoom, 9 * zoom, 16 * zoom}, 1, 2}};
     }
     auto still = std::make_shared<DecodedRasterImage>();
     still->width = still->height = 1;
     still->pixels = {32, 96, 188, 255};
     RoundedRectStyle card;
     card.fill = {.14f, .18f, .2f, 1};
-    board.plates.push_back({{12, 108, 442, 52},
+    const LayoutRect picture{18 * zoom, 110 * zoom, 75 * zoom, 48 * zoom};
+    board.plates.push_back({{12 * zoom, 108 * zoom, 442 * zoom, 52 * zoom},
                             card,
-                            FurnacePreview{4, {18, 110, 75, 48}, std::move(still), 0, true},
-                            LayoutRect{18, 110, 75, 48}});
+                            FurnacePreview{4, picture, std::move(still), 0, true},
+                            picture});
     game.setSize(board.width, board.height);
     game.open(sessions, model, buffer, FurnaceGame::Breakout, std::move(board));
     game.layout(renderer);
@@ -12693,6 +12706,11 @@ void breakoutNativeCheck(Renderer &renderer) {
     };
     const auto *ink = text(text, *field);
     assert(ink && !ink->paintExclusion());
+    float originX, originY, advanceX, advanceY;
+    Node::mapToScene(ink, 0, 0, originX, originY);
+    Node::mapToScene(ink, 20, 0, advanceX, advanceY);
+    assert(std::abs(originX - 70 * zoom) < .01f && std::abs(originY - 55 * zoom) < .01f &&
+           std::abs(advanceX - originX - 20) < .01f);
     InputDispatcher input;
     input.setSceneRoot(&game);
     const auto pick = areaWithKey(*game.controls(), "blast-breakout:Core");
@@ -12706,8 +12724,8 @@ void breakoutNativeCheck(Renderer &renderer) {
     pointerButton(input, at, BTN_LEFT, false);
     for (int tick = 1; tick <= 240 && !ink->paintExclusion(); ++tick)
         game.sync(tick / 120., true);
-    assert(ink->paintExclusion() && ink->paintExclusion()->x > 85 &&
-           ink->paintExclusion()->width <= 18.1f);
+    assert(ink->paintExclusion() && ink->paintExclusion()->x > 85 * zoom &&
+           ink->paintExclusion()->width <= 18.1f * zoom);
     assert(game.handleKey({.sym = XKB_KEY_r, .pressed = true}));
     assert(!ink->paintExclusion());
     auto *rocks = areaWithKey(*game.controls(), "blast-breakout:asteroids");
@@ -12722,8 +12740,9 @@ void breakoutNativeCheck(Renderer &renderer) {
     assert(restored && !game.playing());
 
     FurnaceSnapshot narrow;
-    narrow.width = 180;
-    narrow.height = 236;
+    narrow.scale = {1.5f, zoom};
+    narrow.width = 270;
+    narrow.height = 236 * zoom;
     game.setSize(narrow.width, narrow.height);
     game.open(sessions, model, buffer, FurnaceGame::Breakout, std::move(narrow));
     game.layout(renderer);
@@ -12733,11 +12752,11 @@ void breakoutNativeCheck(Renderer &renderer) {
     for (auto *parent = reset->parent(); parent && !resetButton; parent = parent->parent())
         resetButton = dynamic_cast<Button *>(parent);
     assert(resetButton);
-    float rockX, rockY, resetX, resetY;
-    Node::absolutePosition(rocks, rockX, rockY);
-    Node::absolutePosition(resetButton->inputArea(), resetX, resetY);
-    assert(rocks->width() >= 17);
-    assert(rockX + rocks->width() <= resetX);
+    float rockX, rockY, rockRight, rockBottom, resetX, resetY, resetRight, resetBottom;
+    Node::transformedBounds(rocks, rockX, rockY, rockRight, rockBottom);
+    Node::transformedBounds(resetButton->inputArea(), resetX, resetY, resetRight, resetBottom);
+    assert(rockRight - rockX >= 17 * 1.5f);
+    assert(rockRight <= resetX);
     input.setSceneRoot(nullptr);
 }
 
@@ -12797,7 +12816,7 @@ void runFurnaceUiCheck() {
     ui.setInputDispatcher(dispatcher);
     ui.setWindowActive(true);
     const auto frame = [&] {
-        ui.update(1200, 800, 1);
+        ui.update(1200, 800, renderer.renderScale());
         ui.root().layout(renderer);
     };
     WindowActions window;
@@ -13171,18 +13190,40 @@ void runFurnaceUiCheck() {
     updateGame();
     assert(visibleLabelContaining(*game->controls(), "in play") && field->y() == breakoutFieldY &&
            field->height() == breakoutFieldHeight);
+    for (const float density : {1.25f, 2.f, 1.f}) {
+        renderer.setDensity(density);
+        frame();
+        assert(game->actionGame() && visibleLabelContaining(*game->controls(), "in play") &&
+               field->height() == breakoutFieldHeight);
+    }
+    const auto beforeHinting = game->started();
+    renderer.setDensity(1.25f, true);
+    updateGame();
+    assert(game->actionGame() && game->started() > beforeHinting &&
+           dispatcher.focusedArea() == field &&
+           !visibleLabelContaining(*game->controls(), "in play"));
+    const auto started = game->started();
+    model.settings.messageScale = 1.4f;
+    theme.update(model);
+    updateGame();
+    assert(game->actionGame() && game->started() > started && dispatcher.focusedArea() == field &&
+           std::abs(field->height() * 1.4f - game->height()) < .01f);
     nativeKey(ui, dispatcher, XKB_KEY_Escape);
     updateGame();
     assert(!game->playing() && !composerHidden() && composer->value() == draft);
 
     FurnaceSessions compactSessions;
     FurnaceSurface compact([](bool) {});
-    constexpr float narrowWidth = 180, fieldHeight = 230;
-    const auto header = FurnaceSurface::barHeight(narrowWidth, FurnaceGame::Aquarium);
-    compact.setSize(narrowWidth, fieldHeight + header);
+    constexpr FurnaceScale aquariumZoom{2.f, 1.25f};
+    constexpr float narrowWidth = 180, fieldHeight = 175;
+    const auto header = FurnaceSurface::barHeight(narrowWidth * aquariumZoom.ui,
+                                                  FurnaceGame::Aquarium, aquariumZoom.ui);
+    compact.setSize(narrowWidth * aquariumZoom.ui, fieldHeight * aquariumZoom.chat + header);
     FurnaceSnapshot narrowScene;
-    narrowScene.width = narrowWidth;
-    narrowScene.height = fieldHeight;
+    narrowScene.scale = aquariumZoom;
+    narrowScene.width = compact.width();
+    narrowScene.height = fieldHeight * aquariumZoom.chat;
+    assert(narrowScene.playable());
     compact.open(compactSessions, model, buffer, FurnaceGame::Aquarium, std::move(narrowScene));
     compact.layout(renderer);
     auto *tool = visibleLabelContaining(compact, "Pour");
@@ -13193,10 +13234,29 @@ void runFurnaceUiCheck() {
     Node::absolutePosition(back, backX, backY);
     const auto ink = renderer.measureText(tool->text(), tool->fontSize(), tool->font(), 0, 1,
                                           tool->textAlign(), tool->ellipsize(), false);
-    assert(tool->width() >= ink.width && toolX + tool->width() <= backX &&
-           backX + back->width() <= narrowWidth);
+    assert(tool->fontSize() == 11 * aquariumZoom.ui && tool->width() >= ink.width &&
+           toolX + tool->width() <= backX && backX + back->width() <= compact.width());
     InputDispatcher compactInput;
     compactInput.setSceneRoot(&compact);
+    auto *tankField = compact.inputArea();
+    assert(tankField->y() == header && tankField->height() == fieldHeight);
+    std::array<float, 2> atWater{};
+    Node::mapToScene(tankField, tankField->width() * .74f, fieldHeight * .85f, atWater[0],
+                     atWater[1]);
+    compactInput.pointerMotion(atWater[0], atWater[1], 0);
+    pointerButton(compactInput, atWater, BTN_LEFT, true);
+    pointerButton(compactInput, atWater, BTN_LEFT, false);
+    click(compactInput, *areaWithKey(compact, "blast-aquarium:Flow"));
+    compact.layout(renderer);
+    click(compactInput, *areaWithKey(compact, "blast-aquarium:Probe"));
+    compact.layout(renderer);
+    compactInput.pointerMotion(atWater[0], atWater[1], 0);
+    pointerButton(compactInput, atWater, BTN_LEFT, true);
+    compact.layout(renderer);
+    assert(visibleLabelContaining(compact, "Depth "));
+    pointerButton(compactInput, atWater, BTN_LEFT, false);
+    click(compactInput, *areaWithKey(compact, "blast-aquarium:Materials"));
+    compact.layout(renderer);
     auto *next = areaWithKey(compact, "blast-aquarium:next-tools");
     auto *nextSand = areaWithKey(compact, "blast-aquarium:Sand");
     assert(next && nextSand && visible(*next) && !visible(*nextSand));
@@ -13204,7 +13264,8 @@ void runFurnaceUiCheck() {
     compact.layout(renderer);
     assert(visible(*nextSand));
     const auto *move = areaWithKey(compact, "blast-aquarium:Move");
-    assert(move && visible(*move) && move->parent()->x() + move->parent()->width() <= narrowWidth);
+    assert(move && visible(*move) &&
+           move->parent()->x() + move->parent()->width() <= compact.width());
     auto *flow = areaWithKey(compact, "blast-aquarium:Flow");
     auto *flowPage = areaWithKey(compact, "blast-aquarium:flow-page");
     assert(flow && flowPage && visible(*flow) &&

@@ -43,6 +43,7 @@ struct FurnaceRun {
     LayoutRect extent{};
     games::SupportKind role = games::SupportKind::None;
     std::optional<std::size_t> plate{};
+    std::optional<TextMetrics> capturedMetrics{};
 };
 struct FurnacePreview {
     std::uint64_t id;
@@ -78,8 +79,17 @@ struct FurnaceAvatar {
     RoundedRectStyle backing{};
     std::optional<FurnaceRun> initials{};
 };
+struct FurnaceScale {
+    float ui = 1, chat = 1;
+    bool operator==(const FurnaceScale &) const = default;
+};
 struct FurnaceSnapshot {
     float width = 0, height = 0;
+    FurnaceScale scale;
+    float rasterDensity = 0;
+    float worldWidth() const { return width / scale.chat; }
+    float worldHeight() const { return height / scale.chat; }
+    bool playable() const { return width >= 180 * scale.ui && worldHeight() >= 130; }
     std::vector<FurnaceSource> sources;
     std::vector<FurnaceRun> runs;
     std::vector<games::Word> words;
@@ -115,15 +125,21 @@ class FurnaceSessions {
 
 class FurnaceSurface final : public InputArea {
   public:
-    static constexpr float barHeight(float width, FurnaceGame game) {
-        return game == FurnaceGame::Aquarium ? (width < 420 ? 124 : width < 700 ? 96 : 68) : 0;
+    static constexpr float barHeight(float width, FurnaceGame game, float uiScale = 1) {
+        const float tools = width / uiScale;
+        return game == FurnaceGame::Aquarium ? (tools < 420   ? 124
+                                                : tools < 700 ? 96
+                                                              : 68) *
+                                                   uiScale
+                                             : 0;
     }
     explicit FurnaceSurface(std::function<void(bool restoreComposer)> leave);
     ~FurnaceSurface() override;
     void open(FurnaceSessions &, const Model &, const Buffer &, FurnaceGame, FurnaceSnapshot,
-              Node *hudHost = nullptr);
-    bool resume(FurnaceSessions &, const Model &, const Buffer &, std::string_view presentation,
-                Node *hudHost);
+              Node *hudHost = nullptr, Renderer *renderer = nullptr);
+    std::optional<FurnaceGame> restoreOrRestage(FurnaceSessions &, const Model &, const Buffer &,
+                                                std::string_view presentation, FurnaceScale,
+                                                Node *hudHost, Renderer &);
     void shelve();
     void setSuspended(bool suspended);
     void pause(bool restoreComposer = false);
@@ -135,7 +151,8 @@ class FurnaceSurface final : public InputArea {
     void noteArrival(double now);
     bool handleKey(const InputArea::KeyData &);
     void sync(double now, bool reducedMotion);
-    void validatePresentation(std::string_view);
+    std::optional<FurnaceGame> restageIfChanged(std::string_view presentation, FurnaceScale,
+                                                Renderer &);
     void considerLive(const Buffer &, FurnaceSnapshot);
     double started() const;
     bool climbing() const;

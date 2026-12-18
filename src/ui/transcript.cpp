@@ -814,6 +814,9 @@ struct Geometry {
     std::string_view presentation() const {
         return std::string_view(key).substr(0, presentationLength);
     }
+    FurnaceScale furnaceScale() const {
+        return {scale, font / (reading ? 16.f : metrics.fontSize)};
+    }
     bool groupsByMinute() const { return conversation && !inlineChannel; }
     bool dense() const { return !bubbles; }
     float spacing(bool presence) const { return presence ? 0 : messageSpacing; }
@@ -939,7 +942,7 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     result.verticalPadding = result.tight ? 4 : result.bubbles ? 6 : result.metrics.padding;
     result.font = messageTextSize(model.settings, buffer);
     // Native layout leading can exceed the font's clipping-only extent.
-    const float messageScale = result.font / (result.reading ? 16.f : 15.f);
+    const float messageScale = result.furnaceScale().chat;
     result.activityFont = 12 * messageScale;
     const auto activityStrut =
         renderer.measureText("Mg", result.activityFont, themeMessageFont(), 0, 1);
@@ -1061,14 +1064,9 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     }
     result.key = buffer.kind + "|" + themeMessageFont().family + "|" + themeMessageFont().features +
                  "|" + std::to_string(int(themeMessageFont().weight)) + "|" +
-                 std::to_string(result.scale) + "|" + std::to_string(result.bubbles) + "|" +
-                 std::to_string(result.reading) + "|" + std::to_string(result.font) + "|" +
-                 std::to_string(result.avatars) + "|" + std::to_string(result.timestamps) + "|" +
-                 std::to_string(result.tight) + "|" + std::to_string(result.verticalPadding) + "|" +
-                 std::to_string(result.inlineChannel) + "|" + std::to_string(result.timeGutter) +
-                 "|" + std::to_string(result.nickGutter) + "|" +
-                 std::to_string(renderer.textMetricsGeneration()) + "|" +
-                 std::to_string(renderer.renderScale());
+                 std::to_string(result.scale) + "|" + std::to_string(int(layout)) + "|" +
+                 std::to_string(result.font) + "|" + std::to_string(result.avatars) + "|" +
+                 std::to_string(result.timestamps);
     result.key += "|" + model.settings.nickPalette + "|" + std::to_string(themeRevision()) + "|" +
                   std::to_string(model.settings.messageWrapColumns) + "|" +
                   model.settings.avatarStyle;
@@ -1079,8 +1077,13 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
         result.key += "|" + network->second.caseMapping + "|" + network->second.nick;
     for (const auto &[nick, color] : model.settings.nickColors)
         result.key += "|" + std::to_string(nick.size()) + ":" + nick + color;
-    // Roster changes can re-annotate the live chat, but don't change a frozen course.
+    // Raster-dependent layout measurements can be rebuilt without changing a frozen course.
     result.presentationLength = result.key.size();
+    result.key +=
+        "|" + std::to_string(result.tight) + "|" + std::to_string(result.verticalPadding) + "|" +
+        std::to_string(result.inlineChannel) + "|" + std::to_string(result.timeGutter) + "|" +
+        std::to_string(result.nickGutter) + "|" + std::to_string(renderer.textMetricsGeneration()) +
+        "|" + std::to_string(renderer.renderScale());
     for (const auto &nick : buffer.nicks)
         result.key += "|" + std::to_string(nick.name.size()) + ":" + nick.name;
     return result;
@@ -2324,10 +2327,11 @@ struct TranscriptView::Impl {
                            text.ellipsize(),
                            text.useMarkup(),
                            text.inkCenterY()};
+            const auto m = renderer.measureText(text.text(), text.fontSize(), text.font(),
+                                                text.maxWidth(), text.maxLines(), text.textAlign(),
+                                                text.ellipsize(), text.useMarkup());
+            run.capturedMetrics = m;
             if (measure) {
-                const auto m = renderer.measureText(
-                    text.text(), text.fontSize(), text.font(), text.maxWidth(), text.maxLines(),
-                    text.textAlign(), text.ellipsize(), text.useMarkup());
                 const float baseline =
                     box.y +
                     (text.inkCenterY() ? *text.inkCenterY() - (m.inkTop + m.inkBottom) * .5f : 0);
@@ -2593,15 +2597,16 @@ struct TranscriptView::Impl {
         const auto viewport = viewportBounds();
         if (!viewport || !cache || pane.buffer != buffer.id || !selectionRenderer)
             return result;
-        result.width = scroll->width();
-        const auto header = FurnaceSurface::barHeight(result.width, mode);
-        result.height = scroll->height() - header;
-        if (result.width < 180 || result.height < 130)
-            return result;
         const auto &g = cache->geometry;
+        result.scale = g.furnaceScale();
+        result.rasterDensity = selectionRenderer->renderScale();
+        result.width = scroll->width();
+        const auto header = FurnaceSurface::barHeight(result.width, mode, result.scale.ui);
+        result.height = scroll->height() - header;
+        if (!result.playable())
+            return result;
         result.presentation = g.presentation();
         result.backdrop = themeConversationBackdrop();
-        const float scale = selectionRenderer->renderScale();
         std::size_t remaining = 2048;
         const auto addSource = [&](FurnaceSource source) {
             const auto prior = std::ranges::find(result.sources, source.id, &FurnaceSource::id);
@@ -2666,7 +2671,7 @@ struct TranscriptView::Impl {
                 const auto &metrics = fragment.selection.metrics();
                 const auto baseline = placed.bounds(text);
                 const float x = baseline.x - metrics.alignOffsetX;
-                const float y = baseline.y - std::floor(metrics.layoutBaseline * scale) / scale;
+                const float y = baseline.y - metrics.layoutBaseline;
                 const auto first = result.words.size();
                 // An IRC style boundary may bisect a native cluster. Use the full body's
                 // legal UTF-8 endpoints, and the shaped fragment's visual (possibly RTL) cells.
@@ -2790,28 +2795,39 @@ struct TranscriptView::Impl {
     void updateGame(Renderer &renderer, const Buffer &buffer) {
         if (!game && gamePresent && gameBank->retains(buffer.id))
             createGame();
-        if (game && gamePresent) {
+        if (game && gamePresent && buffer.kind == "channel" && !buffer.archived) {
+            const bool wasPlaying = game->playing();
+            const auto &geometry = cache->geometry;
             game->setPosition(scroll->x(), scroll->y());
             game->setSize(scroll->width(), scroll->height());
-            if (!game->playing() && buffer.kind == "channel" && !buffer.archived &&
-                game->resume(*gameBank, model, buffer, cache->geometry.presentation(), gameHud)) {
+            const auto restart =
+                wasPlaying
+                    ? game->restageIfChanged(geometry.presentation(), geometry.furnaceScale(),
+                                             renderer)
+                    : game->restoreOrRestage(*gameBank, model, buffer, geometry.presentation(),
+                                             geometry.furnaceScale(), gameHud, renderer);
+            if (restart) {
+                cancelFurnaceArrivals();
+                auto snapshot = gameSnapshot(buffer, *restart);
+                if (snapshot.playable())
+                    game->open(*gameBank, model, buffer, *restart, std::move(snapshot), gameHud,
+                               &renderer);
+                else
+                    game->pause(wasPlaying);
+            }
+            if (game->playing() && (!wasPlaying || restart)) {
                 setGameTranscript(true);
                 view.setReadEligible(false);
-                gameHud->setVisible(true);
+                gameHud->setVisible(game->actionGame());
                 pane.focusComposer = false;
+                if (dispatcher && gameWindowActive)
+                    dispatcher->setFocus(game->inputArea());
             }
             game->setSuspended(!gameWindowActive);
         }
         if (!game || !game->playing()) {
             if (furnaceDeadline)
                 cancelFurnaceArrivals();
-            return;
-        }
-        game->setPosition(scroll->x(), scroll->y());
-        game->setSize(scroll->width(), scroll->height());
-        game->validatePresentation(cache->geometry.presentation());
-        if (!game->playing()) {
-            cancelFurnaceArrivals();
             return;
         }
         if (game->climbing() && !cache->furnaceArrivals.empty()) {
@@ -8160,7 +8176,7 @@ bool TranscriptView::startGame(FurnaceGame mode) {
     if (!buffer || buffer->kind != "channel" || buffer->archived || v.active != v.pane.buffer)
         return false;
     auto snapshot = v.gameSnapshot(*buffer, mode);
-    if (snapshot.width < 180 || snapshot.height < 130)
+    if (!snapshot.playable())
         return false;
     if (!v.game)
         v.createGame();
@@ -8171,7 +8187,8 @@ bool TranscriptView::startGame(FurnaceGame mode) {
     v.closeTypingList();
     v.game->setPosition(v.scroll->x(), v.scroll->y());
     v.game->setSize(v.scroll->width(), v.scroll->height());
-    v.game->open(*v.gameBank, v.model, *buffer, mode, std::move(snapshot), v.gameHud);
+    v.game->open(*v.gameBank, v.model, *buffer, mode, std::move(snapshot), v.gameHud,
+                 v.selectionRenderer);
     v.gameHud->setVisible(mode != FurnaceGame::Aquarium);
     v.setGameTranscript(true);
     setReadEligible(false);

@@ -5,6 +5,7 @@
 #include "../model.hpp"
 #include "../render/graphics.hpp"
 #include "../theme/theme.hpp"
+#include "buffer_chrome.hpp"
 #include "channel_avatar.hpp"
 #include "chat_games.hpp"
 #include "foundry_avatar.hpp"
@@ -878,7 +879,7 @@ struct Geometry {
     float authorAvatarInset() const {
         return bubbles && tight && avatars ? (metrics.avatarSize + 2) * scale : 0;
     }
-    float compactAvatarSize() const { return channel && avatars ? 20 * scale : 0; }
+    float compactAvatarSize() const { return channel && avatars ? metrics.avatarSize * scale : 0; }
     float compactAvatarInset() const {
         const float size = compactAvatarSize();
         return size > 0 ? size + 6 * scale : 0;
@@ -893,7 +894,7 @@ struct Geometry {
                          : 0;
     }
     float leftInset(bool presence) const {
-        return (conversation && !presence ? 18.f : metrics.inset) * scale;
+        return (conversation && !presence ? (channel ? 22.f : 18.f) : metrics.inset) * scale;
     }
     float sideInsets(bool presence) const { return leftInset(presence) + metrics.inset * scale; }
     float bodyWidth(float width, bool presence) const {
@@ -953,7 +954,7 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     const auto bodyStrut = renderer.measureText("Mg", result.font, themeMessageFont(), 0, 1);
     result.bodyLine =
         std::max(result.reading ? 23 * messageScale : 1.f, bodyStrut.bottom - bodyStrut.top);
-    if (result.reading && model.settings.messageWrapColumns > 0) {
+    if (result.conversation && model.settings.messageWrapColumns > 0) {
         constexpr std::string_view sample = "The quick brown fox jumps over the lazy dog.";
         const float average = renderer.measureText(sample, result.font, themeMessageFont()).width /
                               float(sample.size());
@@ -1037,6 +1038,7 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
     result.day = std::max(36 * result.scale, result.header + 16 * result.scale);
     result.unread = std::max(30 * result.scale, result.header + 10 * result.scale);
     if (result.channel) {
+        result.metrics.avatarSize = 20;
         const float available = std::max(1.f, width - result.sideInsets(false));
         const float nickAdornment = result.compactAvatarInset() + 2 * result.chipPadding();
         const auto actorFont = messagePrefixFont(false);
@@ -1047,23 +1049,26 @@ Geometry geometry(Renderer &renderer, const Buffer &buffer, const Model &model, 
         const float minimumBody =
             std::max(144 * result.scale,
                      renderer.measureText("MMMMMMMMMMMM", result.font, themeMessageFont()).width);
-        const float remaining = available - result.timeGutter - 8 * result.scale - minimumBody;
+        const float prefix = result.timeGutter + 8 * result.scale;
+        const float remaining = available - minimumBody - prefix;
         const float inlineNick = std::min(preferredNick, remaining);
-        result.inlineChannel = layout != MessageLayout::Stacked && inlineNick >= minimumNick &&
-                               result.timeGutter + inlineNick + 8 * result.scale <= available / 3;
-        if (result.inlineChannel)
-            result.nickGutter = inlineNick;
-        else {
+        const float limit = available / 3 - prefix;
+        result.inlineChannel =
+            layout != MessageLayout::Stacked && inlineNick >= minimumNick && inlineNick <= limit;
+        if (result.inlineChannel) {
+            // Extra nick room is opportunistic; it must not force adaptive IRC to stack.
+            const float extra = renderer.measureText("MM", result.metadataFont, actorFont).width;
+            result.nickGutter = std::min({preferredNick + extra, remaining, limit});
+        } else {
+            result.metrics.avatarSize = 24;
             result.nickGutter = available;
-            result.metrics.rowGap += 2;
+            if (result.avatars)
+                result.metadataHeader = std::max(result.metadataHeader, result.compactAvatarSize());
         }
     }
-    if (result.reading) {
-        result.metrics.rowGap = 9;
+    if (result.groupsByMinute()) {
+        result.metrics.rowGap = result.bubbles ? 9 : layout == MessageLayout::Stacked ? 12 : 14;
         result.metrics.groupedGap = 3;
-    } else if (result.groupsByMinute()) {
-        result.metrics.rowGap += 2;
-        result.metrics.groupedGap -= 1;
     }
     result.key = buffer.kind + "|" + themeMessageFont().family + "|" + themeMessageFont().features +
                  "|" + std::to_string(int(themeMessageFont().weight)) + "|" +
@@ -1142,7 +1147,7 @@ struct TranscriptView::Impl {
         float emotePrefix = 0;
         std::string quoteAuthor, quoteMarkup;
         Color quoteColor{};
-        float quoteHeight = 0, quoteAuthorHeight = 0, quoteExcerptHeight = 0;
+        float quoteWidth = 0, quoteHeight = 0, quoteAuthorHeight = 0, quoteExcerptHeight = 0;
         float selectionWidth = 0;
         std::string previewUrl;
         float previewOffset = 0, previewHeight = 0;
@@ -1436,9 +1441,7 @@ struct TranscriptView::Impl {
     bool typingListOpen = false;
     bool typingOverflowInteractive = true;
     size_t typingShown = absent, typingRemaining = absent;
-    Node *mentionFooter = nullptr;
-    RectNode *mentionSurface = nullptr;
-    Button *olderMention = nullptr, *newerMention = nullptr, *mentionCount = nullptr;
+    BufferTitleLine *mentionHost = nullptr;
     std::string mentionCursorBuffer, mentionCursor;
     uint64_t mentionSelectionIdentity = 0;
     double effectsTick = -1;
@@ -1749,46 +1752,6 @@ struct TranscriptView::Impl {
         typingList->addChild(std::move(listScroll));
         preserveTypingFocus(*typingListScroll);
         chatLayer->addChild(std::move(list));
-        auto footer = std::make_unique<InputArea>();
-        footer->setFocusable(false);
-        footer->setFocusOnPointerPress(false);
-        footer->setAcceptedButtons(InputArea::buttonMask({BTN_LEFT}));
-        mentionFooter = footer.get();
-        mentionFooter->setZIndex(11);
-        mentionFooter->setVisible(false);
-        mentionSurface =
-            rectangle(*mentionFooter, 0, 0, 1, 1, themeForegroundColor("surface_container_high"),
-                      Style::radiusLg * themeScale());
-        auto arrow = [&](const char *text, const char *key, int direction) {
-            auto button = std::make_unique<Button>();
-            auto *result = button.get();
-            result->setText(text);
-            result->setVariant(ButtonVariant::Secondary);
-            result->setOpaqueSurface(true);
-            result->inputArea()->setFocusOnPointerPress(false);
-            result->inputArea()->setTabFocusKey("transcript:" + std::to_string(pane.id) + key);
-            result->setTooltip(direction < 0 ? "Older mention" : "Newer mention");
-            result->setOnClick([this, direction] { navigateMention(direction); });
-            mentionFooter->addChild(std::move(button));
-            return result;
-        };
-        olderMention = arrow("↑", ":mention-older", -1);
-        auto count = std::make_unique<Button>();
-        mentionCount = count.get();
-        mentionCount->setVariant(ButtonVariant::Ghost);
-        mentionCount->setOpaqueSurface(true);
-        mentionCount->inputArea()->setFocusOnPointerPress(false);
-        mentionCount->inputArea()->setTabFocusKey("transcript:" + std::to_string(pane.id) +
-                                                  ":mention-read");
-        mentionCount->setTooltip("Mark this conversation read (including all mentions)");
-        mentionCount->setOnClick([this] {
-            const auto *buffer = current();
-            if (buffer && pane.buffer == active && !retainedMentions(*buffer).empty())
-                model.actions.push_back({"read", buffer->id, {}, {}});
-        });
-        mentionFooter->addChild(std::move(count));
-        newerMention = arrow("↓", ":mention-newer", 1);
-        chatLayer->addChild(std::move(footer));
         auto jump = std::make_unique<Button>();
         unseen = jump.get();
         unseen->inputArea()->setFocusOnPointerPress(false);
@@ -1887,22 +1850,6 @@ struct TranscriptView::Impl {
             view.animationManager()->cancel(scrollbarFade);
             scrollbarFade = 0;
             historyScrollbar->setOpacity(0);
-        }
-    }
-    void showAffordance(Node &node, bool visible) {
-        const bool opening = visible && !node.visible();
-        node.setVisible(visible);
-        auto *animations = node.animationManager();
-        if (!visible || model.settings.reducedMotion || model.settings.fx == FxLevel::Off ||
-            !animations) {
-            if (animations)
-                animations->cancelForOwner(&node);
-            node.setOpacity(1);
-        } else if (opening) {
-            node.setOpacity(.6f);
-            animations->animate(
-                .6f, 1, 150, Easing::EaseOutCubic,
-                [target = &node](float opacity) { target->setOpacity(opacity); }, {}, &node);
         }
     }
     void retireMedia(const Cache &retained) {
@@ -2163,9 +2110,14 @@ struct TranscriptView::Impl {
         if (!buffer || pane.buffer != active)
             return;
         const auto mentions = retainedMentions(*buffer);
+        if (mentions.empty())
+            return;
+        if (!direction) {
+            model.actions.push_back({"read", buffer->id, {}, {}});
+            return;
+        }
         const auto position = mentionPosition(*buffer, mentions);
-        if (mentions.empty() || (direction < 0 && position == 0) ||
-            (direction > 0 && position >= mentions.size() - 1))
+        if ((direction < 0 && position == 0) || (direction > 0 && position >= mentions.size() - 1))
             return;
         const auto next = direction < 0 ? position - 1 : position + 1;
         mentionCursor = mentions[next]->id;
@@ -2760,6 +2712,8 @@ struct TranscriptView::Impl {
     }
 
     void setGameTranscript(bool playing) {
+        if (playing && mentionHost)
+            mentionHost->setMentions({});
         chatLayer->setOpacity(playing ? 0.f : 1.f);
         chatLayer->setHitTestVisible(!playing);
         chatLayer->setExcludeSubtreeFromTabOrder(playing);
@@ -4291,7 +4245,7 @@ struct TranscriptView::Impl {
         const float paddingY = notice ? g.activityPaddingY() : g.paddingY(entry.presence);
         row.prefixWidth = notice ? 0 : g.prefixWidth(entry.presence);
         float bodyWidth = activityBodyWidth(row, entry, g, width);
-        if (!entry.presence)
+        if (!entry.presence && g.reading)
             bodyWidth = std::min(bodyWidth, g.proseWidth);
         const auto &text = collapsed ? row.activityLabel : entry.text;
         const float font = notice ? g.activityFont : g.font;
@@ -5065,7 +5019,8 @@ struct TranscriptView::Impl {
         if (emote)
             for (auto &run : document.runs)
                 run.style.italic = true;
-        const float textWidth = entry.presence ? bodyMax : std::min(bodyMax, g.proseWidth);
+        const float textWidth =
+            !entry.presence && g.reading ? std::min(bodyMax, g.proseWidth) : bodyMax;
         auto layout =
             wrap(renderer, document, notice ? g.activityFont : g.font, textWidth,
                  themeMessageFont(), notice ? g.activityLine : g.bodyLine,
@@ -5084,7 +5039,7 @@ struct TranscriptView::Impl {
         row.selectionGeometryReady = false;
         row.quoteAuthor.clear();
         row.quoteMarkup.clear();
-        row.quoteHeight = row.quoteAuthorHeight = row.quoteExcerptHeight = 0;
+        row.quoteWidth = row.quoteHeight = row.quoteAuthorHeight = row.quoteExcerptHeight = 0;
         const auto *parent = readable(buffer, index) && !entry.reply.empty()
                                  ? quotedMessage(buffer, entry)
                                  : nullptr;
@@ -5105,6 +5060,29 @@ struct TranscriptView::Impl {
                     run.style.foreground = themePairedForeground(
                         *run.style.background, themeForegroundColor("on_surface"));
             row.quoteMarkup = ircMarkup(document);
+            // The quoted parent is context, not a second full-width message.
+            const float inset = 24 * g.scale;
+            const float limit = std::min(bodyMax, std::max(inset + g.metadataFont, g.proseWidth));
+            auto authorFont = themeMessageFont();
+            authorFont.weight = FontWeight::Bold;
+            const float author =
+                renderer.measureText(row.quoteAuthor, g.metadataFont, authorFont).width;
+            const float excerpt = renderer
+                                      .measureText(row.quoteMarkup, g.metadataFont,
+                                                   themeMessageFont(), std::max(1.f, limit - inset),
+                                                   2, TextAlign::Start, TextEllipsize::End, true)
+                                      .width;
+            row.quoteWidth = std::min(limit, std::ceil(std::max(author, excerpt)) + inset);
+            const float inner = std::max(1.f, row.quoteWidth - inset);
+            row.quoteAuthorHeight =
+                renderer.measureText(row.quoteAuthor, g.metadataFont, authorFont, inner, 1)
+                    .layoutHeight;
+            row.quoteExcerptHeight =
+                renderer
+                    .measureText(row.quoteMarkup, g.metadataFont, themeMessageFont(), inner, 2,
+                                 TextAlign::Start, TextEllipsize::End, true)
+                    .layoutHeight;
+            row.quoteHeight = row.quoteAuthorHeight + row.quoteExcerptHeight + 16 * g.scale;
         }
         row.contentWidth = bodyMax;
         row.authorWidth = row.authorCenter = row.authorHeader = 0;
@@ -5119,8 +5097,13 @@ struct TranscriptView::Impl {
             row.authorCenter = authorHeight * .5f + g.scale;
             if (g.avatars) {
                 const float size = g.metrics.avatarSize * g.scale;
-                row.authorCenter = std::max(row.authorCenter, size * avatarBodyCenter(buffer, entry));
-                row.authorHeader = size;
+                // The side lane can extend alongside the body. Only inline avatars need
+                // the entire sprite footprint above the first line.
+                const float inset = g.tight ? 0 : paddingY;
+                row.authorCenter =
+                    std::max(row.authorCenter, size * avatarBodyCenter(buffer, entry) - inset);
+                if (g.tight)
+                    row.authorHeader = size;
             }
             row.authorHeader =
                 std::max(row.authorHeader, row.authorCenter + authorHeight * .5f + 4 * g.scale);
@@ -5163,25 +5146,7 @@ struct TranscriptView::Impl {
             float minimum = std::max(layout.width, naturalFooter);
             if (!row.grouped && !emote)
                 minimum = std::max(minimum, g.authorAvatarInset() + row.authorWidth + friendExtent);
-            if (!row.quoteAuthor.empty()) {
-                auto authorFont = themeMessageFont();
-                authorFont.weight = FontWeight::Bold;
-                const float excerptWidth =
-                    renderer
-                        .measureText(row.quoteMarkup, g.metadataFont, themeMessageFont(),
-                                     std::max(1.f, bodyMax - 24 * g.scale), 2, TextAlign::Start,
-                                     TextEllipsize::End, true)
-                        .width;
-                minimum = std::max(
-                    minimum,
-                    std::min(
-                        bodyMax,
-                        std::max(excerptWidth,
-                                 renderer.measureText(row.quoteAuthor, g.metadataFont, authorFont)
-                                     .width) +
-                            24 * g.scale));
-            }
-            minimum = std::max(minimum, reactionWidth);
+            minimum = std::max({minimum, row.quoteWidth, reactionWidth});
             row.contentWidth = std::min(bodyMax, std::max(1.f, minimum));
         }
         if (mediaController && !row.previewUrl.empty() && readable(buffer, index))
@@ -5206,20 +5171,6 @@ struct TranscriptView::Impl {
         row.surfaceWidth = row.contentWidth + row.prefixWidth + 2 * padding +
                            g.activityClockExtent(notice && row.showClock) +
                            (row.activitySummary ? g.activityChevron() : 0);
-        if (!row.quoteAuthor.empty()) {
-            const float quoteWidth = std::max(1.f, row.contentWidth - 24 * g.scale);
-            auto authorFont = themeMessageFont();
-            authorFont.weight = FontWeight::Bold;
-            row.quoteAuthorHeight =
-                renderer.measureText(row.quoteAuthor, g.metadataFont, authorFont, quoteWidth, 1)
-                    .layoutHeight;
-            row.quoteExcerptHeight =
-                renderer
-                    .measureText(row.quoteMarkup, g.metadataFont, themeMessageFont(), quoteWidth, 2,
-                                 TextAlign::Start, TextEllipsize::End, true)
-                    .layoutHeight;
-            row.quoteHeight = row.quoteAuthorHeight + row.quoteExcerptHeight + 16 * g.scale;
-        }
         row.bodyOffset = paddingY + (row.day ? g.day : 0) +
                          (row.unread ? g.unread : 0) + g.groupGap(entry.presence, row.grouped);
         row.prefixBaseline = row.prefixAscent = row.prefixHeight = 0;
@@ -5312,8 +5263,8 @@ struct TranscriptView::Impl {
             bodyEnd = std::max(bodyEnd, row.bodyOffset + g.compactAvatarSize());
         row.selectionWidth = row.contentWidth;
         if (!g.bubbles && !entry.presence) {
-            row.selectionWidth = layout.width;
-            if (row.quoteHeight > 0 || !row.previewUrl.empty() || !entry.reactions.empty())
+            row.selectionWidth = std::max(layout.width, row.quoteWidth);
+            if (!row.previewUrl.empty() || !entry.reactions.empty())
                 row.selectionWidth = row.contentWidth;
             row.selectionWidth += row.prefixWidth;
             if (stackedHeader) {
@@ -6065,12 +6016,12 @@ struct TranscriptView::Impl {
             auto target = std::make_unique<InputArea>();
             auto *reference = target.get();
             reference->setPosition(x, y);
-            reference->setSize(row.contentWidth, height);
+            reference->setSize(row.quoteWidth, height);
             reference->setClipChildren(true);
             reference->setPassiveTouchPress(true);
             reference->setFocusOnPointerPress(false);
             slot.content->addChild(std::move(target));
-            auto *card = rectangle(*reference, 0, 0, row.contentWidth, height,
+            auto *card = rectangle(*reference, 0, 0, row.quoteWidth, height,
                                    themeSurfaceColor("surface_container"), g.cornerRadius);
             slot.quoteCard = card;
             auto style = card->style();
@@ -6091,16 +6042,16 @@ struct TranscriptView::Impl {
                                                        sourceServer(buffer, entry), background)
                                        : themePairedForeground(background, row.quoteColor);
                 excerptInk[hover] =
-                    themePairedForeground(background, themeForegroundColor("on_surface"));
+                    themePairedForeground(background, themeForegroundColor("on_surface_variant"));
             }
             auto *author = label(*reference, row.quoteAuthor, 12 * g.scale, 6 * g.scale,
-                                 std::max(1.f, row.contentWidth - 24 * g.scale), g.metadataFont,
+                                 std::max(1.f, row.quoteWidth - 24 * g.scale), g.metadataFont,
                                  authorInk[0], authorFont);
             author->setUseMarkup(false);
             slot.quoteAuthor = author;
             auto *excerpt = label(*reference, row.quoteMarkup, 12 * g.scale,
                                   6 * g.scale + row.quoteAuthorHeight,
-                                  std::max(1.f, row.contentWidth - 24 * g.scale), g.metadataFont,
+                                  std::max(1.f, row.quoteWidth - 24 * g.scale), g.metadataFont,
                                   excerptInk[0], themeMessageFont());
             excerpt->setUseMarkup(true);
             slot.quoteExcerpt = excerpt;
@@ -6260,7 +6211,7 @@ struct TranscriptView::Impl {
             button->inputArea()->setTabFocusKey(slot.actionFocusKey("reaction", reaction.emoji));
             button->setText(reaction.label);
             setMessageButtonFont(*button, g.metadataFont);
-            button->setVariant(ButtonVariant::Secondary);
+            button->setVariant(ButtonVariant::Outline);
             button->setPosition(x + reaction.x, reaction.y + 3 * g.scale);
             button->setSize(reaction.width, g.reaction - 5 * g.scale);
             button->setControlHeight(g.reaction - 5 * g.scale);
@@ -7095,8 +7046,9 @@ struct TranscriptView::Impl {
             empty->setText("Select a conversation to see its messages.");
             setTextFont(*empty, themeMessageFont());
             typing->setVisible(false);
-            showAffordance(*mentionFooter, false);
-            showAffordance(*unseen, false);
+            if (mentionHost)
+                mentionHost->setMentions({});
+            showConversationAffordance(*unseen, false, model.settings);
             if (switched) {
                 switched = false;
                 view.markLayoutDirty();
@@ -7311,6 +7263,7 @@ struct TranscriptView::Impl {
                 anchorKey.clear();
             }
         }
+        bool sourceJump = false;
         if (!jumpTarget.empty()) {
             const auto target = c.ids.find(jumpTarget);
             if (target != c.ids.end() && target->second < c.rows.size() &&
@@ -7322,6 +7275,7 @@ struct TranscriptView::Impl {
                 selectedIdentity = c.rows[anchor].focusIdentity;
                 sourceJumpIdentity = selectedIdentity;
                 selectedIndexHint = anchor;
+                sourceJump = true;
             }
             jumpTarget.clear();
         }
@@ -7381,7 +7335,13 @@ struct TranscriptView::Impl {
             }
         }
         const float typingHeight = footerHeight * typingExpansion;
-        if (pane.following && !revealingFocus) {
+        // A jump whose body cannot reach the top displays the last viewport, not
+        // just the rows around that body. Resolve it before binding slots, without
+        // resuming follow. The forward pass above has measured through the tail.
+        const bool jumpAtTail =
+            sourceJump &&
+            desired + height > c.header + c.heights.prefix(c.rows.size()) + typingHeight;
+        if ((pane.following && !revealingFocus) || jumpAtTail) {
             // Measure backwards from the tail, not an estimated index near the old
             // extent. Tall newest rows cannot push the bottom viewport into estimates.
             double covered = 0;
@@ -7738,51 +7698,17 @@ struct TranscriptView::Impl {
             }
         }
         const double rowsEnd = c.header + c.heights.prefix(c.rows.size());
-        const auto mentions = retainedMentions(*buffer);
-        const auto position = mentionPosition(*buffer, mentions);
-        const auto mentionText = std::to_string(mentions.size());
-        const float pillWidth =
-            std::max(44 * g.scale,
-                     std::ceil(renderer.measureText(mentionText, g.controlFont, themeMessageFont())
-                                   .width) +
-                         24 * g.scale);
+        if (mentionHost && !(game && game->playing())) {
+            const auto mentions = retainedMentions(*buffer);
+            const auto position = mentionPosition(*buffer, mentions);
+            mentionHost->setMentions(
+                {mentions.size(), position > 0, position + 1 < mentions.size()});
+        }
         const float controlHeight =
             std::max(28 * g.scale,
                      renderer.fontRowExtent(g.controlFont, themeMessageFont()) + 4 * g.scale);
-        const float navigatorHeight = 3 * controlHeight;
         const float jumpExtent = 36 * g.scale;
         const float jumpTop = std::max(0.f, height - occlusion - jumpExtent - 8 * g.scale);
-        const bool stackedRail = jumpTop >= navigatorHeight + 8 * g.scale;
-        const bool railVisible = !mentions.empty() &&
-                                 height >= occlusion + navigatorHeight + 8 * g.scale &&
-                                 bodyWidth >= pillWidth + 260 * g.scale;
-        showAffordance(*mentionFooter, railVisible);
-        mentionFooter->setPosition(
-            std::max(0.f, bodyWidth - pillWidth -
-                              (stackedRail ? 12 * g.scale : jumpExtent + 20 * g.scale)),
-            stackedRail ? jumpTop - navigatorHeight - 8 * g.scale
-                        : std::max(0.f, height - occlusion - navigatorHeight - 8 * g.scale));
-        mentionFooter->setSize(pillWidth, navigatorHeight);
-        olderMention->setPosition(0, 0);
-        olderMention->setSize(pillWidth, controlHeight);
-        olderMention->setControlHeight(controlHeight);
-        setTextFont(*olderMention->label(), themeMessageFont());
-        olderMention->setEnabled(!mentions.empty() && position > 0);
-        newerMention->setPosition(0, 2 * controlHeight);
-        newerMention->setSize(pillWidth, controlHeight);
-        newerMention->setControlHeight(controlHeight);
-        setTextFont(*newerMention->label(), themeMessageFont());
-        newerMention->setEnabled(!mentions.empty() && position < mentions.size() - 1);
-        mentionCount->setText(mentionText);
-        mentionSurface->setSize(pillWidth, navigatorHeight);
-        auto pillStyle = mentionSurface->style();
-        pillStyle.fill = themeForegroundColor("surface_container_high");
-        mentionSurface->setStyle(pillStyle);
-        setMessageButtonFont(*mentionCount, g.controlFont);
-        mentionCount->setPosition(0, controlHeight);
-        mentionCount->setSize(pillWidth, controlHeight);
-        mentionCount->setControlHeight(controlHeight);
-        mentionFooter->layout(renderer);
         const float typingTop =
             float(rowsEnd) + (buffer->messages.empty() ? g.header + 24 * g.scale : 0);
         typing->setPosition(8 * g.scale, typingTop);
@@ -7826,7 +7752,8 @@ struct TranscriptView::Impl {
             std::max(0.f, trayWidth - dotsWidth - (reserveOverflow ? overflowWidth + textGap : 0)),
             fullPhraseWidth));
         float phraseReserve = phraseWidth + dotsWidth;
-        const float avatarSize = g.bubbles ? g.metrics.avatarSize * g.scale : g.compactAvatarSize();
+        const float avatarSize = g.bubbles ? g.metrics.avatarSize * g.scale
+                                           : std::min(20 * g.scale, g.compactAvatarSize());
         const float avatarStep = avatarSize * .5625f;
         const float avatarGap = 8 * g.scale;
         size_t avatarCount = g.avatars ? std::min(typingParticipants.size(), size_t(3)) : 0;
@@ -8130,12 +8057,12 @@ struct TranscriptView::Impl {
             settleFocusReveal(settledReveal, userNavigation);
         c.following = pane.following;
         c.unseen = pane.unseen;
-        showAffordance(*unseen, !buffer->messages.empty() && scroll->maxScrollOffset() > 1 &&
-                                    scroll->maxScrollOffset() - scroll->scrollOffset() > 1 &&
-                                    bodyWidth >= jumpExtent + 24 * g.scale &&
-                                    (stackedRail || !railVisible ||
-                                     bodyWidth >= pillWidth + jumpExtent + 24 * g.scale) &&
-                                    height >= occlusion + jumpExtent + 8 * g.scale);
+        showConversationAffordance(*unseen,
+                                   !buffer->messages.empty() && scroll->maxScrollOffset() > 1 &&
+                                       scroll->maxScrollOffset() - scroll->scrollOffset() > 1 &&
+                                       bodyWidth >= jumpExtent + 24 * g.scale &&
+                                       height >= occlusion + jumpExtent + 8 * g.scale,
+                                   model.settings);
         unseen->setTooltip(pane.unseen > 0
                                ? "Jump to latest (" + std::to_string(pane.unseen) + " new messages)"
                                : "Jump to latest");
@@ -8166,6 +8093,8 @@ TranscriptView::TranscriptView(Model &model, PaneState &pane, TextClipboard &cli
                                   std::move(focus))) {}
 TranscriptView::~TranscriptView() = default;
 void TranscriptView::sync() { impl->sync(); }
+void TranscriptView::setMentionHost(BufferTitleLine &host) { impl->mentionHost = &host; }
+void TranscriptView::activateMention(int direction) { impl->navigateMention(direction); }
 FurnaceSurface *TranscriptView::gameSurface() const { return impl->game; }
 void TranscriptView::setFurnaceHost(FurnaceSessions &bank, Node &hudHost,
                                     std::function<void(bool)> leave) {

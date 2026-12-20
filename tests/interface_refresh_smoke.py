@@ -7513,7 +7513,7 @@ def run_messaging_refinements(ctx):
         upload.focus_composer(w)
         gui._composer_native(w, *expected)
 
-    # A real nonmention body anchors the viewport before the floating control
+    # A real nonmention body anchors the viewport before the header control
     # first exists. No preloaded UI/model state is injected.
     anchor_color = (179, 79, 213)
     _policy_send(ctx, '\x04B34FD5,B34FD5STABLEFOOTER\x0f', target=ctx['channel'])
@@ -10326,18 +10326,11 @@ def run_mentions_unread(ctx):
     scale = layout['scale']
     x, y, width, height = layout['conversation']['rect']
     metrics = gui.pane_metrics(layout, scale)
-    image = gui.native_rgb_capture(w)
-    native = Image.frombytes('RGB', (image['width'], image['height']), image['pixels'])
-    caret = gui.native_input_rectangle(w)
-    column, row = round(x + width - 200 * scale), round(caret[1] + caret[3] / 2)
-    canvas = native.getpixel((column, round(y + height / 2)))
-    assert native.getpixel((column, row)) != canvas, 'No native composer card boundary'
-    while row > y + metrics['top'] and native.getpixel((column, row)) != canvas:
-        row -= 1
-    bottom = row + 1 - metrics['padding_y'] - metrics['gap']
-    right = x + width - metrics['left'] - 26 * scale  # Scroll gutter + overlay margin.
-    region = (round(right - 44 * scale), round(bottom - 116 * scale),
-              round(44 * scale), round(84 * scale))
+    # On a full channel header the count sits between two arrows, before the
+    # People, Topic, Search and More tools. The history rectangle never moves.
+    extent, gap = metrics['extent'], 6 * scale
+    right = x + width - metrics['left'] - 4 * (extent + gap)
+    region = (round(right - 2 * extent), round(y), round(extent), round(metrics['header_minimum']))
     bounds = (region[0], region[1], region[0] + region[2], region[1] + region[3])
     def park_pointer():
         offset = gui.GUI_DEBUG[w][1].stat().st_size

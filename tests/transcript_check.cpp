@@ -1,5 +1,6 @@
 #include "../src/render/graphics.hpp"
 #include "../src/theme/theme.hpp"
+#include "../src/ui/buffer_chrome.hpp"
 #include "../src/ui/foundry_avatar.hpp"
 #include "../src/ui/irc_format.hpp"
 #include "../src/ui/media_preview.hpp"
@@ -962,7 +963,7 @@ void traditionalDecorations(TranscriptTestRenderer &renderer, float zoom) {
                 model.settings.messageLayouts.at(buffer.id) == blast::MessageLayout::Stacked;
             const bool stacked = viewport.width <= 240 * zoom || reading;
             if (stacked) {
-                const float headerX = hx + (enabled ? (20 + 6) * zoom : 0);
+                const float headerX = hx + (enabled ? (24 + 6) * zoom : 0);
                 near(labelBounds.x, headerX);
                 near(bodyBounds.x, headerX);
                 near(bodyBounds.y, hy + hit->height() + (reading ? 3.f : 4.f) * zoom);
@@ -984,7 +985,7 @@ void traditionalDecorations(TranscriptTestRenderer &renderer, float zoom) {
             }
             assert(hx >= viewport.x - .02f &&
                    hx + hit->width() <= viewport.x + viewport.width + .02f);
-            auto *picture = avatar(rendered, 20 * zoom);
+            auto *picture = avatar(rendered, (stacked ? 24 : 20) * zoom);
             assert(bool(picture) == enabled);
             if (picture) {
                 float ax, ay;
@@ -1119,7 +1120,7 @@ void traditionalDecorations(TranscriptTestRenderer &renderer, float zoom) {
     assert(scroll && scroll->maxScrollOffset() > 0);
     scroll->setScrollOffset(scroll->maxScrollOffset());
     arrange();
-    assert(avatar(body(view, "DecorationBody79", true), 20 * zoom));
+    assert(avatar(body(view, "DecorationBody79", true), 24 * zoom));
     scroll->setScrollOffset(0);
     arrange();
     geometry(true, true);
@@ -3160,7 +3161,7 @@ void minuteAuthorGroups(TranscriptTestRenderer &renderer, const char *kind) {
                 near(runOn.y, nextRow.y);
                 const auto scale = blast::themeScale();
                 near(nextRow.y + nextRow.height - (runOn.y + runOn.height), 3 * scale);
-                const float groupGap = layout == blast::MessageLayout::Irc ? 14.f : 9.f;
+                const float groupGap = layout == blast::MessageLayout::Irc ? 14.f : 12.f;
                 near(authorHeader.y - (runOn.y + runOn.height), groupGap * scale);
             }
             clock("RunStart", "12:34", timestamps);
@@ -7077,6 +7078,23 @@ void smoothWheel(TranscriptTestRenderer &renderer, std::string_view renameTarget
     dispatcher.setSceneRoot(nullptr);
 }
 
+blast::BufferTitleLine &mentionHeader(Node &root, blast::Model &model, blast::PaneState &pane,
+                                      blast::TranscriptView &view, InputDispatcher &dispatcher) {
+    blast::BufferChromeCallbacks callbacks{};
+    callbacks.command = [&](std::uint64_t id, std::string_view command) {
+        assert(id == pane.id);
+        assert(command == "mention-older" || command == "mention-read" ||
+               command == "mention-newer");
+        view.activateMention(command == "mention-older" ? -1 : command == "mention-newer" ? 1 : 0);
+    };
+    auto &header = *static_cast<blast::BufferTitleLine *>(
+        root.addChild(std::make_unique<blast::BufferTitleLine>(model, std::move(callbacks))));
+    header.setInputDispatcher(dispatcher);
+    header.sync(pane, true, 1, blast::SidebarMode::Hidden, blast::SidebarMode::Expanded);
+    view.setMentionHost(header);
+    return header;
+}
+
 void transcriptAffordanceMotion(TranscriptTestRenderer &renderer) {
     struct MotionState {
         bool enabled = MotionService::instance().enabled();
@@ -7113,16 +7131,21 @@ void transcriptAffordanceMotion(TranscriptTestRenderer &renderer) {
     blast::PaneState pane{.id = 1, .buffer = buffer.id, .reply = {}};
     pane.following = true;
     Clipboard clipboard;
-    blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+    Node root;
+    root.setSize(900, 520);
+    auto &view = *static_cast<blast::TranscriptView *>(root.addChild(
+        std::make_unique<blast::TranscriptView>(model, pane, clipboard, [](auto) {}, [](auto) {})));
     view.setReadEligible(false);
-    view.setAnimationManager(&animations);
+    root.setAnimationManager(&animations);
     InputDispatcher dispatcher;
-    dispatcher.setSceneRoot(&view);
+    dispatcher.setSceneRoot(&root);
     view.setInputDispatcher(dispatcher);
-    const LayoutRect viewport{17, 23, 800, 400};
+    auto &header = mentionHeader(root, model, pane, view, dispatcher);
+    const LayoutRect viewport{17, 52, 800, 400};
     const auto arrange = [&] {
         view.sync();
         view.arrange(renderer, viewport);
+        header.arrange(renderer, {17, 6, viewport.width, 34});
     };
     const auto control = [&](std::string_view suffix) {
         Button *found = nullptr;
@@ -7133,7 +7156,7 @@ void transcriptAffordanceMotion(TranscriptTestRenderer &renderer) {
             for (const auto &child : node.children())
                 self(self, *child);
         };
-        visit(visit, view);
+        visit(visit, root);
         assert(found);
         return found;
     };
@@ -7177,7 +7200,8 @@ void transcriptAffordanceMotion(TranscriptTestRenderer &renderer) {
     near(jump->opacity(), 1);
     near(rail->opacity(), 1);
     model.settings.reducedMotion = false;
-    view.arrange(renderer, {17, 23, 40, 80});
+    view.arrange(renderer, {17, 52, 40, 80});
+    header.arrange(renderer, {17, 6, 40, 34});
     assert(!jump->visible() && !rail->visible());
     near(jump->opacity(), 1);
     near(rail->opacity(), 1);
@@ -7185,7 +7209,8 @@ void transcriptAffordanceMotion(TranscriptTestRenderer &renderer) {
     scroll->setScrollOffset(0);
     arrange();
     assert(jump->visible() && rail->visible() && jump->opacity() < 1 && rail->opacity() < 1);
-    view.arrange(renderer, {17, 23, 40, 80});
+    view.arrange(renderer, {17, 52, 40, 80});
+    header.arrange(renderer, {17, 6, 40, 34});
     std::this_thread::sleep_for(std::chrono::milliseconds(170));
     animations.tick(170);
     assert(!jump->visible() && !rail->visible());
@@ -9962,7 +9987,7 @@ void searchSourceConsumers(TranscriptTestRenderer &renderer) {
     dispatcher.setSceneRoot(nullptr);
 }
 
-void retainedMentionFooter(TranscriptTestRenderer &renderer) {
+void retainedMentionHeader(TranscriptTestRenderer &renderer) {
     blast::Model model;
     model.settings.channelMessageLayout = blast::MessageLayout::Bubbles;
     model.settings.timestamps = model.settings.avatars = false;
@@ -9994,20 +10019,28 @@ void retainedMentionFooter(TranscriptTestRenderer &renderer) {
     }
     blast::PaneState pane{.id = 1, .buffer = buffer.id, .reply = "existing-reply"};
     Clipboard clipboard;
-    blast::TranscriptView view(model, pane, clipboard, [](auto) {}, [](auto) {});
+    Node root;
+    root.setSize(950, 10100);
+    auto &view = *static_cast<blast::TranscriptView *>(root.addChild(
+        std::make_unique<blast::TranscriptView>(model, pane, clipboard, [](auto) {}, [](auto) {})));
     view.setReadEligible(false);
     InputDispatcher dispatcher;
-    dispatcher.setSceneRoot(&view);
+    dispatcher.setSceneRoot(&root);
     view.setInputDispatcher(dispatcher);
+    auto &header = mentionHeader(root, model, pane, view, dispatcher);
     auto composer = std::make_unique<Input>();
     auto *input = composer.get();
     input->setValue("untouched draft");
     input->inputArea()->setTabFocusKey("composer:1:input");
-    view.addChild(std::move(composer));
+    root.addChild(std::move(composer));
+    const auto place = [&](float width, float height) {
+        view.arrange(renderer, {17, 52, width, height});
+        header.arrange(renderer, {17, 6, width, 34});
+    };
     const auto arrange = [&] {
         view.sync();
-        view.arrange(renderer, {17, 23, 900, 600});
-        input->arrange(renderer, {12, 560, 240, 32});
+        place(900, 600);
+        input->arrange(renderer, {12, 660, 240, 32});
     };
     const auto control = [&](std::string_view suffix) {
         Button *found = nullptr;
@@ -10018,7 +10051,7 @@ void retainedMentionFooter(TranscriptTestRenderer &renderer) {
             for (const auto &child : node.children())
                 self(self, *child);
         };
-        visit(visit, view);
+        visit(visit, root);
         assert(found);
         return found;
     };
@@ -10050,18 +10083,22 @@ void retainedMentionFooter(TranscriptTestRenderer &renderer) {
     auto *markRead = control(":mention-read");
     auto *count = plainText(*markRead, "3");
     assert(count && count->font() == blast::themeMessageFont() && !plainText(view, "@3"));
-    assert(older->x() == markRead->x() && newer->x() == markRead->x() &&
-           older->y() < markRead->y() && markRead->y() < newer->y());
+    assert(older->x() + older->width() <= markRead->x() &&
+           markRead->x() + markRead->width() <= newer->x());
+    for (auto *button : {older, markRead, newer}) {
+        containedBounds(sceneBounds(*button), sceneBounds(header));
+        assert(button->height() >= 32 && button->width() >= 32);
+    }
     assert(older->enabled() && !newer->enabled());
     auto *scroll = find<ScrollView>(view);
     assert(scroll);
     auto *follow = control(":follow-newest");
     assert(!follow->visible());
-    view.arrange(renderer, {17, 23, 900, 180});
+    place(900, 180);
     assert(scroll->maxScrollOffset() > 0);
     scroll->setScrollOffset(0);
     view.sync();
-    view.arrange(renderer, {17, 23, 900, 180});
+    place(900, 180);
     assert(!pane.following && pane.unseen == 0 && follow->visible());
     near(follow->width(), follow->height());
     float followLeft, followTop, followRight, followBottom;
@@ -10069,46 +10106,36 @@ void retainedMentionFooter(TranscriptTestRenderer &renderer) {
     Node::transformedBounds(follow, followLeft, followTop, followRight, followBottom);
     Node::transformedBounds(markRead->parent(), navLeft, navTop, navRight, navBottom);
     assert(followLeft > view.x() + view.width() * .5f);
-    assert(navBottom < followTop);
+    assert(navBottom + 8 <= sceneBounds(*scroll).y && navBottom < followTop);
     assert(followRight <= view.x() + view.width() && followBottom <= view.y() + view.height());
-    for (const LayoutRect viewport : {LayoutRect{17, 23, 900, 260}, LayoutRect{17, 23, 900, 180},
-                                      LayoutRect{17, 23, 160, 180}, LayoutRect{17, 23, 80, 100}}) {
+    for (const LayoutRect viewport : {LayoutRect{17, 52, 900, 260}, LayoutRect{17, 52, 900, 180},
+                                      LayoutRect{17, 52, 160, 180}, LayoutRect{17, 52, 80, 100}}) {
         view.setContextInset(64);
-        view.arrange(renderer, viewport);
-        assert(std::abs(scroll->height() - (viewport.height - 64)) < .1f);
-        assert(std::abs(scroll->contentViewportHeight() - (viewport.height - 64)) < .1f);
-        const float cardTop = viewport.y + viewport.height - 64;
-        for (const Node *control : {static_cast<Node *>(follow), markRead->parent()})
-            if (control->visible()) {
-                const auto rect = sceneBounds(*control);
-                assert(rect.y >= viewport.y - .5f && rect.y + rect.height <= cardTop + .5f &&
-                       rect.x >= viewport.x - .5f &&
-                       rect.x + rect.width <= viewport.x + viewport.width + .5f);
-            }
+        place(viewport.width, viewport.height);
+        near(scroll->height(), viewport.height - 64);
+        near(scroll->contentViewportHeight(), viewport.height - 64);
+        if (follow->visible())
+            containedBounds(sceneBounds(*follow), nativeHistoryClip(view));
+        if (viewport.width < 200) {
+            assert(!markRead->parent()->visible() &&
+                   markRead->parent()->excludeSubtreeFromTabOrder());
+            assert(header.overflowMentions().count == 3 && header.overflowMentions().older);
+        } else {
+            assert(markRead->parent()->visible() && !header.overflowMentions().count);
+            containedBounds(sceneBounds(*markRead->parent()), sceneBounds(header));
+        }
+        unchangedComposition();
     }
     view.setContextInset();
-    view.arrange(renderer, {17, 23, 900, 180});
-    view.arrange(renderer, {17, 23, 900, 100});
-    Node::transformedBounds(follow, followLeft, followTop, followRight, followBottom);
-    Node::transformedBounds(markRead->parent(), navLeft, navTop, navRight, navBottom);
-    assert(navRight < followLeft);
-    view.arrange(renderer, {17, 23, 80, 100});
-    assert(scroll->maxScrollOffset() > 0);
-    // At this width the mention rail may hide, leaving enough room for the FAB.
-    // Require safe usable geometry rather than a particular visibility decision.
-    if (follow->visible()) {
-        containedBounds(sceneBounds(*follow), nativeHistoryClip(view));
-        if (markRead->parent()->visible()) {
-            const auto fab = sceneBounds(*follow), rail = sceneBounds(*markRead->parent());
-            assert(fab.x + fab.width <= rail.x || rail.x + rail.width <= fab.x ||
-                   fab.y + fab.height <= rail.y || rail.y + rail.height <= fab.y);
-        }
-    }
-    view.arrange(renderer, {17, 23, 900, 180});
+    place(900, 100);
+    assert(follow->visible());
+    containedBounds(sceneBounds(*follow), nativeHistoryClip(view));
+    assert(sceneBounds(*markRead->parent()).y + markRead->height() < sceneBounds(*scroll).y);
+    place(900, 180);
     click(follow);
     unchangedComposition();
     view.sync();
-    view.arrange(renderer, {17, 23, 900, 180});
+    place(900, 180);
     assert(pane.following && pane.unseen == 0 && !follow->visible());
     near(scroll->scrollOffset(), scroll->maxScrollOffset());
     arrange();
@@ -10158,6 +10185,21 @@ void retainedMentionFooter(TranscriptTestRenderer &renderer) {
         assert(view.jumpToSourceMessage(id));
         arrange();
         unchangedComposition();
+        assert(!pane.following);
+    }
+    // The native scroll offset clamps at the tail. On the very first frame the
+    // preceding messages must already be painted, not just the highlighted hit.
+    const auto viewport = nativeHistoryClip(view);
+    near(scroll->scrollOffset(), scroll->maxScrollOffset());
+    for (int i = 253; i <= 259; ++i) {
+        const auto row = body(view, "RetainedBody-" + std::to_string(i), true);
+        containedBounds(nativeTextInk(renderer, row.text), viewport);
+        const bool highlighted = std::ranges::any_of(row.row.children(), [](const auto &child) {
+            const auto *ring = dynamic_cast<const RectNode *>(child.get());
+            return ring && ring->visible() && ring->style().fill.a == 0 &&
+                   ring->style().borderWidth > 0;
+        });
+        assert(highlighted == (i == 259));
     }
     assert(older->enabled() && !newer->enabled());
     const auto atNewest = model.actions.size();
@@ -10170,7 +10212,7 @@ void retainedMentionFooter(TranscriptTestRenderer &renderer) {
     model.settings.typingReceive = false;
     arrange();
     near(scroll->height(), 600);
-    click(newer); // Disabled overlay arrow must not fall through to the canvas.
+    click(newer); // Disabled header arrow must not steal focus or queue an action.
     unchangedComposition();
     assert(model.actions.size() == atNewest);
     click(older);
@@ -10903,6 +10945,9 @@ void inlineNicknameChips(TranscriptTestRenderer &renderer) {
     near(selected.top, baseline.top);
     near(selected.height, baseline.height);
     unchanged(buffer, before);
+    // Reattaching the scene re-hit-tests the last pointer location. End the drag's
+    // hover before measuring resting ink across the different reply geometries.
+    dispatcher.pointerLeave();
     dispatcher.setFocus(nullptr);
     dispatcher.setSceneRoot(nullptr);
     blast::Message parent;
@@ -11516,7 +11561,8 @@ void selectedContentGeometry(TranscriptTestRenderer &renderer) {
 }
 
 void replyCardNativeGeometry(TranscriptTestRenderer &renderer) {
-    for (const bool dense : {false, true}) {
+    for (const auto layout : {blast::MessageLayout::Bubbles, blast::MessageLayout::Irc,
+                              blast::MessageLayout::Stacked}) {
         blast::Model model;
         model.settings.channelMessageLayout = blast::MessageLayout::Bubbles;
         model.settings.timestamps = model.settings.avatars = false;
@@ -11528,8 +11574,7 @@ void replyCardNativeGeometry(TranscriptTestRenderer &renderer) {
         auto &buffer = model.buffers["reply-card-native"];
         buffer.id = buffer.target = "reply-card-native";
         buffer.kind = "channel";
-        if (dense)
-            model.settings.messageLayouts[buffer.id] = blast::MessageLayout::Irc;
+        model.settings.messageLayouts[buffer.id] = layout;
         blast::Message parent;
         parent.id = "quoted-parent";
         parent.nick = "<b>世界_LongAuthor_оченьдлинноеимя_ABCDEFGHIJKLMNOPQRSTUVWXYZ</b>";
@@ -11594,7 +11639,20 @@ void replyCardNativeGeometry(TranscriptTestRenderer &renderer) {
             assert(card);
             auto cardBounds = sceneBounds(*card);
             assert(cardBounds.width > rendered.fragment.width());
-            assert(cardBounds.y + cardBounds.height <= sceneBounds(rendered.body).y + .02f);
+            const auto bodyBounds = sceneBounds(rendered.body);
+            near(cardBounds.x, bodyBounds.x);
+            assert(cardBounds.y + cardBounds.height <= bodyBounds.y + .02f);
+            if (width > 240) {
+                // A long quote above "OK" must not fill an entire wide pane or inflate its bubble.
+                assert(cardBounds.width < width * .8f);
+                if (layout == blast::MessageLayout::Bubbles)
+                    near(bodyBounds.width, cardBounds.width);
+                if (layout == blast::MessageLayout::Irc) {
+                    auto *author = plainText(rendered.content, "Me");
+                    assert(author &&
+                           nativeTextInk(renderer, *author).y > cardBounds.y + cardBounds.height);
+                }
+            }
             containedBounds(cardBounds, sceneBounds(*find<blast::MaterialNode>(rendered.content)));
             RectNode *outline = nullptr;
             for (const auto &child : card->children())
@@ -12653,7 +12711,7 @@ void runTranscriptCheck() {
     transcriptPointerCursors(renderer);
     sourceMentionConsumers(renderer);
     searchSourceConsumers(renderer);
-    retainedMentionFooter(renderer);
+    retainedMentionHeader(renderer);
     foolTranscriptPolicy(renderer);
     foolFoldBoundaries(renderer);
     blurredBodyAndReplyPrivacy(renderer);

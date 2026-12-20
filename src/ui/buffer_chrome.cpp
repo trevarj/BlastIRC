@@ -4,6 +4,7 @@
 #include "../theme/theme.hpp"
 #include "channel_avatar.hpp"
 #include "irc_format.hpp"
+#include "presentation.hpp"
 #include "ui.hpp"
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@
 #include <render/scene/input_dispatcher.h>
 #include <string>
 #include <ui/builders.h>
+#include <ui/controls/button.h>
 #include <ui/controls/glyph.h>
 #include <ui/controls/input.h>
 #include <ui/controls/spinner.h>
@@ -133,6 +135,12 @@ struct BufferTitleLine::Impl {
     Label *historyStatus;
     Spinner *historySpinner;
     HistorySyncState historySync = HistorySyncState::Idle;
+    MentionNavigation mentions;
+    InputArea *mentionBar;
+    Box *mentionSurface;
+    std::array<Button *, 3> mentionButtons{};
+    static constexpr std::array<std::string_view, 3> mentionActions{"mention-older", "mention-read",
+                                                                    "mention-newer"};
     std::array<ChromeButton *, 3> tools{};
     ChromeButton *topic;
     std::uint64_t pane = 0;
@@ -199,6 +207,29 @@ struct BufferTitleLine::Impl {
         historySpinner = static_cast<Spinner *>(historyArea->addChild(std::make_unique<Spinner>()));
         historySpinner->setHitTestVisible(false);
         historySpinner->setVisible(false);
+        // Disabled arrows have no hit target. Consume their presses here so they
+        // cannot become background clicks that clear composer focus and preedit.
+        mentionBar = static_cast<InputArea *>(owner.addChild(std::make_unique<InputArea>()));
+        mentionBar->setFocusable(false);
+        mentionBar->setTabStop(false);
+        mentionBar->setFocusOnPointerPress(false);
+        mentionBar->setAcceptedButtons(InputArea::buttonMask({BTN_LEFT}));
+        mentionBar->setVisible(false);
+        mentionSurface = static_cast<Box *>(mentionBar->addChild(std::make_unique<Box>()));
+        mentionSurface->setHitTestVisible(false);
+        constexpr std::array<std::string_view, 3> hints{
+            "Older mention", "Mark this conversation read (including all mentions)",
+            "Newer mention"};
+        for (size_t i = 0; i < mentionButtons.size(); ++i) {
+            auto button = std::make_unique<Button>();
+            button->setText(i == 0 ? "↑" : i == 2 ? "↓" : "0");
+            button->setPadding(0);
+            button->setVariant(ButtonVariant::Ghost);
+            button->setTooltip(hints[i]);
+            button->inputArea()->setFocusOnPointerPress(false);
+            button->setOnClick([this, i] { callbacks.command(pane, mentionActions[i]); });
+            mentionButtons[i] = static_cast<Button *>(mentionBar->addChild(std::move(button)));
+        }
         constexpr std::array<std::string_view, 3> icons = {"users", "search", "ellipsis"};
         for (std::size_t i = 0; i < tools.size(); ++i) {
             auto tool = std::make_unique<ChromeButton>(
@@ -213,7 +244,9 @@ struct BufferTitleLine::Impl {
                     else
                         callbacks.paneMenu(pane, anchor, hiddenTools, pointer);
                 });
-            if (i == 0)
+            // More also hosts mention navigation at narrow widths. Like the direct
+            // controls, opening it by pointer must not end composer preedit.
+            if (i == 0 || i == 2)
                 tool->setFocusOnPointerPress(false);
             tools[i] = static_cast<ChromeButton *>(owner.addChild(std::move(tool)));
         }
@@ -238,6 +271,9 @@ struct BufferTitleLine::Impl {
                 tools[i]->setTabFocusKey("buffer-tool:" + std::to_string(pane) + ":" +
                                          std::to_string(i));
             topic->setTabFocusKey("buffer-tool:" + std::to_string(pane) + ":topic");
+            for (size_t i = 0; i < mentionButtons.size(); ++i)
+                mentionButtons[i]->inputArea()->setTabFocusKey(
+                    "transcript:" + std::to_string(pane) + ":" + std::string(mentionActions[i]));
         }
         const auto found = model.buffers.find(state.buffer);
         const auto *buffer = found == model.buffers.end() ? nullptr : &found->second;
@@ -277,6 +313,8 @@ struct BufferTitleLine::Impl {
         const bool serverLog = buffer && buffer->kind == "server";
         const bool changedSource =
             changedPane || cachedBuffer != state.buffer || channel != nextChannel;
+        if (changedSource)
+            owner.setMentions({});
         cachedBuffer = state.buffer;
         if (channel != nextChannel) {
             channel = nextChannel;
@@ -431,7 +469,53 @@ struct BufferTitleLine::Impl {
         const int count = 1 + int(showPeople) + int(showTopic) + int(showSearch);
         const float controlExtent = std::min(extent, available);
         const float reserved = count == 1 ? controlExtent : controlsWidth(count);
-        const float leftBudget = std::max(0.f, available - reserved - gap);
+        // Reserve only header space. The transcript never changes size when mentions arrive.
+        float leftBudget = std::max(0.f, available - reserved - gap);
+        const auto countLabel = mentionButtons[1]->label();
+        const float countWidth =
+            mentions.count
+                ? std::max(extent, std::ceil(renderer
+                                                 .measureText(countLabel->text(), 14 * scale,
+                                                              themeMessageFont())
+                                                 .width) +
+                                       12 * scale)
+                : 0;
+        const float barWidth = 2 * extent + countWidth;
+        const float titleReserve =
+            readableTitleWidth +
+            (navigationMode == SidebarMode::Expanded ? 0 : avatarExtent + gap) +
+            (historySync == HistorySyncState::Idle ? 0 : 12 * scale + gap);
+        const bool direct =
+            mentions.count && chromeHeight >= extent && leftBudget >= titleReserve + gap + barWidth;
+        const bool moveMentionFocus =
+            !direct && std::ranges::any_of(mentionButtons, [](const auto *button) {
+                return button->inputArea()->focused();
+            });
+        if (!direct && mentionBar->visible())
+            for (auto *button : mentionButtons)
+                button->inputArea()->dispatchCancel();
+        showConversationAffordance(*mentionBar, direct, model.settings);
+        mentionBar->setExcludeSubtreeFromTabOrder(!direct);
+        if (direct) {
+            leftBudget -= gap + barWidth;
+            mentionSurface->setFill(themeSurfaceColor("surface_container_high"));
+            mentionSurface->setRadius(themeCornerRadius());
+            mentionSurface->setSize(barWidth, extent);
+            place(*mentionBar, padding + leftBudget + gap, (chromeHeight - extent) / 2, barWidth,
+                  extent);
+            float offset = 0;
+            for (size_t i = 0; i < mentionButtons.size(); ++i) {
+                auto &button = *mentionButtons[i];
+                const float width = i == 1 ? countWidth : extent;
+                button.setFontSize(14 * scale);
+                button.label()->setFontFamily(themeMessageFont().family);
+                button.label()->setFontFeatures(themeMessageFont().features);
+                button.label()->setFontWeight(themeMessageFont().weight);
+                button.setControlHeight(extent);
+                place(button, offset, 0, width, extent);
+                offset += width;
+            }
+        }
         const float historySpace = leftBudget - minimumTitleWidth - gap;
         const float historyBudget =
             historySync == HistorySyncState::Idle || historySpace < 12 * scale
@@ -518,7 +602,7 @@ struct BufferTitleLine::Impl {
                 x += extent + gap;
             }
         }
-        if ((moveToolFocus || moveTopicFocus) && dispatcher)
+        if ((moveToolFocus || moveTopicFocus || moveMentionFocus) && dispatcher)
             dispatcher->setFocus(tools[2]);
     }
 };
@@ -535,6 +619,19 @@ void BufferTitleLine::setCompact(bool compact) {
         impl->compact = compact;
         markLayoutDirty();
     }
+}
+void BufferTitleLine::setMentions(MentionNavigation state) {
+    if (impl->mentions == state)
+        return;
+    impl->mentions = state;
+    auto &buttons = impl->mentionButtons;
+    buttons[1]->setText(std::to_string(state.count));
+    buttons[0]->setEnabled(state.older);
+    buttons[2]->setEnabled(state.newer);
+    markLayoutDirty();
+}
+MentionNavigation BufferTitleLine::overflowMentions() const {
+    return impl->mentionBar->visible() ? MentionNavigation{} : impl->mentions;
 }
 void BufferTitleLine::setInputDispatcher(InputDispatcher &dispatcher) {
     impl->dispatcher = &dispatcher;

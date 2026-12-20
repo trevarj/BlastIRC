@@ -7739,6 +7739,63 @@ void tightSearchFocusCheck() {
                 .width;
         };
         assert(title->width() + .5f >= titleWidth());
+        if (!peopleAction) {
+            // Moving mentions into More must preserve focus and the same source-bound action.
+            auto &retained = model.mentionSources[origin];
+            retained.id = origin;
+            retained.kind = buffer.kind;
+            retained.server = buffer.server;
+            retained.target = target;
+            auto &mention = retained.messages.emplace_back();
+            mention.id = "narrow-header-mention";
+            mention.nick = "Bob";
+            mention.mention = true;
+            buffer.unread = 1;
+            wide();
+            auto *older = areaWithTooltip(*header, "Older mention");
+            assert(older && visible(*older));
+            dispatcher.setFocus(older);
+            tight();
+            assert(!visible(*older) && dispatcher.focusedArea() == more);
+            nativeKey(ui, dispatcher, XKB_KEY_Return);
+            tight();
+            assert(menu.open);
+            const auto before = model.actions.size();
+            menu.select("Older mention");
+            tight();
+            assert(std::count_if(model.actions.begin() + before, model.actions.end(),
+                                 [&](const Action &action) {
+                                     return action.type == "source-jump" &&
+                                            action.buffer == origin && action.text == mention.id;
+                                 }) == 1);
+            dispatcher.setFocus(input->inputArea());
+            TextInputEdit preedit{};
+            preedit.hasPreedit = true;
+            preedit.preeditText = "draft";
+            preedit.preeditCursorBegin = preedit.preeditCursorEnd = 5;
+            static_cast<TextInputClient &>(*input).textInputApplyEdit(preedit);
+            tight();
+            const auto composing = input->editingState();
+            assert(input->composing());
+            click(dispatcher, *more);
+            assert(menu.open && dispatcher.focusedArea() == input->inputArea());
+            const auto prior = model.actions.size();
+            menu.select("Mark conversation read (1 mention)");
+            tight();
+            assert(input->editingStateMatches(composing) &&
+                   dispatcher.focusedArea() == input->inputArea());
+            assert(std::count_if(model.actions.begin() + prior, model.actions.end(),
+                                 [&](const Action &action) {
+                                     return action.type == "read" && action.buffer == origin;
+                                 }) == 1);
+            preedit.preeditText.clear();
+            preedit.preeditCursorBegin = preedit.preeditCursorEnd = 0;
+            static_cast<TextInputClient &>(*input).textInputApplyEdit(preedit);
+            model.mentionSources.erase(origin);
+            buffer.unread = 0;
+            wide();
+            assert(!visible(*older) && input->value() == edgeDrafts[0]);
+        }
         dispatcher.setFocus(tool);
         tight();
         assert(visible(*header) && visible(*more));

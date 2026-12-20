@@ -28,6 +28,7 @@ struct NickAnnotation {
 std::vector<NickAnnotation> annotateNicks(const Model &, const Buffer &, const IrcDocument &,
                                           std::string_view author = {});
 class MediaPreviewController;
+class BufferTitleLine;
 class FurnaceSessions;
 class FurnaceSurface;
 enum class FurnaceGame;
@@ -100,6 +101,9 @@ class TranscriptView final : public Node {
     // Focus suppresses the visit separator, independently of whether history is read.
     void setWindowActive(bool active);
     void setContextInset(float replyInset = 0);
+    void setMentionHost(BufferTitleLine &);
+    // Negative/positive select older/newer; zero marks the conversation read.
+    void activateMention(int direction);
 
   private:
     struct Impl;

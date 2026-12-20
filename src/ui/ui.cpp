@@ -1662,6 +1662,7 @@ struct Ui::Impl::PaneView final : Node {
             ui.model, pane, ui.clipboard,
             [this](std::string command) { ui.pending.push_back(std::move(command)); },
             [this](std::uint64_t id) { ui.focus(id); })));
+        transcript->setMentionHost(*titleLine);
         transcript->setMediaPreviewController(ui.media.get());
         transcript->setOnNickMenu(
             [this](std::string command, std::optional<InputArea::PointerData> pointer) {
@@ -2089,6 +2090,9 @@ struct Ui::Impl::PaneView final : Node {
         welcomeScroll->setContentScale(s);
         place(*welcomeScroll, left, top, std::min(innerWidth, 600 * s), available);
         Node::doLayout(renderer);
+        // Transcript layout publishes the current unread mention position.
+        if (titleLine->layoutDirty())
+            titleLine->layout(renderer);
         syncGameChrome();
     }
 };
@@ -4181,10 +4185,27 @@ void Ui::Impl::paneMenu(std::uint64_t id, Node &anchor, bool includeHiddenTools,
         ContextMenuEntry history{};
         history.label = "History";
         history.icon = "history";
-        history.children.reserve(2);
         history.children.push_back(
             menuLeaf(commands, "Load older messages", "history", prefix + "load-history"));
-        history.children.push_back(menuLeaf(commands, "Mark read", "checks", prefix + "mark-read"));
+        const auto view = views.find(id);
+        const auto mentions =
+            view == views.end() ? MentionNavigation{} : view->second->titleLine->overflowMentions();
+        if (mentions.count) {
+            auto older = menuLeaf(commands, "Older mention", "arrow-up", prefix + "mention-older");
+            older.enabled = mentions.older;
+            history.children.push_back(std::move(older));
+            history.children.push_back(
+                menuLeaf(commands,
+                         "Mark conversation read (" + std::to_string(mentions.count) +
+                             (mentions.count == 1 ? " mention)" : " mentions)"),
+                         "checks", prefix + "mention-read"));
+            auto newer =
+                menuLeaf(commands, "Newer mention", "arrow-down", prefix + "mention-newer");
+            newer.enabled = mentions.newer;
+            history.children.push_back(std::move(newer));
+        } else
+            history.children.push_back(
+                menuLeaf(commands, "Mark read", "checks", prefix + "mark-read"));
         auto details =
             menuLeaf(commands, "Conversation details / topic", "info-circle", prefix + "topic");
         auto override = model.settings.channelPresence.find(pane->second.buffer);
@@ -4643,6 +4664,16 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
         const auto buffer = command.substr(prefix, split - prefix);
         if (!model.buffers.contains(buffer))
             return;
+        const auto action = std::string_view(command).substr(split + 1);
+        if (!insertNick &&
+            (action == "mention-older" || action == "mention-newer" || action == "mention-read")) {
+            const auto view = views.find(workspace.focused);
+            if (view != views.end() && view->second->pane.buffer == buffer)
+                view->second->transcript->activateMention(action == "mention-older"   ? -1
+                                                          : action == "mention-newer" ? 1
+                                                                                      : 0);
+            return;
+        }
         if (!insertNick && std::string_view(command).substr(split + 1) == "channel-tools") {
             queue(model, "channel-tools-open", buffer);
             return;

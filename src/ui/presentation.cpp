@@ -3,12 +3,29 @@
 #include "../theme/theme.hpp"
 #include <algorithm>
 #include <cmath>
+#include <render/animation/animation_manager.h>
 #include <render/core/renderer.h>
+#include <render/scene/node.h>
 
 namespace blast {
 const PresentationMetrics &presentationMetrics() {
     static constexpr PresentationMetrics metrics{15, 16, 8, 22, 10, 4, .80f, 32, false};
     return metrics;
+}
+void showConversationAffordance(Node &node, bool visible, const Settings &settings) {
+    const bool opening = visible && !node.visible();
+    node.setVisible(visible);
+    auto *animations = node.animationManager();
+    if (!visible || settings.reducedMotion || settings.fx == FxLevel::Off || !animations) {
+        if (animations)
+            animations->cancelForOwner(&node);
+        node.setOpacity(1);
+    } else if (opening) {
+        node.setOpacity(.6f);
+        animations->animate(
+            .6f, 1, 150, Easing::EaseOutCubic,
+            [target = &node](float opacity) { target->setOpacity(opacity); }, {}, &node);
+    }
 }
 std::uint32_t minimumWindowHeight(Renderer &renderer) {
     // Measure growth over each role's own default so either default keeps the 480px floor.

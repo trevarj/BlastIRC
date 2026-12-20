@@ -3,6 +3,7 @@
 #include <string>
 
 class Renderer;
+class Node;
 
 namespace blast {
 struct Settings;
@@ -13,6 +14,7 @@ struct PresentationMetrics {
     bool inlineNick;
 };
 const PresentationMetrics &presentationMetrics();
+void showConversationAffordance(Node &, bool visible, const Settings &);
 // Native logical height, shared by the actual window and supported-size consumers.
 std::uint32_t minimumWindowHeight(Renderer &);
 // Typing-only reservation, independent of participant count and avatar visibility.

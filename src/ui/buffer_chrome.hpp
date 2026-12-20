@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pane.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -26,14 +27,21 @@ struct BufferChromeCallbacks {
     std::function<void(std::uint64_t, Node &, std::optional<InputArea::PointerData>)> topic;
 };
 
+struct MentionNavigation {
+    std::size_t count = 0;
+    bool older = false, newer = false;
+    bool operator==(const MentionNavigation &) const = default;
+};
+
 class BufferTitleLine final : public Node {
-    // Read-only conversation identity; navigation stays in the sidebar.
   public:
     BufferTitleLine(Model &, BufferChromeCallbacks);
     ~BufferTitleLine() override;
     void sync(const PaneState &, bool focused, float userScale, SidebarMode peopleEffective,
               SidebarMode navigationEffective);
     void setCompact(bool);
+    void setMentions(MentionNavigation);
+    MentionNavigation overflowMentions() const;
     // Responsive tool hiding hands keyboard focus to the surviving More control.
     void setInputDispatcher(InputDispatcher &);
 

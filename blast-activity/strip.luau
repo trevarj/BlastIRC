@@ -111,12 +111,21 @@ local function avatar(chat, opacity)
 end
 
 local function tray()
-    local logoSize, cellWidth, cellHeight = 16, 22, 24
-    local inset = (cellWidth - logoSize) / 2
-    return ui.row({ key = "blast", width = cellWidth, height = cellHeight,
-        paddingH = inset, paddingV = inset, align = "start",
-        onHover = "onHover", tooltip = activity.summary(data) }, {
-        activity.trayLogo(data, logoSize),
+    local side = 16
+    local theme = if dark then "dark" else "light"
+    local text = if data.mentions > 0 then "@" elseif data.unread == 0 then "IRC"
+        elseif data.unread > 99 then "99+" else tostring(data.unread)
+    local fontSize = if text == "99+" then 7 elseif text == "IRC" then 8 elseif #text == 2 then 10 else 12
+    local color = if text == "@" then (if dark then "#b4232d" else "#ff786e") else "surface"
+    local faceOffsetY = -0.5
+    return ui.row({ key = "blast", width = size, height = 24, align = "center", justify = "center",
+        gap = -side, onHover = "onHover", tooltip = activity.summary(data) }, {
+        ui.image({ key = "tray", path = `widget/{theme}-blast.png`, width = side, height = side, fit = "contain" }),
+        ui.column({ width = side, height = side, align = "stretch", justify = "center", translateY = faceOffsetY }, {
+            ui.label({ text = text, color = color, fontSize = fontSize, fontWeight = "bold",
+                baseline = "inkCentered", textAlign = "center", maxLines = 1,
+                scaleX = if #text == 1 then 1 else 0.8 }),
+        }),
     })
 end
 
@@ -251,7 +260,8 @@ end
 local function valid(frame)
     if type(frame.session) ~= "string" or #frame.session ~= 36 or type(frame.chats) ~= "table"
         or #frame.chats > 128 or type(frame.total) ~= "number" or frame.total < #frame.chats
-        or type(frame.unread) ~= "number" or type(frame.mentions) ~= "number" then return false end
+        or type(frame.unread) ~= "number" or frame.unread < 0 or frame.unread % 1 ~= 0
+        or type(frame.mentions) ~= "number" then return false end
     local readAll = frame.readAll
     if readAll ~= nil and (type(readAll) ~= "table" or type(readAll.chats) ~= "number"
         or readAll.chats < 0 or readAll.chats % 1 ~= 0 or type(readAll.requestId) ~= "number"

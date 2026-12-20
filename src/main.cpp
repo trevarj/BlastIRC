@@ -45,6 +45,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <gio/gio.h>
 #include <iostream>
 #include <map>
@@ -53,6 +54,7 @@
 #include <poll.h>
 #include <stdexcept>
 #include <sys/prctl.h>
+#include <unistd.h>
 #include <utility>
 
 namespace {
@@ -273,6 +275,12 @@ struct Options {
     std::string activitySession;
 };
 
+struct Restart {
+    std::unique_ptr<char, decltype(&g_free)> executable{nullptr, g_free};
+    Options options;
+    bool requested = false;
+};
+
 Options options(int argc, char **argv) {
     Options result;
     for (int i = 1; i < argc; ++i) {
@@ -392,9 +400,8 @@ struct SceneBindings {
         Input::setTextClipboard(nullptr);
     }
 };
-} // namespace
 
-int main(int argc, char **argv) {
+int run(int argc, char **argv, Restart &restart) {
     try {
         auto opts = options(argc, argv);
         blast::ProfileActivation profile(opts.profile);
@@ -408,6 +415,8 @@ int main(int argc, char **argv) {
             return profile.sendActivity(opts.activitySession, opts.activation) ? 0 : 1;
         if (profile.forward(opts.activation))
             return 0;
+        if (!opts.frames)
+            restart.executable.reset(g_find_program_in_path(argv[0]));
         unsetenv("XDG_ACTIVATION_TOKEN");
         std::signal(SIGUSR1, SIG_IGN);
         std::signal(SIGINT, stop);
@@ -549,7 +558,9 @@ int main(int argc, char **argv) {
         const auto canHide = [&] {
             return (tray && tray->available()) || profile.widgetAvailable();
         };
-        const auto quitting = [&] { return stopping || quitRequested || model.quit; };
+        const auto quitting = [&] {
+            return stopping || quitRequested || restart.requested || model.quit;
+        };
         window.setClosedCallback(closeWindow);
         window.setRenderedCallback([&] {
             windowRendered = true;
@@ -592,10 +603,20 @@ int main(int argc, char **argv) {
                     ime.notifyClientStateChanged(client, TextInputChangeCause::Other);
             return true;
         };
+        const auto requestRestart = [&] {
+            const auto *launcher = restart.executable.get();
+            if (!launcher || !g_file_test(launcher, G_FILE_TEST_IS_REGULAR) ||
+                !g_file_test(launcher, G_FILE_TEST_IS_EXECUTABLE)) {
+                model.status = "Cannot restart BlastIRC: launcher is not executable";
+                return;
+            }
+            restart.requested = true;
+        };
         blast::WindowActions windowActions{
             .minimize = [&] { window.minimize(); },
             .toggleMaximize = [&] { window.toggleMaximize(); },
             .close = closeWindow,
+            .restart = opts.frames ? std::function<void()>{} : requestRestart,
             .beginMove = [&](std::uint32_t serial) { window.beginMove(serial); },
             .beginResize = [&](std::uint32_t serial,
                                std::uint32_t edge) { window.beginResize(serial, edge); },
@@ -1016,9 +1037,40 @@ int main(int argc, char **argv) {
             std::cout << "Screenshot: " << opts.screenshot << '\n';
         }
         std::cout << "BlastIRC closed after " << frame << " frames\n";
+        if (restart.requested)
+            restart.options = std::move(opts);
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "BlastIRC: " << error.what() << '\n';
         return 1;
     }
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    Restart restart;
+    const int status = run(argc, argv, restart);
+    if (status || !restart.requested || stopping)
+        return status;
+
+    auto &opts = restart.options;
+    auto size = std::to_string(opts.width) + 'x' + std::to_string(opts.height);
+    char sizeOption[] = "--size", profileOption[] = "--profile-dir",
+         screenshotOption[] = "--screenshot";
+    char *arguments[8]{argv[0], sizeOption, size.data()};
+    auto next = arguments + 3;
+    if (opts.profile) {
+        *next++ = profileOption;
+        *next++ = const_cast<char *>(opts.profile->c_str());
+    }
+    if (!opts.screenshot.empty()) {
+        *next++ = screenshotOption;
+        *next = opts.screenshot.data();
+    }
+
+    std::cout.flush();
+    execv(restart.executable.get(), arguments);
+    const int error = errno;
+    std::cerr << "BlastIRC: restarting failed: " << std::strerror(error) << '\n';
+    return 1;
 }

@@ -322,6 +322,8 @@ std::string_view paletteCommandIcon(std::string_view command) {
         return "checks";
     if (command == "close-buffer" || command == "quit")
         return "trash";
+    if (command == "restart")
+        return "refresh";
     if (command == "topic")
         return "info-circle";
     if (command == "message-prev" || command == "message-next")
@@ -3742,7 +3744,7 @@ void Ui::Impl::rebuildMatches(bool keepSelection) {
         const auto active = model.buffers.find(model.activeBuffer);
         const bool networkLog = active != model.buffers.end() && active->second.kind == "server";
         for (const auto &[name, command] : bindingCommands()) {
-            if (networkLog && name == "close-buffer")
+            if ((networkLog && name == "close-buffer") || (name == "restart" && !window.restart))
                 continue;
             const int score =
                 terms.empty() ? 1 : ui_logic::paletteScore(terms, command.label, name);
@@ -4902,7 +4904,10 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
             queue(model, "close_buffer", model.activeBuffer);
     } else if (command == "quit")
         queue(model, "quit");
-    else if (command.starts_with("message-style:")) {
+    else if (command == "restart") {
+        if (window.restart)
+            window.restart();
+    } else if (command.starts_with("message-style:")) {
         const auto buffer = model.buffers.find(model.activeBuffer);
         if (buffer != model.buffers.end() &&
             (buffer->second.kind == "channel" || buffer->second.kind == "query")) {

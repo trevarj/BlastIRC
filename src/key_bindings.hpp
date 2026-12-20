@@ -101,6 +101,7 @@ inline const auto &bindingCommands() {
             {"channel-tools", {"Open channel tools", "", Other}},
             {"settings-uploads", {"Open upload settings", "", Other}},
             {"quit", {"Quit BlastIRC", "", Other}},
+            {"restart", {"Restart BlastIRC", "", Other}},
             {"message-style:irc", {"Use traditional IRC rows", "", Other}},
             {"message-style:bubbles", {"Use message bubbles", "", Other}},
             {"message-style:stacked", {"Use stacked IRC rows", "", Other}},

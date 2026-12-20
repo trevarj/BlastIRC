@@ -20,7 +20,7 @@ inline constexpr std::string_view foolTreatmentNames[] = {"Minimized", "Blurred"
                                                           "Always hidden"};
 std::string foolDefaultLabel(FoolDisplay);
 struct WindowActions {
-    std::function<void()> minimize, toggleMaximize, close;
+    std::function<void()> minimize, toggleMaximize, close, restart;
     std::function<void(std::uint32_t)> beginMove;
     std::function<void(std::uint32_t, std::uint32_t)> beginResize;
     std::function<bool()> maximized;

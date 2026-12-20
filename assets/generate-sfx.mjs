@@ -13,7 +13,7 @@ const output=path.join(path.dirname(fileURLToPath(import.meta.url)),'sfx');
 mkdirSync(output,{recursive:true});
 const ffmpeg=process.argv[2]||process.env.FFMPEG_BIN||'ffmpeg';
 const definitions={boom:1.45,rumble:2.4,ding:1.3,blip:.25,tick:.12,whoosh:.65,click:.13,pop:.3,hush:.7,power_down:1.4,keytap:.042,keytap_space:.048,keytap_delete:.034,keytap_delete_word:.041,felt_send:.084,felt_receive:.114,felt_mention:.210};
-const importedCues=new Set(['ding','tick','click']);
+const noiseOnlyCues=new Set(['ding','tick','click']);
 const typing={
     keytap:             {board:1570,body:.205,decay:1,cap:2160,damping:.96,low:890,high:2480,release:13},
     keytap_space:       {board:540,body:.125,decay:2.9,cap:1330,damping:1.15,low:985,high:2250,release:13,wire:6.3},
@@ -73,12 +73,12 @@ function renderFelt(samples,note,duration){
 }
 const selected=new Set(process.argv.slice(3));
 for(const name of selected){
-    if(!Object.hasOwn(definitions,name)||importedCues.has(name))throw new Error(`Not an original cue: ${name}`);
+    if(!Object.hasOwn(definitions,name)||noiseOnlyCues.has(name))throw new Error(`Not an original cue: ${name}`);
 }
 for(const [name,duration] of Object.entries(definitions)){
     const samples=Math.ceil(duration*rate);
-    if(importedCues.has(name)||(selected.size&&!selected.has(name))){
-        // Preserve the deterministic noise stream for the remaining original cues.
+    if(noiseOnlyCues.has(name)||(selected.size&&!selected.has(name))){
+        // Preserve the deterministic noise stream across imported and retired cue slots.
         for(let i=0;i<samples;i++)noise();
         continue;
     }

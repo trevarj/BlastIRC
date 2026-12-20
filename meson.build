@@ -420,16 +420,23 @@ if get_option('tests')
 endif
 
 # The SDK requires the real English catalog before accepting an application bundle.
-install_subdir(noctalia_translations, install_dir: asset_dir)
-install_subdir(noctalia_fonts, install_dir: asset_dir)
-install_data(noctalia_emoji, install_dir: asset_dir)
-install_subdir('assets/face-font', install_dir: asset_dir)
-install_subdir('assets/games', install_dir: asset_dir)
-install_subdir('assets/lucide', install_dir: asset_dir)
-install_subdir('assets/sfx', install_dir: asset_dir)
-install_data('assets/icon.png', 'assets/action-star.svg', 'assets/tray-icon.png', install_dir: asset_dir)
+source_assets = meson.project_source_root() / 'assets'
+asset_subdirs = [
+  noctalia_translations,
+  noctalia_fonts,
+  source_assets / 'face-font',
+  source_assets / 'games',
+  source_assets / 'lucide',
+  source_assets / 'sfx',
+]
+app_icon = files('assets/icon.png')
+asset_files = noctalia_emoji + app_icon + files('assets/action-star.svg', 'assets/tray-icon.png')
+foreach bundle_dir : asset_subdirs
+  install_subdir(bundle_dir, install_dir: asset_dir)
+endforeach
+install_data(asset_files, install_dir: asset_dir)
 install_data('assets/foundry/atlas.png', install_dir: asset_dir / 'foundry')
-install_data('assets/icon.png',
+install_data(app_icon,
   install_dir: get_option('datadir') / 'icons' / 'hicolor' / '512x512' / 'apps',
   rename: 'io.github.trevarj.blastirc.png')
 install_subdir('noctalia-template', install_dir: get_option('datadir') / 'blastirc')
@@ -452,18 +459,6 @@ install_data(noctalia_wuffs_licenses,
 # Keep uninstalled binaries on the same real asset bundle as installed binaries.
 build_assets = meson.project_build_root() / 'assets'
 run_command('mkdir', '-p', build_assets, check: true)
-foreach bundle_dir : [
-  noctalia_translations,
-  noctalia_emoji[0],
-  noctalia_fonts,
-  meson.project_source_root() / 'assets' / 'face-font',
-  meson.project_source_root() / 'assets' / 'games',
-  meson.project_source_root() / 'assets' / 'lucide',
-  meson.project_source_root() / 'assets' / 'sfx',
-  meson.project_source_root() / 'assets' / 'foundry',
-  meson.project_source_root() / 'assets' / 'icon.png',
-  meson.project_source_root() / 'assets' / 'action-star.svg',
-  meson.project_source_root() / 'assets' / 'tray-icon.png',
-]
-  run_command('ln', '-sfn', bundle_dir, build_assets, check: true)
+foreach asset : asset_subdirs + asset_files + [source_assets / 'foundry']
+  run_command('ln', '-sfn', asset, build_assets, check: true)
 endforeach

@@ -2,6 +2,7 @@
 #include "../render/bmx.hpp"
 #include "game_skin.hpp"
 #include <algorithm>
+#include <cmath>
 #include <core/input/key_modifiers.h>
 #include <memory>
 #include <ui/controls/button.h>
@@ -23,11 +24,10 @@ constexpr struct Pad {
     const char *text;
     const char *tip;
     float width;
-} pads[] = {{Control::Pedal, "↑ Pedal", "Accelerate forward on the ground or in the air", 74},
-            {Control::Brake, "↓ Brake", "Slow down on the ground or in the air", 81},
-            {Control::Left, "← ↶", "Shift weight back on the ground; spin counterclockwise in the air", 38},
-            {Control::Right, "→ ↷", "Shift weight forward on the ground; spin clockwise in the air", 38},
-            {Control::Pop, "Space Pop", "Hold to load while in contact; release to pop, even on flat ground", 102},
+} pads[] = {{Control::Pedal, "↑ Pedal", "Accelerate forward on the ground or in the air", 78},
+            {Control::Brake, "↓ Brake", "Slow down on the ground or in the air", 82},
+            {Control::Left, "← ↶", "While rolling, hold to pull up into a backflip; release at the landing cue", 44},
+            {Control::Right, "→ ↷", "Shift weight forward on the ground; spin clockwise in the air", 44},
             {Control::Trick, "Shift Trick", "Hold in the air for a one-hander; release before landing", 108}};
 constexpr float padWidths = [] {
     float width = 0;
@@ -52,8 +52,9 @@ BmxDock::BmxDock(std::string prefix, std::function<void()> compose, std::functio
     field_->setFocusable(true);
     field_->setTabFocusKey(prefix + "field");
     field_->setRetainsFocusOnPointerRelease(true);
-    field_->setTooltip("Up accelerates · Down brakes · Left shifts back, Right shifts forward, and either spins in the air · "
-                       "Hold and release Space to pop off the ground · Hold Shift for a one-hander · Esc returns to chat");
+    field_->setTooltip("Up accelerates · Down brakes · Left leans back, Right leans forward · "
+                       "Flat backflip: roll, hold Left to pull up, then release it at the landing cue · "
+                       "Hold Shift for a one-hander · Ride to the checkered flag · Replay (R) · Esc returns to chat");
     field_->setOnClick([this](const auto &) { resume(); });
     for (auto *label : {score_, cue_}) {
         label->setHitTestVisible(false);
@@ -115,7 +116,7 @@ void BmxDock::close() {
 }
 
 void BmxDock::resume() {
-    if (running_ || !playable_ || !open())
+    if (running_ || !playable_ || !open() || game_.scene().phase == Phase::Finished)
         return;
     running_ = true;
     requestFrame_();
@@ -159,6 +160,10 @@ void BmxDock::sync(double now, bool reducedMotion) {
         return;
     }
     if (game_.advance(now - previous_.value_or(now)) || changed) {
+        if (game_.scene().phase == Phase::Finished) {
+            pause();
+            return;
+        }
         updatePaint();
         updateHud();
     }
@@ -182,6 +187,8 @@ void BmxDock::setControls(unsigned controls, unsigned &held, bool down) {
 bool BmxDock::handleKey(InputArea *area, const InputArea::KeyData &key, bool repeat) {
     if (key.pressed && (key.preedit || (key.modifiers & (KeyMod::Ctrl | KeyMod::Alt | KeyMod::Super))))
         return false;
+    if (key.sym == XKB_KEY_space)
+        return true;
     if (!key.pressed && padKey_ && key.sym == padKey_) {
         setControls(padKeys_, padKeys_, false);
         padKey_ = 0;
@@ -193,7 +200,6 @@ bool BmxDock::handleKey(InputArea *area, const InputArea::KeyData &key, bool rep
     case XKB_KEY_Down: control = bit(Control::Brake); break;
     case XKB_KEY_Left: control = bit(Control::Left); break;
     case XKB_KEY_Right: control = bit(Control::Right); break;
-    case XKB_KEY_space: control = bit(Control::Pop); break;
     case XKB_KEY_Shift_L:
     case XKB_KEY_Shift_R:
         if (running_ && !repeat) {
@@ -256,8 +262,11 @@ void BmxDock::updatePaint() {
 
 void BmxDock::updateHud() {
     const auto &s = game_.scene();
-    Hud next{s.score, s.best, s.combo, s.flow, 0, 0, {}, running_};
-    if (!running_)
+    const auto finish = s.phase == Phase::Finished ? unsigned(std::round(s.elapsed * 10)) : 0;
+    Hud next{s.score, s.best, s.combo, s.flow, 0, 0, finish, {}, running_};
+    if (finish)
+        next.cue = "Finished";
+    else if (!running_)
         next.cue = "Paused · Resume or press ↑";
     else if (s.phase == Phase::Bail)
         next.cue = "Bail · Remounting here";
@@ -266,15 +275,17 @@ void BmxDock::updateHud() {
         if (s.trick)
             next.cue = "One-hander · Let go before landing";
         else if (s.releaseWindow)
-            next.cue = "Release ← / → to stop the flip";
+            next.cue = s.angularVelocity > 0 ? "Release ← to land the backflip"
+                                            : "Release → to land the frontflip";
         else if (s.landingReady && s.vy < 0 && s.height < 1)
             next.cue = "Lined up · Release rotation arrows";
         else
             next.cue = "← backflip · → frontflip";
-    } else if (s.charge > 0) {
-        next.cue = "Hold to load · Release to pop";
     } else if (s.wheelie) {
-        next.cue = "Wheelie · Set the front wheel down to score";
+        const unsigned lean =
+            (keyboard_ | pointer_ | padKeys_) & (bit(Control::Left) | bit(Control::Right));
+        next.cue = s.pedaling && lean == bit(Control::Left) ? "Wheelie · Hold ← to flip"
+                                                          : "Wheelie · Release ← to lower the front tire";
     } else if (s.resultTime > 0 && s.landing != Landing::None && s.landing != Landing::Bail) {
         const bool clean = s.landing == Landing::Clean;
         if (s.flips)
@@ -283,36 +294,39 @@ void BmxDock::updateHud() {
             next.cue = clean ? "Clean frontflip" : "Sketchy frontflip";
         else if (s.trickTime >= .2f)
             next.cue = clean ? "Clean one-hander" : "Sketchy one-hander";
-        else if (s.popped)
-            next.cue = clean ? "Clean pop" : "Sketchy pop";
         else
             next.cue = clean ? "Clean landing" : "Sketchy landing";
         next.award = s.lastAward;
     } else
-        next.cue = "↑ pedal · Space pop · Shift trick";
+        next.cue = "↑ pedal · Hold ← to pull a backflip";
 
     if (hud_ == next)
         return;
     if (!hud_ || hud_->score != next.score || hud_->best != next.best || hud_->combo != next.combo ||
         hud_->flow != next.flow) {
-        std::string points = next.flow ? "Flow " : "Signal Ridge · ";
-        if (next.flow)
-            points += std::to_string(next.flow) + "/" + std::to_string(games::Bmx::maxFlow) + " · ";
-        points += std::to_string(next.score);
+        std::string points = std::to_string(next.score);
         if (next.combo > 1)
             points += " ×" + std::to_string(next.combo);
         if (next.flow)
+            points += " · Flow " + std::to_string(next.flow) + "/" + std::to_string(games::Bmx::maxFlow);
+        else
             points += " · Signal Ridge";
         if (next.best > next.score)
             points += " · Best " + std::to_string(next.best);
         score_->setText(points);
     }
-    if (!hud_ || hud_->running != next.running) {
-        toggle_->setText(next.running ? "Pause" : "Resume");
-        styleGameButton(*toggle_, skin, 11 * scale_, next.running ? GameGlyph::Pause : GameGlyph::Play);
+    if (!hud_ || hud_->running != next.running || hud_->finishTenths != next.finishTenths) {
+        toggle_->setText(finish ? "Done" : next.running ? "Pause" : "Resume");
+        toggle_->setEnabled(!finish);
+        styleGameButton(*toggle_, skin, 11 * scale_,
+                        finish ? GameGlyph::Trophy : next.running ? GameGlyph::Pause : GameGlyph::Play);
     }
-    if (!hud_ || hud_->cue != next.cue || hud_->award != next.award || hud_->pending != next.pending) {
-        if (next.award)
+    if (!hud_ || hud_->cue != next.cue || hud_->award != next.award || hud_->pending != next.pending ||
+        hud_->finishTenths != next.finishTenths) {
+        if (finish)
+            cue_->setText("Finished · " + std::to_string(finish / 10) + "." +
+                          std::to_string(finish % 10) + " s · Replay (R)");
+        else if (next.award)
             cue_->setText(std::string(next.cue) + " +" + std::to_string(next.award));
         else if (next.pending)
             cue_->setText(std::to_string(next.pending) + " pending · " + std::string(next.cue));

@@ -1,6 +1,8 @@
 #include "../src/games/bmx.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <numbers>
 #include <utility>
 
 namespace {
@@ -20,11 +22,12 @@ struct WheelClearance {
     double rear, front;
 };
 
-WheelClearance clearance(const BmxScene &s) {
+WheelClearance clearance(const Bmx &game) {
+    const auto &s = game.scene();
     const double dx = Bmx::wheelBase * .5 * std::cos(s.angle);
     const double dy = Bmx::wheelBase * .5 * std::sin(s.angle);
-    return {s.y - dy - Bmx::wheelRadius - Bmx::ground(s.x - dx).y,
-            s.y + dy - Bmx::wheelRadius - Bmx::ground(s.x + dx).y};
+    return {s.y - dy - game.wheelGround(s.x - dx).y,
+            s.y + dy - game.wheelGround(s.x + dx).y};
 }
 
 void pedalFromRestAndCoast() {
@@ -62,11 +65,11 @@ void pedalFromRestAndCoast() {
     game.set(Control::Pedal, true);
     tick(50);
     const float beforeBrake = s.speed;
-    assert(beforeBrake > 1 && Bmx::ground(s.x).slope == 0);
+    assert(beforeBrake > 1 && game.ground(s.x).slope == 0);
     game.set(Control::Brake, true);
     tick(120);
     const double brakeStop = s.x;
-    assert(s.speed == 0 && !s.pedaling && Bmx::ground(s.x).slope == 0);
+    assert(s.speed == 0 && !s.pedaling && game.ground(s.x).slope == 0);
     game.set(Control::Pedal, false);
     game.set(Control::Brake, false);
     tick(240);
@@ -78,8 +81,8 @@ void pedalFromRestAndCoast() {
 
 void groundWeightFollowsHeldArrows() {
     for (auto lean : {Control::Left, Control::Right}) {
-        const float sign = lean == Control::Left ? -1.f : 1.f;
-        const auto opposite = lean == Control::Left ? Control::Right : Control::Left;
+        const bool rear = lean == Control::Left;
+        const float sign = rear ? -1.f : 1.f;
         Bmx weightFirst, pedalFirst;
         const auto &a = weightFirst.scene(), &b = pedalFirst.scene();
         weightFirst.set(lean, true);
@@ -89,61 +92,57 @@ void groundWeightFollowsHeldArrows() {
         assert(a.x == 0 && a.speed == 0 && sign * a.weight > .9f);
         weightFirst.set(Control::Pedal, true);
         pedalFirst.set(Control::Pedal, true);
-        weightFirst.advance(.25);
         pedalFirst.advance(.25);
         pedalFirst.set(lean, true);
         for (auto *game : {&weightFirst, &pedalFirst}) {
-            game->advance(.2);
-            game->advance(.2);
+            until(*game, [&](const auto &pose) {
+                return pose.phase != Phase::Ride || -sign * pose.angle > (rear ? .1f : .06f);
+            });
             const auto &s = game->scene();
-            const auto tyres = clearance(s);
-            assert(s.phase == Phase::Ride && s.pedaling && s.vx > 0 && sign * s.weight > .9f);
-            if (sign < 0)
-                assert(s.angle > .3f && std::abs(tyres.rear) < .025 && tyres.front > .2);
+            const auto tyres = clearance(*game);
+            assert(s.phase == Phase::Ride && s.pedaling && s.vx > 0 && sign * s.weight > .55f);
+            if (rear)
+                assert(s.rearContact && !s.frontContact && std::abs(tyres.rear) < .025 &&
+                       tyres.front > .09);
             else
-                assert(s.angle < -.06f && std::abs(tyres.front) < .025 && tyres.rear > .05);
+                assert(s.frontContact && !s.rearContact && std::abs(tyres.front) < .025 &&
+                       tyres.rear > .05);
         }
 
         const auto coastX = a.x, pedalX = b.x;
         weightFirst.set(Control::Pedal, false);
         pedalFirst.set(lean, false);
-        weightFirst.advance(.2);
-        pedalFirst.advance(.2);
-        assert(a.x > coastX && a.vx > 0 && !a.pedaling && sign * a.weight > .9f);
-        assert(b.x > pedalX && b.pedaling && std::abs(b.weight) < .05f);
-
-        weightFirst.set(opposite, true);
-        weightFirst.advance(.2);
-        assert(std::abs(a.weight) < .05f && !a.pedaling);
-        weightFirst.set(lean, false);
-        weightFirst.advance(.2);
-        assert(-sign * a.weight > .9f && !a.pedaling);
+        weightFirst.advance(.18);
+        pedalFirst.advance(.18);
+        assert(a.phase == Phase::Ride && a.x > coastX && a.vx > 0 && !a.pedaling &&
+               sign * a.weight > .9f);
+        assert(b.phase == Phase::Ride && b.x > pedalX && b.pedaling && std::abs(b.weight) < .05f);
     }
 }
 
 void ordinaryTakeoffCarriesContactMotion() {
-    Bmx plain, loaded;
+    Bmx plain, cancelled;
     plain.set(Control::Pedal, true);
-    loaded.set(Control::Pedal, true);
-    loaded.set(Control::Pop, true);
-    const auto &s = plain.scene(), &armed = loaded.scene();
+    cancelled.set(Control::Pedal, true);
+    cancelled.set(Control::Left, true);
+    cancelled.set(Control::Right, true);
+    const auto &s = plain.scene(), &same = cancelled.scene();
     for (int i = 0; i < 720 && s.phase == Phase::Ride; ++i) {
         const double x = s.x, y = s.y;
         const float vx = s.vx, vy = s.vy, angle = s.angle, rate = s.angularVelocity;
         assert(s.rearContact || s.frontContact);
         plain.advance(step);
-        loaded.advance(step);
-        assert(s.phase == armed.phase && s.x == armed.x && s.y == armed.y &&
-               s.vx == armed.vx && s.vy == armed.vy && s.angle == armed.angle &&
-               s.angularVelocity == armed.angularVelocity);
+        cancelled.advance(step);
+        assert(s.phase == same.phase && s.x == same.x && s.y == same.y &&
+               s.vx == same.vx && s.vy == same.vy && s.angle == same.angle &&
+               s.angularVelocity == same.angularVelocity);
         if (s.phase == Phase::Air) {
             assert(s.x > x && s.x - x < .07 && std::abs(s.y - y) < .04);
             assert(std::hypot(s.vx - vx, s.vy - vy) < .14);
             assert(std::abs(s.angle - angle) < .016f && std::abs(s.angularVelocity - rate) < .1f);
         }
     }
-    assert(s.phase == Phase::Air && s.vx > 0 && s.vy > 0 && !s.popped && !armed.popped);
-    assert(!s.rearContact && !s.frontContact && armed.charge == 0);
+    assert(s.phase == Phase::Air && s.vx > 0 && s.vy > 0 && !s.rearContact && !s.frontContact);
     Bmx coast = plain;
     coast.set(Control::Pedal, false);
     const auto launch = coast.scene();
@@ -170,7 +169,7 @@ void slowRolloffStaysOnTheTires() {
     for (int i = 0; i < 4 * 240; ++i) {
         game.advance(step);
         assert(s.phase == Phase::Ride && (s.rearContact || s.frontContact) &&
-               s.score == 0 && !s.popped && !s.pedaling);
+               s.score == 0 && !s.pedaling);
         descended |= s.x > 12 && s.vy < -.1f;
     }
     assert(descended && s.x > 17 && s.vx > 0);
@@ -187,47 +186,164 @@ void rearLeanCarriesThroughTheRamp() {
     for (auto *game : {&rear, &front})
         until(*game, [](const auto &s) { return s.phase != Phase::Ride; });
     const auto &a = rear.scene(), &b = front.scene();
-    assert(a.phase == Phase::Air && b.phase == Phase::Air && !a.popped && !b.popped);
-    assert(a.weight < -.95f && a.angle > 1.05f && b.weight > .95f && b.angle < .6f);
-    assert(a.x > b.x && a.vx > 0 && b.vx > 0);
+    assert(a.phase == Phase::Air && b.phase == Phase::Air);
+    assert(a.weight < -.95f && b.weight > .95f && a.angle > b.angle + .4f);
+    assert(a.vx > 0 && b.vx > 0);
+    const auto rearLaunch = a, frontLaunch = b;
     for (auto *game : {&rear, &front})
-        game->advance(.08);
+        for (int i = 0; i < 19; ++i)
+            game->advance(step);
     assert(a.phase == Phase::Air && b.phase == Phase::Air && !a.releaseWindow && !b.releaseWindow);
-    assert(a.angularVelocity > 0 && a.angularVelocity < 3.5f &&
-           std::abs(b.angularVelocity) < 1.f);
+    assert(a.angularVelocity > rearLaunch.angularVelocity + .9f &&
+           b.angularVelocity < frontLaunch.angularVelocity - .9f);
 }
 
-void quickFlatPopRequiresContact() {
+void shortFlatPullStaysSupported() {
     Bmx game;
-    game.set(Control::Pedal, true);
-    until(game, [](const auto &s) { return s.elapsed >= .4f; });
-    game.set(Control::Pop, true);
-    game.advance(.05);
-    game.set(Control::Pop, true);
     const auto &s = game.scene();
-    assert(s.phase == Phase::Ride && s.frontContact && s.rearContact && s.charge > 0 && s.x < 3);
-    const auto x = s.x;
-    const auto vx = s.vx;
+    game.set(Control::Pedal, true);
+    game.advance(.25);
+    game.set(Control::Left, true);
+    game.advance(.075);
+    assert(s.phase == Phase::Ride && s.rearContact && s.pedaling);
+    game.set(Control::Left, false);
     game.set(Control::Pedal, false);
-    game.set(Control::Pop, false);
-    until(game, [](const auto &pose) { return pose.phase == Phase::Air; });
-    assert(s.popped && !s.rearContact && !s.frontContact && s.charge == 0);
-    assert(s.vy > 1.4f && std::abs(s.vx - vx) < .06f && s.x - x < .09);
-    Bmx ballistic = game;
-    game.set(Control::Pop, true);
-    game.advance(.075);
-    ballistic.advance(.075);
-    assert(s.phase == Phase::Air && s.tucked && s.charge == 0);
-    game.set(Control::Pop, false);
-    game.set(Control::Pop, false);
-    game.advance(.075);
-    ballistic.advance(.075);
-    const auto &comparison = ballistic.scene();
-    assert(s.phase == Phase::Air && !s.tucked && s.charge == 0 &&
-           s.vx == comparison.vx && s.vy == comparison.vy &&
-           s.x == comparison.x && s.y == comparison.y);
-    until(game, [](const auto &pose) { return pose.phase != Phase::Air; });
-    assert(s.landing == Landing::Clean && s.score == 80 && s.flow == 1);
+    for (int i = 0; i < 80; ++i) {
+        game.advance(step);
+        assert(s.phase == Phase::Ride && (s.rearContact || s.frontContact) &&
+               !s.flips && !s.lastAward && game.ground(s.x + Bmx::wheelBase * .5).y == 0);
+    }
+}
+
+void flatBackflip(double frame, float leanAt, float reaction, bool coastInAir = false) {
+    constexpr float tau = 2 * std::numbers::pi_v<float>;
+    Bmx game;
+    const auto flat = [&](const auto &s) {
+        const double dx = Bmx::wheelBase * .5 * std::cos(s.angle);
+        return game.ground(s.x - dx).y == 0 && game.ground(s.x + dx).y == 0;
+    };
+    const auto &s = game.scene();
+    game.set(Control::Pedal, true);
+    until(game, [&](const auto &pose) { return pose.elapsed >= leanAt; }, frame);
+    assert(flat(s) && s.phase == Phase::Ride && s.rearContact && s.frontContact &&
+           (leanAt == 0 ? s.speed == 0 : s.pedaling && s.speed > .5f));
+    game.set(Control::Left, true);
+    bool liftedFront = false;
+    BmxScene supported;
+    until(game, [&](const auto &pose) {
+        if (pose.phase == Phase::Ride) {
+            assert(flat(pose) && pose.rearContact && (pose.elapsed == 0 || pose.pedaling));
+            liftedFront |= !pose.frontContact;
+            supported = pose;
+        }
+        return pose.phase != Phase::Ride;
+    });
+    assert(flat(s) && liftedFront && s.phase == Phase::Air && !s.rearContact && !s.frontContact &&
+           s.pedaling && s.vy > 2 && s.vx > 2 && s.angle > supported.angle &&
+           std::hypot(s.vx - supported.vx, s.vy - supported.vy) < .16 &&
+           std::abs(s.angularVelocity - supported.angularVelocity) < .4f);
+    if (coastInAir)
+        game.set(Control::Pedal, false);
+
+    Bmx shortTurn = game;
+    const auto &shortPose = shortTurn.scene();
+    until(shortTurn, [](const auto &pose) { return pose.angle > 1.8f; }, frame);
+    assert(shortPose.phase == Phase::Air && !shortPose.releaseWindow);
+    shortTurn.set(Control::Left, false);
+    until(shortTurn, [](const auto &pose) { return pose.phase != Phase::Air; }, frame);
+    assert(!shortPose.flips && shortPose.score < 490);
+
+    bool inverted = false;
+    float highest = s.angle;
+    const auto sample = [&](const auto &pose) {
+        assert(flat(pose));
+        if (pose.phase == Phase::Air) {
+            assert(!pose.score && !pose.rearContact && !pose.frontContact);
+            if (pose.angle < tau - .18f)
+                assert(!pose.flips);
+            inverted |= pose.angle >= 3 && pose.angle <= 3.4f && pose.height > .75f;
+            highest = std::max(highest, pose.angle);
+        }
+    };
+    until(game, [&](const auto &pose) {
+        sample(pose);
+        return pose.phase != Phase::Air || pose.releaseWindow;
+    }, frame);
+    assert(inverted && s.phase == Phase::Air && s.releaseWindow && s.angularVelocity > 0);
+    if (frame == step) {
+        for (const int heldSteps : {0, 12, 24}) {
+            Bmx atCue = game;
+            const auto &land = atCue.scene();
+            for (int i = 0; i < heldSteps; ++i)
+                atCue.advance(step);
+            assert(land.phase == Phase::Air);
+            atCue.set(Control::Left, false);
+            until(atCue, [](const auto &pose) { return pose.phase != Phase::Air; });
+            assert(flat(land) && land.phase == Phase::Ride && land.landing == Landing::Clean &&
+                   land.flips == 1 && land.lastAward == 490);
+        }
+    }
+    const float releaseCueTime = s.airTime;
+    until(game, [&](const auto &pose) {
+        sample(pose);
+        return pose.phase != Phase::Air || pose.airTime >= releaseCueTime + reaction;
+    }, frame);
+    assert(s.phase == Phase::Air);
+    game.set(Control::Left, false);
+    until(game, [&](const auto &pose) {
+        sample(pose);
+        return pose.phase != Phase::Air;
+    }, frame);
+    assert(highest > tau - .18f && s.phase == Phase::Ride && s.landing == Landing::Clean &&
+           s.flips == 1 && !s.frontFlips && s.lastAward == 490 && s.score == 490);
+}
+
+void flatBackflipAfterFirstRamp() {
+    constexpr double frame = 1. / 60;
+    Bmx game;
+    const auto &s = game.scene();
+    game.set(Control::Pedal, true);
+    until(game, [](const auto &pose) { return pose.phase == Phase::Air; }, frame);
+    until(game, [](const auto &pose) { return pose.phase != Phase::Air; }, frame);
+    assert(s.landing == Landing::Clean && s.score == 40);
+
+    game.set(Control::Brake, true);
+    for (int i = 0; i < 28; ++i)
+        game.advance(frame);
+    game.set(Control::Brake, false);
+    game.set(Control::Left, true);
+    until(game, [](const auto &pose) { return pose.phase != Phase::Ride; }, frame);
+    assert(s.phase == Phase::Air && s.x > 29 && s.vx > 3 && s.pedaling &&
+           game.ground(s.x - Bmx::wheelBase * .5).y == 0);
+    until(game, [](const auto &pose) { return pose.phase != Phase::Air || pose.releaseWindow; }, frame);
+    assert(s.releaseWindow && s.score == 40);
+    for (int i = 0; i < 6; ++i)
+        game.advance(frame);
+    game.set(Control::Left, false);
+    until(game, [](const auto &pose) { return pose.phase != Phase::Air; }, frame);
+    assert(s.phase == Phase::Ride && s.landing == Landing::Clean && s.flips == 1 &&
+           s.lastAward == 612 && s.score == 652 && s.combo == 2 &&
+           game.ground(s.x + Bmx::wheelBase * .5).y == 0);
+}
+
+void flatWheelieOverbalanceDoesNotLaunch() {
+    Bmx game;
+    const auto &s = game.scene();
+    game.set(Control::Pedal, true);
+    game.advance(.25);
+    game.set(Control::Pedal, false);
+    game.set(Control::Left, true);
+    float steepest = 0;
+    until(game, [&](const auto &pose) {
+        if (pose.phase == Phase::Ride) {
+            assert(game.ground(pose.x + Bmx::wheelBase / 2).y == 0 &&
+                   pose.rearContact && !pose.score);
+            steepest = std::max(steepest, pose.angle);
+        }
+        return pose.phase != Phase::Ride;
+    });
+    assert(steepest > 1.4f && s.phase == Phase::Bail && s.landing == Landing::Bail &&
+           !s.score);
 }
 
 void flowRewardsDoNotDriveTheBike() {
@@ -262,9 +378,14 @@ void airborneRotationAndSpeedAreSeparate() {
     until(coast, [](const auto &s) { return s.phase == Phase::Air; });
     coast.set(Control::Pedal, false);
     const auto launched = coast.scene();
-    Bmx left = coast, right = coast, pedal = coast, brake = coast, pedalLeft = coast, pedalRight = coast;
+    Bmx left = coast, right = coast, both = coast, pedal = coast, brake = coast, trickLeft = coast,
+        pedalLeft = coast, pedalRight = coast;
     left.set(Control::Left, true);
+    trickLeft.set(Control::Left, true);
+    trickLeft.set(Control::Trick, true);
     right.set(Control::Right, true);
+    both.set(Control::Right, true);
+    both.set(Control::Left, true);
     pedal.set(Control::Pedal, true);
     brake.set(Control::Brake, true);
     brake.set(Control::Pedal, true);
@@ -273,16 +394,26 @@ void airborneRotationAndSpeedAreSeparate() {
     pedalRight.set(Control::Right, true);
     pedalRight.set(Control::Pedal, true);
     for (int i = 0; i < 48; ++i)
-        for (auto *game : {&coast, &left, &right, &pedal, &brake, &pedalLeft, &pedalRight})
+        for (auto *game :
+             {&coast, &left, &right, &both, &pedal, &brake, &trickLeft, &pedalLeft, &pedalRight})
             game->advance(step);
     const auto &neutral = coast.scene(), &ccw = left.scene(), &cw = right.scene(),
-               &faster = pedal.scene(), &slower = brake.scene();
+               &cancelled = both.scene(), &faster = pedal.scene(), &slower = brake.scene();
+    assert(cancelled.phase == Phase::Air && cancelled.weight == neutral.weight &&
+           cancelled.angle == neutral.angle && cancelled.angularVelocity == neutral.angularVelocity &&
+           cancelled.x == neutral.x && cancelled.y == neutral.y);
+    both.set(Control::Right, false);
+    both.advance(.08);
+    assert(cancelled.angularVelocity > neutral.angularVelocity + 1);
     for (const auto *s : {&ccw, &cw, &faster, &slower}) {
         assert(s->phase == Phase::Air && s->y == neutral.y && s->vy == neutral.vy);
         assert(s->vx >= 0);
     }
     assert(ccw.angle > neutral.angle + .2f && ccw.angularVelocity > 0);
     assert(cw.angle < neutral.angle - .2f && cw.angularVelocity < 0);
+    const auto &oneHand = trickLeft.scene();
+    assert(oneHand.phase == Phase::Air && oneHand.trick &&
+           oneHand.x == ccw.x && oneHand.y == ccw.y && oneHand.angle == ccw.angle);
     for (const auto &[spun, powered] :
          {std::pair{&ccw, &pedalLeft.scene()}, std::pair{&cw, &pedalRight.scene()}}) {
         assert(powered->phase == Phase::Air && powered->angle == spun->angle &&
@@ -340,7 +471,7 @@ void rideFlip(bool forward, double frame, FlipStart start, float reaction) {
     game.set(lean, true);
     if (start == FlipStart::Crest)
         until(game, [](const auto &pose) { return pose.phase != Phase::Ride; }, frame);
-    assert(s.phase == Phase::Air && !s.popped);
+    assert(s.phase == Phase::Air);
     const float onset = s.airTime;
     until(game, [&](const auto &pose) { return pose.airTime >= onset + .1f; }, frame);
     assert(s.phase == Phase::Air && s.pedaling && (forward ? s.angularVelocity < -2 : s.angularVelocity > 2));
@@ -364,19 +495,246 @@ void wheelieAwardsOnContact() {
     Bmx manual;
     const auto &s = manual.scene();
     manual.set(Control::Pedal, true);
-    until(manual, [](const auto &pose) { return pose.speed > 3; });
+    manual.advance(.25);
+    manual.set(Control::Pedal, false);
     manual.set(Control::Left, true);
-    until(manual, [](const auto &pose) { return pose.wheelie && pose.angle > .3f; });
-    const auto tyres = clearance(s);
-    assert(s.phase == Phase::Ride && std::abs(tyres.rear) < .02 && tyres.front > .2);
-    for (int i = 0; i < 72; ++i) {
-        assert(s.phase == Phase::Ride && s.wheelie && s.score == 0);
+    for (int i = 0; i < 120; ++i) {
+        assert(s.phase == Phase::Ride && s.rearContact && s.score == 0);
         manual.advance(step);
     }
+    const auto tyres = clearance(manual);
+    assert(s.phase == Phase::Ride && s.wheelie && s.angle > .3f &&
+           std::abs(tyres.rear) < .02 && tyres.front > .2);
     manual.set(Control::Left, false);
-    until(manual, [](const auto &pose) { return !pose.wheelie; });
-    assert(s.phase == Phase::Ride && !s.wheelie && s.wheeliePoints > 0 && s.score > 0);
-    assert(std::abs(clearance(s).front) < .035);
+    until(manual, [](const auto &pose) { return pose.frontContact || pose.phase != Phase::Ride; });
+    assert(s.phase == Phase::Ride && s.frontContact && !s.wheelie && s.wheeliePoints > 0 && s.score > 0);
+    assert(std::abs(clearance(manual).front) < .035);
+}
+
+void reachAir(Bmx &game) {
+    game.set(Control::Pedal, true);
+    until(game, [](const auto &pose) { return pose.phase == Phase::Air; });
+}
+
+void leanDuringAir(Bmx &game, int ticks) {
+    for (int i = 0; i < 48; ++i)
+        game.advance(step);
+    game.set(Control::Left, true);
+    for (int i = 0; i < ticks; ++i)
+        game.advance(step);
+    assert(game.scene().phase == Phase::Air);
+    game.set(Control::Left, false);
+}
+
+void assertRearLanding(Bmx &game, bool flat) {
+    const auto &s = game.scene();
+    const auto score = s.score;
+    BmxScene airborne;
+    until(game, [&](const auto &pose) {
+        if (pose.phase != Phase::Air)
+            return true;
+        airborne = pose;
+        return false;
+    });
+    const auto tyres = clearance(game);
+    const auto surface = game.wheelGround(s.x - Bmx::wheelBase * .5 * std::cos(s.angle));
+    const double pitch = s.angle - std::atan(surface.slope);
+    const double norm = std::hypot(1., surface.slope);
+    const double normal = (s.vy - s.vx * surface.slope) / norm -
+                          Bmx::wheelBase * .5 * std::cos(pitch) * s.angularVelocity;
+    assert(flat ? surface.slope == 0 : surface.slope < -.015);
+    assert(s.phase == Phase::Ride && s.rearContact && !s.frontContact && s.wheelie &&
+           s.vx > 2 && s.angularVelocity < -.65f && pitch > .69 &&
+           std::abs(tyres.rear) < .005 && tyres.front > .5 && std::abs(normal) < .012);
+    assert(s.x > airborne.x && s.x - airborne.x < .075 && std::abs(s.y - airborne.y) < .04 &&
+           std::abs(s.angle - airborne.angle) < .03 && s.vx > airborne.vx * .6f);
+    assert(s.landing == Landing::Sketchy && s.lastAward > 0 && s.score == score + s.lastAward);
+    const auto award = s.score;
+    const double x = s.x;
+    until(game, [&](const auto &pose) {
+        assert(pose.phase == Phase::Ride && pose.x >= x && pose.score == award &&
+               (pose.rearContact || pose.frontContact));
+        return pose.frontContact;
+    });
+    assert(std::abs(clearance(game).front) < .005 && s.x > x + .4);
+    for (int i = 0; i < 36; ++i) {
+        game.advance(step);
+        assert(s.phase == Phase::Ride && s.score == award);
+    }
+}
+
+void rearFirstImpactCarriesSupportedMotion() {
+    Bmx ramp;
+    reachAir(ramp);
+    leanDuringAir(ramp, 30);
+    assertRearLanding(ramp, false);
+
+    const auto pullAndTrim = [](Bmx &game, int trim) {
+        game.set(Control::Pedal, true);
+        game.set(Control::Left, true);
+        until(game, [](const auto &pose) { return pose.phase != Phase::Ride; });
+        assert(game.scene().phase == Phase::Air);
+        game.set(Control::Left, false);
+        game.set(Control::Right, true);
+        for (int i = 0; i < trim; ++i)
+            game.advance(step);
+        game.set(Control::Right, false);
+        assert(game.scene().phase == Phase::Air);
+    };
+
+    Bmx flat;
+    flat.set(Control::Pedal, true);
+    for (int i = 0; i < 36; ++i)
+        flat.advance(step);
+    pullAndTrim(flat, 100);
+    assertRearLanding(flat, true);
+
+    Bmx dish;
+    reachAir(dish);
+    until(dish, [](const auto &pose) { return pose.phase != Phase::Air; });
+    dish.set(Control::Brake, true);
+    for (int i = 0; i < 106; ++i)
+        dish.advance(step);
+    dish.clearInput();
+    until(dish, [](const auto &pose) { return pose.x >= 36; });
+    pullAndTrim(dish, 96);
+    assertRearLanding(dish, false);
+    assert(dish.ground(dish.scene().x).y < 0);
+}
+
+void unrecoverableRearImpactsBail() {
+    Bmx steep, fast;
+    reachAir(steep);
+    leanDuringAir(steep, 50);
+    until(steep, [](const auto &pose) { return pose.phase != Phase::Air; });
+    assert(steep.scene().phase == Phase::Bail && !steep.scene().score && !steep.scene().lastAward);
+
+    reachAir(fast);
+    until(fast, [](const auto &pose) { return pose.airTime >= 1.15; });
+    fast.set(Control::Left, true);
+    float rate = 0;
+    until(fast, [&](const auto &pose) {
+        if (pose.phase != Phase::Air)
+            return true;
+        rate = pose.angularVelocity;
+        return false;
+    });
+    assert(rate > 4.5f && fast.scene().phase == Phase::Bail && !fast.scene().score && !fast.scene().lastAward);
+}
+
+void courseContoursRemainTireSafe() {
+    double deepest = 0, highest = 0, steepest = 0;
+    for (double x = -2.02; x <= Bmx::finishX + 5; x += .075) {
+        const auto s = Bmx::ground(x), wheel = Bmx::wheelGround(x);
+        const double norm = std::hypot(1., wheel.slope);
+        const auto dirt = Bmx::ground(x + Bmx::wheelRadius * wheel.slope / norm);
+        assert(std::abs(wheel.y - dirt.y - Bmx::wheelRadius / norm) < .00002 &&
+               std::abs(wheel.slope - dirt.slope) < .00002);
+        const auto before = Bmx::ground(x - .00005), after = Bmx::ground(x + .00005);
+        assert(std::abs((after.y - before.y) / .0001 - s.slope) < .0002 &&
+               std::abs(after.slope - before.slope) < .001);
+        assert(std::abs(s.slope) <= 1.01 && std::abs(s.y) < 4.3);
+        deepest = std::min(deepest, s.y);
+        highest = std::max(highest, s.y);
+        steepest = std::max(steepest, s.slope);
+    }
+    assert(deepest < -3 && highest > 3.4 && steepest > .9);
+    for (double x = Bmx::finishX - 18; x < Bmx::finishX + 5; x += .25)
+        assert(Bmx::ground(x).y == 0 && Bmx::ground(x).slope == 0);
+}
+
+BmxScene pedalThroughCourse(double frame) {
+    Bmx game;
+    const auto &s = game.scene();
+    game.set(Control::Pedal, true);
+    unsigned jumps = 0, early = 0, clean = 0;
+    double launch = 0;
+    float peak = 0;
+    for (int i = 0; i * frame < 60 && s.phase != Phase::Finished; ++i) {
+        const auto before = s;
+        assert(s.x < Bmx::finishX);
+        game.advance(frame);
+        assert(s.phase != Phase::Bail && s.x >= before.x);
+        if (frame == step) {
+            const auto tires = clearance(game);
+            assert(std::min(tires.rear, tires.front) > -.035 && s.x - before.x < .075);
+        }
+        if (s.phase == Phase::Air) {
+            if (before.phase != Phase::Air) {
+                launch = s.x;
+                peak = 0;
+                if (frame == step)
+                    assert(std::hypot(s.vx - before.vx, s.vy - before.vy) < .13 &&
+                           std::abs(s.angle - before.angle) < .025);
+            }
+            peak = std::max(peak, s.height);
+        } else if (before.phase == Phase::Air) {
+            assert(before.airTime > .25f && s.x - launch > 2);
+            if (peak > 1 && launch > 28) {
+                assert(before.airTime > .75f && s.x - launch > 9);
+                ++jumps;
+                early += launch < 130;
+                clean += s.landing == Landing::Clean;
+            }
+        }
+    }
+    assert(s.phase == Phase::Finished && s.x == Bmx::finishX && s.elapsed > 38 && s.elapsed < 58 &&
+           s.rearContact && s.frontContact && jumps >= 8 && early >= 2 && clean >= 2 && s.score > 0);
+    const auto finish = s;
+    game.set(Control::Pedal, true);
+    game.set(Control::Left, true);
+    assert(!game.advance(.25) && s.elapsed == finish.elapsed && s.x == finish.x &&
+           s.score == finish.score && !s.pedaling);
+    game.reset();
+    assert(s.phase == Phase::Ride && !s.elapsed && !s.x && !s.score && s.best == finish.score);
+    return finish;
+}
+
+void steepKickerRestartsFromTheTires() {
+    Bmx game;
+    const auto &s = game.scene();
+    game.set(Control::Pedal, true);
+    for (int i = 0; s.x <= 64 && i < 9 * 240; ++i)
+        game.advance(step);
+    assert(s.x > 64);
+    game.set(Control::Brake, true);
+    until(game, [](const auto &pose) { return pose.speed == 0; });
+    game.set(Control::Brake, false);
+    until(game, [](const auto &pose) { return pose.x > 73; });
+    game.set(Control::Brake, true);
+    until(game, [](const auto &pose) { return pose.speed == 0; });
+    assert(s.phase == Phase::Ride && s.rearContact && Bmx::ground(s.x).slope > .78);
+    game.set(Control::Brake, false);
+    until(game, [](const auto &pose) { return pose.x >= 74.9; });
+    assert(s.phase == Phase::Ride && s.vx > 1 && s.vx < 2.2);
+    game.set(Control::Pedal, false);
+    until(game, [&](const auto &pose) {
+        assert(pose.phase == Phase::Ride && (pose.rearContact || pose.frontContact));
+        return pose.x > 77;
+    });
+    assert(s.vx > 1 && !s.pedaling);
+}
+
+void finishesWhileAirborneWithoutBanking() {
+    Bmx game;
+    const auto &s = game.scene();
+    game.set(Control::Pedal, true);
+    for (int i = 0; s.x <= 507 && i < 58 * 240; ++i)
+        game.advance(step);
+    assert(s.phase == Phase::Ride && s.x > 507);
+    game.set(Control::Brake, true);
+    until(game, [](const auto &pose) { return pose.speed < 3; });
+    game.clearInput();
+    until(game, [](const auto &pose) { return pose.x > 515; });
+    game.set(Control::Pedal, true);
+    game.set(Control::Left, true);
+    until(game, [](const auto &pose) { return pose.phase != Phase::Ride; });
+    assert(s.phase == Phase::Air && s.x < Bmx::finishX);
+    const auto score = s.score;
+    until(game, [](const auto &pose) { return pose.phase != Phase::Air; });
+    assert(s.phase == Phase::Finished && s.x == Bmx::finishX && s.height > .5f &&
+           !s.rearContact && !s.frontContact && s.score == score && !s.pending);
+    assert(!game.advance(.25));
 }
 
 void bailDoesNotBankOrTeleport() {
@@ -397,23 +755,35 @@ void bailDoesNotBankOrTeleport() {
     }
     assert(s.phase == Phase::Ride && s.x - crashX < 1 && s.score == 0);
     const double remountX = s.x;
-    assert(Bmx::ground(remountX).slope < 0);
+    assert(game.ground(remountX).slope < 0);
     for (int i = 0; i < 720; ++i)
         game.advance(step);
     assert(s.phase == Phase::Ride && s.x == remountX && s.speed == 0);
     game.set(Control::Pedal, true);
-    until(game, [](const auto &pose) { return pose.checkpoint >= Bmx::sectionLength; });
-    assert(s.x >= s.checkpoint && s.x - s.checkpoint < 1);
+    until(game, [&](const auto &pose) { return pose.x > remountX + 6; });
+    assert(s.phase == Phase::Ride && s.pedaling && s.speed > 1);
 }
 } // namespace
 
 int main() {
+    courseContoursRemainTireSafe();
+    const auto fine = pedalThroughCourse(step), coarse = pedalThroughCourse(1. / 60);
+    assert(std::abs(fine.elapsed - coarse.elapsed) < .05f && fine.score == coarse.score);
+    steepKickerRestartsFromTheTires();
+    finishesWhileAirborneWithoutBanking();
+    rearFirstImpactCarriesSupportedMotion();
+    unrecoverableRearImpactsBail();
     pedalFromRestAndCoast();
     groundWeightFollowsHeldArrows();
     ordinaryTakeoffCarriesContactMotion();
     slowRolloffStaysOnTheTires();
     rearLeanCarriesThroughTheRamp();
-    quickFlatPopRequiresContact();
+    shortFlatPullStaysSupported();
+    flatBackflip(step, 0, .04f);
+    flatBackflip(1. / 60, .16f, .10f);
+    flatBackflip(1. / 60, .40f, .10f, true);
+    flatBackflipAfterFirstRamp();
+    flatWheelieOverbalanceDoesNotLaunch();
     flowRewardsDoNotDriveTheBike();
     airborneRotationAndSpeedAreSeparate();
     fixedStepCadence();

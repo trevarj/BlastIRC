@@ -15,6 +15,8 @@ namespace {
 using games::Bmx;
 using games::BmxPhase;
 
+constexpr int finishU = 1216, finishV = 602, finishWidth = 34, finishHeight = 42;
+
 constexpr char vertex[] = R"glsl(
 precision highp float;
 attribute vec4 Corner;
@@ -63,6 +65,22 @@ struct BmxGpu final : RenderExtension {
                 for (int c = 0; c < 3; ++c)
                     pixels[i + c] = (pixels[i + c] * alpha + 127) / 255;
         }
+        for (int y = 0; y < finishHeight; ++y)
+            for (int x = 0; x < finishWidth; ++x) {
+                std::array<unsigned char, 4> color{};
+                const int stripe = y - 3 - (x - 6) / 10;
+                if (x >= 4 && x <= 6 && y >= 1 && y <= 40)
+                    color = x == 4 ? std::array<unsigned char, 4>{242, 207, 142, 255}
+                                   : std::array<unsigned char, 4>{127, 79, 45, 255};
+                if (x >= 7 && x <= 31 && stripe >= 0 && stripe <= 16) {
+                    const bool contrasting = stripe == 0 || stripe == 16 || x == 31 ||
+                                             ((x - 7) / 4 + (stripe - 1) / 4) % 2;
+                    color = contrasting ? std::array<unsigned char, 4>{36, 36, 41, 255}
+                                        : std::array<unsigned char, 4>{253, 247, 224, 255};
+                }
+                std::copy(color.begin(), color.end(), pixels.begin() +
+                          4 * ((finishV + y) * 2048 + finishU + x));
+            }
         shader.create(vertex, fragment);
         transform = glGetUniformLocation(shader.id(), "Transform");
         surface = glGetUniformLocation(shader.id(), "Surface");
@@ -116,9 +134,9 @@ struct BmxGpu final : RenderExtension {
         };
         quad(corner(0, 0), corner(w, 0), corner(w, h), corner(0, h));
     }
-    void rider(float x, float y, float angle, float scale, int frame, float weight, float charge) {
+    void rider(float x, float y, float angle, float scale, int frame, float weight) {
         const float u = frame * 256.f;
-        if ((weight == 0 && charge == 0) || frame == 7) {
+        if (weight == 0 || frame == 7) {
             sprite(x, y, angle, scale, u, 768, 256, 256, 128, 182);
             return;
         }
@@ -139,7 +157,7 @@ struct BmxGpu final : RenderExtension {
         }();
         const float cosine = std::cos(angle) * scale, sine = std::sin(angle) * scale;
         const float reach = weight * Bmx::leanReach * 132;
-        const float drop = (std::max(0.f, weight) * Bmx::leanDrop + .14f * charge) * 132;
+        const float drop = std::max(0.f, weight) * Bmx::leanDrop * 132;
         const auto row = [&](auto &points, std::size_t j) {
             const float b = rows[j];
             for (std::size_t i = 0; i < columns.size(); ++i) {
@@ -187,8 +205,11 @@ void BmxPaint::draw(RenderBackend &backend, const CustomDrawContext &context) co
     const auto &s = game_->scene();
     const float w = context.width, h = context.height, top = h - dockHeight_;
     glUniform3f(gpu.bounds, w, h, context.opacity);
-    const float unit = std::min({dockHeight_ / 5.2f, w / 18.f, h / (float(s.y) + 2.4f)});
-    const float x = w * .5f, baseline = h - unit * .72f;
+    const double datum = .67 * Bmx::ground(s.x).y + .23 * Bmx::ground(s.x + 3.5).y +
+                         .10 * Bmx::ground(s.x - 2).y;
+    const float reach = std::max(2.4f, float(s.y - datum) + 2.4f);
+    const float unit = std::min({dockHeight_ / 5.2f, w / 18.f, h / reach});
+    const float x = w * .5f, baseline = h + unit * float(datum - 1.05);
     const double left = s.x - x / unit;
     const auto layer = [&](float start, float end, float rate) {
         const float u = reduced_ ? 0.f : float(std::fmod(s.x * rate, 2048.));
@@ -211,32 +232,39 @@ void BmxPaint::draw(RenderBackend &backend, const CustomDrawContext &context) co
         const float b = float(world - left) * unit;
         const auto point = Bmx::ground(world);
         const float by = baseline - float(point.y) * unit;
-        if (surface.slope > 0 && point.slope < 0)
+        if (surface.slope > 0 && point.slope <= 0 && surface.y > 1.1)
             gpu.sprite(a, ay, 0, unit / 96, 1100, 592, 80, 96, 11, 94);
-        gpu.quad({a, ay, u, 554}, {b, by, next, 554},
-                 {b, h, next, 554 + (h - by) * 55 / unit}, {a, h, u, 554 + (h - ay) * 55 / unit});
+        if (ay < h || by < h) {
+            const float bottomA = std::max(h, ay), bottomB = std::max(h, by);
+            const float texA = std::min(750.f, 554 + (bottomA - ay) * 55 / unit);
+            const float texB = std::min(750.f, 554 + (bottomB - by) * 55 / unit);
+            gpu.quad({a, ay, u, 554}, {b, by, next, 554},
+                     {b, bottomB, next, texB}, {a, bottomA, u, texA});
+        }
         a = b;
         ay = by;
         surface = point;
     }
 
+    const float flag = float(Bmx::finishX - left) * unit;
+    if (flag >= -2.f * unit && flag <= w + unit * .25f)
+        gpu.sprite(flag, baseline - float(Bmx::ground(Bmx::finishX).y) * unit, 0, unit / 16,
+                   finishU, finishV, finishWidth, finishHeight, 5, 40);
     const float y = baseline - float(s.y) * unit;
     const float dx = float(Bmx::wheelBase * .5) * unit * std::cos(s.angle);
     const float dy = float(Bmx::wheelBase * .5) * unit * std::sin(s.angle);
     if (!reduced_ && s.phase == BmxPhase::Ride && s.rearContact && s.speed > 5) {
-        const float burst = s.landing == games::BmxLanding::Clean && s.popped
-                                ? std::max(0.f, s.resultTime - .84f) * 1.8f : 0;
-        const float spray = unit / 120 * (1 + .13f * s.flow + burst + .16f * std::sin(s.elapsed * 18));
+        const float spray = unit / 120 * (1 + .13f * s.flow + .16f * std::sin(s.elapsed * 18));
         gpu.sprite(x - dx, y + dy + float(Bmx::wheelRadius) * unit, s.angle, spray,
                    1300, 593, 184, 74, 184, 66);
     }
     for (int sign : {-1, 1})
         gpu.sprite(x + sign * dx, y - sign * dy, -s.wheelAngle, unit / 300,
                    1824, 552, 192, 192, 96, 96);
-    const int frame = s.phase == BmxPhase::Bail ? 7 : s.trick ? 6 : s.tucked ? 5
+    const int frame = s.phase == BmxPhase::Bail ? 7 : s.trick ? 6
                       : s.pedaling && !reduced_ ? int(s.elapsed * 8) % 4 : 0;
     gpu.sprite(x, y, s.angle, unit / 132, frame == 7 ? 1656.f : 1496.f, 572, 160, 176, 80, 120);
-    gpu.rider(x, y, s.angle, unit / 132, frame, s.weight, s.charge);
+    gpu.rider(x, y, s.angle, unit / 132, frame, s.weight);
     gpu.flush();
 }
 } // namespace blast

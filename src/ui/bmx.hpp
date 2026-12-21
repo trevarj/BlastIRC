@@ -48,12 +48,12 @@ class BmxDock final : public Node {
     InputArea *field_;
     Label *score_, *cue_;
     Button *toggle_, *replay_, *close_;
-    std::array<Button *, 6> pads_;
+    std::array<Button *, 5> pads_;
     std::function<void()> compose_, requestFrame_;
     std::string buffer_;
     std::optional<double> previous_;
     struct Hud {
-        unsigned score, best, combo, flow, award, pending;
+        unsigned score, best, combo, flow, award, pending, finishTenths;
         std::string_view cue;
         bool running;
         bool operator==(const Hud &) const = default;

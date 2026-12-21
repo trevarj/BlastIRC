@@ -13234,7 +13234,7 @@ void runHalfpipeUiCheck() {
 
 namespace blast {
 struct BmxNativeTestAccess {
-    static const games::BmxScene &scene(const BmxDock &dock) { return dock.game_.scene(); }
+    static const games::Bmx &game(const BmxDock &dock) { return dock.game_; }
 };
 } // namespace blast
 
@@ -13306,7 +13306,8 @@ void runBmxUiCheck() {
     assertGameButtons(ui, *dock, dispatcher, renderer);
     assert(transcript->height() < historyHeight && pointerPoint(*composer) == composerPosition &&
            composer->value() == edgeDrafts[0]);
-    const auto &ride = BmxNativeTestAccess::scene(*dock);
+    const auto &game = BmxNativeTestAccess::game(*dock);
+    const auto &ride = game.scene();
     auto fieldKey = dock->field()->tabFocusKey();
     fieldKey.remove_suffix(std::string_view("field").size());
     const std::string prefix(fieldKey);
@@ -13325,12 +13326,25 @@ void runBmxUiCheck() {
     windowWidth = 510;
     frame();
     assert(dock->visible() && dock->width() < 370);
+    windowWidth -= std::max(0.f, dock->width() - 320.5f);
+    frame();
+    assert(dock->visible() && dock->width() >= 320 && dock->width() < 322);
+    assert(!areaWithKey(*dock, prefix + "new"));
+    pad("Pause", "pause");
+    pad("Replay", "replay");
+    pad("Close", "close");
+    const auto *scoreLabel = labelWithText(*dock, "0 · Signal Ridge");
+    assert(scoreLabel && visible(*scoreLabel));
+    const auto scoreInk = renderer.measureText(scoreLabel->text(), scoreLabel->fontSize(),
+                                              scoreLabel->font(), 0, 1, TextAlign::Start,
+                                              TextEllipsize::End, false);
+    assert(scoreInk.width <= scoreLabel->width() + 1);
     pad("↑ Pedal", "pad-0");
     pad("↓ Brake", "pad-1");
     pad("← ↶", "pad-2");
     pad("→ ↷", "pad-3");
-    auto *popPad = pad("Space Pop", "pad-4");
-    auto *trickPad = pad("Shift Trick", "pad-5");
+    auto *trickPad = pad("Shift Trick", "pad-4");
+    assert(!areaWithKey(*dock, prefix + "pad-5"));
     windowWidth = 1200;
     frame();
     const auto pressPad = [&](const InputArea &area, bool down) {
@@ -13373,16 +13387,17 @@ void runBmxUiCheck() {
         assert(ride.x == trailhead && ride.speed == 0);
     }
     rideKey(XKB_KEY_Up, KEY_UP, true);
-    tick(20);
+    tick(15);
     assert(ride.x > trailhead && ride.vx > 0 && ride.pedaling);
     const auto upright = ride.angle;
     rideKey(XKB_KEY_Left, KEY_LEFT, true);
-    tick(12);
-    assert(ride.weight < -.9f && ride.angle > upright + .15f && ride.pedaling);
+    tick(6);
+    assert(ride.phase == games::BmxPhase::Ride && ride.rearContact && !ride.frontContact &&
+           ride.weight < -.55f && ride.angle > upright + .06f && ride.pedaling);
     rideKey(XKB_KEY_Up, KEY_UP, true, true);
     rideKey(XKB_KEY_Left, KEY_LEFT, true, true);
-    tick(3);
-    assert(ride.weight < -.9f && ride.pedaling);
+    tick(1);
+    assert(ride.weight < -.65f && ride.pedaling);
     rideKey(XKB_KEY_Left, KEY_LEFT, false);
     tick(12);
     assert(std::abs(ride.weight) < .05f && ride.pedaling);
@@ -13414,18 +13429,14 @@ void runBmxUiCheck() {
     hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
     rideKey(XKB_KEY_Up, KEY_UP, true);
     tick(23);
-    pressPad(*trickPad, true);
-    pressPad(*trickPad, false);
-    assert(dispatcher.focusedArea() == trickPad && ride.pedaling &&
-           ride.phase == games::BmxPhase::Ride && ride.rearContact);
-    rideKey(XKB_KEY_space, KEY_SPACE, true);
-    tick(4);
-    rideKey(XKB_KEY_space, KEY_SPACE, true, true);
-    assert(ride.charge > 0 && ride.pedaling && !ride.trick &&
-           visibleLabelContaining(*dock, "Release to pop"));
-    rideKey(XKB_KEY_space, KEY_SPACE, false);
+    auto *replay = areaWithKey(*dock, prefix + "replay");
+    assert(replay);
+    dispatcher.setFocus(replay);
+    const auto beforeSpace = pose();
+    hostKey(ui, dispatcher, XKB_KEY_space, 0, ' ');
+    assert(pose() == beforeSpace && ride.pedaling && dispatcher.focusedArea() == replay);
     rideUntil([&] { return ride.phase == games::BmxPhase::Air; });
-    assert(ride.popped && ride.pedaling && !ride.rearContact && !ride.frontContact && ride.x < 5);
+    assert(ride.pedaling && !ride.rearContact && !ride.frontContact);
     rideKey(XKB_KEY_Shift_L, KEY_LEFTSHIFT, true);
     rideUntil([&] { return ride.trickTime > .21f; });
     assert(ride.trick && ride.pedaling && visibleLabelContaining(*dock, "One-hander"));
@@ -13462,7 +13473,7 @@ void runBmxUiCheck() {
     hostKey(ui, dispatcher, XKB_KEY_Left);
     type("!");
     tick(8);
-    assert(composer->value() == "Ridge cha!t" && pose() == frozen && ride.popped && dock->visible());
+    assert(composer->value() == "Ridge cha!t" && pose() == frozen && dock->visible());
     hostKey(ui, dispatcher, XKB_KEY_Return);
     frame();
     assert(std::ranges::any_of(model.actions, [](const auto &action) {
@@ -13479,13 +13490,8 @@ void runBmxUiCheck() {
            visibleLabelContaining(*dock, "Clean one-hander") && visibleLabelContaining(*dock, "Flow 1/"));
     hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
     rideKey(XKB_KEY_Up, KEY_UP, true);
-    tick(21);
-    pressPad(*popPad, true);
-    tick(20);
-    assert(ride.charge > .5f && ride.pedaling && dispatcher.focusedArea() == popPad);
-    pressPad(*popPad, false);
     rideUntil([&] { return ride.phase == games::BmxPhase::Air; });
-    assert(ride.popped && ride.pedaling);
+    assert(ride.pedaling);
     dispatcher.setFocus(trickPad);
     rideKey(XKB_KEY_Return, KEY_ENTER, true);
     tick(1);
@@ -13538,6 +13544,43 @@ void runBmxUiCheck() {
     assert(std::none_of(model.actions.begin() + actions, model.actions.end(), [](const auto &action) {
         return action.type == "command" || action.type == "send";
     }));
+
+    windowWidth = 510;
+    frame();
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    const auto *flatHint = labelWithText(*dock, "↑ pedal · Hold ← to pull a backflip");
+    assert(flatHint && visible(*flatHint));
+    const auto hintInk = renderer.measureText(flatHint->text(), flatHint->fontSize(),
+                                             flatHint->font(), 0, 1, TextAlign::Center,
+                                             TextEllipsize::End, false);
+    assert(hintInk.width <= flatHint->width() + 1);
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    tick(12);
+    rideKey(XKB_KEY_Left, KEY_LEFT, true);
+    rideUntil([&] { return ride.phase != games::BmxPhase::Ride || ride.wheelie; });
+    assert(ride.phase == games::BmxPhase::Ride && ride.rearContact && !ride.frontContact &&
+           ride.pedaling);
+    rideKey(XKB_KEY_Left, KEY_LEFT, true, true);
+    rideUntil([&] { return ride.phase != games::BmxPhase::Ride; });
+    assert(ride.phase == games::BmxPhase::Air && ride.pedaling &&
+           !ride.rearContact && !ride.frontContact);
+    rideUntil([&] { return ride.phase != games::BmxPhase::Air || ride.angle >= 3; });
+    assert(ride.phase == games::BmxPhase::Air && ride.angle < 3.5f && ride.score == 0 &&
+           ride.angularVelocity > 0 && ride.height > .75f);
+    rideUntil([&] { return ride.phase != games::BmxPhase::Air || ride.releaseWindow; });
+    assert(ride.releaseWindow && visibleLabelContaining(*dock, "Release ← to land the backflip"));
+    tick(6);
+    rideKey(XKB_KEY_Left, KEY_LEFT, false);
+    rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+    assert(ride.phase == games::BmxPhase::Ride && ride.landing == games::BmxLanding::Clean &&
+           ride.flips == 1 && ride.lastAward == 490 && ride.score == 490 &&
+           game.ground(ride.x + games::Bmx::wheelBase * .5).y == 0 &&
+           visibleLabelContaining(*dock, "Clean backflip +490"));
+    windowWidth = 1200;
+    frame();
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+
     const auto flip = [&](std::uint32_t sym, std::uint32_t physical, bool back, bool preLip) {
         rideKey(XKB_KEY_Up, KEY_UP, true);
         if (preLip)
@@ -13548,14 +13591,15 @@ void runBmxUiCheck() {
                ride.vx > 0 && ride.pedaling);
         rideKey(sym, physical, true);
         rideUntil([&] { return ride.phase != games::BmxPhase::Ride; });
-        assert(ride.phase == games::BmxPhase::Air && !ride.popped &&
+        assert(ride.phase == games::BmxPhase::Air &&
                visibleLabelContaining(*dock, "← backflip · → frontflip"));
         tick(6);
         rideKey(sym, physical, true, true);
         rideKey(XKB_KEY_Up, KEY_UP, true, true);
         assert(ride.pedaling && (back ? ride.angularVelocity > 2 : ride.angularVelocity < -2));
         rideUntil([&] { return ride.releaseWindow || ride.phase != games::BmxPhase::Air; });
-        assert(ride.releaseWindow && visibleLabelContaining(*dock, "Release ← / → to stop the flip"));
+        assert(ride.releaseWindow && visibleLabelContaining(
+                   *dock, back ? "Release ← to land the backflip" : "Release → to land the frontflip"));
         tick(8);
         rideKey(sym, physical, false);
         rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
@@ -13567,9 +13611,68 @@ void runBmxUiCheck() {
     hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
     flip(XKB_KEY_Right, KEY_RIGHT, false, true);
     hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    rideUntil([&] { return ride.phase == games::BmxPhase::Air; });
+    tick(12);
+    rideKey(XKB_KEY_Left, KEY_LEFT, true);
+    tick(8);
+    rideKey(XKB_KEY_Left, KEY_LEFT, false);
+    rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
+    assert(ride.phase == games::BmxPhase::Ride && ride.rearContact && !ride.frontContact &&
+           ride.wheelie && ride.angularVelocity < -.7f && ride.score > 0);
+    const auto rearAward = ride.score;
+    const auto rearX = ride.x;
+    rideUntil([&] { return ride.phase != games::BmxPhase::Ride || ride.frontContact; });
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+    assert(ride.phase == games::BmxPhase::Ride && ride.frontContact && ride.x > rearX &&
+           ride.score == rearAward);
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
     tick(24);
     assert(ride.x == trailhead && ride.speed == 0 && ride.score == 0 &&
            visibleLabelContaining(*dock, "↑ pedal"));
+
+    windowWidth = 510;
+    frame();
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    bool approachedFlag = false;
+    for (int i = 0; i < 240 && ride.phase != games::BmxPhase::Finished; ++i) {
+        model.now += .25;
+        frame();
+        if (ride.x > games::Bmx::finishX - 10 && ride.x < games::Bmx::finishX) {
+            assert(!visibleLabelContaining(*dock, "Finished"));
+            approachedFlag = true;
+        }
+    }
+    const auto *finished = visibleLabelContaining(*dock, "Finished · ");
+    assert(approachedFlag && ride.phase == games::BmxPhase::Finished &&
+           ride.x == games::Bmx::finishX && ride.score > 0 && finished &&
+           finished->text().ends_with(" s · Replay (R)"));
+    const auto finishInk = renderer.measureText(finished->text(), finished->fontSize(),
+                                               finished->font(), 0, 1, TextAlign::Center,
+                                               TextEllipsize::End, false);
+    const auto *done = labelWithText(*dock, "Done");
+    const auto *doneButton = done ? dynamic_cast<const Button *>(done->parent()) : nullptr;
+    assert(finishInk.width <= finished->width() + 1 && doneButton && !doneButton->enabled());
+    const auto completed = pose();
+    const auto banked = ride.score, best = ride.best;
+    tick(18);
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+    hostKey(ui, dispatcher, XKB_KEY_p, 0, 'p');
+    hostKey(ui, dispatcher, XKB_KEY_Up);
+    tick(12);
+    assert(pose() == completed && ride.score == banked && !ride.pedaling);
+    hostKey(ui, dispatcher, XKB_KEY_Escape);
+    type("finish note");
+    frame();
+    assert(composer->value() == "finish note" && pose() == completed &&
+           dispatcher.focusedArea() == composer->inputArea());
+    pressPad(*replay, true);
+    pressPad(*replay, false);
+    frame();
+    assert(ride.phase == games::BmxPhase::Ride && !ride.x && !ride.elapsed && !ride.score &&
+           ride.best == best && composer->value() == "finish note");
+    windowWidth = 1200;
+    frame();
 
     auto *close = areaWithKey(*dock, prefix + "close");
     assert(close);
@@ -13577,6 +13680,9 @@ void runBmxUiCheck() {
     frame();
     assert(!dock->visible() && dispatcher.focusedArea() == composer->inputArea() &&
            transcript->height() == historyHeight);
+    paletteCommand("bmx", "Signal Ridge");
+    assert(dock->visible() && ride.phase == games::BmxPhase::Ride && !ride.x &&
+           composer->value() == "finish note");
     dispatcher.setSceneRoot(nullptr);
 }
 

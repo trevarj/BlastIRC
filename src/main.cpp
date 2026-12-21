@@ -773,7 +773,7 @@ int run(int argc, char **argv, Restart &restart) {
                                          .modifiers = event.modifiers,
                                          .pressed = event.pressed,
                                          .preedit = event.preedit};
-            if (!ui.handleKey(key, event.key))
+            if (!ui.handleKey(key, event.key, event.repeat))
                 input.keyEvent(event.sym, event.utf32, event.modifiers, event.pressed,
                                event.preedit);
             if (event.pressed && !event.preedit && KeySymbol::isEnterOrSpace(event.sym) &&

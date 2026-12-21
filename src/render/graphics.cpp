@@ -354,16 +354,12 @@ void FurnaceArtNode::draw(RenderBackend &backend, const CustomDrawContext &conte
                 : sprite.art == ScrapInk                             ? rgba(.82f, .66f, 1.f, 1.f)
                 : sprite.art == ShieldInk                            ? rgba(.35f, .91f, .92f, 1.f)
                 : sprite.art == MeterTrack                           ? rgba(.09f, .10f, .13f, 1.f)
-                : sprite.art == ArrivalBadge ? themeForegroundColor("surface_container_high")
-                                             : themeForegroundColor("primary");
+                : themeForegroundColor("primary");
             style.fill = withAlpha(color, alpha);
-            if (sprite.art == MeterTrack || sprite.art == ArrivalBadge) {
-                style.radius = sprite.art == ArrivalBadge ? 4.f : 1.f;
+            if (sprite.art == MeterTrack) {
+                style.radius = 1.f;
                 style.borderWidth = 1;
-                style.border =
-                    withAlpha(sprite.art == ArrivalBadge ? rgba(1.f, .72f, .22f, 1.f)
-                                                         : themeForegroundColor("outline"),
-                              alpha);
+                style.border = withAlpha(rgba(.46f, .57f, .63f, 1.f), alpha);
             }
             backend.drawRect(context.surfaceWidth, context.surfaceHeight, b.width, b.height, style,
                              transform);

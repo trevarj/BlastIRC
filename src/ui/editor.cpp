@@ -1,4 +1,5 @@
 #include "editor.hpp"
+#include "doom.hpp"
 #include "../commands.hpp"
 #include "../irc/protocol.hpp"
 #include "../platform/clipboard.hpp"
@@ -916,14 +917,15 @@ void EditorStore::Impl::send(PaneState &pane, Draft &d, const Composer *composer
     const auto &b = model.buffers.at(pane.buffer);
     const bool command = text.front() == '/' && !text.starts_with("//");
     auto arguments = command ? std::string_view(text).substr(1) : std::string_view{};
-    const auto localGame = furnaceCommand(commandWord(arguments));
+    const auto localGame = localGameCommand(commandWord(arguments));
     if (!localGame.empty()) {
         if (arguments.find_first_not_of(" \t") != std::string_view::npos) {
             model.status = "Usage: /" + std::string(localGame);
             return;
         }
-        if (b.kind != "channel" || b.archived) {
-            model.status = "Open a channel to play";
+        if (localGame == "doom" ? !doomBufferEligible(b) : b.kind != "channel" || b.archived) {
+            model.status = localGame == "doom" ? "Open an IRC channel or direct message to play"
+                                                : "Open a channel to play";
             return;
         }
         this->command("/" + std::string(localGame) + "\n" + pane.buffer);
@@ -961,7 +963,8 @@ void EditorStore::Impl::send(PaneState &pane, Draft &d, const Composer *composer
     e.cursor = e.anchor = 0;
     e.mark = false;
     apply(pane.buffer, d, std::move(e), pane.id, {}, Change::Reset);
-    pane.reply.clear();
+    if (localGame != "halfpipe" && localGame != "bmx" && localGame != "doom")
+        pane.reply.clear();
     pane.focusComposer = true;
     if (localGame.empty())
         pane.following = true;
@@ -4557,15 +4560,16 @@ void EditorStore::sync() {
             return v->buffer == id && v->input->inputArea()->focused();
         });
         const auto &text = committed(d.state).value;
-        if (allowed && active && !text.empty() && s.model.now - d.edited < 1 &&
+        const bool chatDraft = !text.empty() && (!text.starts_with('/') || text.starts_with("//"));
+        if (allowed && active && chatDraft && s.model.now - d.edited < 1 &&
             s.model.now - d.lastTyping > 3) {
             s.model.actions.push_back({"typing", id, "active", {}});
             d.lastTyping = s.model.now;
             d.typingActive = true;
         }
-        if (d.typingActive && (!allowed || !active || text.empty() || s.model.now - d.edited > 6)) {
+        if (d.typingActive && (!allowed || !active || !chatDraft || s.model.now - d.edited > 6)) {
             if (allowed)
-                s.model.actions.push_back({"typing", id, text.empty() ? "done" : "paused", {}});
+                s.model.actions.push_back({"typing", id, chatDraft ? "paused" : "done", {}});
             d.typingActive = false;
         }
     }

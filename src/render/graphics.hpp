@@ -92,7 +92,6 @@ class FurnaceArtNode final : public CustomDrawNode {
         Heat,
         ArrivalScan,
         ArrivalSpark,
-        ArrivalBadge,
         MeterTrack,
         FuelInk,
         FuelLow,

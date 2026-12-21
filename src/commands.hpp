@@ -14,6 +14,10 @@ inline constexpr std::array commandCatalog{
     CommandInfo{"clear", "Clear this buffer", "", true},
     CommandInfo{"aquarium", "Aquarium Creator — aquarium and Glassfall sandbox", "", true},
     CommandInfo{"fuse-climb", "Play Fuse Climb locally in this channel", "", true},
+    CommandInfo{"fuse-jump", "Play Fuse Jump locally in this channel", "", true},
+    CommandInfo{"halfpipe", "Night Shift: ride the snowboard halfpipe", "", true},
+    CommandInfo{"bmx", "Signal Ridge: ride the BMX trail", "", true},
+    CommandInfo{"doom", "Doom: start a new game of Relay Below", "", true},
     CommandInfo{"breakout", "Blast Breakout — play Brick Breaker in this channel", "", true},
     CommandInfo{"messagestyle", "Change conversation display", "[default|bubbles|irc|stacked]",
                 true},
@@ -85,10 +89,16 @@ inline bool commandEqual(std::string_view a, std::string_view b) {
 inline std::string_view furnaceCommand(std::string_view command) {
     if (commandEqual(command, "glassfall"))
         return "aquarium";
-    for (std::string_view name : {"aquarium", "fuse-climb", "breakout"})
+    for (std::string_view name : {"aquarium", "fuse-climb", "fuse-jump", "breakout"})
         if (commandEqual(command, name))
             return name;
     return {};
+}
+inline std::string_view localGameCommand(std::string_view command) {
+    for (std::string_view name : {"halfpipe", "bmx", "doom"})
+        if (commandEqual(command, name))
+            return name;
+    return furnaceCommand(command);
 }
 enum class CommandArgument { None, Channel, Nick, Bouncer, Network };
 struct CommandCompletion {

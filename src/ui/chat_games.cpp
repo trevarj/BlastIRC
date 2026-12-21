@@ -7,12 +7,15 @@
 #include "../render/graphics.hpp"
 #include "../theme/theme.hpp"
 #include "foundry_avatar.hpp"
+#include "furnace_hud.hpp"
+#include "fuse_jump.hpp"
 #include "media_preview.hpp"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <core/files/resource_paths.h>
+#include <core/input/key_modifiers.h>
 #include <deque>
 #include <limits>
 #include <linux/input-event-codes.h>
@@ -47,11 +50,28 @@ std::string climbTime(double seconds, bool precise) {
         text += '.' + two(ticks % 100);
     return text;
 }
-using Simulation = std::variant<games::Aquarium, games::FuseClimb, games::Breakout>;
+using Simulation = std::variant<games::Aquarium, games::FuseClimb, games::Breakout, JumpCourse>;
 constexpr std::array breakoutNames{"Spark", "Core", "Ember"};
-constexpr std::array breakoutGlyphs{"bolt", "hexagon", "flame"};
+constexpr std::array breakoutGlyphs{GameGlyph::Spark, GameGlyph::Core, GameGlyph::Flame};
+GameSkin furnaceSkin(FurnaceGame game) {
+    switch (game) {
+    case FurnaceGame::Aquarium: return GameSkin::Aquarium;
+    case FurnaceGame::FuseClimb: return GameSkin::FuseClimb;
+    case FurnaceGame::Breakout: return GameSkin::Breakout;
+    case FurnaceGame::FuseJump: return GameSkin::FuseJump;
+    }
+    std::unreachable();
+}
 constexpr std::array breakoutHints{"Spark · fast and light (1)", "Core · heavy impact (2)",
                                    "Ember · ignites on contact (3)"};
+void furnaceButton(Button &button, GameSkin skin, float font, float ui, GameGlyph glyph,
+                   float v, float h) {
+    styleGameButton(button, skin, font * ui, glyph);
+    const bool withLabel = button.label() && button.label()->visible();
+    const bool withIcon = withLabel && glyph != GameGlyph::None;
+    button.setContentAlign(withIcon ? ButtonContentAlign::Start : ButtonContentAlign::Center);
+    button.setPadding(v * ui, h * ui, v * ui, (h + (withIcon ? 17 : 0)) * ui);
+}
 enum class TankTool {
     Pour,
     Drain,
@@ -333,6 +353,8 @@ Simulation gameSimulation(FurnaceGame mode, FurnaceSnapshot &scene,
         return Simulation(std::in_place_type<games::Breakout>, width, height, breakout);
     if (mode == FurnaceGame::Aquarium)
         return Simulation(std::in_place_type<games::Aquarium>, width, height, 1, 4, fixtures);
+    if (mode == FurnaceGame::FuseJump)
+        return Simulation(std::in_place_type<JumpCourse>, scene);
     placeWords(scene);
     return Simulation(std::in_place_type<games::FuseClimb>, width, height, scene.words, 1,
                       avatarTargets(scene), sceneSupports(scene));
@@ -385,6 +407,9 @@ struct Session {
         };
         if (checkedDensity == density)
             return true;
+        if (const auto *jump = std::get_if<JumpCourse>(&sim);
+            jump && scenery.rasterDensity != density && !jump->matches(renderer))
+            return false;
         if (!matches(scenery) ||
             !std::ranges::all_of(live, [&](const LiveRow &row) { return matches(row.scenery); }))
             return false;
@@ -571,8 +596,12 @@ void FurnaceSessions::validate(const Model &model) {
         impl_->display = model.settings.foolDisplay;
         impl_->mediaPolicy = media;
         impl_->cacheReset = model.cacheResetRevision;
-        clear();
-        return;
+        std::erase_if(impl_->entries, [](const auto &entry) {
+            if (entry->game == FurnaceGame::FuseJump)
+                return false;
+            entry->valid = false;
+            return true;
+        });
     }
     std::erase_if(impl_->entries, [&](const auto &entry) {
         const auto found = model.buffers.find(entry->buffer);
@@ -588,13 +617,13 @@ void FurnaceSessions::validate(const Model &model) {
         const auto mapping = network == model.networks.end()
                                  ? std::string_view("rfc1459")
                                  : std::string_view(network->second.caseMapping);
-        if (entry->mapping == mapping && entry->messages == buffer.messagesRevision &&
+        if (!policy && entry->mapping == mapping && entry->messages == buffer.messagesRevision &&
             entry->content == buffer.messagesContentRevision)
             return false;
         entry->mapping = mapping;
         entry->messages = buffer.messagesRevision;
         entry->content = buffer.messagesContentRevision;
-        entry->valid = std::ranges::all_of(entry->scenery.sources, [&](auto &source) {
+        const auto retained = [&](auto &source) {
             if (source.hint >= buffer.messages.size() ||
                 buffer.messages[source.hint].id != source.id) {
                 const auto pos = std::ranges::find(buffer.messages, source.id, &Message::id);
@@ -605,7 +634,17 @@ void FurnaceSessions::validate(const Model &model) {
             const auto &message = buffer.messages[source.hint];
             return furnaceMessageEligible(model, buffer, message) &&
                    source.revision == sourceRevision(message);
-        });
+        };
+        if (auto *jump = std::get_if<JumpCourse>(&entry->sim)) {
+            std::erase_if(entry->scenery.sources, [&](auto &source) {
+                if (retained(source))
+                    return false;
+                jump->forget(jumpMessageId(source.id));
+                return true;
+            });
+            return false;
+        }
+        entry->valid = std::ranges::all_of(entry->scenery.sources, retained);
         return !entry->valid;
     });
 }
@@ -613,11 +652,14 @@ void FurnaceSessions::validate(const Model &model) {
 struct FurnaceSurface::Impl {
     FurnaceSurface &node;
     std::function<void(bool)> leave;
-    Box *beam = nullptr, *cursor = nullptr;
+    Box *cursor = nullptr;
+    FurnaceHudBack *headerBack = nullptr, *footerBack = nullptr, *statusBack = nullptr;
+    FurnaceTip *tooltip = nullptr;
+    GameChrome *clockBack = nullptr, *receiptBack = nullptr, *resultBack = nullptr;
     Label *title = nullptr, *toolName = nullptr, *status = nullptr, *receipt = nullptr;
     Label *clock = nullptr, *clearTime = nullptr, *bestTime = nullptr, *medals = nullptr;
     InputArea *resultArea = nullptr;
-    Glyph *medalMark = nullptr;
+    GameChrome *medalMark = nullptr;
     Label *medalCount = nullptr;
     struct Recap {
         std::string time, best, earned;
@@ -626,6 +668,7 @@ struct FurnaceSurface::Impl {
     int clockSecond = -1;
     struct Meter {
         InputArea *area = nullptr;
+        GameChrome *back = nullptr;
         FurnaceArtNode *art = nullptr;
         int value = -1;
     };
@@ -637,6 +680,7 @@ struct FurnaceSurface::Impl {
     Node *sceneryPlates = nullptr, *scenery = nullptr, *hud = nullptr;
     AquariumNode *tankPaint = nullptr;
     BreakoutNode *breakoutPaint = nullptr;
+    FuseJumpView *jumpView = nullptr;
     FurnaceArtNode *art = nullptr;
     std::array<Button *, breakoutNames.size()> ballButtons{};
     Button *asteroidButton = nullptr;
@@ -676,7 +720,7 @@ struct FurnaceSurface::Impl {
     std::array<Button *, 5> pumpButtons{};
     std::optional<bool> frozenHud;
     std::array<bool, 2> tankKeysHeld{};
-    RectNode *probeCard = nullptr;
+    FurnaceHudBack *probeCard = nullptr;
     Label *probeDepth = nullptr, *probeCurrent = nullptr, *probeAnimal = nullptr,
           *probeAnimalStats = nullptr;
     struct ProbeReading {
@@ -708,7 +752,6 @@ struct FurnaceSurface::Impl {
     enum class CursorOwner { Pointer, Keyboard, Pad };
     CursorOwner cursorOwner = CursorOwner::Pointer;
     bool tankBrush = false, tankGrab = false, keyboardUse = false, showPumpControls = false;
-    std::array<int, tankPalette.size()> tankIconSize{};
     std::string_view tankHint;
     struct Ink {
         Node *holder = nullptr;
@@ -768,8 +811,6 @@ struct FurnaceSurface::Impl {
         const auto add = []<class T>(Node &host) {
             return static_cast<T *>(host.addChild(std::make_unique<T>()));
         };
-        beam = add.operator()<Box>(node);
-        beam->setHitTestVisible(false);
         field = add.operator()<InputArea>(node);
         field->setClipChildren(true);
         field->setFocusable(true);
@@ -799,6 +840,14 @@ struct FurnaceSurface::Impl {
                 } else if (std::exchange(mouseServe, false)) {
                     setBreakoutAim(next);
                     serveBreakout();
+                }
+            } else if (auto *course = jump()) {
+                if (event.pressed) {
+                    if (event.button == BTN_RIGHT)
+                        course->game.boost();
+                    else
+                        course->game.fire();
+                    jumpView->sync(quietMotion, showPadHints);
                 }
             } else {
                 mouseAim = next;
@@ -850,6 +899,8 @@ struct FurnaceSurface::Impl {
             if (breakout()) {
                 left = right = serveKey = resetKey = asteroidKey = mouseServe = false;
                 updateBreakoutHud();
+            } else if (jump()) {
+                left = right = fireKey = keyThrust = resetKey = false;
             }
             if (tankInput == TankInput::Keyboard) {
                 cancelTankInput();
@@ -889,14 +940,18 @@ struct FurnaceSurface::Impl {
         breakoutPaint = add.operator()<BreakoutNode>(*field);
         breakoutPaint->setHitTestVisible(false);
         breakoutPaint->setVisible(false);
+        jumpView = add.operator()<FuseJumpView>(*field);
+        jumpView->setHitTestVisible(false);
+        jumpView->setVisible(false);
         reclaimOutline = add.operator()<RectNode>(*field);
         reclaimOutline->setHitTestVisible(false);
         reclaimOutline->setVisible(false);
         cursor = add.operator()<Box>(*field);
         cursor->setHitTestVisible(false);
         cursor->setVisible(false);
-        probeCard = add.operator()<RectNode>(node);
-        probeCard->setHitTestVisible(false);
+        probeCard = static_cast<FurnaceHudBack *>(
+            node.addChild(std::make_unique<FurnaceHudBack>(GamePatch::Badge)));
+        probeCard->setSkin(GameSkin::Aquarium);
         probeCard->setVisible(false);
         probeDepth = add.operator()<Label>(*probeCard);
         probeCurrent = add.operator()<Label>(*probeCard);
@@ -910,6 +965,19 @@ struct FurnaceSurface::Impl {
         probeAnimalStats->setFontSize(10);
         hud = add.operator()<Node>(node);
         hud->setClipChildren(true);
+        const auto backplate = [](Node &host, GamePatch patch) {
+            return static_cast<FurnaceHudBack *>(host.addChild(std::make_unique<FurnaceHudBack>(patch)));
+        };
+        const auto chrome = [](Node &host, GamePatch patch, GameGlyph glyph = GameGlyph::None) {
+            auto art = std::make_unique<GameChrome>(GameSkin::FuseClimb, patch, glyph);
+            art->setHitTestVisible(false);
+            return static_cast<GameChrome *>(host.addChild(std::move(art)));
+        };
+        headerBack = backplate(*hud, GamePatch::Header);
+        headerBack->setSkin(GameSkin::Aquarium);
+        footerBack = backplate(*hud, GamePatch::Footer);
+        statusBack = backplate(*hud, GamePatch::Badge);
+        tooltip = static_cast<FurnaceTip *>(node.addChild(std::make_unique<FurnaceTip>(node)));
         title = add.operator()<Label>(*hud);
         toolName = add.operator()<Label>(*hud);
         status = add.operator()<Label>(*hud);
@@ -922,6 +990,7 @@ struct FurnaceSurface::Impl {
             area->setFocusOnPointerPress(false);
             area->setTabFocusKey(std::move(key));
             area->setTooltip(std::move(tooltip));
+            this->tooltip->watch(*area);
             return area;
         };
         constexpr std::array meterNames{"Fuel", "Scaffold scrap", "Shield"};
@@ -930,25 +999,26 @@ struct FurnaceSurface::Impl {
         for (std::size_t i = 0; i < meters.size(); ++i) {
             auto &meter = meters[i];
             meter.area = indicator(meterHints[i], std::string("blast-furnace:") + meterNames[i]);
+            meter.back = chrome(*meter.area, GamePatch::Badge);
             meter.art = add.operator()<FurnaceArtNode>(*meter.area);
             meter.art->setHitTestVisible(false);
         }
         receiptArea = indicator("New message", "blast-furnace:arrival");
+        receiptBack = chrome(*receiptArea, GamePatch::Badge);
         receiptArt = add.operator()<FurnaceArtNode>(*receiptArea);
         receiptArt->setHitTestVisible(false);
         receipt = add.operator()<Label>(*receiptArea);
+        clockBack = chrome(*hud, GamePatch::Badge);
         clock = add.operator()<Label>(*hud);
         resultArea = indicator("Fuse Climb result", "blast-furnace:result");
         resultArea->setFocusable(true);
         resultArea->setTabStop(true);
         resultArea->setVisible(false);
+        resultBack = chrome(*resultArea, GamePatch::Badge);
         clearTime = add.operator()<Label>(*resultArea);
         bestTime = add.operator()<Label>(*resultArea);
         medals = add.operator()<Label>(*resultArea);
-        medalMark = add.operator()<Glyph>(*resultArea);
-        medalMark->setHitTestVisible(false);
-        medalMark->setGlyph("trophy");
-        medalMark->setGlyphSize(12);
+        medalMark = chrome(*resultArea, GamePatch::Glyph, GameGlyph::Trophy);
         medalCount = add.operator()<Label>(*resultArea);
         for (auto *label :
              {title, toolName, status, receipt, clock, clearTime, bestTime, medals, medalCount}) {
@@ -964,6 +1034,7 @@ struct FurnaceSurface::Impl {
             item->setTabStop(true);
             item->inputArea()->setFocusOnPointerPress(false);
             item->setOnClick(std::move(action));
+            tooltip->watch(*item);
             return item;
         };
         back = button("Back to chat", [this] { node.pause(true); });
@@ -977,20 +1048,18 @@ struct FurnaceSurface::Impl {
         stepTank = button("Step", [this] { useTankAction(TankAction::Step); });
         stepTank->setPadding(1, 4);
         stepTank->setFontSize(11);
-        stepTank->setGlyph("player-skip-forward");
-        stepTank->setGlyphSize(13);
         stepTank->setTooltip("Advance the frozen tank by one tick (. or gamepad Back)");
         stepTank->inputArea()->setTabFocusKey("blast-aquarium:step");
         restart = button("Reset", [this] {
             if (breakout())
                 resetBreakout();
+            else if (jump())
+                resetJump();
             else
                 resetRun();
         });
         for (std::size_t i = 0; i < ballButtons.size(); ++i) {
             auto *item = button(breakoutNames[i], [this, i] { chooseBall(games::BallKind(i)); });
-            item->setGlyph(breakoutGlyphs[i]);
-            item->setGlyphSize(13);
             item->setPadding(1, 4);
             item->setFontSize(11);
             item->setTooltip(breakoutHints[i]);
@@ -998,7 +1067,6 @@ struct FurnaceSurface::Impl {
             ballButtons[i] = item;
         }
         asteroidButton = button("Asteroids", [this] { spawnBreakoutAsteroids(); });
-        asteroidButton->setGlyph("meteor");
         asteroidButton->setFontSize(11);
         asteroidButton->inputArea()->setTabFocusKey("blast-breakout:asteroids");
         for (std::size_t i = 0; i < tankCategories.size(); ++i) {
@@ -1012,8 +1080,8 @@ struct FurnaceSurface::Impl {
                                              tankCategories[i].name);
             categoryTabs[i] = tab;
         }
-        previousTools = button("‹", [this] { turnToolPage(false); });
-        nextTools = button("›", [this] { turnToolPage(true); });
+        previousTools = button("", [this] { turnToolPage(false); });
+        nextTools = button("", [this] { turnToolPage(true); });
         previousTools->setPadding(0);
         nextTools->setPadding(0);
         previousTools->setTooltip("Previous tools in this category");
@@ -1027,17 +1095,12 @@ struct FurnaceSurface::Impl {
         flowPage->setPadding(0);
         flowPage->inputArea()->setTabFocusKey("blast-aquarium:flow-page");
         constexpr std::array pumpKeys{"power", "reverse", "rate", "unlink", "filter"};
-        constexpr std::array pumpGlyphs{"player-play", "arrows-exchange", "", "link-off", "filter"};
         constexpr std::array pumpHints{"Start or pause the pump (P)", "Reverse current (V)",
                                        "Cycle pump rate (1–3, =)", "Unlink the pump (Delete)",
                                        "Filter dye through the pump (G or right stick click)"};
         for (std::size_t i = 0; i < pumpButtons.size(); ++i) {
             auto *item = button("", [this, i] { usePump(PumpAction(i)); });
             item->setPadding(0);
-            if (pumpGlyphs[i][0]) {
-                item->setGlyph(pumpGlyphs[i]);
-                item->setGlyphSize(15);
-            }
             item->setTooltip(pumpHints[i]);
             item->inputArea()->setTabFocusKey(std::string("blast-aquarium:pump-") + pumpKeys[i]);
             pumpButtons[i] = item;
@@ -1052,6 +1115,8 @@ struct FurnaceSurface::Impl {
                 hint += char('0' + (i - toolIndex(TankTool::Sand) + 1) % 10);
             }
             item->setTooltip(std::move(hint));
+            if (i < toolIndex(TankTool::Rock))
+                tooltip->watch(*item, GameSkin::Glassfall);
             item->inputArea()->setTabFocusKey(std::string("blast-aquarium:") + tool.name);
             auto *icon = add.operator()<Image>(*item);
             icon->setHitTestVisible(false);
@@ -1077,22 +1142,57 @@ struct FurnaceSurface::Impl {
     games::Breakout *breakout() const {
         return session ? std::get_if<games::Breakout>(&session->sim) : nullptr;
     }
-    void selectTool(std::span<Button *const> tools, std::size_t selected) {
-        const auto plate = fixedColorSpec(themeForegroundColor("surface_container_high"));
-        const auto ink = fixedColorSpec(themeForegroundColor("on_surface"));
-        for (std::size_t i = 0; i < tools.size(); ++i) {
-            const auto edge =
-                fixedColorSpec(themeForegroundColor(i == selected ? "primary" : "outline_variant"));
-            const Button::ButtonStateColors state{plate, edge, ink};
-            tools[i]->setCustomPalette(
-                {.borderWidth = (i == selected ? 2.f : 1.f) * session->scenery.scale.ui,
-                 .normal = state,
-                 .hover = state,
-                 .pressed = state,
-                 .disabled = state,
-                 .selected = state});
-            tools[i]->setSelected(i == selected);
+    JumpCourse *jump() const {
+        return session ? std::get_if<JumpCourse>(&session->sim) : nullptr;
+    }
+    void resetJump() {
+        jump()->game.reset();
+        fireKey = left = right = padReady = false;
+        jumpView->attach(jump(), session->scenery.scale, session->mapping);
+        jumpView->sync(quietMotion, showPadHints);
+    }
+    bool jumpInput(const InputArea::KeyData &key) {
+        auto &game = jump()->game;
+        switch (xkb_keysym_to_lower(key.sym)) {
+        case XKB_KEY_a:
+        case XKB_KEY_Left:
+            left = key.pressed;
+            break;
+        case XKB_KEY_d:
+        case XKB_KEY_Right:
+            right = key.pressed;
+            break;
+        case XKB_KEY_Up:
+        case XKB_KEY_w:
+        case XKB_KEY_Return:
+            if (key.pressed)
+                game.start();
+            break;
+        case XKB_KEY_space:
+        case XKB_KEY_f:
+            if (std::exchange(fireKey, key.pressed) != key.pressed && key.pressed)
+                game.fire();
+            break;
+        case XKB_KEY_e:
+        case XKB_KEY_Shift_L:
+        case XKB_KEY_Shift_R:
+            if (std::exchange(keyThrust, key.pressed) != key.pressed && key.pressed)
+                game.boost();
+            break;
+        case XKB_KEY_r:
+            if (std::exchange(resetKey, key.pressed) != key.pressed && key.pressed)
+                resetJump();
+            break;
+        default:
+            return false;
         }
+        if (key.pressed)
+            jumpView->sync(quietMotion, showPadHints);
+        return true;
+    }
+    void selectTool(std::span<Button *const> tools, std::size_t selected) {
+        for (std::size_t i = 0; i < tools.size(); ++i)
+            setGameButtonSelected(*tools[i], i == selected);
     }
     const TankCategory &category() const { return tankCategories[std::size_t(tankGroup)]; }
     void tankCursor(CursorOwner owner, games::Point at) {
@@ -1199,13 +1299,17 @@ struct FurnaceSurface::Impl {
             return;
         pumpHud = next;
         const bool linked = next.intake && next.outlet;
-        pumpButtons[0]->setGlyph(next.enabled ? "player-pause" : "player-play");
+        const float ui = session->scenery.scale.ui;
+        styleGameButton(*pumpButtons[0], GameSkin::Aquarium, 11 * ui,
+                        next.enabled ? GameGlyph::Pause : GameGlyph::Play);
         pumpButtons[0]->setEnabled(linked);
         pumpButtons[1]->setEnabled(linked);
         pumpButtons[2]->setText(std::to_string(next.rate) + "×");
+        styleGameButton(*pumpButtons[2], GameSkin::Aquarium, 11 * ui);
+        pumpButtons[2]->setPadding(0);
         pumpButtons[3]->setEnabled(next.intake || next.outlet);
         auto *filter = pumpButtons[std::size_t(PumpAction::Filter)];
-        filter->setSelected(next.filterDye);
+        setGameButtonSelected(*filter, next.filterDye);
         filter->setTooltip(next.filterDye ? "Filter dye on (G or right stick click)"
                                           : "Filter dye off (G or right stick click)");
         if (tankGroup == TankGroup::Flow) {
@@ -1247,9 +1351,10 @@ struct FurnaceSurface::Impl {
             return;
         frozenHud = frozen;
         freezeTank->setText(frozen ? "Resume" : "Freeze");
-        freezeTank->setGlyph(frozen ? "player-play" : "player-pause");
-        freezeTank->setGlyphSize(13 * session->scenery.scale.ui);
-        freezeTank->setSelected(frozen);
+        const auto ui = session->scenery.scale.ui;
+        furnaceButton(*freezeTank, GameSkin::Aquarium, 11, ui,
+                       frozen ? GameGlyph::Play : GameGlyph::Pause, 1, 4);
+        setGameButtonSelected(*freezeTank, frozen);
         freezeTank->setTooltip(
             frozen ? "Resume the whole tank (Z or gamepad Start)"
                    : "Freeze the whole tank; tools still work (Z or gamepad Start)");
@@ -1990,15 +2095,12 @@ struct FurnaceSurface::Impl {
     void layoutRecap(Renderer &renderer, float x, float width, float height, float ui) {
         resultArea->setPosition(x * ui, 0);
         resultArea->setSize(width * ui, height * ui);
-        const auto font = themeUiFont().family;
-        const auto ink = themeForegroundColor("on_surface");
-        const auto muted = themeForegroundColor("on_surface_variant");
-        const auto highlight = themeForegroundColor("primary");
-        for (auto *label : {clearTime, bestTime, medals, medalCount}) {
-            label->setFontFamily(font);
-            label->setColor(label == clearTime ? highlight : label == medals ? ink : muted);
-        }
-        medalMark->setColor(fixedColorSpec(themeForegroundColor("tertiary")));
+        using enum GameInk;
+        resultBack->arrange(renderer, scaleBounds(LayoutRect{0, 1, width, height - 2}, ui));
+        gameLabel(*clearTime, GameSkin::FuseClimb, 14 * ui, Accent);
+        gameLabel(*bestTime, GameSkin::FuseClimb, 12 * ui, Muted);
+        gameLabel(*medals, GameSkin::FuseClimb, 12 * ui);
+        gameLabel(*medalCount, GameSkin::FuseClimb, 10 * ui, Accent);
         const auto place = [&](Label *label, float left, float y, float room) {
             label->setMaxWidth(room * ui);
             label->arrange(renderer, scaleBounds(LayoutRect{left, y, room, 16}, ui));
@@ -2010,10 +2112,8 @@ struct FurnaceSurface::Impl {
                    1;
         };
         const auto heading = "Clear " + recap.time;
-        clearTime->setFontSize(14 * ui);
-        bestTime->setFontSize(12 * ui);
-        medals->setFontSize(12 * ui);
-        const float gap = 9;
+        constexpr float gap = 8, pad = 5;
+        width = std::max(1.f, width - 2 * pad);
         const float head = measure(*clearTime, heading);
         const float best = recap.best.empty() ? 0 : measure(*bestTime, recap.best) + gap;
         const float earned = recap.earned.empty() ? 0 : measure(*medals, recap.earned) + gap;
@@ -2022,13 +2122,13 @@ struct FurnaceSurface::Impl {
             clearTime->setText(heading);
             bestTime->setText(recap.best);
             medals->setText(recap.earned);
-            place(clearTime, 0, top, head);
+            place(clearTime, pad, top, head);
             bestTime->setVisible(best > 0);
             if (best > 0)
-                place(bestTime, head + gap, top, best - gap);
+                place(bestTime, pad + head + gap, top, best - gap);
             medals->setVisible(earned > 0);
             if (earned > 0)
-                place(medals, head + best + gap, top, earned - gap);
+                place(medals, pad + head + best + gap, top, earned - gap);
             medalMark->setVisible(false);
             medalCount->setVisible(false);
             return;
@@ -2036,22 +2136,20 @@ struct FurnaceSurface::Impl {
         const float top = std::max(0.f, (height - 29) * .5f);
         clearTime->setFontSize(12 * ui);
         clearTime->setText(measure(*clearTime, heading) <= width ? heading : recap.time);
-        place(clearTime, 0, top, width);
+        place(clearTime, pad, top, width);
         const float badge = recap.count && width >= 50 ? 25 : 0;
         bestTime->setFontSize(10 * ui);
         bestTime->setText(recap.best);
         bestTime->setVisible(!recap.best.empty());
-        place(bestTime, 0, top + 14, width - badge);
+        place(bestTime, pad, top + 14, width - badge);
         medals->setVisible(false);
         medalMark->setVisible(badge != 0);
         medalCount->setVisible(badge != 0);
         if (badge > 0) {
-            medalMark->setGlyphSize(12 * ui);
-            medalMark->setPosition((width - badge + 2) * ui, (top + 15) * ui);
-            medalMark->setSize(12 * ui, 12 * ui);
-            medalCount->setFontSize(10 * ui);
+            medalMark->arrange(renderer, scaleBounds(LayoutRect{pad + width - badge + 2,
+                                                                top + 15, 12, 12}, ui));
             medalCount->setText(std::to_string(recap.count));
-            place(medalCount, width - 9, top + 14, 9);
+            place(medalCount, pad + width - 9, top + 14, 9);
         }
     }
     void paintMeter(std::size_t index) {
@@ -2204,7 +2302,7 @@ struct FurnaceSurface::Impl {
                 tankCursor(CursorOwner::Pointer, aim);
             return;
         }
-        if (pad.button(SDL_GAMEPAD_BUTTON_EAST) && !climb()) {
+        if (pad.button(SDL_GAMEPAD_BUTTON_EAST) && !climb() && !jump()) {
             node.pause(true);
             return;
         }
@@ -2240,6 +2338,20 @@ struct FurnaceSurface::Impl {
                 spawnBreakoutAsteroids();
             if (pad.button(SDL_GAMEPAD_BUTTON_START))
                 resetBreakout();
+        } else if (auto *course = jump()) {
+            if (pad.button(SDL_GAMEPAD_BUTTON_BACK)) {
+                node.pause(true);
+                return;
+            }
+            padReady |= x == 0;
+            padMove = padReady ? x : 0;
+            if (action)
+                course->game.fire();
+            const bool shoulder = pad.button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+            if (tool || shoulder)
+                course->game.boost();
+            if (pad.button(SDL_GAMEPAD_BUTTON_START))
+                resetJump();
         } else if (auto *run = climb()) {
             const bool trigger = pad.axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > .15f;
             padReady |= !trigger && x == 0;
@@ -2436,6 +2548,9 @@ struct FurnaceSurface::Impl {
     }
     void bindScene() {
         clearScenery();
+        jumpView->attach(jump(), session->scenery.scale, session->mapping);
+        if (jump())
+            return;
         ink.reserve(session->runCount);
         paintScenery(session->scenery);
         if (tank()) {
@@ -2807,7 +2922,7 @@ FurnaceSurface::restoreOrRestage(FurnaceSessions &bank, const Model &model, cons
 }
 void FurnaceSurface::attach(const Model &model, Node *hudHost) {
     auto &v = *impl_;
-    const bool fuse = v.climb(), breakout = v.breakout(), aquarium = v.tank();
+    const bool fuse = v.climb(), breakout = v.breakout(), aquarium = v.tank(), jump = v.jump();
     Node *destination = !aquarium && hudHost ? hudHost : this;
     if (destination != v.hud->parent())
         destination->addChild(v.hud->parent()->removeChild(v.hud));
@@ -2828,10 +2943,19 @@ void FurnaceSurface::attach(const Model &model, Node *hudHost) {
     v.resultArea->setVisible(false);
     v.bindScene();
     v.pad.open();
-    v.beam->setVisible(aquarium);
-    v.title->setText("Aquarium Creator ·");
+    const auto skin = furnaceSkin(v.session->game);
+    v.headerBack->setVisible(aquarium);
+    v.footerBack->setVisible(!aquarium);
+    v.footerBack->setSkin(skin);
+    v.statusBack->setSkin(skin);
+    v.statusBack->setVisible(false);
+    v.clockBack->setVisible(false);
+    v.title->setText(aquarium ? "Aquarium Creator ·" : fuse ? "Fuse Climb"
+                                                : breakout ? "Blast Breakout"
+                                                           : "Fuse Jump");
     v.toolName->setVisible(aquarium);
     v.tankPaint->setVisible(aquarium);
+    v.art->setVisible(aquarium || fuse);
     v.clear->setVisible(aquarium);
     v.freezeTank->setVisible(aquarium);
     v.stepTank->setVisible(aquarium);
@@ -2840,24 +2964,39 @@ void FurnaceSurface::attach(const Model &model, Node *hudHost) {
     for (const auto &child : v.hud->children())
         if (auto *button = dynamic_cast<Button *>(child.get())) {
             button->setControlHeight(27 * uiScale);
-            button->setRadius(themeCornerRadius() / themeScale() * uiScale);
-            button->setGap(Style::spaceXs * uiScale);
-            button->setFontSize(12 * uiScale);
+            button->setGap(4 * uiScale);
         }
-    for (auto *button : {v.back, v.clear, v.restart})
-        button->setPadding(2 * uiScale, 7 * uiScale);
-    for (auto *button : {v.freezeTank, v.stepTank}) {
-        button->setPadding(uiScale, 4 * uiScale);
-        button->setFontSize(11 * uiScale);
-        button->setGlyphSize(13 * uiScale);
+    v.restart->setText(jump ? "Replay" : "Reset");
+    styleGameButton(*v.back, skin, 12 * uiScale);
+    styleGameButton(*v.restart, skin, 12 * uiScale);
+    if (aquarium) {
+        styleGameButton(*v.clear, skin, 12 * uiScale);
+        furnaceButton(*v.stepTank, skin, 11, uiScale, GameGlyph::Step, 1, 4);
+        constexpr std::array pumpGlyphs{GameGlyph::Play, GameGlyph::Spin, GameGlyph::None,
+                                        GameGlyph::Link, GameGlyph::Filter};
+        for (std::size_t i = 0; i < v.pumpButtons.size(); ++i) {
+            styleGameButton(*v.pumpButtons[i], skin, 11 * uiScale, pumpGlyphs[i]);
+            v.pumpButtons[i]->setPadding(0);
+        }
+        styleGameButton(*v.previousTools, GameSkin::Glassfall, 11 * uiScale, GameGlyph::Previous);
+        styleGameButton(*v.nextTools, GameSkin::Glassfall, 11 * uiScale, GameGlyph::Next);
+        for (std::size_t i = 0; i < v.tankTools.size(); ++i)
+            styleGameButton(*v.tankTools[i], i < toolIndex(TankTool::Rock) ? GameSkin::Glassfall
+                                                                         : skin,
+                            11 * uiScale);
+        for (std::size_t i = 0; i < v.categoryTabs.size(); ++i)
+            styleGameButton(*v.categoryTabs[i], i == std::size_t(TankGroup::Materials)
+                                                   ? GameSkin::Glassfall : skin,
+                            11 * uiScale);
+    } else if (breakout) {
+        for (std::size_t i = 0; i < v.ballButtons.size(); ++i)
+            styleGameButton(*v.ballButtons[i], skin, 11 * uiScale, breakoutGlyphs[i]);
     }
-    for (std::size_t i = 0; i < v.pumpButtons.size(); ++i)
-        if (i != std::size_t(PumpAction::Rate))
-            v.pumpButtons[i]->setGlyphSize(15 * uiScale);
-    v.restart->setTooltip(breakout ? "Restore the Breakout board (R)"
-                                   : "Restart this Fuse Climb course (R)");
+    v.restart->setTooltip(jump ? "Replay Fuse Jump (R)" : breakout ? "Restore the Breakout board (R)"
+                                                                 : "Restart this Fuse Climb course (R)");
     v.breakoutPaint->setVisible(breakout);
     v.breakoutHud->setVisible(breakout);
+    v.asteroidButton->setTooltip("Summon asteroids (M)");
     v.asteroidButton->setVisible(breakout);
     v.breakoutStatus.reset();
     for (auto *ball : v.ballButtons)
@@ -2884,6 +3023,9 @@ void FurnaceSurface::attach(const Model &model, Node *hudHost) {
             v.keyboardBreakoutAim();
             v.chooseBall(v.session->ball);
             v.drawBreakout();
+        } else if (jump) {
+            v.status->setVisible(false);
+            v.jumpView->sync(v.quietMotion, v.showPadHints);
         } else {
             v.drawRun(model.now, true, model.settings.reducedMotion);
         }
@@ -2900,10 +3042,12 @@ void FurnaceSurface::close(bool restoreComposer, bool keepArmed) {
         return;
     if (!keepArmed)
         v.session->armed = false;
+    v.tooltip->clear();
     if (v.hud->parent() != this)
         addChild(v.hud->parent()->removeChild(v.hud));
     v.tankPaint->setScene(nullptr, 0, false);
     v.breakoutPaint->setScene(nullptr, 0, false);
+    v.jumpView->attach(nullptr);
     v.pad.close();
     v.releaseInput();
     v.clearScenery();
@@ -2920,6 +3064,7 @@ void FurnaceSurface::setSuspended(bool suspended) {
         return;
     v.suspended = suspended;
     if (suspended) {
+        v.tooltip->clear();
         v.releaseInput();
         v.pad.close();
         v.arrivalCount = 0;
@@ -2927,6 +3072,8 @@ void FurnaceSurface::setSuspended(bool suspended) {
         v.dead = -1;
         if (v.breakout())
             v.updateBreakoutHud();
+        else if (v.jump())
+            v.jumpView->sync(v.quietMotion, false);
         else
             v.drawRun(v.last, true, v.quietMotion);
     } else {
@@ -2967,8 +3114,13 @@ bool FurnaceSurface::handleKey(const InputArea::KeyData &key) {
             pause(true);
         return true;
     }
-    if (v.suspended || (v.tank() && !v.field->focused()) || (key.pressed && key.modifiers))
+    if (v.suspended || (v.tank() && !v.field->focused()))
         return false;
+    const bool jumpShift = v.jump() && !(key.modifiers & ~KeyMod::Shift);
+    if (key.pressed && key.modifiers && !jumpShift)
+        return false;
+    if (v.jump())
+        return v.jumpInput(key);
     if (v.tank()) {
         if (key.sym == XKB_KEY_bracketleft || key.sym == XKB_KEY_bracketright) {
             if (key.pressed)
@@ -3051,8 +3203,20 @@ void FurnaceSurface::sync(double now, bool quiet) {
     const double previous = std::exchange(v.last, now);
     const double dt = previous < 0 ? 0 : std::clamp(now - previous, 0., .05);
     const bool changedMotion = std::exchange(v.quietMotion, quiet) != quiet;
+    const bool hadPad = v.showPadHints;
     v.controls(now, dt);
-    if (auto *game = v.breakout()) {
+    if (auto *course = v.jump()) {
+        auto &game = course->game;
+        const float move = v.left == v.right ? v.padMove : v.left ? -1.f : 1.f;
+        game.setMove(move);
+        if (move != 0)
+            game.start();
+        if (v.fireKey || (v.padReady && v.pad.handle && v.pad.held(SDL_GAMEPAD_BUTTON_SOUTH)))
+            game.fire();
+        if ((game.scene().started && game.advance(dt)) || changedMotion ||
+            hadPad != v.showPadHints || v.jumpView->needsSync())
+            v.jumpView->sync(quiet, v.showPadHints);
+    } else if (auto *game = v.breakout()) {
         if (v.left != v.right && !v.mouseServe) {
             const auto bar = game->scene().paddle;
             v.moveBreakoutPaddle(bar.x + bar.width * .5f + float(dt) * (v.left ? -460 : 460));
@@ -3116,6 +3280,24 @@ std::optional<FurnaceGame> FurnaceSurface::restageIfChanged(std::string_view pre
 }
 void FurnaceSurface::considerLive(const Buffer &buffer, FurnaceSnapshot row) {
     auto &v = *impl_;
+    if (jumping()) {
+        if (buffer.id != v.session->buffer || row.sources.size() != 1 || row.jumpTiles.empty() ||
+            row.scale != v.session->scenery.scale)
+            return;
+        auto &sources = v.session->scenery.sources;
+        auto &source = row.sources.front();
+        if (std::ranges::find(sources, source.id, &FurnaceSource::id) != sources.end())
+            return;
+        if (v.jump()->append(std::move(row.jumpTiles))) {
+            sources.push_back(std::move(source));
+            if (sources.size() > games::FuseJump::sourceCapacity)
+                std::erase_if(sources, [&](const FurnaceSource &s) {
+                    return !v.jump()->usesMessage(jumpMessageId(s.id));
+                });
+            v.jumpView->noteArrival();
+        }
+        return;
+    }
     if (!climbing() || buffer.id != v.session->buffer || row.sources.size() != 1 ||
         (row.words.empty() && !row.previewBytes && row.supports.empty()) ||
         v.session->live.size() == 24)
@@ -3229,24 +3411,24 @@ void FurnaceSurface::considerLive(const Buffer &buffer, FurnaceSnapshot row) {
 }
 double FurnaceSurface::started() const { return impl_->opened; }
 bool FurnaceSurface::climbing() const { return playing() && impl_->climb(); }
+bool FurnaceSurface::jumping() const { return playing() && impl_->jump(); }
 void FurnaceSurface::doLayout(Renderer &renderer) {
     auto &v = *impl_;
     if (!playing())
         return;
     const auto &stage = v.session->scenery;
     const auto [uiScale, chatScale] = stage.scale;
+    const auto skin = furnaceSkin(v.session->game);
     const float w = width() / uiScale, h = height() / uiScale;
     const float bar = barHeight(width(), v.session->game, uiScale);
     const float header = bar / uiScale;
-    v.beam->setPosition(0, bar - 2 * uiScale);
-    v.beam->setSize(width(), 2 * uiScale);
-    v.beam->setFill(withAlpha(themeForegroundColor("outline_variant"), .70f));
+    v.tooltip->presentation(skin, uiScale, bar);
     v.field->setPosition(0, bar);
     v.field->setTransformOrigin(0, 0);
     v.field->setSize(stage.worldWidth(), stage.worldHeight());
     v.field->setScale(chatScale);
     for (auto *layer : {static_cast<Node *>(v.tankPaint), static_cast<Node *>(v.breakoutPaint),
-                        static_cast<Node *>(v.art)})
+                        static_cast<Node *>(v.jumpView), static_cast<Node *>(v.art)})
         layer->setSize(stage.worldWidth(), stage.worldHeight());
     for (auto *layer : {v.scenery, v.sceneryPlates}) {
         layer->setTransformOrigin(0, 0);
@@ -3278,26 +3460,19 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     v.pendingActionMarks.clear();
     v.cursor->setFill(themeForegroundColor("on_surface"));
     v.cursor->setSize(4, 4);
-    v.title->setFontSize(16 * uiScale);
-    v.status->setFontSize(12 * uiScale);
-    for (auto *label : {v.title, v.toolName, v.status, v.receipt}) {
-        label->setColor(themeForegroundColor("on_surface"));
-        label->setFontFamily(themeUiFont().family);
-    }
-    if (v.tank()) {
-        RoundedRectStyle probeStyle;
-        probeStyle.fill = withAlpha(themeForegroundColor("surface_container_high"), .94f);
-        probeStyle.border = themeForegroundColor("outline_variant");
-        probeStyle.radius = 7 * uiScale;
-        probeStyle.borderWidth = uiScale;
-        v.probeCard->setStyle(probeStyle);
+    const auto finish = [&] {
+        v.field->layout(renderer);
+        if (v.tooltip->visible())
+            v.tooltip->layout(renderer);
+    };
+    gameLabel(*v.status, skin, 11 * uiScale);
+    if (v.tank() && v.probeCard->visible()) {
+        v.probeCard->layout(renderer);
         const float width = std::max(1.f, v.probeCard->width() / uiScale - 14);
         float y = 4;
         for (auto *label : {v.probeDepth, v.probeCurrent, v.probeAnimal, v.probeAnimalStats}) {
-            label->setColor(
-                themeForegroundColor(label == v.probeAnimal ? "primary" : "on_surface"));
-            label->setFontFamily(themeUiFont().family);
-            label->setFontSize((label == v.probeAnimalStats ? 10 : 11) * uiScale);
+            gameLabel(*label, skin, (label == v.probeAnimalStats ? 10 : 11) * uiScale,
+                      label == v.probeAnimal ? GameInk::Accent : GameInk::Primary);
             label->setMaxWidth(width * uiScale);
             if (label->visible()) {
                 put(*label, {7, y, width, 16});
@@ -3314,28 +3489,33 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
         const auto hudWidth = host->width() / uiScale;
         const auto hudHeight = host == this ? 30.f : host->height() / uiScale;
         frame(*v.hud, {0, host == this ? std::max(0.f, h - hudHeight) : 0, hudWidth, hudHeight});
-        v.back->setText(hudWidth < 235 ? "Back" : "Back to chat");
-        if (v.breakout()) {
-            const bool tight = hudWidth < 235;
-            for (auto *button : {v.back, v.restart}) {
-                button->setPadding(2 * uiScale, (tight ? 3 : 7) * uiScale);
-                button->setFontSize((tight ? 11 : 12) * uiScale);
-            }
-        }
+        put(*v.footerBack, {0, 0, hudWidth, hudHeight});
+        const bool tight = hudWidth < 235;
+        const bool branded = hudWidth >= 700 || (v.jump() && hudWidth >= 300);
+        v.back->setText(tight ? "Back" : "Back to chat");
+        furnaceButton(*v.back, skin, tight ? 11 : 12, uiScale,
+                       branded ? GameGlyph::Back : GameGlyph::None, 2, tight ? 3 : 7);
+        furnaceButton(*v.restart, skin, tight ? 11 : 12, uiScale,
+                       branded ? GameGlyph::Replay : GameGlyph::None, 2, tight ? 3 : 7);
         const auto back = buttonWidth(*v.back), reset = buttonWidth(*v.restart);
         const auto resetX = hudWidth - back - reset - 12;
-        constexpr float inset = 4, badge = 20;
+        constexpr float edge = 4, badge = 20;
+        const auto inset = edge + (branded ? 112 : 0);
         const float room = std::max(1.f, resetX - inset - 5);
         const bool breakoutBelow = v.breakout() && room < 162 && hudHeight >= 44;
         const auto y = (hudHeight - (breakoutBelow ? 44 : 27)) * .5f;
         put(*v.back, {resetX + reset + 6, y, back, 27});
         put(*v.restart, {resetX, y, reset, 27});
-        v.title->setVisible(false);
+        v.title->setVisible(branded);
+        if (branded) {
+            gameLabel(*v.title, skin, 12 * uiScale, GameInk::Accent);
+            put(*v.title, {edge + 6, y + 5, inset - edge - 10, 17});
+        }
         if (v.breakout()) {
             constexpr float gap = 2, glyph = 13, padding = 4;
             const auto count = v.ballButtons.size() + 1;
             const auto textWidth = [&](std::string_view text) {
-                return renderer.measureText(text, 11 * uiScale, themeUiFont()).width / uiScale;
+                return renderer.measureText(text, 11 * uiScale, gameFont(skin)).width / uiScale;
             };
             const auto meas = [&](Button &button, std::string_view text) {
                 return std::ceil(textWidth(text) + glyph + 2 * padding + button.gap() / uiScale) +
@@ -3347,41 +3527,46 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
             const bool iconsOnly = room < buttons + textWidth("Rocks added") + 4;
             float x = inset;
             const float iconWidth = std::clamp((room - (count - 1) * gap) / count, 1.f, 27.f);
-            const auto placeBreakoutButton = [&](Button &button, const char *name) {
+            const auto placeBreakoutButton = [&](Button &button, const char *name, GameGlyph mark) {
                 button.setText(iconsOnly ? "" : name);
-                button.setFontSize(11 * uiScale);
-                button.setPadding(uiScale, (iconsOnly ? 1 : padding) * uiScale);
-                button.setGlyphSize((iconsOnly ? 12 : glyph) * uiScale);
+                furnaceButton(button, skin, 11, uiScale, mark, 1, iconsOnly ? 1 : padding);
                 const float seat = iconsOnly ? iconWidth : buttonWidth(button);
                 put(button, {x, y, seat, 27});
                 x += seat + gap;
             };
             for (std::size_t i = 0; i < v.ballButtons.size(); ++i)
-                placeBreakoutButton(*v.ballButtons[i], breakoutNames[i]);
-            placeBreakoutButton(*v.asteroidButton, "Asteroids");
+                placeBreakoutButton(*v.ballButtons[i], breakoutNames[i], breakoutGlyphs[i]);
+            placeBreakoutButton(*v.asteroidButton, "Asteroids", GameGlyph::Asteroid);
             const float labelWidth = breakoutBelow ? hudWidth - 2 * inset : resetX - x - 5;
-            v.breakoutHud->setFontFamily(themeUiFont().family);
-            v.breakoutHud->setFontSize(11 * uiScale);
-            v.breakoutHud->setColor(themeForegroundColor("on_surface"));
+            gameLabel(*v.breakoutHud, skin, 11 * uiScale, GameInk::Accent);
             v.breakoutHud->setVisible(labelWidth >= 48);
+            v.statusBack->setVisible(v.breakoutHud->visible());
             const bool shortHud = labelWidth < 255;
             if (std::exchange(v.shortBreakoutHud, shortHud) != shortHud)
                 v.updateBreakoutHud(true);
             if (v.breakoutHud->visible()) {
-                v.breakoutHud->setMaxWidth(labelWidth * uiScale);
-                put(*v.breakoutHud,
-                    {breakoutBelow ? inset : x, y + (breakoutBelow ? 28 : 6), labelWidth, 16});
+                const float left = breakoutBelow ? edge : x;
+                const float top = y + (breakoutBelow ? 27 : 4);
+                put(*v.statusBack, {left, top, labelWidth, breakoutBelow ? 17.f : 19.f});
+                v.breakoutHud->setMaxWidth((labelWidth - 10) * uiScale);
+                put(*v.breakoutHud, {left + 5, top + 1, labelWidth - 10, 16});
             }
-            v.field->layout(renderer);
+            finish();
+            return;
+        }
+        if (v.jump()) {
+            finish();
             return;
         }
         if (v.resultArea->visible()) {
             v.status->setVisible(false);
+            v.statusBack->setVisible(false);
             v.clock->setVisible(false);
+            v.clockBack->setVisible(false);
             for (auto &meter : v.meters)
                 meter.area->setVisible(false);
             v.layoutRecap(renderer, inset, room, hudHeight, uiScale);
-            v.field->layout(renderer);
+            finish();
             return;
         }
         const bool compact = room < 230;
@@ -3400,6 +3585,7 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
             if (!showMeters)
                 continue;
             frame(*meter.area, {x, meterY, widths[i], 22});
+            put(*meter.back, {0, 0, widths[i], 22});
             meter.art->setTransformOrigin(0, 0);
             meter.art->setScale(uiScale);
             if (restyled || meter.art->width() != widths[i]) {
@@ -3411,25 +3597,27 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
         const bool showClock =
             v.clockSecond >= 0 && !reclaiming && !v.receiptArea->visible() && resetX - x >= 54;
         v.clock->setVisible(showClock);
+        v.clockBack->setVisible(showClock);
         if (showClock) {
-            v.clock->setFontFamily(themeUiFont().family);
-            v.clock->setFontSize(11 * uiScale);
-            v.clock->setColor(themeForegroundColor("on_surface_variant"));
-            v.clock->setMaxWidth(44 * uiScale);
-            put(*v.clock, {x, y + 6, 44, 21});
+            gameLabel(*v.clock, skin, 11 * uiScale, GameInk::Muted);
+            v.clock->setMaxWidth(36 * uiScale);
+            put(*v.clockBack, {x, y + 3, 44, 21});
+            put(*v.clock, {x + 4, y + 4, 36, 19});
             x += 48;
         }
         const float remaining = std::max(1.f, resetX - x - 5);
         if (reclaiming)
             v.status->setText(v.reclaimCaption(remaining < 120));
         v.status->setVisible(!v.receiptArea->visible() && (reclaiming || remaining >= 100));
+        v.statusBack->setVisible(v.status->visible());
         if (v.status->visible()) {
-            v.status->setMaxWidth(remaining * uiScale);
+            put(*v.statusBack, {x, y + 3, remaining, 21});
+            v.status->setMaxWidth(std::max(1.f, remaining - 10) * uiScale);
             v.status->setClipChildren(true);
-            put(*v.status, {x, y + 6, remaining, 21});
+            put(*v.status, {x + 5, y + 4, std::max(1.f, remaining - 10), 19});
         }
         if (v.receiptArea->visible()) {
-            v.receipt->setFontSize(12 * uiScale);
+            gameLabel(*v.receipt, skin, 11 * uiScale, GameInk::Accent);
             const float caption = std::ceil(
                 renderer
                     .measureText(v.receipt->text(), v.receipt->fontSize(), v.receipt->font(), 0, 1)
@@ -3438,11 +3626,11 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
             const bool readable = badge + caption + 9 <= remaining;
             const float width = readable ? badge + caption + 9 : badge;
             frame(*v.receiptArea, {x, y + 3, width, 21});
+            put(*v.receiptBack, {0, 0, width, 21});
             v.receiptArt->setSize(width, 21);
             v.receiptArt->setTransformOrigin(0, 0);
             v.receiptArt->setScale(uiScale);
-            v.receiptArt->frame() = {{FurnaceArtNode::ArrivalBadge, {0, 0, width, 21}},
-                                     {FurnaceArtNode::LiveArrival, {5, 3, 10, 15}}};
+            v.receiptArt->frame() = {{FurnaceArtNode::LiveArrival, {5, 3, 10, 15}}};
             v.receiptArt->markPaintDirty();
             v.receipt->setVisible(readable);
             if (readable) {
@@ -3450,15 +3638,22 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
                 put(*v.receipt, {badge, 4, caption + 2, 16});
             }
         }
-        v.field->layout(renderer);
+        finish();
         return;
     }
     frame(*v.hud, {0, 0, w, header});
+    put(*v.headerBack, {0, 0, w, header});
+    gameLabel(*v.title, skin, 15 * uiScale, GameInk::Primary);
     const bool wide = header == 68;
+    const bool labelIcons = w >= 860;
     const bool stackedControls = header > 96;
     const bool compact = w < 245;
     const float toolsY = wide ? 34.f : 63.f;
     v.back->setText(compact ? "Back" : "Back to chat");
+    furnaceButton(*v.back, skin, compact ? 11 : 12, uiScale,
+                   labelIcons ? GameGlyph::Back : GameGlyph::None, 2, compact ? 4 : 7);
+    furnaceButton(*v.clear, skin, compact ? 11 : 12, uiScale,
+                   labelIcons ? GameGlyph::Replay : GameGlyph::None, 2, compact ? 4 : 7);
     const auto back = buttonWidth(*v.back), reset = buttonWidth(*v.clear);
     const float resetX = w - 9 - back - 6 - reset;
     const auto freezeWidth = buttonWidth(*v.freezeTank), stepWidth = buttonWidth(*v.stepTank);
@@ -3477,8 +3672,10 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     float tabsWidth = 0;
     for (std::size_t i = 0; i < tabWidths.size(); ++i) {
         v.categoryTabs[i]->setText(compact ? shortTabs[i] : tankCategories[i].name);
+        styleGameButton(*v.categoryTabs[i], i == std::size_t(TankGroup::Materials)
+                                               ? GameSkin::Glassfall : skin,
+                        (compact ? 10 : 11) * uiScale);
         v.categoryTabs[i]->setPadding(uiScale, (compact ? 2 : 5) * uiScale);
-        v.categoryTabs[i]->setFontSize((compact ? 10 : 11) * uiScale);
         tabWidths[i] = buttonWidth(*v.categoryTabs[i]);
         tabsWidth += tabWidths[i];
     }
@@ -3497,7 +3694,9 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     const float room = std::max(1.f, (wide ? tabsX : compact ? resetX : moveX) - 16);
     const auto open = LayoutConstraints::unconstrained();
     const float prefix = v.title->Node::measure(renderer, open).width / uiScale;
-    v.toolName->setFontSize((w < 310 ? 11 : 16) * uiScale);
+    const auto toolSkin = v.tankGroup == TankGroup::Materials ? GameSkin::Glassfall : skin;
+    gameLabel(*v.toolName, toolSkin, (w < 310 ? 11 : w < 830 ? 13 : 15) * uiScale,
+              GameInk::Accent);
     v.toolName->setText(v.tankTool == TankTool::Pump ? pumpCaption(v.tank()->scene().pump, compact)
                         : compact && v.tankTool == TankTool::Pour ? "Pour"
                         : compact && v.tankTool == TankTool::Drain
@@ -3521,11 +3720,9 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
         put(*v.tankTools[i], {x, y, 28, 26});
         auto &icon = *v.tankIcons[i];
         frame(icon, {4, 3, 20, 20});
-        const auto size = std::max(32, int(std::ceil(20 * uiScale)));
-        if (v.tankIconSize[i] != size) {
-            const auto asset = std::string("games/") + tankPalette[i].art + ".svg";
-            icon.setSourceFile(renderer, paths::assetPath(asset).string(), size);
-            v.tankIconSize[i] = size;
+        if (!icon.hasImage()) {
+            const auto asset = std::string("games/ui/tools/") + tankPalette[i].art + ".png";
+            icon.setSourceFile(renderer, paths::assetPath(asset).string());
         }
     };
     v.tankTools[toolIndex(TankTool::Move)]->setVisible(true);
@@ -3562,8 +3759,8 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     }
     v.flowPage->setVisible(flowPaged);
     if (flowPaged) {
-        v.flowPage->setGlyph(flowActions ? "arrow-left" : "adjustments-horizontal");
-        v.flowPage->setGlyphSize(15 * uiScale);
+        styleGameButton(*v.flowPage, skin, 11 * uiScale,
+                        flowActions ? GameGlyph::Back : GameGlyph::Gear);
         v.flowPage->setTooltip(flowActions ? "Back to Flow tools"
                                            : "Pump controls: start, reverse, rate, unlink, filter");
         put(*v.flowPage, {w - 37, toolsY, 28, 26});
@@ -3579,10 +3776,12 @@ void FurnaceSurface::doLayout(Renderer &renderer) {
     }
     const float statusX = 9 + (visibleTools + (pumpVisible ? v.pumpButtons.size() : 0)) * pitch;
     v.status->setVisible(!paging && !flowPaged && w - statusX >= 140);
+    v.statusBack->setVisible(v.status->visible());
     if (v.status->visible()) {
-        v.status->setMaxWidth((w - statusX - 9) * uiScale);
-        put(*v.status, {statusX, toolsY + 5, w - statusX - 9, 20});
+        put(*v.statusBack, {statusX, toolsY + 3, w - statusX - 9, 20});
+        v.status->setMaxWidth((w - statusX - 19) * uiScale);
+        put(*v.status, {statusX + 5, toolsY + 4, w - statusX - 19, 18});
     }
-    v.field->layout(renderer);
+    finish();
 }
 } // namespace blast

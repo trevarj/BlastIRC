@@ -45,7 +45,7 @@ class Ui {
     // Record host configure/scale changes without laying out inside the event pump.
     void invalidateInputGeometry();
     bool synchronizeInput(std::uint32_t keySym = 0);
-    bool handleKey(const InputArea::KeyData &, std::uint32_t physicalKey = 0);
+    bool handleKey(const InputArea::KeyData &, std::uint32_t physicalKey = 0, bool repeat = false);
     // Return true for a release belonging to a retired scene gesture.
     bool handlePointerButton(std::uint32_t button, bool pressed, float x, float y,
                              bool touch = false);

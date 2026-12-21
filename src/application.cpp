@@ -4640,8 +4640,10 @@ void Application::command(Buffer &b, const string &input, std::optional<SendHand
     }
     auto [name, args] = word(input.starts_with('/') ? input.substr(1) : input);
     name = upper(name);
-    if (!furnaceCommand(name).empty()) {
-        report("Play from the composer of an open channel", b.server, b.id);
+    if (const auto localGame = localGameCommand(name); !localGame.empty()) {
+        report(localGame == "doom" ? "Play from the composer of an IRC channel or direct message"
+                                   : "Play from the composer of an open channel",
+               b.server, b.id);
         return;
     }
     if (name == "DCC") {

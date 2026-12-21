@@ -9,6 +9,7 @@
 #include "channel_avatar.hpp"
 #include "chat_games.hpp"
 #include "foundry_avatar.hpp"
+#include "fuse_jump.hpp"
 #include "irc_format.hpp"
 #include "logic.hpp"
 #include "media_preview.hpp"
@@ -2546,8 +2547,71 @@ struct TranscriptView::Impl {
         }
     };
 
+    void captureJumpRow(FurnaceSnapshot &result, const Buffer &buffer, std::size_t index) {
+        if (!readable(buffer, index))
+            return;
+        const auto &entry = buffer.messages[index];
+        if (!furnaceMessageEligible(model, buffer, entry))
+            return;
+        const auto &g = cache->geometry;
+        auto &renderer = *selectionRenderer;
+        auto &row = cache->rows[index];
+        const auto message = jumpMessageId(entry.id);
+        const auto limit = result.jumpTiles.size() + 5;
+        const auto tint = nickColor(model, entry.nick, sourceServer(buffer, entry));
+        const auto fontSize = typedActivity(entry) ? g.activityFont : g.font;
+        const bool monogram = model.settings.avatarStyle == "monogram" ||
+                              model.settings.avatarStyle == "initials";
+        result.sources.push_back(furnaceSource(entry, index));
+        addJumpAuthor(result, renderer, message, entry.nick, tint, messagePrefixFont(true),
+                      std::min(fontSize, 15 * result.scale.chat), monogram);
+        const auto strip = [&](const MessageSelectionText &text, const Fragment &fragment,
+                               Color color) {
+            addJumpStrips(result, message,
+                          FurnaceRun{fragment.text, fragment.font, {}, fontSize, color},
+                          text, fragment.selection, fragment.displayBegin, fragment.displayEnd, limit);
+        };
+        if (row.fragmentsReady) {
+            ensureSelectionGeometry(row, entry);
+            if (!row.selectionText)
+                return;
+            for (auto &fragment : row.fragments) {
+                if (result.jumpTiles.size() >= limit)
+                    break;
+                if (!fragment.url.empty() || fragment.displayEnd > row.selectionText->text().size())
+                    continue;
+                ensureFragmentSelection(row, fragment);
+                if (fragment.selectionReady)
+                    strip(*row.selectionText, fragment, fragment.color[0].value_or(row.bodyInk[0]));
+            }
+            return;
+        }
+        const auto backdrop = rowBackdrop(g, entry, false);
+        const auto ink = themePairedForeground(backdrop, themeForegroundColor("on_surface"));
+        auto doc = parseIrcFormatting(entry.text, ink, themeForegroundColor("surface_container"));
+        if (entry.action)
+            for (auto &run : doc.runs)
+                run.style.italic = true;
+        auto layout = wrap(renderer, doc, fontSize, activityBodyWidth(row, entry, g, cache->width),
+                                 themeMessageFont(), typedActivity(entry) ? g.activityLine : g.bodyLine,
+                                 model.settings.messageWrapColumns, model, buffer, entry.nick,
+                                 entry.mentionNick, row.mentionHighlight, {backdrop, backdrop}, ink);
+        MessageSelectionText text;
+        text.update(doc.text);
+        for (auto &fragment : layout.fragments) {
+            if (result.jumpTiles.size() >= limit)
+                break;
+            if (!fragment.url.empty() || fragment.displayBegin >= fragment.displayEnd)
+                continue;
+            fragment.selection.rebuild(renderer, text, fragment.displayBegin, fragment.displayEnd,
+                                       fragment.text, fontSize, fragment.font, 0, true);
+            strip(text, fragment, fragment.color[0].value_or(ink));
+        }
+    }
+
     FurnaceSnapshot gameSnapshot(const Buffer &buffer, FurnaceGame mode,
-                                 const Slot *arrival = nullptr) {
+                                 const Slot *arrival = nullptr,
+                                 std::optional<std::size_t> jumpArrival = {}) {
         FurnaceSnapshot result;
         const auto viewport = viewportBounds();
         if (!viewport || !cache || pane.buffer != buffer.id || !selectionRenderer)
@@ -2562,6 +2626,30 @@ struct TranscriptView::Impl {
             return result;
         result.presentation = g.presentation();
         result.backdrop = themeConversationBackdrop();
+        if (mode == FurnaceGame::FuseJump) {
+            if (jumpArrival) {
+                captureJumpRow(result, buffer, *jumpArrival);
+                return result;
+            }
+            std::vector<std::size_t> visibleRows;
+            for (const auto &slot : slots) {
+                if (!slot.area->visible() || !slot.body || slot.buffer != buffer.id ||
+                    !readable(buffer, slot.index))
+                    continue;
+                float left, top, right, bottom;
+                Node::transformedBounds(slot.area, left, top, right, bottom);
+                if (right > viewport->x && left < viewport->x + viewport->width &&
+                    bottom > viewport->y && top < viewport->y + viewport->height)
+                    visibleRows.push_back(slot.index);
+            }
+            std::ranges::sort(visibleRows, std::greater<>());
+            for (const auto index : visibleRows) {
+                captureJumpRow(result, buffer, index);
+                if (result.sources.size() == 24)
+                    break;
+            }
+            return result;
+        }
         std::size_t remaining = 2048;
         const auto addSource = [&](FurnaceSource source) {
             const auto prior = std::ranges::find(result.sources, source.id, &FurnaceSource::id);
@@ -2757,6 +2845,13 @@ struct TranscriptView::Impl {
             const auto &geometry = cache->geometry;
             game->setPosition(scroll->x(), scroll->y());
             game->setSize(scroll->width(), scroll->height());
+            const auto scale = geometry.furnaceScale();
+            if (game->jumping() &&
+                (scroll->width() < 180 * scale.ui || scroll->height() < 130 * scale.chat)) {
+                game->setSuspended(true);
+                game->layout(renderer);
+                return;
+            }
             const auto restart =
                 wasPlaying
                     ? game->restageIfChanged(geometry.presentation(), geometry.furnaceScale(),
@@ -2787,7 +2882,7 @@ struct TranscriptView::Impl {
                 cancelFurnaceArrivals();
             return;
         }
-        if (game->climbing() && !cache->furnaceArrivals.empty()) {
+        if ((game->climbing() || game->jumping()) && !cache->furnaceArrivals.empty()) {
             const auto now = ArrivalClock::now();
             std::optional<ArrivalClock::time_point> deadline;
             std::erase_if(cache->furnaceArrivals, [&](const FurnaceArrival &pending) {
@@ -2800,6 +2895,11 @@ struct TranscriptView::Impl {
                     message.arrival <= game->started() ||
                     !furnaceMessageEligible(model, buffer, message))
                     return true;
+                if (game->jumping()) {
+                    auto incoming = gameSnapshot(buffer, FurnaceGame::FuseJump, nullptr, index);
+                    game->considerLive(buffer, std::move(incoming));
+                    return true;
+                }
                 const auto slot = std::ranges::find_if(slots, [&](const Slot &item) {
                     return item.index == index && item.buffer == buffer.id && item.area->visible();
                 });
@@ -4606,8 +4706,9 @@ struct TranscriptView::Impl {
             classifyArrivals && c.initialized && (!pane.following || unsettled);
         auto observeArrival = [&](size_t index, Row &row) {
             const auto &entry = buffer.messages[index];
-            if (game && game->climbing() && entry.liveChat && !entry.history && !entry.own &&
-                entry.arrival > game->started() && furnaceMessageEligible(model, buffer, entry)) {
+            if (game && (game->climbing() || game->jumping()) && entry.liveChat && !entry.history &&
+                !entry.own && entry.arrival > game->started() &&
+                furnaceMessageEligible(model, buffer, entry)) {
                 game->noteArrival(model.now);
                 if (c.furnaceArrivals.size() < 32)
                     c.furnaceArrivals.push_back(

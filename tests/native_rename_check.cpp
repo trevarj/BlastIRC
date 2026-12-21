@@ -375,6 +375,9 @@ void runSettingsCheck();
 void runTranscriptCheck();
 void runUiIntegrationCheck();
 void runFurnaceUiCheck();
+void runHalfpipeUiCheck();
+void runBmxUiCheck();
+void runDoomUiCheck();
 void runSidebarCheck();
 void runChannelUiChecks();
 void runDccUiCheck();
@@ -409,6 +412,12 @@ int main(int argc, char **argv) {
         runTranscriptCheck();
     else if (check == "furnace")
         runFurnaceUiCheck();
+    else if (check == "halfpipe")
+        runHalfpipeUiCheck();
+    else if (check == "bmx")
+        runBmxUiCheck();
+    else if (check == "doom")
+        runDoomUiCheck();
     else if (check == "channels")
         runChannelUiChecks();
     else if (check == "dcc-ui")

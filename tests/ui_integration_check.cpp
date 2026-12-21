@@ -4,13 +4,17 @@
 #include "../src/key_bindings.hpp"
 #include "../src/model.hpp"
 #include "../src/render/graphics.hpp"
+#include "../src/render/halfpipe.hpp"
 #include "../src/spellcheck.hpp"
 #include "../src/storage.hpp"
 #include "../src/theme/theme.hpp"
+#include "../src/ui/bmx.hpp"
 #include "../src/ui/buffer_chrome.hpp"
 #include "../src/ui/chat_games.hpp"
 #include "../src/ui/dialogs.hpp"
+#include "../src/ui/doom.hpp"
 #include "../src/ui/emoji_picker.hpp"
+#include "../src/ui/halfpipe.hpp"
 #include "../src/ui/mode_line.hpp"
 #include "../src/ui/presentation.hpp"
 #include "../src/ui/sidebar.hpp"
@@ -506,6 +510,31 @@ Label *visibleLabelContaining(Node &node, std::string_view text) {
         if (auto *label = visibleLabelContaining(*child, text))
             return label;
     return nullptr;
+}
+
+void assertGameButtons(blast::Ui &ui, Node &dock, InputDispatcher &input, Renderer &renderer) {
+    const auto clickButton = [&](std::string_view text) {
+        const auto *caption = labelWithText(dock, text);
+        assert(caption && visible(*caption));
+        const auto *button = dynamic_cast<const Button *>(caption->parent());
+        assert(button && button->enabled() && caption->font().family.starts_with("Blast Cabinet,"));
+        const auto ink = renderer.measureText(caption->text(), caption->fontSize(), caption->font(), 0, 1,
+                                              TextAlign::Center, TextEllipsize::End, false);
+        assert(ink.width <= caption->width() + 1 && caption->x() + caption->width() <= button->width());
+        const auto point = pointerPoint(*button->inputArea());
+        assert(input.inputAreaAt(point[0], point[1]) == button->inputArea());
+        ui.beginPointerInteraction(point[0], point[1], true);
+        for (const bool pressed : {true, false}) {
+            assert(!ui.handlePointerButton(BTN_LEFT, pressed, point[0], point[1], false));
+            pointerButton(input, point, BTN_LEFT, pressed);
+        }
+    };
+    auto *field = input.focusedArea();
+    clickButton("Pause");
+    assert(labelWithText(dock, "Resume") && visibleLabelContaining(dock, "Paused"));
+    clickButton("Replay");
+    assert(labelWithText(dock, "Pause") && !visibleLabelContaining(dock, "Paused"));
+    input.setFocus(field);
 }
 
 Label *paintedHintAt(Node &node, const blast::SidebarHintRect &row) {
@@ -12817,6 +12846,740 @@ void breakoutNativeCheck(Renderer &renderer) {
     input.setSceneRoot(nullptr);
 }
 
+namespace blast {
+struct HalfpipeNativeTestAccess {
+    static const games::HalfpipeScene &scene(const HalfpipeDock &dock) { return dock.game_.scene(); }
+    static const Label &trick(const HalfpipeDock &dock) { return *dock.trick_; }
+    static const HalfpipePaint &paint(const HalfpipeDock &dock) { return *dock.paint_; }
+};
+} // namespace blast
+
+void runHalfpipeUiCheck() {
+    using namespace blast;
+    using games::HalfpipePhase;
+    codecs::installImageDecoder();
+    auto model = edgeModel();
+    auto &buffer = model.buffers.at(edgeBuffers[0]);
+    buffer.kind = "channel";
+    buffer.target = "#first";
+    buffer.joined = true;
+    const auto addMessage = [&](std::string text, bool live = false) {
+        auto &message = buffer.messages.emplace_back();
+        message.id = "line-" + std::to_string(++buffer.messagesRevision);
+        message.nick = "mara";
+        message.text = std::move(text);
+        message.timestamp = 1000 + buffer.messagesRevision;
+        message.liveChat = live;
+        message.arrival = model.now;
+    };
+    for (int line = 0; line < 48; ++line)
+        addMessage("History line " + std::to_string(line));
+    addMessage("Conversation still showing");
+    Theme theme;
+    theme.update(model);
+    Clipboard clipboard;
+    PangoRenderer renderer;
+    renderer.setDensity(1.25f, true);
+    InputDispatcher dispatcher;
+    Ui ui(model, clipboard);
+    dispatcher.setSceneRoot(&ui.root());
+    ui.setInputDispatcher(dispatcher);
+    ui.setWindowActive(true);
+    float windowWidth = 1200, windowHeight = 800;
+    const auto frame = [&] {
+        ui.update(windowWidth, windowHeight, renderer.renderScale());
+        ui.root().layout(renderer);
+    };
+    WindowActions window;
+    window.synchronizeLayout = [&] {
+        frame();
+        return true;
+    };
+    ui.setWindowActions(std::move(window));
+    frame();
+    auto *composer = inputWithText(ui.root(), edgeDrafts[0]);
+    assert(composer);
+    auto *pane = paneFor(*composer);
+    auto *transcript = visibleNode<TranscriptView>(*pane);
+    assert(transcript);
+    auto *scroll = visibleNode<ScrollView>(*transcript);
+    assert(scroll && scroll->maxScrollOffset() > 0);
+    const auto composerPosition = pointerPoint(*composer);
+    const float historyHeight = transcript->height();
+
+    hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Alt);
+    frame();
+    for (const char ch : std::string_view("halfpipe"))
+        hostKey(ui, dispatcher, ch, 0, ch);
+    frame();
+    assert(visibleLabelContaining(ui.root(), "Night Shift"));
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    auto *dock = visibleNode<HalfpipeDock>(*pane);
+    assert(dock && dispatcher.focusedArea() == dock->field());
+    assertGameButtons(ui, *dock, dispatcher, renderer);
+    assert(transcript->height() < historyHeight && pointerPoint(*composer) == composerPosition &&
+           composer->value() == edgeDrafts[0]);
+    auto &ride = HalfpipeNativeTestAccess::scene(*dock);
+    const auto tick = [&] {
+        model.now += 1. / 60;
+        frame();
+    };
+    const auto waitFor = [&](auto condition) {
+        for (int i = 0; i < 300 && !condition(); ++i)
+            tick();
+        assert(condition());
+    };
+    const auto rideKey = [&](std::uint32_t sym, std::uint32_t physical, bool down, bool repeat = false) {
+        assert(ui.handleKey({.sym = sym, .pressed = down}, physical, repeat));
+    };
+    const auto pointer = [&](const auto &point, bool down) {
+        if (down)
+            ui.beginPointerInteraction(point[0], point[1]);
+        if (!ui.handlePointerButton(BTN_LEFT, down, point[0], point[1]))
+            pointerButton(dispatcher, point, BTN_LEFT, down);
+    };
+    const auto click = [&](const auto &point) {
+        pointer(point, true);
+        pointer(point, false);
+    };
+    const auto pose = [&] { return std::array{ride.x, ride.y, ride.angle, ride.yaw, ride.elapsed}; };
+    const std::string prefix(dock->field()->tabFocusKey().substr(0,
+                          dock->field()->tabFocusKey().size() - std::string_view("field").size()));
+    auto *resume = areaWithKey(*dock, prefix + "pause");
+    auto *spin = areaWithKey(*dock, prefix + "pad-5");
+    assert(resume && spin);
+    const auto &trick = HalfpipeNativeTestAccess::trick(*dock);
+    const auto chargeAndLaunch = [&](bool rocket = false) {
+        rideKey(XKB_KEY_Down, KEY_DOWN, true);
+        waitFor([&] { return ride.loaded && ride.popWindow; });
+        assert(ride.y < 3.5f &&
+               visibleLabelContaining(*dock, rocket ? "Release ↓ for Rocket" : "Loaded · Release ↓ now"));
+        rideKey(XKB_KEY_Down, KEY_DOWN, true, true);
+        assert(ride.loading && ride.phase == HalfpipePhase::Carve);
+        rideKey(XKB_KEY_Down, KEY_DOWN, false);
+        waitFor([&] { return ride.phase == HalfpipePhase::Air; });
+        assert(ride.rocketFlight == rocket && trick.text().empty());
+        assert(visibleLabelContaining(*dock, rocket ? "Rocket flight" : "High pop"));
+    };
+    assert(visibleLabelContaining(*dock, "Rocket 0/3 tricks"));
+    chargeAndLaunch();
+
+    const auto spinPoint = pointerPoint(*spin);
+    pointer(spinPoint, true);
+    waitFor([&] { return ride.spinProgress > .2f; });
+    assert(!ride.grabbing && ride.angle == ride.slope);
+    constexpr std::string_view spinPrefix = "Spin → ";
+    const std::string partialSpin(trick.text());
+    assert(partialSpin.starts_with(spinPrefix) && partialSpin.ends_with("°"));
+    waitFor([&] { return ride.spinProgress > 6.45f; });
+    assert(trick.text().starts_with(spinPrefix) && trick.text().ends_with("°") &&
+           trick.text() != partialSpin);
+    const auto spinDegrees = std::stoi(std::string(trick.text().substr(spinPrefix.size())));
+    assert(spinDegrees > 360 && spinDegrees < 400);
+    const auto spinningPose = pose();
+    dispatcher.setFocus(composer->inputArea());
+    pointer(spinPoint, false);
+    tick();
+    assert(pose() == spinningPose && !ride.grabbing);
+    click(pointerPoint(*resume));
+    waitFor([&] { return ride.elapsed > spinningPose.back(); });
+    assert(!ride.grabbing);
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    waitFor([&] { return ride.height > 2 && ride.grabbing; });
+
+    constexpr std::string_view arrival = "Fresh message during the jump";
+    addMessage(std::string(arrival), true);
+    tick();
+    const auto onScreen = [&](const auto &self, const Node &node, std::string_view text) -> bool {
+        if (!visible(node))
+            return false;
+        if (const auto *ink = dynamic_cast<const TextNode *>(&node);
+            ink && ink->text().find(text) != std::string::npos) {
+            float left, top, right, bottom, viewportX, viewportY, viewportRight, viewportBottom;
+            Node::transformedBounds(ink, left, top, right, bottom);
+            Node::transformedBounds(scroll, viewportX, viewportY, viewportRight, viewportBottom);
+            return top < viewportBottom && bottom > viewportY && left < viewportRight &&
+                   right > viewportX;
+        }
+        return std::ranges::any_of(node.children(), [&](const auto &child) {
+            return self(self, *child, text);
+        });
+    };
+    assert(ride.phase == HalfpipePhase::Air && onScreen(onScreen, *transcript, arrival));
+    std::array<float, 2> overflight{};
+    Node::mapToScene(dock, dock->width() * .75f, -24, overflight[0], overflight[1]);
+    for (Node *hit = dispatcher.inputAreaAt(overflight[0], overflight[1]); hit; hit = hit->parent())
+        assert(hit != dock);
+
+    const auto frozen = pose();
+    click(composerPosition);
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+    assert(dispatcher.focusedArea() == composer->inputArea() && ride.grabbing);
+    const auto draft = composer->value();
+    hostKey(ui, dispatcher, XKB_KEY_space, 0, ' ');
+    hostKey(ui, dispatcher, XKB_KEY_z, 0, 'z');
+    hostKey(ui, dispatcher, XKB_KEY_Left);
+    for (int i = 0; i < 12; ++i)
+        tick();
+    assert(pose() == frozen && ride.grabbing && dock->visible());
+    assert(composer->value().size() == draft.size() + 2 && composer->value().find('z') !=
+                                                             std::string::npos);
+    const float newestOffset = scroll->scrollOffset();
+    scroll->setScrollOffset(newestOffset - 160);
+    frame();
+    assert(scroll->scrollOffset() < newestOffset && !onScreen(onScreen, *transcript, arrival));
+
+    const InputArea::KeyData heldInChat{.sym = XKB_KEY_Down, .pressed = true};
+    if (!ui.handleKey(heldInChat, KEY_DOWN))
+        dispatcher.keyEvent(XKB_KEY_Down, 0, 0, true);
+    assert(dispatcher.focusedArea() == composer->inputArea());
+    dispatcher.setFocus(dock->field());
+    rideKey(XKB_KEY_Down, KEY_DOWN, true, true);
+    tick();
+    assert(pose() == frozen && ride.grabbing);
+    rideKey(XKB_KEY_Down, KEY_DOWN, false);
+    rideKey(XKB_KEY_Down, KEY_DOWN, true);
+    waitFor([&] { return ride.elapsed > frozen.back(); });
+    assert(!ride.grabbing && ride.extending && pose() != frozen);
+    rideKey(XKB_KEY_Down, KEY_DOWN, false);
+
+    const auto beforeResize = pose();
+    windowHeight = 235;
+    frame();
+    assert(!dock->visible());
+    tick();
+    windowHeight = 800;
+    frame();
+    assert(dock->visible() && pose() == beforeResize);
+    auto *replay = areaWithKey(*dock, prefix + "replay");
+    assert(replay);
+    click(pointerPoint(*replay));
+    assert(ride.phase == HalfpipePhase::Carve && !ride.elapsed && !ride.score);
+
+    windowWidth = 980;
+    frame();
+    chargeAndLaunch();
+    assert(ride.direction > 0);
+    rideKey(XKB_KEY_Left, KEY_LEFT, true);
+    waitFor([&] { return ride.flipProgress > .7f; });
+    assert(trick.text().starts_with("Backflip ") && trick.text().ends_with("°") &&
+           trick.text().find("×") == std::string_view::npos);
+    waitFor([&] { return ride.flipProgress > 6.4f; });
+    assert(trick.text().starts_with("Backflip ×1"));
+    const auto *score = visibleLabelContaining(*dock, "Night Shift");
+    const auto *meter = visibleLabelContaining(*dock, "Rocket 0/3 tricks");
+    assert(score && meter);
+    float dockX, dockY, dockRight, dockBottom, trickX, trickY, trickRight, trickBottom;
+    float scoreX, scoreY, scoreRight, scoreBottom, meterX, meterY, meterRight, meterBottom;
+    Node::transformedBounds(dock, dockX, dockY, dockRight, dockBottom);
+    Node::transformedBounds(&trick, trickX, trickY, trickRight, trickBottom);
+    Node::transformedBounds(score, scoreX, scoreY, scoreRight, scoreBottom);
+    Node::transformedBounds(meter, meterX, meterY, meterRight, meterBottom);
+    assert(std::abs((trickX + trickRight) - (dockX + dockRight)) <= 1.f &&
+           trickX >= dockX && trickRight <= dockRight && trickY >= scoreBottom &&
+           trickBottom <= meterY && meterRight <= dockRight);
+    rideKey(XKB_KEY_Left, KEY_LEFT, false);
+    rideKey(XKB_KEY_Down, KEY_DOWN, true);
+    waitFor([&] { return ride.phase != HalfpipePhase::Air; });
+    rideKey(XKB_KEY_Down, KEY_DOWN, false);
+    assert(ride.landing == games::HalfpipeLanding::Clean && trick.text().empty() &&
+           visibleLabelContaining(*dock, "Clean +") && visibleLabelContaining(*dock, "Rocket 1/3"));
+    chargeAndLaunch();
+    assert(ride.direction < 0);
+    rideKey(XKB_KEY_Left, KEY_LEFT, true);
+    waitFor([&] { return ride.flipProgress > .7f; });
+    assert(trick.text().starts_with("Frontflip "));
+    rideKey(XKB_KEY_Left, KEY_LEFT, false);
+
+    const auto bankRocket = [&] {
+        click(pointerPoint(*replay));
+        assert(!ride.rocketTricks && visibleLabelContaining(*dock, "Rocket 0/3 tricks"));
+        for (const auto *progress : {"Rocket 1/3", "Rocket 2/3", "Rocket ready"}) {
+            chargeAndLaunch();
+            rideKey(XKB_KEY_Up, KEY_UP, true);
+            waitFor([&] { return ride.grabTime > .3f; });
+            assert(trick.text() == "Grab");
+            rideKey(XKB_KEY_Up, KEY_UP, false);
+            waitFor([&] { return ride.phase != HalfpipePhase::Air; });
+            assert(ride.landing == games::HalfpipeLanding::Clean &&
+                   visibleLabelContaining(*dock, progress));
+        }
+    };
+    bankRocket();
+    windowWidth = 510;
+    frame();
+    assert(dock->visible() && dock->width() < 450);
+    const float narrowHistory = transcript->height();
+    scroll->setScrollOffset(scroll->maxScrollOffset());
+    frame();
+    assert(dispatcher.focusedArea() == composer->inputArea());
+    dispatcher.setFocus(dock->field());
+    chargeAndLaunch(true);
+    const int launchWall = ride.direction;
+    waitFor([&] { return ride.guiding; });
+    assert(ride.lowGravity && !ride.crossed && visibleLabelContaining(*dock, "Low G · A/D guide"));
+    assert(areaWithKey(*dock, prefix + "pad-6") && areaWithKey(*dock, prefix + "pad-7"));
+    const float rocketLip = ride.x;
+    const auto *inwardSpin = areaWithKey(*dock, prefix + (launchWall > 0 ? "pad-4" : "pad-5"));
+    assert(inwardSpin);
+    const auto chordPoint = pointerPoint(*inwardSpin);
+    pointer(chordPoint, true);
+    waitFor([&] { return std::abs(ride.spinProgress) > .015f; });
+    assert(ride.x == rocketLip && ride.guiding);
+    pointer(chordPoint, false);
+    const auto inward = launchWall > 0 ? XKB_KEY_Left : XKB_KEY_Right;
+    const auto inwardKey = launchWall > 0 ? KEY_LEFT : KEY_RIGHT;
+    const auto steer = launchWall > 0 ? XKB_KEY_a : XKB_KEY_d;
+    const auto steerKey = launchWall > 0 ? KEY_A : KEY_D;
+    const auto brake = launchWall > 0 ? XKB_KEY_d : XKB_KEY_a;
+    const auto brakeKey = launchWall > 0 ? KEY_D : KEY_A;
+    rideKey(steer, steerKey, true);
+    rideKey(inward, inwardKey, true);
+    waitFor([&] { return std::abs(ride.flipProgress) > 6.4f; });
+    assert(trick.text().starts_with("Backflip ×1"));
+    rideKey(XKB_KEY_Down, KEY_DOWN, true);
+    rideKey(inward, inwardKey, false);
+    waitFor([&] { return ride.height > 12; });
+    assert(ride.rocketFlight && !ride.rocketTricks);
+    constexpr std::string_view rocketArrival = "Incoming at apex";
+    addMessage(std::string(rocketArrival), true);
+    tick();
+    assert(onScreen(onScreen, *transcript, rocketArrival) && transcript->height() == narrowHistory);
+    Node::mapToScene(dock, dock->width() * (launchWall > 0 ? .8f : .2f), -120,
+                     overflight[0], overflight[1]);
+    for (Node *hit = dispatcher.inputAreaAt(overflight[0], overflight[1]); hit; hit = hit->parent())
+        assert(hit != dock);
+    const auto pausedRocket = pose();
+    click(pointerPoint(*composer));
+    rideKey(steer, steerKey, false);
+    rideKey(XKB_KEY_Down, KEY_DOWN, false);
+    const auto guideDraft = composer->value();
+    hostKey(ui, dispatcher, XKB_KEY_a, 0, 'a');
+    hostKey(ui, dispatcher, XKB_KEY_d, 0, 'd');
+    tick();
+    assert(pose() == pausedRocket && composer->value().size() == guideDraft.size() + 2 &&
+           composer->value().find("ad") != std::string::npos);
+    click(pointerPoint(*resume));
+    rideKey(steer, steerKey, true);
+    rideKey(XKB_KEY_Down, KEY_DOWN, true);
+    waitFor([&] { return ride.x * launchWall < -3.75f; });
+    rideKey(steer, steerKey, false);
+    rideKey(brake, brakeKey, true);
+    const float brakeAt = ride.airTime;
+    waitFor([&] { return ride.airTime > brakeAt + 1.34f; });
+    rideKey(brake, brakeKey, false);
+    waitFor([&] { return ride.phase != HalfpipePhase::Air; });
+    rideKey(XKB_KEY_Down, KEY_DOWN, false);
+    assert(ride.landing == games::HalfpipeLanding::Clean && ride.x * launchWall < 0 &&
+           ride.direction == launchWall && visibleLabelContaining(*dock, "Clean cross +") &&
+           visibleLabelContaining(*dock, "Rocket 1/3"));
+    chargeAndLaunch();
+
+    windowWidth = 980;
+    windowHeight = 760;
+    frame();
+    bankRocket();
+    rideKey(XKB_KEY_Down, KEY_DOWN, true);
+    waitFor([&] { return visibleLabelContaining(*dock, "Ceiling shot · Release ↓"); });
+    assert(ride.y >= games::Halfpipe::ceilingReleaseHeight && ride.loaded && ride.popWindow);
+    rideKey(XKB_KEY_Down, KEY_DOWN, false);
+    waitFor([&] { return ride.phase == HalfpipePhase::Air; });
+    assert(ride.rocketFlight);
+    waitFor([&] { return ride.phase == HalfpipePhase::Ceiling; });
+    assert(ride.height > games::Halfpipe::rocketAirHeight && ride.score &&
+           visibleLabelContaining(*dock, "Ceiling hit · Restarting"));
+    const auto &paint = HalfpipeNativeTestAccess::paint(*dock);
+    float unusedX, viewportTop, paintTop;
+    Node::mapToScene(scroll, 0, 0, unusedX, viewportTop);
+    Node::mapToScene(&paint, 0, 0, unusedX, paintTop);
+    assert(std::abs(viewportTop - paintTop) < .1f);
+    const auto projection = games::HalfpipeProjection::fit(paint.width(), paint.height() + paint.y(), -paint.y());
+    assert(std::abs(projection.floor - ride.y * projection.unit() -
+                    games::halfpipeRider(ride).topReach(ride.angle) * projection.scale) < .1f);
+
+    const unsigned impactBest = ride.best;
+    const auto impactDraft = composer->value();
+    click(pointerPoint(*composer));
+    hostKey(ui, dispatcher, XKB_KEY_c, 0, 'c');
+    waitFor([&] { return ride.phase == HalfpipePhase::Carve; });
+    for (int i = 0; i < 10; ++i)
+        tick();
+    assert(dispatcher.focusedArea() == composer->inputArea() && !ride.elapsed &&
+           !ride.score && !ride.rocketTricks && ride.best == impactBest &&
+           composer->value().size() == impactDraft.size() + 1 &&
+           visibleLabelContaining(*dock, "Best " + std::to_string(impactBest)));
+    windowWidth = 1200;
+    windowHeight = 800;
+    frame();
+
+    auto *close = areaWithKey(*dock, prefix + "close");
+    assert(close);
+    click(pointerPoint(*close));
+    frame();
+    assert(!dock->visible() && dispatcher.focusedArea() == composer->inputArea() &&
+           transcript->height() == historyHeight);
+
+    composer->selectAll();
+    for (const char ch : std::string_view("/halfpipe"))
+        hostKey(ui, dispatcher, ch, 0, ch);
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    assert(dock->visible() && composer->value().empty() && dispatcher.focusedArea() == dock->field());
+    assert(std::ranges::none_of(model.actions, [](const auto &action) {
+        return action.type == "command" || action.type == "send";
+    }));
+    dispatcher.setSceneRoot(nullptr);
+}
+
+namespace blast {
+struct BmxNativeTestAccess {
+    static const games::BmxScene &scene(const BmxDock &dock) { return dock.game_.scene(); }
+};
+} // namespace blast
+
+void runBmxUiCheck() {
+    using namespace blast;
+    codecs::installImageDecoder();
+    auto model = edgeModel();
+    auto &buffer = model.buffers.at(edgeBuffers[0]);
+    buffer.kind = "channel";
+    buffer.target = "#first";
+    buffer.joined = true;
+    const auto addMessage = [&](std::string text, bool live = false) {
+        auto &message = buffer.messages.emplace_back();
+        message.id = "bmx-line-" + std::to_string(++buffer.messagesRevision);
+        message.nick = "mara";
+        message.text = std::move(text);
+        message.timestamp = 1000 + buffer.messagesRevision;
+        message.liveChat = live;
+        message.arrival = model.now;
+    };
+    for (int line = 0; line < 48; ++line)
+        addMessage("Conversation line " + std::to_string(line));
+    Theme theme;
+    theme.update(model);
+    Clipboard clipboard;
+    PangoRenderer renderer;
+    InputDispatcher dispatcher;
+    Ui ui(model, clipboard);
+    dispatcher.setSceneRoot(&ui.root());
+    ui.setInputDispatcher(dispatcher);
+    ui.setWindowActive(true);
+    float windowWidth = 1200, windowHeight = 800;
+    const auto frame = [&] {
+        ui.update(windowWidth, windowHeight, renderer.renderScale());
+        ui.root().layout(renderer);
+    };
+    WindowActions window;
+    window.synchronizeLayout = [&] {
+        frame();
+        return true;
+    };
+    ui.setWindowActions(std::move(window));
+    frame();
+    auto *composer = inputWithText(ui.root(), edgeDrafts[0]);
+    assert(composer);
+    auto *pane = paneFor(*composer);
+    auto *transcript = visibleNode<TranscriptView>(*pane);
+    assert(transcript);
+    auto *scroll = visibleNode<ScrollView>(*transcript);
+    assert(scroll && scroll->maxScrollOffset() > 0);
+    const auto composerPosition = pointerPoint(*composer);
+    const float historyHeight = transcript->height();
+    const auto type = [&](std::string_view text) {
+        for (const unsigned char ch : text)
+            hostKey(ui, dispatcher, ch, 0, ch);
+    };
+    const auto paletteCommand = [&](std::string_view query, std::string_view title) {
+        hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Alt);
+        frame();
+        type(query);
+        frame();
+        assert(visibleLabelContaining(ui.root(), title));
+        hostKey(ui, dispatcher, XKB_KEY_Return);
+        frame();
+    };
+    paletteCommand("bmx", "Signal Ridge");
+    auto *dock = visibleNode<BmxDock>(*pane);
+    assert(dock && dispatcher.focusedArea() == dock->field());
+    assertGameButtons(ui, *dock, dispatcher, renderer);
+    assert(transcript->height() < historyHeight && pointerPoint(*composer) == composerPosition &&
+           composer->value() == edgeDrafts[0]);
+    const auto &ride = BmxNativeTestAccess::scene(*dock);
+    auto fieldKey = dock->field()->tabFocusKey();
+    fieldKey.remove_suffix(std::string_view("field").size());
+    const std::string prefix(fieldKey);
+    const auto pad = [&](std::string_view caption, std::string_view id) {
+        const auto *label = labelWithText(*dock, caption);
+        assert(label && visible(*label));
+        const auto ink = renderer.measureText(label->text(), label->fontSize(), label->font(), 0, 1,
+                                              TextAlign::Center, TextEllipsize::End, false);
+        assert(ink.width <= label->width() + 1);
+        auto *area = areaWithKey(*dock, prefix + std::string(id));
+        assert(area);
+        const auto point = pointerPoint(*area);
+        assert(dispatcher.inputAreaAt(point[0], point[1]) == area);
+        return area;
+    };
+    windowWidth = 510;
+    frame();
+    assert(dock->visible() && dock->width() < 370);
+    pad("↑ Pedal", "pad-0");
+    pad("↓ Brake", "pad-1");
+    pad("← ↶", "pad-2");
+    pad("→ ↷", "pad-3");
+    auto *popPad = pad("Space Pop", "pad-4");
+    auto *trickPad = pad("Shift Trick", "pad-5");
+    windowWidth = 1200;
+    frame();
+    const auto pressPad = [&](const InputArea &area, bool down) {
+        const auto point = pointerPoint(area);
+        if (down)
+            ui.beginPointerInteraction(point[0], point[1], true);
+        assert(!ui.handlePointerButton(BTN_LEFT, down, point[0], point[1], false));
+        pointerButton(dispatcher, point, BTN_LEFT, down);
+    };
+    const auto pose = [&] {
+        return std::array<double, 6>{ride.x, ride.y, ride.angle, ride.elapsed, ride.airTime, ride.weight};
+    };
+    const auto tick = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            model.now += 1. / 60;
+            frame();
+        }
+    };
+    const auto rideUntil = [&](auto condition) {
+        for (int i = 0; i < 180 && !condition(); ++i)
+            tick(1);
+        assert(condition());
+    };
+    const auto rideKey = [&](std::uint32_t sym, std::uint32_t physical, bool down,
+                             bool repeat = false) {
+        assert(ui.handleKey({.sym = sym, .pressed = down}, physical, repeat));
+    };
+    const double trailhead = ride.x;
+    tick(24);
+    assert(ride.x == trailhead && ride.speed == 0 && visibleLabelContaining(*dock, "↑ pedal"));
+    hostKey(ui, dispatcher, XKB_KEY_p, 0, 'p');
+    assert(visibleLabelContaining(*dock, "Paused"));
+    hostKey(ui, dispatcher, XKB_KEY_p, 0, 'p');
+    for (const auto &[sym, physical] : {std::pair{XKB_KEY_Left, KEY_LEFT},
+                                        std::pair{XKB_KEY_Right, KEY_RIGHT},
+                                        std::pair{XKB_KEY_Down, KEY_DOWN}}) {
+        rideKey(sym, physical, true);
+        tick(12);
+        rideKey(sym, physical, false);
+        assert(ride.x == trailhead && ride.speed == 0);
+    }
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    tick(20);
+    assert(ride.x > trailhead && ride.vx > 0 && ride.pedaling);
+    const auto upright = ride.angle;
+    rideKey(XKB_KEY_Left, KEY_LEFT, true);
+    tick(12);
+    assert(ride.weight < -.9f && ride.angle > upright + .15f && ride.pedaling);
+    rideKey(XKB_KEY_Up, KEY_UP, true, true);
+    rideKey(XKB_KEY_Left, KEY_LEFT, true, true);
+    tick(3);
+    assert(ride.weight < -.9f && ride.pedaling);
+    rideKey(XKB_KEY_Left, KEY_LEFT, false);
+    tick(12);
+    assert(std::abs(ride.weight) < .05f && ride.pedaling);
+    const double coastStart = ride.x;
+    const float pedalSpeed = ride.speed;
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+    rideKey(XKB_KEY_Right, KEY_RIGHT, true);
+    tick(12);
+    assert(ride.x > coastStart && ride.speed > 0 && ride.speed < pedalSpeed && !ride.pedaling &&
+           ride.weight > .9f && ride.angularVelocity < 0);
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    tick(6);
+    assert(ride.weight > .9f && ride.pedaling);
+    rideKey(XKB_KEY_Down, KEY_DOWN, true);
+    rideUntil([&] { return ride.speed == 0; });
+    const auto stopped = ride.x;
+    tick(8);
+    assert(ride.x == stopped && !ride.pedaling);
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+    rideKey(XKB_KEY_Right, KEY_RIGHT, false);
+    rideKey(XKB_KEY_Down, KEY_DOWN, false);
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    rideKey(XKB_KEY_Right, KEY_RIGHT, true);
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    tick(34);
+    assert(ride.pedaling && ride.weight > .9f && ride.angle < -.06f && ride.frontContact);
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+    rideKey(XKB_KEY_Right, KEY_RIGHT, false);
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    tick(23);
+    pressPad(*trickPad, true);
+    pressPad(*trickPad, false);
+    assert(dispatcher.focusedArea() == trickPad && ride.pedaling &&
+           ride.phase == games::BmxPhase::Ride && ride.rearContact);
+    rideKey(XKB_KEY_space, KEY_SPACE, true);
+    tick(4);
+    rideKey(XKB_KEY_space, KEY_SPACE, true, true);
+    assert(ride.charge > 0 && ride.pedaling && !ride.trick &&
+           visibleLabelContaining(*dock, "Release to pop"));
+    rideKey(XKB_KEY_space, KEY_SPACE, false);
+    rideUntil([&] { return ride.phase == games::BmxPhase::Air; });
+    assert(ride.popped && ride.pedaling && !ride.rearContact && !ride.frontContact && ride.x < 5);
+    rideKey(XKB_KEY_Shift_L, KEY_LEFTSHIFT, true);
+    rideUntil([&] { return ride.trickTime > .21f; });
+    assert(ride.trick && ride.pedaling && visibleLabelContaining(*dock, "One-hander"));
+    constexpr std::string_view arrival = "Fresh message along the trail";
+    addMessage(std::string(arrival), true);
+    tick(1);
+    const auto onScreen = [&](const auto &self, const Node &node) -> bool {
+        if (!visible(node))
+            return false;
+        if (const auto *ink = dynamic_cast<const TextNode *>(&node);
+            ink && ink->text().find(arrival) != std::string::npos) {
+            float x, y, right, bottom, scrollX, scrollY, scrollRight, scrollBottom;
+            Node::transformedBounds(ink, x, y, right, bottom);
+            Node::transformedBounds(scroll, scrollX, scrollY, scrollRight, scrollBottom);
+            return y < scrollBottom && bottom > scrollY && x < scrollRight && right > scrollX;
+        }
+        return std::ranges::any_of(node.children(), [&](const auto &child) {
+            return self(self, *child);
+        });
+    };
+    assert(onScreen(onScreen, *transcript));
+    std::array<float, 2> overflight{};
+    Node::mapToScene(dock, dock->width() * .75f, -24, overflight[0], overflight[1]);
+    for (Node *hit = dispatcher.inputAreaAt(overflight[0], overflight[1]); hit; hit = hit->parent())
+        assert(hit != dock);
+
+    hostKey(ui, dispatcher, XKB_KEY_Escape);
+    rideKey(XKB_KEY_Shift_L, KEY_LEFTSHIFT, false);
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+    assert(dispatcher.focusedArea() == composer->inputArea() && ride.trick);
+    const auto frozen = pose();
+    composer->selectAll();
+    type("Ridge chat");
+    hostKey(ui, dispatcher, XKB_KEY_Left);
+    type("!");
+    tick(8);
+    assert(composer->value() == "Ridge cha!t" && pose() == frozen && ride.popped && dock->visible());
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    assert(std::ranges::any_of(model.actions, [](const auto &action) {
+        return action.type == "send" && action.text == "Ridge cha!t";
+    }));
+
+    paletteCommand("bmx", "Signal Ridge");
+    rideKey(XKB_KEY_Shift_L, KEY_LEFTSHIFT, true, true);
+    tick(2);
+    assert(pose() != frozen && !ride.trick && !ride.frontFlips);
+    rideKey(XKB_KEY_Shift_L, KEY_LEFTSHIFT, false);
+    rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
+    assert(ride.landing == games::BmxLanding::Clean && ride.flow == 1 &&
+           visibleLabelContaining(*dock, "Clean one-hander") && visibleLabelContaining(*dock, "Flow 1/"));
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    tick(21);
+    pressPad(*popPad, true);
+    tick(20);
+    assert(ride.charge > .5f && ride.pedaling && dispatcher.focusedArea() == popPad);
+    pressPad(*popPad, false);
+    rideUntil([&] { return ride.phase == games::BmxPhase::Air; });
+    assert(ride.popped && ride.pedaling);
+    dispatcher.setFocus(trickPad);
+    rideKey(XKB_KEY_Return, KEY_ENTER, true);
+    tick(1);
+    assert(ride.trick && ride.pedaling);
+    rideKey(XKB_KEY_Return, KEY_ENTER, false);
+    tick(1);
+    assert(!ride.trick && ride.pedaling);
+    pressPad(*trickPad, true);
+    rideUntil([&] { return ride.trickTime > .21f; });
+    assert(ride.trick && ride.pedaling && dispatcher.focusedArea() == trickPad);
+    pressPad(*trickPad, false);
+    rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+    assert(ride.landing == games::BmxLanding::Clean && visibleLabelContaining(*dock, "Clean one-hander"));
+    hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Alt);
+    frame();
+    const auto inPalette = pose();
+    tick(6);
+    assert(dispatcher.focusedArea() != dock->field() && pose() == inPalette);
+    hostKey(ui, dispatcher, XKB_KEY_Escape);
+    frame();
+
+    paletteCommand("bmx", "Signal Ridge");
+    ui.setWindowActive(false);
+    const auto unfocused = pose();
+    tick(8);
+    ui.setWindowActive(true);
+    tick(2);
+    assert(pose() == unfocused);
+    paletteCommand("bmx", "Signal Ridge");
+    tick(2);
+    windowHeight = 235;
+    frame();
+    assert(!dock->visible());
+    const auto compressed = pose();
+    tick(8);
+    windowHeight = 800;
+    frame();
+    assert(dock->visible() && pose() == compressed);
+
+    paletteCommand("halfpipe", "Night Shift");
+    assert(!dock->visible() && visibleNode<HalfpipeDock>(*pane));
+    hostKey(ui, dispatcher, XKB_KEY_Escape);
+    const auto actions = model.actions.size();
+    type("/BmX");
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    assert(dock->visible() && !visibleNode<HalfpipeDock>(*pane) && composer->value().empty() &&
+           dispatcher.focusedArea() == dock->field());
+    assert(std::none_of(model.actions.begin() + actions, model.actions.end(), [](const auto &action) {
+        return action.type == "command" || action.type == "send";
+    }));
+    const auto flip = [&](std::uint32_t sym, std::uint32_t physical, bool back, bool preLip) {
+        rideKey(XKB_KEY_Up, KEY_UP, true);
+        if (preLip)
+            rideUntil([&] { return ride.x >= 11.7; });
+        else
+            rideUntil([&] { return ride.phase == games::BmxPhase::Air; });
+        assert(ride.phase == (preLip ? games::BmxPhase::Ride : games::BmxPhase::Air) &&
+               ride.vx > 0 && ride.pedaling);
+        rideKey(sym, physical, true);
+        rideUntil([&] { return ride.phase != games::BmxPhase::Ride; });
+        assert(ride.phase == games::BmxPhase::Air && !ride.popped &&
+               visibleLabelContaining(*dock, "← backflip · → frontflip"));
+        tick(6);
+        rideKey(sym, physical, true, true);
+        rideKey(XKB_KEY_Up, KEY_UP, true, true);
+        assert(ride.pedaling && (back ? ride.angularVelocity > 2 : ride.angularVelocity < -2));
+        rideUntil([&] { return ride.releaseWindow || ride.phase != games::BmxPhase::Air; });
+        assert(ride.releaseWindow && visibleLabelContaining(*dock, "Release ← / → to stop the flip"));
+        tick(8);
+        rideKey(sym, physical, false);
+        rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
+        rideKey(XKB_KEY_Up, KEY_UP, false);
+        assert(ride.landing == games::BmxLanding::Clean &&
+               visibleLabelContaining(*dock, back ? "Clean backflip" : "Clean frontflip"));
+    };
+    flip(XKB_KEY_Left, KEY_LEFT, true, false);
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    flip(XKB_KEY_Right, KEY_RIGHT, false, true);
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    tick(24);
+    assert(ride.x == trailhead && ride.speed == 0 && ride.score == 0 &&
+           visibleLabelContaining(*dock, "↑ pedal"));
+
+    auto *close = areaWithKey(*dock, prefix + "close");
+    assert(close);
+    click(dispatcher, *close);
+    frame();
+    assert(!dock->visible() && dispatcher.focusedArea() == composer->inputArea() &&
+           transcript->height() == historyHeight);
+    dispatcher.setSceneRoot(nullptr);
+}
+
 void runFurnaceUiCheck() {
     using namespace blast;
     PangoRenderer renderer;
@@ -13269,6 +14032,48 @@ void runFurnaceUiCheck() {
     updateGame();
     assert(!game->playing() && !composerHidden() && composer->value() == draft);
 
+    const auto beforeJumpActions = model.actions.size();
+    const auto noJumpNetworkActions = [&] {
+        assert(std::none_of(model.actions.begin() + beforeJumpActions, model.actions.end(),
+                            [](const Action &action) {
+                                return action.type == "send" || action.type == "react" ||
+                                       action.type == "command" || action.type == "upload";
+                            }));
+    };
+    ui.execute("/fuse-jump\n" + buffer.id);
+    updateGame();
+    assert(game->playing() && game->actionGame() && dispatcher.focusedArea() == field &&
+           composerHidden() && visibleLabelContaining(*game, "Bounce up the conversation") &&
+           visibleLabelContaining(*game, "Spring 2/2"));
+    nativeKey(ui, dispatcher, XKB_KEY_Right);
+    nativeKey(ui, dispatcher, XKB_KEY_space, 0, ' ');
+    nativeKey(ui, dispatcher, XKB_KEY_e, 0, 'e');
+    updateGame();
+    assert(game->playing() && dispatcher.focusedArea() == field && composer->value() == draft &&
+           visibleLabelContaining(*game, "Spring 0/2"));
+    noJumpNetworkActions();
+    nativeKey(ui, dispatcher, XKB_KEY_Escape);
+    updateGame();
+    assert(!game->playing() && !composerHidden() && composer->value() == draft);
+    noJumpNetworkActions();
+
+    hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Alt);
+    frame();
+    for (const char ch : std::string_view("fuse-jump"))
+        hostKey(ui, dispatcher, ch, 0, ch);
+    frame();
+    assert(visibleLabelContaining(ui.root(), "/fuse-jump"));
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    updateGame();
+    assert(game->playing() && dispatcher.focusedArea() == field && composerHidden());
+    nativeKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    updateGame();
+    assert(visibleLabelContaining(*game, "Spring 2/2"));
+    nativeKey(ui, dispatcher, XKB_KEY_Escape);
+    updateGame();
+    assert(!game->playing() && !composerHidden() && composer->value() == draft);
+    noJumpNetworkActions();
+
     FurnaceSessions compactSessions;
     FurnaceSurface compact([](bool) {});
     constexpr FurnaceScale aquariumZoom{2.f, 1.25f};
@@ -13453,4 +14258,194 @@ void runUiIntegrationCheck() {
     alphaForegroundCheck();
     deferredSettingsTouchGeometryCheck();
     pendingComposerWidthGeometryCheck();
+}
+
+namespace blast {
+struct DoomNativeTestAccess {
+    static const games::BreachScene &scene(const DoomDock &dock) { return dock.game_.scene(); }
+    static const Label &tag(const DoomDock &dock, unsigned i) { return *dock.tags_[i]; }
+};
+} // namespace blast
+
+void runDoomUiCheck() {
+    using namespace blast;
+    using Access = DoomNativeTestAccess;
+    codecs::installImageDecoder();
+    auto model = edgeModel();
+    auto &channel = model.buffers.at(edgeBuffers[0]);
+    channel.kind = "channel";
+    channel.target = "#first";
+    channel.joined = true;
+    const auto row = [](Buffer &b, std::string nick, bool live = true) -> Message & {
+        auto &m = b.messages.emplace_back();
+        m.id = "doom-row-" + std::to_string(++b.messagesRevision);
+        m.nick = std::move(nick);
+        m.liveChat = live;
+        m.timestamp = 1000 + b.messagesRevision;
+        m.text = "Chat stays readable";
+        return m;
+    };
+    row(channel, "OldAuthor");
+    for (int i = 0; i < 96; ++i)
+        row(channel, "Server", false);
+    assert(doomNicknames(model, channel).front().empty());
+
+    row(channel, "mira{");
+    row(channel, "Nova");
+    row(channel, "Mira[");
+    row(channel, "ME");
+    row(channel, "Playback", false).history = true;
+    row(channel, "Present").presence = true;
+    row(channel, "Notice", false);
+    row(channel, "OwnOldName").own = true;
+    const auto names = doomNicknames(model, channel);
+    assert(names[0] == "Mira[" && names[1] == "Nova" && names[2].empty());
+
+    auto &query = model.buffers.at(edgeBuffers[1]);
+    query.target = "Quill";
+    auto &restored = row(query, "Quill", false);
+    restored.history = true;
+    restored.previewOrigin = PreviewOrigin::Chat;
+    auto &empty = model.buffers.at(edgeBuffers[2]);
+    empty.kind = "channel";
+    empty.target = "#quiet";
+    empty.joined = true;
+    empty.draft.clear();
+    auto &server = model.buffers.at(edgeBuffers[3]);
+    server.kind = "server";
+    server.target = "*server*";
+    assert(doomNicknames(model, query).front() == "Quill" && !doomBufferEligible(server));
+
+    model.settings.typingSend = true;
+    model.networks.at("test").caps.insert("message-tags");
+    Theme theme;
+    theme.update(model);
+    Clipboard clipboard;
+    PangoRenderer renderer;
+    renderer.setDensity(1.25f, true);
+    InputDispatcher dispatcher;
+    Ui ui(model, clipboard);
+    dispatcher.setSceneRoot(&ui.root());
+    ui.setInputDispatcher(dispatcher);
+    ui.setWindowActive(true);
+    const auto frame = [&] {
+        ui.update(1200, 800, renderer.renderScale());
+        ui.root().layout(renderer);
+    };
+    ui.setWindowActions({.synchronizeLayout = [&] {
+        frame();
+        return true;
+    }});
+    frame();
+    auto *composer = inputWithText(ui.root(), edgeDrafts[0]);
+    assert(composer);
+    auto *pane = paneFor(*composer);
+    auto *transcript = visibleNode<TranscriptView>(*pane);
+    assert(transcript);
+    const float historyHeight = transcript->height();
+    const auto composerPosition = pointerPoint(*composer);
+    const auto type = [&](std::string_view text) {
+        for (const unsigned char ch : text) {
+            hostKey(ui, dispatcher, ch, 0, ch);
+            frame();
+        }
+    };
+    const auto switchTo = [&](std::string_view id) {
+        ui.execute("buffer:" + std::string(id));
+        frame();
+    };
+    const auto tick = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            model.now += 1. / 60;
+            frame();
+        }
+    };
+
+    hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Alt);
+    type("doom");
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    auto *dock = visibleNode<DoomDock>(*pane);
+    assert(dock && dispatcher.focusedArea() == dock->field());
+    assertGameButtons(ui, *dock, dispatcher, renderer);
+    assert(transcript->height() < historyHeight && pointerPoint(*composer) == composerPosition &&
+           composer->value() == edgeDrafts[0]);
+    const auto &mira = Access::tag(*dock, 0);
+    assert(mira.text() == "Mira[" && mira.visible() && mira.width() > 0 &&
+           mira.font().family.starts_with("Blast Cabinet,"));
+    assert(mira.x() >= 0 && mira.x() + mira.width() <= dock->width());
+    assert(Access::tag(*dock, 1).text() == "Nova");
+    const auto &s = Access::scene(*dock);
+    tick(2);
+    const auto takeKey = [&](std::uint32_t sym, std::uint32_t key, bool pressed, bool repeat = false) {
+        assert(ui.handleKey({.sym = sym, .pressed = pressed}, key, repeat));
+    };
+    takeKey(XKB_KEY_space, KEY_SPACE, true);
+    tick(1);
+    takeKey(XKB_KEY_space, KEY_SPACE, true, true);
+    takeKey(XKB_KEY_space, KEY_SPACE, false);
+    assert(s.ammo == 23 && s.enemies[0].health == 1);
+
+    takeKey(XKB_KEY_w, KEY_W, true);
+    takeKey(XKB_KEY_Up, KEY_UP, true);
+    takeKey(XKB_KEY_w, KEY_W, false);
+    const float beforeMove = s.x;
+    tick(8);
+    assert(s.x > beforeMove);
+    hostKey(ui, dispatcher, XKB_KEY_Escape);
+    tick(2);
+    assert(dispatcher.focusedArea() == composer->inputArea());
+    const auto frozen = std::array{s.x, s.y, s.elapsed};
+    type("x");
+    tick(20);
+    assert((frozen == std::array{s.x, s.y, s.elapsed}) &&
+           composer->value() == std::string(edgeDrafts[0]) + "x");
+    takeKey(XKB_KEY_Up, KEY_UP, false);
+
+    switchTo(query.id);
+    assert(!visible(*dock));
+    ui.execute("/doom\n" + channel.id);
+    frame();
+    assert(!visibleNode<DoomDock>(ui.root()));
+    ui.execute("/doom");
+    frame();
+    auto *queryDock = visibleNode<DoomDock>(ui.root());
+    assert(queryDock && queryDock != dock && Access::tag(*queryDock, 0).text() == "Quill");
+    assert(Access::tag(*queryDock, 1).text() != "Nova");
+    switchTo(channel.id);
+    tick(5);
+    assert(visible(*dock) && (frozen == std::array{s.x, s.y, s.elapsed}));
+
+    switchTo(empty.id);
+    model.actions.clear();
+    type("/doom");
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    auto *emptyDock = visibleNode<DoomDock>(ui.root());
+    assert(emptyDock && emptyDock != dock && dispatcher.focusedArea() == emptyDock->field());
+    assert(Access::tag(*emptyDock, 0).visible() && Access::tag(*emptyDock, 0).text() != "Mira[");
+    assert(Access::tag(*emptyDock, 0).text() != "Quill" &&
+           visibleLabelContaining(*emptyDock, "No recent chat authors"));
+    assert(std::ranges::none_of(model.actions, [](const Action &action) {
+        return action.type == "send" || action.type == "command" || action.type == "typing";
+    }));
+    tick(8);
+    ui.setWindowActive(false);
+    const auto elapsed = Access::scene(*emptyDock).elapsed;
+    tick(8);
+    ui.setWindowActive(true);
+    tick(8);
+    assert(Access::scene(*emptyDock).elapsed == elapsed);
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    tick(2);
+    assert(Access::scene(*emptyDock).elapsed < elapsed && Access::scene(*emptyDock).health == 100);
+    auto prefix = std::string(emptyDock->field()->tabFocusKey());
+    prefix.resize(prefix.size() - std::string_view("field").size());
+    auto *close = areaWithKey(*emptyDock, prefix + "close");
+    assert(close);
+    dispatcher.setFocus(close);
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    assert(!emptyDock->visible());
+    dispatcher.setSceneRoot(nullptr);
 }

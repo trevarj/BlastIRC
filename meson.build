@@ -154,10 +154,19 @@ app_core_sources = application_sources + files(
   'src/ui/message_selection.cpp',
   'src/ui/transcript.cpp',
   'src/ui/chat_games.cpp',
+  'src/ui/game_skin.cpp',
+  'src/ui/fuse_jump.cpp',
+  'src/ui/halfpipe.cpp',
+  'src/ui/bmx.cpp',
+  'src/ui/doom.cpp',
   'src/games/chat_games.cpp',
   'src/games/glassfall.cpp',
   'src/games/aquarium.cpp',
   'src/games/breakout.cpp',
+  'src/games/fuse_jump.cpp',
+  'src/games/halfpipe.cpp',
+  'src/games/bmx.cpp',
+  'src/games/breach.cpp',
   'src/ui/foundry_avatar.cpp',
   'src/ui/media_preview.cpp',
   'src/ui/media_player.cpp',
@@ -165,6 +174,10 @@ app_core_sources = application_sources + files(
   'src/render/graphics.cpp',
   'src/render/aquarium.cpp',
   'src/render/breakout.cpp',
+  'src/render/fuse_jump.cpp',
+  'src/render/halfpipe.cpp',
+  'src/render/bmx.cpp',
+  'src/render/breach.cpp',
   'src/theme/theme.cpp',
   'src/fx/effects.cpp',
 )
@@ -363,6 +376,25 @@ if get_option('tests')
     'tests/breakout_check.cpp', 'src/games/breakout.cpp',
     include_directories: src_inc, override_options: check_driver_options, cpp_args: check_args)
   test('breakout', breakout_check)
+  fuse_jump_check = executable('blastirc-fuse-jump-check',
+    'tests/fuse_jump_check.cpp', 'src/games/fuse_jump.cpp',
+    include_directories: src_inc, override_options: check_driver_options, cpp_args: check_args)
+  test('fuse_jump', fuse_jump_check)
+  halfpipe_check = executable('blastirc-halfpipe-check',
+    'tests/halfpipe_check.cpp', 'src/games/halfpipe.cpp',
+    include_directories: src_inc, override_options: check_driver_options, cpp_args: check_args)
+  test('halfpipe', halfpipe_check)
+  test('native_halfpipe_check', native_ui_check, args: ['halfpipe'])
+  bmx_check = executable('blastirc-bmx-check',
+    'tests/bmx_check.cpp', 'src/games/bmx.cpp',
+    include_directories: src_inc, override_options: check_driver_options, cpp_args: check_args)
+  test('bmx', bmx_check)
+  test('native_bmx_check', native_ui_check, args: ['bmx'])
+  breach_check = executable('blastirc-breach-check',
+    'tests/breach_check.cpp', 'src/games/breach.cpp',
+    include_directories: src_inc, override_options: check_driver_options, cpp_args: check_args)
+  test('breach', breach_check)
+  test('native_doom_check', native_ui_check, args: ['doom'])
   test('native_furnace_check', native_ui_check, args: ['furnace'])
   test('native_palette_check', native_ui_check, args: ['palette'])
   test('native_settings_check', python_test, args: keyring_fixture + [native_ui_check, 'settings'])

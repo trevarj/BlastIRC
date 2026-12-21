@@ -19,7 +19,7 @@ struct Model;
 struct Buffer;
 struct Message;
 
-enum class FurnaceGame { Aquarium, FuseClimb, Breakout };
+enum class FurnaceGame { Aquarium, FuseClimb, Breakout, FuseJump };
 
 struct FurnaceSource {
     std::string id;
@@ -44,6 +44,15 @@ struct FurnaceRun {
     games::SupportKind role = games::SupportKind::None;
     std::optional<std::size_t> plate{};
     std::optional<TextMetrics> capturedMetrics{};
+};
+struct FurnaceJumpTile {
+    std::uint64_t id = 0, message = 0;
+    float width = 0;
+    Color tint{};
+    std::string nick;
+    bool monogram = false;
+    std::shared_ptr<const FurnaceRun> ink;
+    LayoutRect window{};
 };
 struct FurnacePreview {
     std::uint64_t id;
@@ -101,6 +110,9 @@ struct FurnaceSnapshot {
     std::vector<FurnacePlate> plates;
     std::vector<FurnaceAvatar> avatars;
     std::vector<FurnaceMark> marks;
+    std::vector<FurnaceJumpTile> jumpTiles;
+    std::string jumpWord;
+    std::uint64_t jumpWordMessage = 0;
     static constexpr std::size_t maxPreviewBytes = 8 * 1024 * 1024;
     std::size_t previewBytes = 0;
 };
@@ -156,6 +168,7 @@ class FurnaceSurface final : public InputArea {
     void considerLive(const Buffer &, FurnaceSnapshot);
     double started() const;
     bool climbing() const;
+    bool jumping() const;
 
   protected:
     void doLayout(Renderer &) override;

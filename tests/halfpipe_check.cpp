@@ -11,6 +11,7 @@ using Control = HalfpipeControl;
 using Phase = HalfpipePhase;
 using Landing = HalfpipeLanding;
 using Pop = HalfpipePop;
+using Power = HalfpipePower;
 constexpr auto halfSpan = Halfpipe::width / 2;
 constexpr auto flat = halfSpan - Halfpipe::radius;
 constexpr auto tick = 1. / 120;
@@ -79,6 +80,8 @@ void pumpAndRelease() {
     Halfpipe handsOff, held;
     held.set(Control::Down, true);
     bool gainedSpeed = false;
+    const auto cruise = held.scene().speed;
+    float peakSpeed = 0;
     unsigned windowTicks = 0, turns = 0;
     int direction = held.scene().direction;
     for (int i = 0; i < 2400; ++i) {
@@ -89,6 +92,8 @@ void pumpAndRelease() {
         assert(s.speed < 13.5f);
         if (i < 110 && s.x > flat && s.speed > handsOff.scene().speed + .7f)
             gainedSpeed = true;
+        if (turns == 0)
+            peakSpeed = std::max(peakSpeed, s.speed);
         if (turns == 0 && s.loaded && s.popWindow)
             ++windowTicks;
         if (s.direction != direction) {
@@ -96,7 +101,7 @@ void pumpAndRelease() {
             direction = s.direction;
         }
     }
-    assert(gainedSpeed && windowTicks >= 35 && turns >= 5);
+    assert(gainedSpeed && peakSpeed > cruise + .3f && windowTicks >= 35 && turns >= 5);
 
     Halfpipe missed;
     missed.set(Control::Down, true);
@@ -142,17 +147,18 @@ void pumpAndRelease() {
     until(fullLoad, [](const auto &s) { return s.y > 5.15f; });
     assert(fullLoad.scene().popWindow && fullLoad.scene().speed > releaseSpeed + .8f);
     release(fullLoad);
-    assert(fullLoad.scene().pop == Pop::High);
+    assert(fullLoad.scene().pop == Pop::Perfect);
     const float fullPeak = apex(fullLoad);
     assert(fullPeak > earlyPeak + 1.f && fullPeak > shortPeak + 1.f &&
-           lowOnWallPeak > rushedPeak + .3f && lowOnWallPeak > fullPeak - .35f &&
-           fullPeak <= 6.25f);
+           lowOnWallPeak > rushedPeak + .3f && fullPeak > lowOnWallPeak + .65f);
 
     prepare(lastMoment);
     until(lastMoment, [](const auto &s) { return s.y > 6.05f; });
     assert(lastMoment.scene().popWindow);
     release(lastMoment);
-    assert(lastMoment.scene().pop == Pop::High && apex(lastMoment) > earlyPeak + 1.f);
+    assert(lastMoment.scene().pop == Pop::High);
+    const auto latePeak = apex(lastMoment);
+    assert(latePeak > earlyPeak + 1.f && latePeak < lowOnWallPeak - 1.f);
 }
 
 void verticalFlights() {
@@ -267,7 +273,7 @@ void momentumChain() {
         const float depth = s.landingY;
         const float height = apex(game);
         assert(s.landing == Landing::Clean && s.combo == jump + 1);
-        assert(height <= Halfpipe::maxAirHeight + .03f);
+        assert(height < Halfpipe::rocketAirHeight);
         if (jump == 0) {
             firstHeight = height;
             firstDepth = depth;
@@ -289,6 +295,135 @@ void momentumChain() {
         noRelease.advance(tick);
         assert(noRelease.scene().phase == Phase::Carve && noRelease.scene().y < Halfpipe::wallHeight);
     }
+}
+
+void timedExtension() {
+    Halfpipe game;
+    const auto &s = game.scene();
+    float previousPeak = 0;
+    for (int i = 0; i < 3; ++i) {
+        prepare(game);
+        assert(!s.sweetSpot && s.loaded);
+        const auto ready = s.timing;
+        until(game, [](const auto &s) { return s.sweetSpot && s.y >= 4.7f; });
+        const auto pressure = s.speed;
+        assert(s.timing > ready && s.charge > .85f);
+        game.set(Control::Down, false);
+        assert(s.pop == Pop::Perfect && s.speed == pressure && !s.sweetSpot && !s.popWindow);
+        for (int step = 0; step < 120 && s.phase == Phase::Carve; ++step) {
+            const auto v = s.speed;
+            game.advance(tick);
+            assert(std::abs(s.speed - v) < .3f);
+        }
+        assert(s.phase == Phase::Air && s.speed > 10.f);
+        const float peak = apex(game);
+        assert(s.landing == Landing::Clean && peak > previousPeak + .25f && peak < Halfpipe::rocketAirHeight);
+        assert(i == 0 ? peak > 6.8f : peak > 9.f);
+        previousPeak = peak;
+    }
+}
+
+void powerCircuit() {
+    Halfpipe game;
+    const auto &s = game.scene();
+    const auto compact = HalfpipeProjection::fit(599, 118, 100).ceiling();
+    game.setCeiling(compact);
+    const auto ready = [&] {
+        return std::ranges::count_if(s.pickups, &HalfpipePickup::available);
+    };
+    const auto rideToCenter = [&](int side) {
+        until(game, [&](const auto &s) {
+            return s.direction == side && side * s.x >= 0 && side * s.x < .25f;
+        });
+    };
+    const auto steer = [&](bool perfect, int ticks) {
+        prepare(game);
+        if (perfect)
+            until(game, [](const auto &s) { return s.sweetSpot && s.y >= 4.7f; });
+        release(game);
+        until(game, [](const auto &s) { return s.guiding; });
+        const auto key = s.direction > 0 ? Control::GuideLeft : Control::GuideRight;
+        game.set(key, true);
+        for (int i = 0; i < ticks; ++i)
+            game.advance(tick);
+        game.set(key, false);
+    };
+    for (const auto &p : s.pickups) {
+        assert(game.pickupFits(p) && p.y > Halfpipe::wallHeight + Halfpipe::lowGravityHeight);
+        game.setCeiling(p.y);
+        assert(!game.pickupFits(p));
+        game.setCeiling(compact);
+    }
+
+    steer(false, 36);
+    auto missed = game;
+    auto batched = game;
+    const float priorContact = s.landingX;
+    until(game, [](const auto &s) { return s.power == Power::Lift; });
+    const auto hitY = s.y;
+    assert(ready() == 2 && !s.rocketTricks && s.landingX < priorContact);
+    game.advance(24 * tick);
+    assert(s.y > hitY + .4f && s.powerTime > .19f);
+    game.clearInput();
+    game.setCeiling(compact + 2);
+    game.setCeiling(compact);
+    assert(s.power == Power::Lift && ready() == 2);
+    land(game);
+    assert(s.landing == Landing::Clean && s.power == Power::None && s.airTime > 3.3f);
+    assert(!s.rocketTricks && s.score == 100);
+    for (int i = 0; i < 24 && batched.scene().phase == Phase::Air; ++i)
+        batched.advance(24 * tick);
+    assert(batched.scene().phase == Phase::Carve && batched.scene().landingX == s.landingX &&
+           batched.scene().airTime == s.airTime &&
+           !batched.scene().pickups[0].available);
+    missed.setCeiling(missed.scene().y + .5f);
+    missed.advance(tick);
+    assert(missed.scene().phase == Phase::Ceiling && !missed.scene().score &&
+           missed.scene().power == Power::None && missed.scene().pickups[0].available);
+    rideToCenter(1);
+    steer(false, 36);
+    land(game);
+    assert(s.airTime < 3.1f && ready() == 2 && !s.pickups[0].available);
+
+    rideToCenter(1);
+    steer(true, 90);
+    until(game, [](const auto &s) { return s.power == Power::Surge; });
+    assert(ready() == 1 && s.pickups[2].available);
+    auto dropped = game;
+    dropped.set(Control::Up, true);
+    land(dropped);
+    assert(dropped.scene().phase == Phase::Bail && dropped.scene().power == Power::None &&
+           !dropped.scene().pickups[1].available);
+    dropped.reset();
+    assert(std::ranges::all_of(dropped.scene().pickups, &HalfpipePickup::available));
+    land(game);
+    assert(s.power == Power::Surge && s.y == 0);
+    const float reentry = s.speed;
+    game.advance(30 * tick);
+    assert(s.y == 0 && s.speed > reentry + 1.6f);
+    rideToCenter(1);
+    assert(s.power == Power::None && ready() == 1);
+
+    rideToCenter(-1);
+    steer(true, 90);
+    assert(s.power == Power::Focus && !ready());
+    game.advance(30 * tick);
+    const auto x = s.x;
+    game.advance(12 * tick);
+    const float coast = s.x - x;
+    game.advance(12 * tick);
+    assert(coast > 0 && std::abs(s.x - x - 2 * coast) < .001f);
+    game.set(Control::GuideLeft, true);
+    game.advance(12 * tick);
+    game.set(Control::GuideLeft, false);
+    assert(s.x < x + 3 * coast - .055f);
+    game.set(Control::Left, true);
+    game.advance(28 * tick);
+    assert(s.flipProgress > 1 && !s.landingReady);
+    game.set(Control::Left, false);
+    game.set(Control::Down, true);
+    land(game);
+    assert(s.landing == Landing::Clean && !s.rocketTricks && s.power == Power::None && ready() == 3);
 }
 
 void tricksAndRecovery() {
@@ -536,7 +671,7 @@ void rocketCycle() {
     until(weak, [](const auto &s) { return s.y > 1.4f; });
     release(weak);
     assert(w.pop == Pop::Low && !w.rocketFlight && w.rocketTricks == Halfpipe::rocketCost);
-    assert(apex(weak) < Halfpipe::maxAirHeight && w.landing == Landing::Clean &&
+    assert(apex(weak) < Halfpipe::rocketAirHeight && w.landing == Landing::Clean &&
            w.rocketTricks == Halfpipe::rocketCost);
 
     for (const int side : {1, -1}) {
@@ -587,7 +722,7 @@ void rocketCycle() {
                side * b.x > flat && side * b.x < halfSpan);
         launch(boosted);
         assert(!b.rocketFlight && b.pop == Pop::High);
-        assert(apex(boosted) <= Halfpipe::maxAirHeight + .03f && b.landing == Landing::Clean);
+        assert(apex(boosted) < Halfpipe::rocketAirHeight && b.landing == Landing::Clean);
         if (side > 0) {
             for (unsigned count = 1; count <= Halfpipe::rocketCost; ++count) {
                 launch(boosted);
@@ -732,6 +867,8 @@ int main() {
     popAndReentry();
     curveAndLipContacts();
     momentumChain();
+    timedExtension();
+    powerCircuit();
     tricksAndRecovery();
     spinChords();
     alignmentDoesNotCountAsRotation();

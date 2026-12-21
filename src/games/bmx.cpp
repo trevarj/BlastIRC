@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <numbers>
 
 namespace blast::games {
@@ -13,20 +14,99 @@ constexpr double step = 1. / 240, groundGravity = 9.81, airGravity = 8.9,
                  axle = Bmx::wheelBase / 2, wheel = Bmx::wheelRadius;
 constexpr float tau = std::numbers::pi_v<float> * 2;
 constexpr float brakeTorque = 36, spotTorque = 145, airDrive = 5, brake = 14;
-constexpr double inertia = .61;
+constexpr double inertia = .61, separationSlop = .000001, contactSlop = .0001;
+
+struct Pose {
+    double x, y, angle;
+};
+
+struct Velocity {
+    double x, y, rate;
+};
 
 struct Contact {
-    double gap, nx, ny, arm;
+    double gap, nx, ny, arm, height;
 
     double response(const Contact &other) const {
         return nx * other.nx + ny * other.ny + arm * other.arm / inertia;
     }
+    double normal(Velocity v) const { return nx * v.x + ny * v.y + arm * v.rate; }
+    double slope() const { return -nx / ny; }
+    bool seated() const { return gap <= contactSlop; }
 };
 
-Contact contact(double x, double y, double dx, double dy) {
-    const auto surface = Bmx::wheelGround(x + dx);
-    const double ny = 1 / std::hypot(1., surface.slope), nx = -surface.slope * ny;
-    return {(y + dy - surface.y) * ny, nx, ny, dx * ny - dy * nx};
+struct Tires {
+    Contact rear, front;
+
+    Velocity reaction(double back, double ahead) const {
+        if (back >= 0 && ahead >= 0)
+            return {};
+        const double a = rear.response(rear), b = rear.response(front), c = front.response(front);
+        double r = std::max(0., -back / a), f = std::max(0., -ahead / c);
+        if (ahead + b * r >= 0)
+            f = 0;
+        else if (back + b * f >= 0)
+            r = 0;
+        else {
+            const double det = a * c - b * b;
+            r = (b * ahead - c * back) / det;
+            f = (b * back - a * ahead) / det;
+        }
+        return {r * rear.nx + f * front.nx, r * rear.ny + f * front.ny,
+                (r * rear.arm + f * front.arm) / inertia};
+    }
+
+    Velocity impact(Velocity v) const {
+        const double none = std::numeric_limits<double>::infinity();
+        const auto impulse = reaction(rear.seated() ? rear.normal(v) : none,
+                                      front.seated() ? front.normal(v) : none);
+        return {v.x + impulse.x, v.y + impulse.y, v.rate + impulse.rate};
+    }
+
+    double pitch(double angle) const {
+        return std::atan2(front.height - rear.height, 2 * axle * std::abs(std::cos(angle)));
+    }
+};
+
+Tires tires(Pose p) {
+    const double dx = axle * std::cos(p.angle), dy = axle * std::sin(p.angle);
+    const auto wheel = [&](double x, double y) {
+        const auto surface = Bmx::wheelGround(p.x + x);
+        const double ny = 1 / std::hypot(1., surface.slope), nx = -surface.slope * ny;
+        return Contact{(p.y + y - surface.y) * ny, nx, ny, x * ny - y * nx, surface.y};
+    };
+    return {wheel(-dx, -dy), wheel(dx, dy)};
+}
+
+Tires project(Pose &p, Tires wheels, double from) {
+    const auto correction = wheels.reaction(wheels.rear.gap, wheels.front.gap);
+    p.x = std::max(from, p.x + correction.x);
+    p.y += correction.y;
+    p.angle += correction.rate;
+    if (correction.x || correction.rate)
+        wheels = tires(p);
+    else {
+        wheels.rear.gap += correction.y * wheels.rear.ny;
+        wheels.front.gap += correction.y * wheels.front.ny;
+    }
+    const double seat = std::max({0., -wheels.rear.gap / wheels.rear.ny,
+                                 -wheels.front.gap / wheels.front.ny});
+    p.y += seat;
+    wheels.rear.gap += seat * wheels.rear.ny;
+    wheels.front.gap += seat * wheels.front.ny;
+    return wheels;
+}
+
+double helmetGap(Pose p, double weight, bool trick) {
+    const double headX = (trick ? -.02 : .24) + Bmx::leanReach * weight;
+    const double headY = (trick ? 1.08 : .98) - Bmx::leanDrop * std::max(0., weight);
+    const double sin = std::sin(p.angle), cos = std::cos(p.angle);
+    return p.y + headY * cos + headX * sin - .16 -
+           Bmx::ground(p.x - headY * sin + headX * cos).y;
+}
+
+double crossing(double before, double after) {
+    return after > 0 ? 2 : before <= 0 ? 0 : before / (before - after);
 }
 
 float approach(float value, float target, float change) {
@@ -189,18 +269,15 @@ void Bmx::set(Control control, bool down) {
 
 void Bmx::place() {
     auto &s = state_;
-    if (s.phase == Phase::Bail) {
-        s.angle = float(std::atan(ground(s.x).slope));
-        for (int i = 0; i < 4; ++i) {
-            const double dx = axle * std::cos(s.angle);
-            s.angle = float(std::atan2(wheelGround(s.x + dx).y - wheelGround(s.x - dx).y, 2 * dx));
-        }
+    s.angle = float(std::atan(ground(s.x).slope));
+    for (int i = 0; i < 4; ++i) {
+        const double dx = axle * std::cos(s.angle);
+        s.angle = float(std::atan2(wheelGround(s.x + dx).y - wheelGround(s.x - dx).y, 2 * dx));
     }
-    const double dx = axle * std::cos(s.angle), dy = axle * std::sin(s.angle);
-    const double rear = wheelGround(s.x - dx).y + dy, front = wheelGround(s.x + dx).y - dy;
-    s.y = std::max(rear, front);
-    s.rearContact = rear >= front - 1e-5;
-    s.frontContact = front >= rear - 1e-5;
+    const auto wheels = tires({s.x, 0, s.angle});
+    s.y = std::max(-wheels.rear.gap / wheels.rear.ny, -wheels.front.gap / wheels.front.ny);
+    s.rearContact = s.phase != Phase::Bail && wheels.rear.gap + s.y * wheels.rear.ny <= contactSlop;
+    s.frontContact = s.phase != Phase::Bail && wheels.front.gap + s.y * wheels.front.ny <= contactSlop;
     s.height = 0;
 }
 
@@ -246,18 +323,15 @@ void Bmx::ride() {
         rate += torque * step;
     }
 
-    const double x = s.x + vx * step, y = s.y + vy * step;
-    const double angle = s.angle + rate * step;
-    const double dx = axle * std::cos(angle), dy = axle * std::sin(angle);
-    const auto rear = contact(x, y, -dx, -dy);
-    const auto front = contact(x, y, dx, dy);
-    if (rear.gap > 0 && front.gap > 0) {
+    Pose predicted{s.x + vx * step, s.y + vy * step, s.angle + rate * step};
+    const auto wheels = tires(predicted);
+    if (wheels.rear.gap > separationSlop && wheels.front.gap > separationSlop) {
         s.phase = Phase::Air;
-        s.x = x;
-        s.y = y;
+        s.x = predicted.x;
+        s.y = predicted.y;
         s.vx = vx;
         s.vy = vy;
-        s.angle = angle;
+        s.angle = predicted.angle;
         s.angularVelocity = rate;
         s.speed = std::hypot(s.vx, s.vy);
         s.airTime = step;
@@ -269,31 +343,28 @@ void Bmx::ride() {
         return;
     }
 
-    const double a = rear.response(rear), b = rear.response(front), c = front.response(front);
-    double back = std::max(0., -rear.gap / a), ahead = std::max(0., -front.gap / c);
-    if (front.gap + b * back >= 0)
-        ahead = 0;
-    else if (rear.gap + b * ahead >= 0)
-        back = 0;
-    else {
-        const double det = a * c - b * b;
-        back = (b * front.gap - c * rear.gap) / det;
-        ahead = (b * rear.gap - a * front.gap) / det;
+    const auto supported = project(predicted, wheels, s.x);
+    const bool rear = supported.rear.seated(), front = supported.front.seated();
+    Velocity motion{(predicted.x - s.x) / step, (predicted.y - s.y) / step,
+                    (predicted.angle - s.angle) / step};
+    if ((rear && !s.rearContact) || (front && !s.frontContact)) {
+        motion = supported.impact(motion);
+        if (motion.x < 0)
+            motion = {};
     }
-    const double oldX = s.x, oldY = s.y;
-    s.x = std::max(oldX, x + back * rear.nx + ahead * front.nx);
-    s.angularVelocity = rate + (back * rear.arm + ahead * front.arm) / (inertia * step);
-    s.angle += s.angularVelocity * step;
-    s.y = y + back * rear.ny + ahead * front.ny;
-    s.rearContact = back > 0;
-    s.frontContact = ahead > 0;
-    s.vx = (s.x - oldX) / step;
-    s.vy = (s.y - oldY) / step;
+    s.vx = motion.x;
+    s.vy = motion.y;
+    s.angularVelocity = motion.rate;
+    s.x = predicted.x;
+    s.y = predicted.y;
+    s.angle = predicted.angle;
+    s.rearContact = rear;
+    s.frontContact = front;
     s.speed = std::max(0., s.vx * tx + s.vy * ty);
     wheelSpeed_ = float(s.speed / wheel);
     s.wheelie = s.rearContact && !s.frontContact && s.angle > support + .08;
-    if (s.rearContact && !s.frontContact && axle * std::cos(s.angle) + wheel * rear.nx <= 0) {
-        settle(true, -rear.nx / rear.ny);
+    if (s.rearContact && !s.frontContact && axle * std::cos(s.angle) + wheel * supported.rear.nx <= 0) {
+        bail(supported.rear.slope());
         return;
     }
     if (s.wheelie && s.weight < 0 && s.angle > support + .3)
@@ -312,6 +383,7 @@ void Bmx::ride() {
 void Bmx::fly() {
     constexpr double dt = step;
     auto &s = state_;
+    const Pose from{s.x, s.y, s.angle};
     s.airTime += dt;
     const float vx = s.vx, airDriveSpeed = 10;
     const bool braking = held(Control::Brake);
@@ -327,9 +399,7 @@ void Bmx::fly() {
     s.trick = held(Control::Trick);
     if (s.trick)
         s.trickTime += dt;
-    const auto surface = ground(s.x);
-    s.height = std::max(0., s.y - surface.y - wheel);
-    const float targetAngle = float(std::atan(surface.slope));
+    s.height = std::max(0., s.y - ground(s.x).y - wheel);
     const int lean = held(Control::Left) - held(Control::Right);
     spinning_ |= lean != 0;
     const float previous = s.angularVelocity;
@@ -341,84 +411,118 @@ void Bmx::fly() {
                                      float(dt * (lean ? 36 : brakeTorque)));
     s.angle += .5f * (previous + s.angularVelocity) * dt;
     const float rate = std::abs(s.angularVelocity);
-    const float angle = s.angle - targetAngle;
-    const float alignment = std::abs(std::remainder(angle, tau));
     s.releaseWindow = lean * s.angularVelocity > 0 && landingSpot(s).has_value();
     const int rotations = int(s.angle / tau);
     if (rotations > 0)
         s.flips = std::max(s.flips, unsigned(rotations));
     else if (rotations < 0)
         s.frontFlips = std::max(s.frontFlips, unsigned(-rotations));
-    const auto value = 40 + 450 * s.flips + 550 * s.frontFlips + (s.trickTime >= .2f ? 180 : 0);
+    const auto value = 40 + 450 * s.flips + 550 * s.frontFlips +
+                       (!s.trick && s.trickTime >= .2f ? 180 : 0);
     s.pending = value * (4 + std::min(s.combo, 8u)) / 4;
-    const double sin = std::sin(s.angle), cos = std::cos(s.angle);
-    const auto frontGround = wheelGround(s.x + axle * cos);
-    const auto rearGround = wheelGround(s.x - axle * cos);
-    const double front = s.y + axle * sin - frontGround.y;
-    const double rear = s.y - axle * sin - rearGround.y;
-    const double slope = (front < rear ? frontGround : rearGround).slope;
-    const double pitch = std::remainder(s.angle - std::atan(slope), tau);
-    s.landingReady = rate <= 4.5f && !s.trick;
-    double rearRate = 0;
-    if (rear < front && front > 0 && pitch > .28) {
-        const double ny = 1 / std::hypot(1., slope), nx = -slope * ny;
-        const double arm = -axle * std::cos(pitch);
-        const double closing = -(s.vx * nx + s.vy * ny + arm * s.angularVelocity);
-        const double base = axle * cos + wheel * nx, rise = axle * sin + wheel * ny;
-        rearRate = s.angularVelocity + closing * arm / (inertia + arm * arm);
-        const double tip = groundGravity * (std::hypot(base, rise) - rise);
-        s.landingReady = s.landingReady && base > 0 && arm < 0 && closing > 0 && closing <= 10.5 &&
-                         (rearRate <= 0 || .5 * (inertia + arm * arm) * rearRate * rearRate < tip);
-    } else {
-        s.landingReady = s.landingReady && alignment <= .64f && std::abs(pitch) <= .68;
+    Pose pose{s.x, s.y, s.angle};
+    const auto wheels = tires(pose);
+    const double error = std::abs(std::remainder(s.angle - wheels.pitch(s.angle), tau));
+    s.landingReady = error <= .64 && rate <= 4.5f && !s.trick;
+    const double head = helmetGap(pose, s.weight, s.trick);
+    const bool hitRear = wheels.rear.gap <= 0, hitFront = wheels.front.gap <= 0;
+    if (head > 0 && !hitRear && !hitFront)
+        return;
+
+    if (head <= 0) {
+        const auto before = tires(from);
+        const double helmet = crossing(helmetGap(from, s.weight, s.trick), head);
+        const double tire = std::min(crossing(before.rear.gap, wheels.rear.gap),
+                                     crossing(before.front.gap, wheels.front.gap));
+        if (helmet <= tire) {
+            bail(ground(s.x).slope);
+            return;
+        }
     }
-    const double headX = (s.trick ? -.02 : .24) + leanReach * s.weight;
-    const double headY = (s.trick ? 1.08 : .98) - leanDrop * std::max(0.f, s.weight);
-    const double helmet = s.y + headY * cos + headX * sin - .16 -
-                          ground(s.x - headY * sin + headX * cos).y;
-    if (helmet <= 0 || std::min(front, rear) <= 0)
-        settle(helmet <= 0 || !s.landingReady, slope, rearRate);
+
+    pose.angle = std::remainder(pose.angle, tau);
+    const auto support = project(pose, wheels, from.x);
+    const Velocity incoming{s.vx, s.vy, s.angularVelocity};
+    const auto v = support.impact(incoming);
+    const bool rear = support.rear.seated() &&
+                      (!support.front.seated() || wheels.rear.gap <= wheels.front.gap);
+    const auto &primary = rear ? support.rear : support.front;
+    const auto &other = rear ? support.front : support.rear;
+    const bool bilateral = (hitRear && hitFront) || other.seated() ||
+                           other.gap <= std::min(.02, -other.normal(v) * step);
+    const double sign = rear ? 1 : -1;
+    const double cosine = std::cos(pose.angle), sine = std::sin(pose.angle);
+    const double pitch = pose.angle - std::atan(primary.slope());
+    const double reach = axle * cosine + sign * wheel * primary.nx;
+    const double rise = sign * axle * sine + wheel * primary.ny;
+    const double away = sign * v.rate;
+    const double tip = groundGravity * (std::hypot(reach, rise) - rise);
+    const bool recoverable = reach > 0 && primary.normal(incoming) >= -10.5 &&
+                             (std::abs(pitch) <= .68 || (rear && pitch > 0)) &&
+                             (away <= 0 || .5 * (inertia + primary.arm * primary.arm) * away * away < tip);
+    if (cosine <= 0 || helmetGap(pose, s.weight, s.trick) <= 0 || (!bilateral && !recoverable)) {
+        bail(primary.slope());
+        return;
+    }
+
+    const bool clean = error <= .28 && rate < 2.3f && !s.trick;
+    double retain = clean ? .98 : .72;
+    if (v.x < 0)
+        retain = 0;
+    else if (braking && v.x * retain > s.vx)
+        retain = s.vx / v.x;
+    s.x = pose.x;
+    s.y = pose.y;
+    s.angle = pose.angle;
+    s.vx = v.x * retain;
+    s.vy = v.y * retain;
+    s.angularVelocity = v.rate * retain;
+    s.rearContact = support.rear.seated();
+    s.frontContact = support.front.seated();
+    const double tangent = std::atan(primary.slope());
+    s.speed = std::max(0., s.vx * std::cos(tangent) + s.vy * std::sin(tangent));
+    s.wheelie = s.rearContact && !s.frontContact && pitch > .08;
+    s.height = 0;
+    if (s.trick)
+        s.trickTime = 0;
+    settle(clean ? Landing::Clean : Landing::Sketchy);
 }
 
-void Bmx::settle(bool crash, double slope, double rearRate) {
+void Bmx::settle(Landing landing) {
     auto &s = state_;
-    const double tangent = std::atan(slope);
-    const auto error = std::abs(std::remainder(s.angle - float(tangent), tau));
-    const bool clean = error <= .28f && std::abs(s.angularVelocity) < 2.3f;
-    const double retain = clean ? .98 : .72;
-    const double along = std::max(0., s.vx * std::cos(tangent) + s.vy * std::sin(tangent));
+    s.landing = landing;
     s.resultTime = 1.2f;
-    if (crash) {
+    if (landing == Landing::Bail) {
         s.phase = Phase::Bail;
-        s.pedaling = false;
-        s.landing = Landing::Bail;
         s.lastAward = s.combo = s.flow = 0;
-        s.speed = float(along * .22);
     } else {
+        const bool clean = landing == Landing::Clean;
         s.phase = Phase::Ride;
-        s.landing = clean ? Landing::Clean : Landing::Sketchy;
         s.lastAward = clean ? s.pending : s.pending / 2;
         s.score += s.lastAward;
         s.best = std::max(s.best, s.score);
         s.combo = clean ? s.combo + 1 : 0;
         const bool linked = clean && (s.flips || s.frontFlips || s.trickTime >= .2f);
         s.flow = linked ? std::min(maxFlow, s.flow + 1) : 0;
-        s.speed = float(along * retain);
     }
-    if (held(Control::Brake))
-        s.speed = std::min(s.speed, s.vx);
-    s.angle = std::remainder(s.angle, tau);
-    s.angularVelocity = crash ? 0 : rearRate * retain;
-    const double normal = axle * std::cos(s.angle - tangent) * s.angularVelocity;
-    const double vx = s.speed * std::cos(tangent) - normal * std::sin(tangent);
-    s.vx = std::max(0., held(Control::Brake) ? std::min(vx, double(s.vx)) : vx);
-    s.vy = s.speed * std::sin(tangent) + normal * std::cos(tangent) + (s.vx - vx) * slope;
     manualTime_ = 0;
     spot_.reset();
     s.trick = s.releaseWindow = s.landingReady = false;
     s.pending = 0;
+}
+
+void Bmx::bail(double slope) {
+    auto &s = state_;
+    const double tangent = std::atan(slope);
+    s.speed = float(.22 * std::max(0., s.vx * std::cos(tangent) + s.vy * std::sin(tangent)));
+    if (held(Control::Brake))
+        s.speed = std::min(s.speed, s.vx);
+    s.vx = s.speed * std::cos(tangent);
+    s.vy = s.speed * std::sin(tangent);
+    s.angularVelocity = 0;
+    s.pedaling = s.wheelie = false;
+    settle(Landing::Bail);
     place();
-    s.wheelie = !crash && s.rearContact && !s.frontContact && s.angle > tangent + .08;
 }
 
 bool Bmx::advance(double seconds) {
@@ -445,9 +549,9 @@ bool Bmx::advance(double seconds) {
             s.vx = s.speed * std::cos(s.angle);
             s.vy = s.speed * std::sin(s.angle);
             s.x += s.vx * step;
-            place();
             if (s.resultTime <= .42f)
                 s.phase = Phase::Ride;
+            place();
         }
         s.wheelAngle = std::fmod(s.wheelAngle + wheelSpeed_ * float(step), tau);
         if (s.x >= finishX) {

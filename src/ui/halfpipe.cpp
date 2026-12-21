@@ -6,6 +6,7 @@
 #include <core/input/key_modifiers.h>
 #include <memory>
 #include <numbers>
+#include <ui/controls/box.h>
 #include <ui/controls/button.h>
 #include <ui/controls/label.h>
 #include <utility>
@@ -17,6 +18,7 @@ using Control = games::HalfpipeControl;
 using Phase = games::HalfpipePhase;
 using Landing = games::HalfpipeLanding;
 using Pop = games::HalfpipePop;
+using Power = games::HalfpipePower;
 constexpr float controlShelf = 28;
 constexpr auto skin = GameSkin::NightShift;
 constexpr unsigned guidePadStart = 6;
@@ -70,6 +72,7 @@ HalfpipeDock::HalfpipeDock(std::string prefix, std::function<void()> compose,
       shelf_(static_cast<GameChrome *>(addChild(std::make_unique<GameChrome>(skin, GamePatch::Footer)))),
       field_(add<InputArea>(*this)), score_(add<Label>(*this)),
       cue_(add<Label>(*this)), trick_(add<Label>(*this)), rocket_(add<Label>(*this)),
+      drop_(add<Label>(*this)), pressureTrack_(add<Box>(*this)), pressureFill_(add<Box>(*this)),
       compose_(std::move(compose)), requestFrame_(std::move(requestFrame)) {
     setVisible(false);
     paint_->setHitTestVisible(false);
@@ -79,15 +82,20 @@ HalfpipeDock::HalfpipeDock(std::string prefix, std::function<void()> compose,
     field_->setTooltip("Down pumps and aligns; Left/Right flip; Up grabs; Up + Left/Right spins. "
                        "Land three full flips, 180° spins or held grabs to bank a Rocket. "
                        "Release early for a Rocket or wait for the late ceiling shot. Once in Low G, hold A or D to guide. "
-                       "Release to coast, press the other direction to brake. Esc returns to chat.");
+                       "Release to coast, press the other direction to brake. Reach floating drops: Lift gives extra air, "
+                       "Surge carries speed into your next carve, and Focus improves steering and alignment. Esc returns to chat.");
     field_->setOnClick([this](const auto &) { resume(); });
-    for (auto *label : {score_, cue_, trick_, rocket_}) {
+    for (auto *label : {score_, cue_, trick_, rocket_, drop_}) {
         label->setHitTestVisible(false);
         label->setMaxLines(1);
         label->setEllipsize(TextEllipsize::End);
     }
     trick_->setTextAlign(TextAlign::Center);
     rocket_->setTextAlign(TextAlign::End);
+    drop_->setTextAlign(TextAlign::End);
+    for (auto *bar : {pressureTrack_, pressureFill_})
+        bar->setHitTestVisible(false);
+    pressureTrack_->setFill(rgbHex(0x244962));
     const auto button = [&](std::string_view id, std::string_view text, std::string_view tip,
                             GameGlyph glyph = GameGlyph::None) {
         auto *b = add<Button>(*this);
@@ -282,8 +290,12 @@ void HalfpipeDock::updatePaint() {
 void HalfpipeDock::updateHud() {
     const auto &s = game_.scene();
     using Game = games::Halfpipe;
-    Hud next{s.score, s.best, s.combo, s.rocketTricks, {}, 0, {}, running_,
-             s.phase == Phase::Air, s.rocketFlight, s.guiding};
+    const auto drops = static_cast<unsigned>(std::ranges::count_if(s.pickups, [&](const auto &drop) {
+        return drop.available && game_.pickupFits(drop);
+    }));
+    const auto pressure = s.loading && running_ ? unsigned(std::clamp(s.charge, 0.f, 1.f) * 20.f) : 0u;
+    Hud next{s.score, s.best, s.combo, s.rocketTricks, {}, 0, {}, s.power, drops, pressure,
+             running_, s.phase == Phase::Air, s.rocketFlight, s.guiding, s.sweetSpot};
     const bool ready = next.rocketTricks == Game::rocketCost;
     if (next.airborne)
         next.trick = {trickDegrees(s.direction * s.flipProgress), trickDegrees(s.spinProgress),
@@ -297,20 +309,24 @@ void HalfpipeDock::updateHud() {
     else if (next.airborne) {
         if (s.guiding)
             next.cue = s.lowGravity ? "Low G · A/D guide" : "A/D guide · ↓ align";
-        else if (!next.rocketFlight && s.airTime < .38f)
-            next.cue = s.pop == Pop::High ? "High pop" : "Low pop";
+        else if (!next.rocketFlight && s.airTime < .68f)
+            next.cue = s.pop == Pop::Perfect ? "Perfect pop" : s.pop == Pop::High ? "High pop" : "Low pop";
     } else if (s.loading && s.loaded && s.popWindow) {
         next.cue = game_.ceilingShotReady() ? "Ceiling shot · Release ↓"
                    : ready                 ? "Release ↓ for Rocket"
+                   : next.sweet            ? "Perfect · Release ↓ now"
                                            : "Loaded · Release ↓ now";
+    } else if (s.loading) {
+        next.cue = s.y > Game::wallHeight - .3f ? "Too late · Keep pumping" :
+                   s.loaded ? "Loaded · Keep climbing" : "Hold ↓ through the curve";
+    } else if (s.x * s.direction > 0 && s.pop == Pop::Perfect) {
+        next.cue = "Perfect release · Rising";
     } else if (s.resultTime > 0 && s.landing != Landing::None && s.landing != Landing::Bail) {
         if (s.crossed)
             next.cue = s.landing == Landing::Clean ? "Clean cross" : "Sketchy cross";
         else
             next.cue = s.landing == Landing::Clean ? "Clean" : "Sketchy save";
         next.award = s.lastAward;
-    } else if (s.loading) {
-        next.cue = s.loaded ? "Loaded · Keep climbing" : "Hold ↓ through the curve";
     } else if (s.pop == Pop::Missed) {
         next.cue = "Missed · Release ↓ while climbing";
     } else
@@ -349,6 +365,26 @@ void HalfpipeDock::updateHud() {
             rocket_->setText("Rocket " + std::to_string(next.rocketTricks) + "/" +
                              std::to_string(Game::rocketCost) + " tricks");
     }
+    if (!hud_ || hud_->power != next.power || hud_->drops != next.drops) {
+        drop_->setVisible(next.power != Power::None || next.drops > 0);
+        switch (next.power) {
+        case Power::Lift: drop_->setText("Lift · Extra air"); break;
+        case Power::Surge: drop_->setText("Surge · Carry speed"); break;
+        case Power::Focus: drop_->setText("Focus · Guide + align"); break;
+        case Power::None:
+            if (next.drops)
+                drop_->setText("Chase air drops · " + std::to_string(next.drops));
+            else
+                drop_->setText("");
+            break;
+        }
+    }
+    if (!hud_ || hud_->pressure != next.pressure || hud_->sweet != next.sweet) {
+        pressureTrack_->setVisible(next.pressure > 0);
+        pressureFill_->setVisible(next.pressure > 0);
+        pressureFill_->setFill(gameInk(skin, next.sweet ? GameInk::Warning : GameInk::Accent));
+        pressureFill_->setSize(pressureTrack_->width() * next.pressure / 20.f, pressureTrack_->height());
+    }
     if (!hud_ || hud_->trick != next.trick) {
         std::string text;
         if (next.trick.flip) {
@@ -386,6 +422,7 @@ void HalfpipeDock::doLayout(Renderer &renderer) {
     paint_->setProjection(projection);
     game_.setCeiling(projection.ceiling());
     updatePaint();
+    updateHud();
     field_->setSize(width(), height());
     float right = width() - pad;
     for (const auto &[button, extent] :
@@ -402,7 +439,8 @@ void HalfpipeDock::doLayout(Renderer &renderer) {
     gameLabel(*cue_, skin, 11 * s, GameInk::Accent);
     gameLabel(*trick_, skin, 13 * s);
     gameLabel(*rocket_, skin, 11 * s, GameInk::Warning);
-    for (auto *label : {score_, cue_, trick_, rocket_})
+    gameLabel(*drop_, skin, 11 * s);
+    for (auto *label : {score_, cue_, trick_, rocket_, drop_})
         label->setShadow(rgba(.02f, .04f, .08f, .9f), 0, s);
     const float scoreWidth = std::min(224 * s, std::max(0.f, right - pad));
     const float mastInset = 20 * s, scoreText = std::max(0.f, scoreWidth - mastInset);
@@ -421,6 +459,11 @@ void HalfpipeDock::doLayout(Renderer &renderer) {
     rocket_->setMinWidth(rocketWidth);
     rocket_->setMaxWidth(rocketWidth);
     rocket_->arrange(renderer, {width() - pad - rocketWidth, infoY, rocketWidth, buttonHeight});
+    if (drop_->visible()) {
+        const float dropWidth = 138 * s;
+        drop_->setMaxWidth(dropWidth);
+        drop_->arrange(renderer, {width() - pad - dropWidth, infoY + 15 * s, dropWidth, buttonHeight});
+    }
     if (trick_->visible()) {
         trick_->setMinWidth(hudWidth);
         trick_->setMaxWidth(hudWidth);
@@ -432,6 +475,11 @@ void HalfpipeDock::doLayout(Renderer &renderer) {
     const float gaps = gap * (count - 1);
     const float buttonWidth = std::min(68 * s, (width() - 2 * pad - gaps - 2 * small) / guidePadStart);
     float x = (width() - buttonWidth * guidePadStart - gaps - 2 * small) / 2;
+    const float meterWidth = buttonWidth - 8 * s;
+    pressureTrack_->setPosition(x + 4 * s, height() - 3.5f * s);
+    pressureTrack_->setSize(meterWidth, 2 * s);
+    pressureFill_->setPosition(pressureTrack_->x(), pressureTrack_->y());
+    pressureFill_->setSize(meterWidth * (hud_ ? hud_->pressure / 20.f : 0.f), 2 * s);
     for (unsigned i = 0; i < count; ++i) {
         auto *b = pads_[i];
         const float extent = i < guidePadStart ? buttonWidth : small;

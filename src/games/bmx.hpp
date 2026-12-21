@@ -61,7 +61,8 @@ class Bmx {
     bool held(BmxControl control) const;
     void ride();
     void fly();
-    void settle(bool crash, double slope, double rearRate = 0);
+    void settle(BmxLanding landing);
+    void bail(double slope);
     void place();
 };
 

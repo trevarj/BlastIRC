@@ -12950,17 +12950,20 @@ void runHalfpipeUiCheck() {
     auto *spin = areaWithKey(*dock, prefix + "pad-5");
     assert(resume && spin);
     const auto &trick = HalfpipeNativeTestAccess::trick(*dock);
-    const auto chargeAndLaunch = [&](bool rocket = false) {
+    const auto chargeAndLaunch = [&](bool rocket = false, bool perfect = false) {
         rideKey(XKB_KEY_Down, KEY_DOWN, true);
-        waitFor([&] { return ride.loaded && ride.popWindow; });
-        assert(ride.y < 3.5f &&
-               visibleLabelContaining(*dock, rocket ? "Release ↓ for Rocket" : "Loaded · Release ↓ now"));
+        waitFor([&] { return ride.loaded && ride.popWindow && (!perfect || ride.sweetSpot); });
+        assert(visibleLabelContaining(*dock, rocket ? "Release ↓ for Rocket"
+                                             : ride.sweetSpot ? "Perfect · Release ↓ now"
+                                                             : "Loaded · Release ↓ now"));
         rideKey(XKB_KEY_Down, KEY_DOWN, true, true);
         assert(ride.loading && ride.phase == HalfpipePhase::Carve);
         rideKey(XKB_KEY_Down, KEY_DOWN, false);
         waitFor([&] { return ride.phase == HalfpipePhase::Air; });
         assert(ride.rocketFlight == rocket && trick.text().empty());
-        assert(visibleLabelContaining(*dock, rocket ? "Rocket flight" : "High pop"));
+        assert(visibleLabelContaining(*dock, rocket ? "Rocket flight"
+                                             : ride.pop == games::HalfpipePop::Perfect ? "Perfect pop"
+                                                                                      : "High pop"));
     };
     assert(visibleLabelContaining(*dock, "Rocket 0/3 tricks"));
     chargeAndLaunch();
@@ -13226,6 +13229,58 @@ void runHalfpipeUiCheck() {
     hostKey(ui, dispatcher, XKB_KEY_Return);
     frame();
     assert(dock->visible() && composer->value().empty() && dispatcher.focusedArea() == dock->field());
+    windowWidth = 510;
+    frame();
+    assert(dock->visible() && dock->width() < 450);
+    assert(visibleLabelContaining(*dock, "Chase air drops · 3"));
+    chargeAndLaunch();
+    const float ordinaryLipSpeed = ride.speed;
+    const auto peakUntilContact = [&] {
+        float peak = ride.height;
+        waitFor([&] {
+            peak = std::max(peak, ride.height);
+            return ride.phase != HalfpipePhase::Air;
+        });
+        return peak;
+    };
+    const float ordinaryPeak = peakUntilContact();
+    assert(std::ranges::all_of(ride.pickups, &games::HalfpipePickup::available));
+    click(pointerPoint(*replay));
+    chargeAndLaunch(false, true);
+    assert(ride.pop == games::HalfpipePop::Perfect && ride.speed > ordinaryLipSpeed);
+    assert(peakUntilContact() > ordinaryPeak + .3f);
+
+    click(pointerPoint(*replay));
+    chargeAndLaunch();
+    waitFor([&] { return ride.guiding; });
+    rideKey(XKB_KEY_a, KEY_A, true);
+    for (int i = 0; i < 18; ++i)
+        tick();
+    rideKey(XKB_KEY_a, KEY_A, false);
+    waitFor([&] { return ride.power == games::HalfpipePower::Lift; });
+    const auto *lift = visibleLabelContaining(*dock, "Lift · Extra air");
+    assert(lift && std::ranges::none_of(ride.pickups, [](const auto &drop) {
+        return drop.kind == games::HalfpipePower::Lift && drop.available;
+    }));
+    float statusLeft, statusTop, statusRight, statusBottom;
+    Node::transformedBounds(lift, statusLeft, statusTop, statusRight, statusBottom);
+    Node::transformedBounds(dock, dockX, dockY, dockRight, dockBottom);
+    assert(statusLeft >= dockX && statusRight <= dockRight &&
+           statusTop > dockY && statusBottom < dockBottom);
+    const auto poweredPose = pose();
+    const float poweredTime = ride.powerTime;
+    click(pointerPoint(*composer));
+    hostKey(ui, dispatcher, XKB_KEY_d, 0, 'd');
+    windowWidth = 535;
+    for (int i = 0; i < 24; ++i)
+        tick();
+    assert(composer->value() == "d" && pose() == poweredPose && ride.powerTime == poweredTime &&
+           visibleLabelContaining(*dock, "Lift · Extra air"));
+    click(pointerPoint(*resume));
+    assert(peakUntilContact() > ordinaryPeak + .2f);
+    click(pointerPoint(*replay));
+    assert(ride.power == games::HalfpipePower::None &&
+           visibleLabelContaining(*dock, "Chase air drops · 3"));
     assert(std::ranges::none_of(model.actions, [](const auto &action) {
         return action.type == "command" || action.type == "send";
     }));
@@ -13506,6 +13561,25 @@ void runBmxUiCheck() {
     rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
     rideKey(XKB_KEY_Up, KEY_UP, false);
     assert(ride.landing == games::BmxLanding::Clean && visibleLabelContaining(*dock, "Clean one-hander"));
+
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    rideUntil([&] { return ride.phase == games::BmxPhase::Air; });
+    rideKey(XKB_KEY_Shift_L, KEY_LEFTSHIFT, true);
+    rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
+    assert(ride.phase == games::BmxPhase::Ride && ride.landing == games::BmxLanding::Sketchy &&
+           ride.score == 20 && (ride.frontContact || ride.rearContact));
+    rideKey(XKB_KEY_Shift_L, KEY_LEFTSHIFT, false);
+    rideKey(XKB_KEY_Down, KEY_DOWN, true);
+    rideUntil([&] { return ride.speed == 0; });
+    const auto catchStop = ride.x;
+    rideUntil([&] { return ride.rearContact && ride.frontContact; });
+    tick(8);
+    assert(ride.phase == games::BmxPhase::Ride && ride.rearContact && ride.frontContact &&
+           ride.score == 20 && ride.x == catchStop);
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+    rideKey(XKB_KEY_Down, KEY_DOWN, false);
+
     hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Alt);
     frame();
     const auto inPalette = pose();

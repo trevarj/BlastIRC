@@ -28,7 +28,7 @@ constexpr struct Pad {
             {Control::Brake, "↓ Brake", "Slow down on the ground or in the air", 82},
             {Control::Left, "← ↶", "While rolling, hold to pull up into a backflip; release at the landing cue", 44},
             {Control::Right, "→ ↷", "Shift weight forward on the ground; spin clockwise in the air", 44},
-            {Control::Trick, "Shift Trick", "Hold in the air for a one-hander; release before landing", 108}};
+            {Control::Trick, "Shift Trick", "Hold in the air for a one-hander; release for a clean landing", 108}};
 constexpr float padWidths = [] {
     float width = 0;
     for (const auto &pad : pads)
@@ -273,7 +273,7 @@ void BmxDock::updateHud() {
     else if (s.phase == Phase::Air) {
         next.pending = s.pending;
         if (s.trick)
-            next.cue = "One-hander · Let go before landing";
+            next.cue = "One-hander · Release to land clean";
         else if (s.releaseWindow)
             next.cue = s.angularVelocity > 0 ? "Release ← to land the backflip"
                                             : "Release → to land the frontflip";

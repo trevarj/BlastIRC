@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 
+class Box;
 class Button;
 class Label;
 
@@ -45,7 +46,8 @@ class HalfpipeDock final : public Node {
     HalfpipePaint *paint_;
     GameChrome *mast_, *shelf_;
     InputArea *field_;
-    Label *score_, *cue_, *trick_, *rocket_;
+    Label *score_, *cue_, *trick_, *rocket_, *drop_;
+    Box *pressureTrack_, *pressureFill_;
     Button *toggle_, *replay_, *close_;
     std::array<Button *, 8> pads_;
     std::function<void()> compose_, requestFrame_;
@@ -61,7 +63,9 @@ class HalfpipeDock final : public Node {
         std::string_view cue;
         unsigned award;
         Trick trick;
-        bool running, airborne, rocketFlight, guiding;
+        games::HalfpipePower power;
+        unsigned drops, pressure;
+        bool running, airborne, rocketFlight, guiding, sweet;
     };
     std::optional<Hud> hud_;
     float overscan_ = 0, scale_ = 1;

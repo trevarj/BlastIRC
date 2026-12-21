@@ -6,6 +6,7 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
+      blenderMcpPython = pkgs.python3.withPackages (ps: [ ps.mcp ]);
       wordfreqSource = pkgs.python3Packages.wordfreq.src;
       wordfreqDataLicense = pkgs.fetchurl {
         url = "https://creativecommons.org/licenses/by-sa/4.0/legalcode.txt";
@@ -231,26 +232,45 @@
         default = blastirc;
         noctalia-ui-sdk = noctaliaUiSdk;
       };
-      apps.${system}.install-dev = {
-        type = "app";
-        program = pkgs.lib.getExe (
-          pkgs.writeShellApplication {
-            name = "blastirc-install-dev";
-            runtimeInputs = [
-              pkgs.coreutils
-              (pkgs.python3.withPackages (ps: [ ps.tomlkit ]))
-            ];
-            text = ''
-              if [[ ! -f flake.nix || ! -f packaging/run-dev.sh || ! -f packaging/install-dev.py ]]; then
-                echo "Run this command from the BlastIRC checkout." >&2
-                exit 1
-              fi
-              mkdir -p .cache
-              nix develop --profile .cache/blastirc-dev-env -c bash packaging/run-dev.sh --build-only
-              exec python3 packaging/install-dev.py
-            '';
-          }
-        );
+      apps.${system} = {
+        blender-mcp = {
+          type = "app";
+          program = pkgs.lib.getExe (
+            pkgs.writeShellApplication {
+              name = "blastirc-blender-mcp";
+              text = ''
+                if [[ ! -f flake.nix || ! -f tools/blender-mcp.py || ! -f tools/blender-mcp-scene.py ]]; then
+                  echo "Run the Blender MCP server from the BlastIRC checkout." >&2
+                  exit 1
+                fi
+                exec ${pkgs.lib.getExe blenderMcpPython} tools/blender-mcp.py "$@" \
+                  --blender ${pkgs.lib.getExe pkgs.blender} \
+                  --sandbox ${pkgs.lib.getExe pkgs.bubblewrap}
+              '';
+            }
+          );
+        };
+        install-dev = {
+          type = "app";
+          program = pkgs.lib.getExe (
+            pkgs.writeShellApplication {
+              name = "blastirc-install-dev";
+              runtimeInputs = [
+                pkgs.coreutils
+                (pkgs.python3.withPackages (ps: [ ps.tomlkit ]))
+              ];
+              text = ''
+                if [[ ! -f flake.nix || ! -f packaging/run-dev.sh || ! -f packaging/install-dev.py ]]; then
+                  echo "Run this command from the BlastIRC checkout." >&2
+                  exit 1
+                fi
+                mkdir -p .cache
+                nix develop --profile .cache/blastirc-dev-env -c bash packaging/run-dev.sh --build-only
+                exec python3 packaging/install-dev.py
+              '';
+            }
+          );
+        };
       };
       checks.${system}.regression = blastirc.overrideAttrs (old: {
         src = pkgs.lib.fileset.toSource {
@@ -277,6 +297,13 @@
         '';
       });
       devShells.${system} = {
+        blender = pkgs.mkShellNoCC {
+          packages = [
+            pkgs.blender
+            pkgs.bubblewrap
+            blenderMcpPython
+          ];
+        };
         flatpak = pkgs.mkShellNoCC {
           packages = with pkgs; [
             flatpak

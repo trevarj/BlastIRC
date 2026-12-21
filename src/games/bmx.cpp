@@ -462,8 +462,7 @@ void Bmx::fly() {
     const double away = sign * v.rate;
     const double tip = groundGravity * (std::hypot(reach, rise) - rise);
     const double closing = -primary.normal(incoming);
-    const bool recoverable = reach > 0 && closing <= 10.5 &&
-                             (std::abs(pitch) <= .68 || (rear && pitch > 0)) &&
+    const bool recoverable = reach > 0 && (std::abs(pitch) <= .68 || (rear && pitch > 0)) &&
                              (away <= 0 || .5 * (inertia + primary.arm * primary.arm) * away * away < tip);
     const bool rearRecontact = rear && !rearCleared_ && primary.arm < 0 && closing <= 2 * airGravity * step;
     if (helmetGap(pose, s.weight, s.trick) <= 0 ||

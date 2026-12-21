@@ -13673,6 +13673,32 @@ void runBmxUiCheck() {
     rideKey(XKB_KEY_Left, KEY_LEFT, false);
     rideKey(XKB_KEY_Up, KEY_UP, false);
 
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    tick(430);
+    rideUntil([&] { return ride.phase == games::BmxPhase::Air && ride.x >= 75; });
+    assert(ride.vy > 6);
+    const auto preTrickScore = ride.score;
+    rideKey(XKB_KEY_Shift_L, KEY_LEFTSHIFT, true);
+    tick(22);
+    assert(ride.trick && ride.trickTime > .2f);
+    rideKey(XKB_KEY_Shift_L, KEY_LEFTSHIFT, false);
+    rideUntil([&] { return ride.airTime >= 1.012f; });
+    rideKey(XKB_KEY_Right, KEY_RIGHT, true);
+    tick(51);
+    assert(ride.phase == games::BmxPhase::Air);
+    rideKey(XKB_KEY_Right, KEY_RIGHT, false);
+    rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
+    assert(ride.phase == games::BmxPhase::Ride && ride.frontContact && ride.frontFlips == 1 &&
+           ride.landing == games::BmxLanding::Sketchy && ride.lastAward > 400 &&
+           ride.score == preTrickScore + ride.lastAward);
+    const auto landedX = ride.x;
+    const auto landedScore = ride.score;
+    tick(25);
+    assert(ride.phase == games::BmxPhase::Ride && ride.rearContact && ride.frontContact &&
+           ride.x > landedX + 3 && ride.score == landedScore);
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+
     hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Alt);
     frame();
     const auto inPalette = pose();

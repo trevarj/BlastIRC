@@ -680,6 +680,93 @@ void uprightTirePairAbsorbsFastRotation() {
     }
 }
 
+Bmx highKicker(double x) {
+    Bmx game;
+    const auto &s = game.scene();
+    game.set(Control::Pedal, true);
+    for (int i = 0; i < 12 * 240 && (s.x < x || s.phase != Phase::Air); ++i)
+        game.advance(step);
+    assert(s.x >= x && s.x < x + 1 && s.phase == Phase::Air && s.vy > 6);
+    return game;
+}
+
+void fastBalancedTrickLandingsKeepRolling() {
+    enum Tire { Rear = -1, Both, Front };
+    constexpr struct {
+        Tire first;
+        int rotation;
+        bool heldTrick;
+        unsigned award;
+    } trials[] = {{Front, 205, false, 481}, {Front, 205, true, 368}, {Both, 196, true, 368},
+                  {Rear, 196, false, 502}};
+    const auto firstKicker = highKicker(75), secondKicker = highKicker(109);
+    for (const auto trial : trials) {
+        const bool rear = trial.first == Rear;
+        const auto rotation = rear ? Control::Left : Control::Right;
+        Bmx game = rear ? secondKicker : firstKicker;
+        const auto &s = game.scene();
+        const auto score = s.score;
+        game.set(Control::Trick, true);
+        for (int i = 0; i < 245; ++i) {
+            if (i == 85 && !trial.heldTrick)
+                game.set(Control::Trick, false);
+            game.advance(step);
+        }
+        game.set(rotation, true);
+        for (int i = 0; i < trial.rotation; ++i)
+            game.advance(step);
+        game.set(rotation, false);
+        const auto free = nextAirPose(beforeTouchdown(game));
+        const auto approach = clearance(free);
+        const auto seated = clearance(s);
+        const int side = rear ? -1 : 1;
+        assert(free.trick == trial.heldTrick && free.trickTime > .2f &&
+               (rear ? free.flips : free.frontFlips) == 1 &&
+               std::abs(std::remainder(free.angle, 2 * std::numbers::pi_v<double>)) < .18 &&
+               wheelNormalSpeed(free, side) < -11);
+        if (trial.first == Both) {
+            assert(approach.rear < -.003 && approach.front < -.003 &&
+                   s.rearContact && s.frontContact && std::abs(wheelNormalSpeed(s, -1)) < .02 &&
+                   std::abs(seated.rear) < .00015);
+        } else {
+            assert((rear ? approach.rear : approach.front) < -.015 &&
+                   (rear ? approach.front : approach.rear) > .02 &&
+                   s.rearContact == rear && s.frontContact != rear &&
+                   (rear ? seated.front : seated.rear) > .02 && side * s.angularVelocity > 0);
+        }
+        assert(s.phase == Phase::Ride && s.landing == Landing::Sketchy && s.score == score + trial.award &&
+               s.lastAward == trial.award && !s.pending && std::abs(s.angle) < .14 &&
+               std::abs(rear ? seated.rear : seated.front) < .00015 &&
+               std::abs(wheelNormalSpeed(s, side)) < .02 && s.vx > free.vx * .7f &&
+               motionEnergy(s) < motionEnergy(free));
+        const double caught = s.x;
+        bool bothSeated = s.rearContact && s.frontContact;
+        for (int i = 0; i < 108; ++i) {
+            game.advance(step);
+            const auto gaps = clearance(s);
+            assert(s.phase == Phase::Ride && (s.rearContact || s.frontContact) &&
+                   std::min(gaps.rear, gaps.front) > -.00001 && s.score == score + trial.award);
+            bothSeated |= s.rearContact && s.frontContact;
+        }
+        assert(bothSeated && s.x > caught + 3 && s.vx > 8);
+    }
+}
+
+void highHeadStrikeStillBails() {
+    auto game = highKicker(109);
+    const auto &s = game.scene();
+    const auto score = s.score;
+    game.set(Control::Left, true);
+    for (int i = 0; i < 64; ++i)
+        game.advance(step);
+    game.set(Control::Left, false);
+    const auto free = nextAirPose(beforeTouchdown(game));
+    const auto gaps = clearance(free);
+    assert(free.vy < -9 && std::cos(free.angle) < -.9 && std::min(gaps.rear, gaps.front) > .5 &&
+           s.phase == Phase::Bail && s.landing == Landing::Bail && s.score == score &&
+           !s.pending && !s.lastAward);
+}
+
 void leanDuringAir(Bmx &game, int ticks) {
     for (int i = 0; i < 48; ++i)
         game.advance(step);
@@ -954,6 +1041,8 @@ int main() {
     bothWheelsSettleUnderBrakeAndTrick();
     progressiveTireContactDoesNotPullOrAwardTwice();
     uprightTirePairAbsorbsFastRotation();
+    fastBalancedTrickLandingsKeepRolling();
+    highHeadStrikeStillBails();
     unrecoverableRearImpactsBail();
     pedalFromRestAndCoast();
     groundWeightFollowsHeldArrows();

@@ -15,6 +15,7 @@ constexpr double step = 1. / 240, groundGravity = 9.81, airGravity = 8.9,
 constexpr float tau = std::numbers::pi_v<float> * 2;
 constexpr float brakeTorque = 36, spotTorque = 145, airDrive = 5, brake = 14;
 constexpr double inertia = .61, separationSlop = .000001, contactSlop = .0001;
+constexpr double contactTravel = airGravity * step * step;
 
 struct Pose {
     double x, y, angle;
@@ -337,6 +338,7 @@ void Bmx::ride() {
         s.airTime = step;
         s.trickTime = 0;
         s.flips = s.frontFlips = 0;
+        rearCleared_ = !s.rearContact || wheels.rear.gap > contactSlop + contactTravel;
         s.rearContact = s.frontContact = s.wheelie = false;
         spinning_ = false;
         manualTime_ = 0;
@@ -363,7 +365,8 @@ void Bmx::ride() {
     s.speed = std::max(0., s.vx * tx + s.vy * ty);
     wheelSpeed_ = float(s.speed / wheel);
     s.wheelie = s.rearContact && !s.frontContact && s.angle > support + .08;
-    if (s.rearContact && !s.frontContact && axle * std::cos(s.angle) + wheel * supported.rear.nx <= 0) {
+    if (rear && !front && ((supported.rear.arm >= 0 && s.angularVelocity >= 0) ||
+                          helmetGap(predicted, s.weight, false) <= 0)) {
         bail(supported.rear.slope());
         return;
     }
@@ -422,6 +425,7 @@ void Bmx::fly() {
     s.pending = value * (4 + std::min(s.combo, 8u)) / 4;
     Pose pose{s.x, s.y, s.angle};
     const auto wheels = tires(pose);
+    rearCleared_ |= wheels.rear.gap > contactSlop + contactTravel;
     const double error = std::abs(std::remainder(s.angle - wheels.pitch(s.angle), tau));
     s.landingReady = error <= .64 && rate <= 4.5f && !s.trick;
     const double head = helmetGap(pose, s.weight, s.trick);
@@ -457,16 +461,19 @@ void Bmx::fly() {
     const double rise = sign * axle * sine + wheel * primary.ny;
     const double away = sign * v.rate;
     const double tip = groundGravity * (std::hypot(reach, rise) - rise);
-    const bool recoverable = reach > 0 && primary.normal(incoming) >= -10.5 &&
+    const double closing = -primary.normal(incoming);
+    const bool recoverable = reach > 0 && closing <= 10.5 &&
                              (std::abs(pitch) <= .68 || (rear && pitch > 0)) &&
                              (away <= 0 || .5 * (inertia + primary.arm * primary.arm) * away * away < tip);
-    if (cosine <= 0 || helmetGap(pose, s.weight, s.trick) <= 0 || (!bilateral && !recoverable)) {
+    const bool rearRecontact = rear && !rearCleared_ && primary.arm < 0 && closing <= 2 * airGravity * step;
+    if (helmetGap(pose, s.weight, s.trick) <= 0 ||
+        (!rearRecontact && (cosine <= 0 || (!bilateral && !recoverable)))) {
         bail(primary.slope());
         return;
     }
 
     const bool clean = error <= .28 && rate < 2.3f && !s.trick;
-    double retain = clean ? .98 : .72;
+    double retain = rearRecontact ? 1. : clean ? .98 : .72;
     if (v.x < 0)
         retain = 0;
     else if (braking && v.x * retain > s.vx)
@@ -485,7 +492,12 @@ void Bmx::fly() {
     s.height = 0;
     if (s.trick)
         s.trickTime = 0;
-    settle(clean ? Landing::Clean : Landing::Sketchy);
+    if (rearRecontact) {
+        s.phase = Phase::Ride;
+        s.trick = s.releaseWindow = s.landingReady = false;
+        s.pending = 0;
+    } else
+        settle(clean ? Landing::Clean : Landing::Sketchy);
 }
 
 void Bmx::settle(Landing landing) {

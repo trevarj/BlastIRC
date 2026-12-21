@@ -224,6 +224,44 @@ void rearLeanCarriesThroughTheRamp() {
            b.angularVelocity < frontLaunch.angularVelocity - .9f);
 }
 
+void uphillRearLeanKeepsSupportIntoTakeoff() {
+    constexpr struct {
+        double pull, takeoff;
+    } climbs[] = {{70., 74.65}, {104., 108.8}, {164., 166.4}, {408., 413.05}};
+    Bmx ordinary;
+    const auto &path = ordinary.scene();
+    ordinary.set(Control::Pedal, true);
+    for (const auto climb : climbs) {
+        for (int i = 0; path.x < climb.pull && i < 30 * 240; ++i)
+            ordinary.advance(step);
+        assert(path.phase == Phase::Ride && path.x >= climb.pull);
+        assert(climb.pull == 164 ? path.speed > 7 && path.speed < 9 : path.speed > 11);
+        Bmx lean = ordinary;
+        const auto &s = lean.scene();
+        lean.set(Control::Left, true);
+        const auto score = s.score;
+        bool supportedPastOldLimit = false, clearedRamp = false;
+        for (int i = 0; i < 240 && !clearedRamp; ++i) {
+            const auto before = s;
+            lean.advance(step);
+            const auto gaps = clearance(s);
+            assert(s.phase != Phase::Bail && s.pedaling && s.x > before.x &&
+                   s.score == score && std::min(gaps.rear, gaps.front) > -.00001);
+            if (s.phase == Phase::Ride && s.rearContact && !s.frontContact) {
+                const double slope = slopeAtWheel(s, -1);
+                const double axleX = Bmx::wheelBase * .5 * std::cos(s.angle);
+                if (slope > .7 && axleX - Bmx::wheelRadius * slope / std::hypot(1., slope) < -.01) {
+                    assert(std::abs(gaps.rear) < .0002 && gaps.front > .5 && s.weight < -.9f);
+                    supportedPastOldLimit = true;
+                }
+            }
+            clearedRamp = s.phase == Phase::Air && gaps.rear > .008 && gaps.front > .5;
+        }
+        assert(supportedPastOldLimit && clearedRamp && s.x > climb.takeoff &&
+               s.vx > 4 && s.vy > 5 && s.angularVelocity > 2);
+    }
+}
+
 void shortFlatPullStaysSupported() {
     Bmx game;
     const auto &s = game.scene();
@@ -922,6 +960,7 @@ int main() {
     ordinaryTakeoffCarriesContactMotion();
     slowRolloffStaysOnTheTires();
     rearLeanCarriesThroughTheRamp();
+    uphillRearLeanKeepsSupportIntoTakeoff();
     shortFlatPullStaysSupported();
     flatBackflip(step, 0, .04f);
     flatBackflip(1. / 60, .16f, .10f);

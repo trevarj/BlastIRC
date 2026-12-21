@@ -13656,6 +13656,23 @@ void runBmxUiCheck() {
     rideKey(XKB_KEY_Up, KEY_UP, false);
     rideKey(XKB_KEY_Down, KEY_DOWN, false);
 
+    hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    tick(395);
+    rideUntil([&] { return ride.x >= 70; });
+    assert(ride.phase == games::BmxPhase::Ride && ride.pedaling);
+    rideKey(XKB_KEY_Left, KEY_LEFT, true);
+    bool climbedOnRear = false;
+    rideUntil([&] {
+        climbedOnRear |= ride.phase == games::BmxPhase::Ride && ride.x > 74.3 &&
+                         ride.rearContact && !ride.frontContact && ride.weight < -.9f;
+        return ride.phase != games::BmxPhase::Ride;
+    });
+    assert(climbedOnRear && ride.phase == games::BmxPhase::Air && ride.x > 74.6 &&
+           ride.vy > 5 && ride.pedaling && ride.weight < -.9f);
+    rideKey(XKB_KEY_Left, KEY_LEFT, false);
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+
     hostKey(ui, dispatcher, XKB_KEY_x, KeyMod::Alt);
     frame();
     const auto inPalette = pose();

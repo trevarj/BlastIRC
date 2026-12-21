@@ -55,7 +55,7 @@ class Bmx {
     double accumulator_ = 0;
     std::optional<float> spot_;
     float manualTime_ = 0, wheelSpeed_ = 0;
-    bool spinning_ = false;
+    bool spinning_ = false, rearCleared_ = true;
     static Surface interpolate(const Knot &a, const Knot &b, double x);
     static Surface surface(double x);
     bool held(BmxControl control) const;

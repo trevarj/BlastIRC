@@ -27,6 +27,11 @@ constexpr unsigned bit(Control control) { return 1u << static_cast<unsigned>(con
 constexpr unsigned downArrow = bit(Control::Down), leftArrow = bit(Control::Left),
                    rightArrow = bit(Control::Right), upArrow = bit(Control::Up);
 constexpr unsigned guideLeft = bit(Control::GuideLeft), guideRight = bit(Control::GuideRight);
+constexpr unsigned flipArrows = leftArrow | rightArrow, guideArrows = guideLeft | guideRight;
+
+constexpr unsigned guideFor(unsigned arrows) {
+    return ((arrows & leftArrow) ? guideLeft : 0u) | ((arrows & rightArrow) ? guideRight : 0u);
+}
 constexpr struct Pad {
     unsigned controls;
     const char *text;
@@ -38,8 +43,8 @@ constexpr struct Pad {
             {rightArrow, "Flip →", "Hold Right to flip right in the air"},
             {upArrow | leftArrow, "Spin ↖", "Hold Up + Left to spin left in the air"},
             {upArrow | rightArrow, "Spin ↗", "Hold Up + Right to spin right in the air"},
-            {guideLeft, "A ←", "Hold A to guide left after entering Low G"},
-            {guideRight, "D →", "Hold D to guide right after entering Low G"}};
+            {guideLeft, "⇧←", "Hold this pad or Shift+Left to guide left after entering Low G"},
+            {guideRight, "⇧→", "Hold this pad or Shift+Right to guide right after entering Low G"}};
 
 unsigned rideControl(std::uint32_t sym) {
     switch (sym) {
@@ -47,10 +52,6 @@ unsigned rideControl(std::uint32_t sym) {
     case XKB_KEY_Left: return leftArrow;
     case XKB_KEY_Right: return rightArrow;
     case XKB_KEY_Up: return upArrow;
-    case XKB_KEY_a:
-    case XKB_KEY_A: return guideLeft;
-    case XKB_KEY_d:
-    case XKB_KEY_D: return guideRight;
     default: return 0;
     }
 }
@@ -81,7 +82,7 @@ HalfpipeDock::HalfpipeDock(std::string prefix, std::function<void()> compose,
     field_->setRetainsFocusOnPointerRelease(true);
     field_->setTooltip("Down pumps and aligns; Left/Right flip; Up grabs; Up + Left/Right spins. "
                        "Land three full flips, 180° spins or held grabs to bank a Rocket. "
-                       "Release early for a Rocket or wait for the late ceiling shot. Once in Low G, hold A or D to guide. "
+                       "Release early for a Rocket or wait for the late ceiling shot. Once in Low G, hold Shift+Left or Shift+Right to guide. "
                        "Release to coast, press the other direction to brake. Reach floating drops: Lift gives extra air, "
                        "Surge carries speed into your next carve, and Focus improves steering and alignment. Esc returns to chat.");
     field_->setOnClick([this](const auto &) { resume(); });
@@ -167,7 +168,7 @@ void HalfpipeDock::pause() {
         return;
     running_ = false;
     previous_.reset();
-    keyboard_ = pointer_ = padKeys_ = 0;
+    keyboard_ = pointer_ = padKeys_ = shifts_ = 0;
     game_.clearInput();
     updatePaint();
     updateHud();
@@ -201,9 +202,15 @@ void HalfpipeDock::sync(double now, bool reducedMotion) {
             updatePaint();
         return;
     }
+    const bool guiding = game_.scene().guiding;
     if (game_.advance(now - previous_.value_or(now)) || changed) {
-        if (impact != (game_.scene().phase == Phase::Ceiling))
-            keyboard_ = pointer_ = padKeys_ = 0;
+        if (impact != (game_.scene().phase == Phase::Ceiling)) {
+            keyboard_ = pointer_ = padKeys_ = shifts_ = 0;
+        } else if (guiding && !game_.scene().guiding) {
+            keyboard_ &= ~guideArrows;
+            pointer_ &= ~guideArrows;
+            padKeys_ &= ~guideArrows;
+        }
         updatePaint();
         updateHud();
     }
@@ -216,8 +223,12 @@ void HalfpipeDock::sync(double now, bool reducedMotion) {
 }
 
 void HalfpipeDock::setControls(unsigned controls, unsigned &held, bool down) {
+    replaceControls(down ? held | controls : held & ~controls, held);
+}
+
+void HalfpipeDock::replaceControls(unsigned next, unsigned &source) {
     const unsigned before = keyboard_ | pointer_ | padKeys_;
-    held = down ? held | controls : held & ~controls;
+    source = next;
     const unsigned after = keyboard_ | pointer_ | padKeys_;
     if (const unsigned changed = before ^ after) {
         for (const auto control : {Control::Down, Control::Up, Control::Left, Control::Right,
@@ -230,12 +241,35 @@ void HalfpipeDock::setControls(unsigned controls, unsigned &held, bool down) {
 }
 
 bool HalfpipeDock::handleKey(InputArea *area, const InputArea::KeyData &key, bool repeat) {
-    if (key.pressed && (key.preedit || (key.modifiers & (KeyMod::Ctrl | KeyMod::Alt | KeyMod::Super))))
+    const bool local = !key.preedit && !(key.modifiers & (KeyMod::Ctrl | KeyMod::Alt | KeyMod::Super));
+    const unsigned shift = key.sym == XKB_KEY_Shift_L ? 1u : key.sym == XKB_KEY_Shift_R ? 2u : 0u;
+    if (shift) {
+        if (!key.pressed) {
+            shifts_ &= ~shift;
+            if (!shifts_)
+                setControls(guideArrows, keyboard_, false);
+        } else if (local && !repeat && running_) {
+            shifts_ |= shift;
+            if (game_.scene().guiding)
+                replaceControls((keyboard_ & ~flipArrows) | guideFor(keyboard_), keyboard_);
+        }
+        return false;
+    }
+    if (key.pressed && !local)
         return false;
     if (const unsigned control = rideControl(key.sym)) {
-        if ((control & (guideLeft | guideRight)) && !game_.scene().guiding &&
-            (key.pressed || !(keyboard_ & control)))
-            return false;
+        if (control & flipArrows) {
+            if (!key.pressed) {
+                setControls(control | guideFor(control), keyboard_, false);
+                return true;
+            }
+            const bool steer = shifts_ || (key.modifiers & KeyMod::Shift);
+            if (steer && !game_.scene().guiding)
+                return false;
+            if (!repeat && running_)
+                setControls(steer ? guideFor(control) : control, keyboard_, true);
+            return true;
+        }
         if (!repeat) {
             if (key.pressed && control == downArrow)
                 resume();
@@ -263,6 +297,11 @@ bool HalfpipeDock::handleKey(InputArea *area, const InputArea::KeyData &key, boo
     if (!key.pressed)
         return false;
     switch (key.sym) {
+    case XKB_KEY_a:
+    case XKB_KEY_A:
+    case XKB_KEY_d:
+    case XKB_KEY_D:
+        return true;
     case XKB_KEY_Escape:
         if (!repeat) {
             pause();
@@ -308,7 +347,7 @@ void HalfpipeDock::updateHud() {
         next.cue = s.crossed ? "Cross bail · Recovering" : "Bail · Recovering";
     else if (next.airborne) {
         if (s.guiding)
-            next.cue = s.lowGravity ? "Low G · A/D guide" : "A/D guide · ↓ align";
+            next.cue = s.lowGravity ? "Low G · Shift+←/→" : "Shift+←/→ · ↓ align";
         else if (!next.rocketFlight && s.airTime < .68f)
             next.cue = s.pop == Pop::Perfect ? "Perfect pop" : s.pop == Pop::High ? "High pop" : "Low pop";
     } else if (s.loading && s.loaded && s.popWindow) {

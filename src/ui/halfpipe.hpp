@@ -40,6 +40,7 @@ class HalfpipeDock final : public Node {
     void replay();
     void updatePaint();
     void updateHud();
+    void replaceControls(unsigned next, unsigned &source);
     void setControls(unsigned controls, unsigned &held, bool down);
 
     games::Halfpipe game_;
@@ -69,7 +70,7 @@ class HalfpipeDock final : public Node {
     };
     std::optional<Hud> hud_;
     float overscan_ = 0, scale_ = 1;
-    unsigned keyboard_ = 0, pointer_ = 0, padKeys_ = 0;
+    unsigned keyboard_ = 0, pointer_ = 0, padKeys_ = 0, shifts_ = 0;
     bool playable_ = false, running_ = false, reduced_ = false;
 };
 } // namespace blast

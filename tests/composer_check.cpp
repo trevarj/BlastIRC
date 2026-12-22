@@ -2856,12 +2856,15 @@ void checkComposerColors(Renderer &renderer) {
         const auto *menuPlate = popup_chrome::addCardBackground(
             menuScene, {.contentWidth = 160, .contentHeight = 120}, 1);
         command_completion::View popup;
-        const std::array matches{
-            command_completion::Match{"kick", "Remove a user"},
-            command_completion::Match{"Alice", "Nickname", command_completion::Source::Nick}};
+        using command_completion::Match;
+        using command_completion::Source;
+        const std::array matches{Match{"kick", "Remove a user"},
+                                 Match{"Alice", "Nickname", Source::Nick}};
+        const std::array ordinary{matches[1], Match{"Hello", "Word", Source::Word}};
         TextFont font{};
         font.family = "sans-serif";
-        const auto checkRows = [&](std::size_t selected) {
+        font.weight = FontWeight::Bold;
+        const auto checkRows = [&](std::span<const Match> matches, std::size_t selected) {
             assert(sameColor(menuPlate->style().fill, themeForegroundColor("surface_container")));
             popup.setMatches(matches, selected);
             popup.setAnchor({20, 400, 300, 40}, {0, 0, 640, 480}, 1, font);
@@ -2883,7 +2886,7 @@ void checkComposerColors(Renderer &renderer) {
                 auto *row = dynamic_cast<InputArea *>(child.get());
                 if (!row || !row->visible())
                     continue;
-                ++rows;
+                const auto &match = matches[rows++];
                 const auto check = [&] {
                     RectNode *background = nullptr;
                     for (const auto &node : row->children())
@@ -2896,6 +2899,11 @@ void checkComposerColors(Renderer &renderer) {
                     for (const auto &node : row->children())
                         if (auto *label = dynamic_cast<Label *>(node.get())) {
                             ++labels;
+                            if (match.source == Source::Command && label->text().starts_with('/'))
+                                assert(label->font().family == "JetBrains Mono" &&
+                                       label->font().weight == FontWeight::Normal);
+                            else
+                                assert(label->font() == font);
                             assert(label->color().a == 1);
                             const auto a = relativeLuminance(label->color());
                             const auto b = relativeLuminance(effective);
@@ -2910,8 +2918,11 @@ void checkComposerColors(Renderer &renderer) {
             }
             assert(rows == matches.size());
         };
-        checkRows(0);
-        checkRows(1);
+        checkRows(matches, 0);
+        checkRows(ordinary, 1);
+        checkRows(matches, 1);
+        checkRows(std::array{ordinary[1], ordinary[0]}, 0);
+        checkRows(matches, 0);
         // Authored light, low-contrast colors and user transparency exercise real theme loading.
         auto *file = std::fopen((config / "noctalia.toml").c_str(), "w");
         assert(file);
@@ -2939,8 +2950,8 @@ void checkComposerColors(Renderer &renderer) {
             assert(input->editingStateMatches(afterIme) && afterIme.history->undo == afterImeUndo &&
                    afterIme.history->redo == afterImeRedo &&
                    input->displayProjection()->rawToDisplay == map);
-            checkRows(0);
-            checkRows(1);
+            checkRows(matches, 0);
+            checkRows(matches, 1);
         }
     }
     if (previousHome)
@@ -4821,8 +4832,9 @@ void runComposerNativeCheck(bool predictionOnly) {
             assert(!emojiPopup->visible());
             auto *caption = contextText(*popup, "/kick");
             auto *description = contextText(*popup, "Remove someone from a channel");
-            assert(caption && description && nativeVisible(*caption) && nativeVisible(*description) &&
-                   caption->font() == themeMessageFont() &&
+            assert(caption && description && nativeVisible(*caption) &&
+                   nativeVisible(*description) && caption->font().family == "JetBrains Mono" &&
+                   caption->font().weight == FontWeight::Normal &&
                    description->font() == themeMessageFont());
             const auto before = input->editingState();
             const auto undoBefore = before.history->undo.size();
@@ -4836,15 +4848,45 @@ void runComposerNativeCheck(bool predictionOnly) {
             assert(ghost && nativeVisible(*ghost) && ghost->font() == themeMessageFont());
             const auto &projection = *input->displayProjection();
             auto *commandGlyphs = contextText(*input, "/kick");
-            assert(commandGlyphs && commandGlyphs->font() == themeMessageFont() &&
-                   !projection.markup.contains("font_family="));
+            assert(commandGlyphs && commandGlyphs->font() == themeMessageFont());
             const auto glyphs = renderer.measureText(
                 projection.markup, commandGlyphs->fontSize(), commandGlyphs->font(), 600, 1,
                 commandGlyphs->textAlign(), commandGlyphs->ellipsize(), true);
             assert(glyphs.layoutHeight > 0 && glyphs.inkRight > glyphs.inkLeft);
-            input->setValue("/kick somebody");
+            input->setValue("/kick somebody \x02"
+                            "bold");
             frame();
             assert(input->height() == nativeHeight && (!ghost || !nativeVisible(*ghost)));
+            const auto &styled = *input->displayProjection();
+            for (const auto *markup : {&styled.markup, &styled.contrastMarkup}) {
+                PangoAttrList *attributes = nullptr;
+                char *plain = nullptr;
+                assert(pango_parse_markup(markup->c_str(), -1, 0, &attributes, &plain, nullptr,
+                                          nullptr));
+                assert(std::string_view(plain) == "/kick somebody bold");
+                g_free(plain);
+                auto *styles = pango_attr_list_get_iterator(attributes);
+                do {
+                    int begin = 0, end = 0;
+                    pango_attr_iterator_range(styles, &begin, &end);
+                    if (begin >= 19)
+                        break;
+                    auto *family = reinterpret_cast<const PangoAttrString *>(
+                        pango_attr_iterator_get(styles, PANGO_ATTR_FAMILY));
+                    auto *weight = reinterpret_cast<const PangoAttrInt *>(
+                        pango_attr_iterator_get(styles, PANGO_ATTR_WEIGHT));
+                    if (begin < 5)
+                        assert(end <= 5 && family &&
+                               std::string_view(family->value) == "JetBrains Mono" && weight &&
+                               weight->value == PANGO_WEIGHT_NORMAL);
+                    else if (begin < 15)
+                        assert(end <= 15 && !family && !weight);
+                    else
+                        assert(!family && weight && weight->value == PANGO_WEIGHT_BOLD);
+                } while (pango_attr_iterator_next(styles));
+                pango_attr_iterator_destroy(styles);
+                pango_attr_list_unref(attributes);
+            }
             input->setValue("/kick #other ");
             frame();
             assert(nativeVisible(*ghost) && input->value() == "/kick #other ");

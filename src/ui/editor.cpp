@@ -1563,7 +1563,8 @@ Input::DisplayProjection EditorStore::Impl::Composer::project(std::string_view r
             while (begin < run.end) {
                 size_t end = run.end;
                 bool misspelled = false;
-                if (begin < commandEnd)
+                const bool command = begin < commandEnd;
+                if (command)
                     end = std::min(end, commandEnd);
                 if (annotate && !run.style.monospace)
                     for (const auto &range : spellMisspelled) {
@@ -1593,8 +1594,10 @@ Input::DisplayProjection EditorStore::Impl::Composer::project(std::string_view r
                     }
                     break;
                 }
-                if (begin < commandEnd) {
-                    style.bold = true;
+                if (command) {
+                    style.bold = false;
+                    style.monospace = false;
+                    command_completion::openNameSpan(result);
                     if (!style.foreground)
                         style.foreground =
                             themePairedForeground(style.background.value_or(projectionBackground),
@@ -1613,6 +1616,8 @@ Input::DisplayProjection EditorStore::Impl::Composer::project(std::string_view r
                     result, std::string_view(formatDocument.text).substr(begin, end - begin), style,
                     colors);
                 if (misspelled)
+                    result += "</span>";
+                if (command)
                     result += "</span>";
                 begin = end;
             }

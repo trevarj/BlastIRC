@@ -12,11 +12,13 @@
 #include "bmx.hpp"
 #include "buffer_chrome.hpp"
 #include "chat_games.hpp"
+#include "command_completion.hpp"
 #include "dialogs.hpp"
 #include "doom.hpp"
 #include "editor.hpp"
 #include "emoji_picker.hpp"
 #include "halfpipe.hpp"
+#include "irc_format.hpp"
 #include "logic.hpp"
 #include "media_preview.hpp"
 #include "mode_line.hpp"
@@ -3845,11 +3847,24 @@ void Ui::Impl::rebuildMatches(bool keepSelection) {
                 continue;
             const int score =
                 terms.empty() ? 1 : ui_logic::paletteScore(terms, command.label, name);
-            if (score)
-                found.push_back({{PaletteKind::Command, name,
-                                  commandLabel(model, command.label, name) + "    [" + name + "]",
-                                  paletteCommandIcon(name)},
-                                 score});
+            if (!score)
+                continue;
+            std::string label;
+            if (name.starts_with('/')) {
+                command_completion::openNameSpan(label);
+                irc_detail::appendEscaped(label, name);
+                label += "</span>";
+                irc_detail::appendEscaped(
+                    label,
+                    commandLabel(model, std::string_view(command.label).substr(name.size()), name));
+                label += "    [";
+                command_completion::openNameSpan(label);
+                irc_detail::appendEscaped(label, name);
+                label += "</span>]";
+            } else
+                label = commandLabel(model, command.label, name) + "    [" + name + "]";
+            found.push_back(
+                {{PaletteKind::Command, name, std::move(label), paletteCommandIcon(name)}, score});
         }
     }
     if (scope == PaletteScope::Settings || mixed)
@@ -3954,7 +3969,8 @@ void Ui::Impl::rebuildPaletteRows() {
     paletteStart = (selected / 80) * 80;
     const auto end = std::min(matches.size(), paletteStart + 80);
     for (std::size_t i = paletteStart; i < end; ++i) {
-        auto row = ui::button({.text = matches[i].label,
+        const auto &match = matches[i];
+        auto row = ui::button({.text = match.label,
                                .selected = i == selected,
                                .contentAlign = ButtonContentAlign::Start,
                                .variant = ButtonVariant::Ghost,
@@ -3963,11 +3979,13 @@ void Ui::Impl::rebuildPaletteRows() {
                                    choose();
                                }});
         row->setOpaqueSurface(true);
+        if (match.kind == PaletteKind::Command && match.id.starts_with('/'))
+            row->label()->setUseMarkup(true);
         row->label()->setFontFamily(themeUiFont().family);
         row->label()->setFontFeatures(themeUiFont().features);
         row->label()->setFontWeight(themeUiFont().weight);
         row->setFontSize(14 * scale);
-        row->setGlyph(matches[i].icon);
+        row->setGlyph(match.icon);
         row->setGlyphSize(18 * scale);
         row->setControlHeight(std::max(32.f, 36 * scale));
         row->setRadius(themeCornerRadius());

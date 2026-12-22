@@ -5,12 +5,18 @@
 #include <memory>
 #include <render/scene/node.h>
 #include <span>
+#include <string>
 #include <string_view>
 
 struct TextFont;
 
 namespace blast::command_completion {
 inline constexpr std::size_t maxResults = 8;
+inline constexpr char nameFontFamily[] = "JetBrains Mono";
+
+inline void openNameSpan(std::string &markup) {
+    markup.append("<span font_family=\"").append(nameFontFamily).append("\" weight=\"normal\">");
+}
 
 enum class Source { Command, Nick, Channel, Word, Argument };
 

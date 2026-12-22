@@ -65,7 +65,7 @@ class Row final : public InputArea {
         setOnCancel([this] { paint(); });
     }
 
-    void bind(Match match, bool selected) {
+    void bind(Match match, bool selected, const TextFont &font) {
         active = selected;
         const bool slash = match.source == Source::Command;
         if (commandRow != slash || caption.empty() ||
@@ -75,7 +75,10 @@ class Row final : public InputArea {
             command->setText(caption);
         }
         description->setText(match.description);
-        commandRow = slash;
+        if (commandRow != slash) {
+            commandRow = slash;
+            styleName(font);
+        }
         switch (match.source) {
         case Source::Command:
         case Source::Argument:
@@ -96,15 +99,10 @@ class Row final : public InputArea {
 
     void style(float scale, const TextFont &font) {
         zoom = scale;
-        for (auto *label : {command, description}) {
-            if (label->font().family != font.family)
-                label->setFontFamily(font.family);
-            if (label->font().weight != font.weight)
-                label->setFontWeight(font.weight);
-            if (label->font().features != font.features)
-                label->setFontFeatures(font.features);
-            label->setFontSize(13 * scale);
-        }
+        styleName(font);
+        styleLabel(*description, font.family, font.weight, font.features);
+        command->setFontSize(13 * scale);
+        description->setFontSize(13 * scale);
         paint();
         markLayoutDirty();
     }
@@ -133,6 +131,21 @@ class Row final : public InputArea {
     }
 
   private:
+    static void styleLabel(Label &label, std::string_view family, FontWeight weight,
+                           std::string_view features) {
+        if (label.font().family != family)
+            label.setFontFamily(std::string(family));
+        if (label.font().weight != weight)
+            label.setFontWeight(weight);
+        if (label.font().features != features)
+            label.setFontFeatures(std::string(features));
+    }
+
+    void styleName(const TextFont &font) {
+        styleLabel(*command, commandRow ? std::string_view(nameFontFamily) : font.family,
+                   commandRow ? FontWeight::Normal : font.weight, font.features);
+    }
+
     void paint() {
         const bool highlight = active || pressed();
         const bool hover = hovered() && !highlight;
@@ -234,7 +247,7 @@ void View::setMatches(std::span<const Match> matches, std::size_t selected) {
     state.selected = state.count ? std::min(selected, state.count - 1) : 0;
     for (std::size_t i = 0; i < maxResults; ++i) {
         if (i < state.count)
-            state.rows[i]->bind(matches[i], i == state.selected);
+            state.rows[i]->bind(matches[i], i == state.selected, state.font);
         state.rows[i]->setVisible(i < state.count);
     }
     if (!state.count)

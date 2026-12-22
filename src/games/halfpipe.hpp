@@ -97,10 +97,9 @@ class Halfpipe {
         float time, x, y, vx, vy;
     };
     Flight flight_{};
-    float returnTime_ = 0, landingImpact_ = 0;
+    float landingImpact_ = 0;
     bool steered_ = false;
-    float flip_ = 0, flipRate_ = 0, spinRate_ = 0, grabHold_ = 0;
-    float bank_ = 0, bankRate_ = 0;
+    float flipRate_ = 0, spinRate_ = 0, grabHold_ = 0;
     bool held(HalfpipeControl control) const;
     Flight flightStep(Flight point, float seconds, int steer) const;
     static bool hitsSnow(const Flight &point);

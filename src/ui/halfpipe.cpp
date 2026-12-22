@@ -37,7 +37,7 @@ constexpr struct Pad {
     const char *text;
     const char *tip;
 } pads[] = {{downArrow, "Pump ↓",
-             "Hold Down to pump, release when loaded to launch or fire Rocket. Hold Down in the air to align."},
+             "Hold Down to pump; release when loaded to launch or fire Rocket. In the air, hold Down to stop rotating and brace."},
             {leftArrow, "Flip ←", "Hold Left to flip left in the air"},
             {upArrow, "Grab ↑", "Hold Up to grab in the air; release before landing"},
             {rightArrow, "Flip →", "Hold Right to flip right in the air"},
@@ -80,12 +80,13 @@ HalfpipeDock::HalfpipeDock(std::string prefix, std::function<void()> compose,
     field_->setFocusable(true);
     field_->setTabFocusKey(prefix + "field");
     field_->setRetainsFocusOnPointerRelease(true);
-    field_->setTooltip("Down pumps and aligns; Left/Right flip; Up grabs; Up + Left/Right spins. "
+    field_->setTooltip("Down pumps on snow and braces in the air. Left/Right flip; Up grabs; "
+                       "Up + Left/Right spins. Release the rotation keys to hold your angle. "
                        "Land three full flips, 180° spins or held grabs to bank a Rocket. "
                        "Release early for a Rocket or wait for the late ceiling shot. Shift+A/D steers on snow and in the air. "
                        "Steering is stronger in Low G, where Shift+Left/Right also works. "
-                       "Release to coast, press the other direction to brake. Reach floating drops: Lift gives extra air, "
-                       "Surge carries speed into your next carve, and Focus improves steering and alignment. Esc returns to chat.");
+                       "Release steering to coast; steer the other way to slow the drift. "
+                       "Lift gives extra air, Surge carries carving speed, and Focus strengthens steering. Esc returns to chat.");
     field_->setOnClick([this](const auto &) { resume(); });
     for (auto *label : {score_, cue_, trick_, rocket_, drop_}) {
         label->setHitTestVisible(false);
@@ -399,7 +400,7 @@ void HalfpipeDock::updateHud() {
         styleGameButton(*toggle_, skin, 11 * scale_, next.running ? GameGlyph::Pause : GameGlyph::Play);
     }
     if (!hud_ || hud_->airborne != next.airborne)
-        pads_.front()->setText(next.airborne ? "Align ↓" : "Pump ↓");
+        pads_.front()->setText(next.airborne ? "Brace ↓" : "Pump ↓");
     if (!hud_ || hud_->cue != next.cue || hud_->award != next.award) {
         cue_->setVisible(next.award || !next.cue.empty());
         if (next.award)
@@ -421,7 +422,7 @@ void HalfpipeDock::updateHud() {
         switch (next.power) {
         case Power::Lift: drop_->setText("Lift · Extra air"); break;
         case Power::Surge: drop_->setText("Surge · Carry speed"); break;
-        case Power::Focus: drop_->setText("Focus · Guide + align"); break;
+        case Power::Focus: drop_->setText("Focus · Stronger steer"); break;
         case Power::None:
             if (next.drops)
                 drop_->setText("Chase air drops · " + std::to_string(next.drops));

@@ -16,7 +16,6 @@ constexpr float lowGravitySpan = 6.f;
 constexpr float flat = Halfpipe::width / 2 - Halfpipe::radius;
 constexpr float curveEnd = flat + Halfpipe::radius * pi / 2;
 constexpr float lip = curveEnd + Halfpipe::wallHeight - Halfpipe::radius;
-constexpr float returnAcceleration = .0625f * gravity, returnDelay = .32f;
 constexpr float driftAcceleration = .24f * gravity, driftSpeed = 3.f;
 constexpr float guideAcceleration = 8.f, guideSpeed = 8.6f;
 constexpr float turnHeight = Halfpipe::wallHeight - .16f;
@@ -82,18 +81,9 @@ float cruiseSpeed() {
     return speed;
 }
 
-float rotate(float &angle, float &rate, int axis, float limit, float period, bool brake, bool focus) {
-    const float change = (brake ? (focus ? 145.f : 80.f) : 39.f) * dt;
-    const float target = brake ? 0.f : axis * limit;
-    rate += std::clamp(target - rate, -change, change);
-    const float turn = rate * dt;
-    angle += turn;
-    if (brake) {
-        const auto error = std::remainder(angle, period);
-        if (std::abs(error) < (focus ? 1.45f : .76f))
-            angle -= error * ((focus ? 20 : 12) * dt);
-    }
-    return turn;
+float rotate(float &rate, int axis, float limit, float seconds) {
+    rate = axis ? axis * std::min(limit, std::max(0.f, axis * rate) + 39.f * seconds) : 0.f;
+    return rate * seconds;
 }
 } // namespace
 
@@ -282,51 +272,31 @@ void Halfpipe::ride() {
     s.loading = s.loaded = s.popWindow = false;
     s.landingReady = true;
     s.flips = s.spins = 0;
-    s.airTime = s.grabTime = s.yaw = 0;
-    flip_ = flipRate_ = spinRate_ = grabHold_ = 0;
-    bank_ = bankRate_ = 0;
+    s.airTime = s.grabTime = s.yaw = s.flipProgress = s.spinProgress = 0;
+    flipRate_ = spinRate_ = grabHold_ = 0;
     s.lowGravity = s.guiding = s.crossed = steered_ = false;
     flight_ = {0, s.x, s.y, 0, s.speed};
-    float y = s.y, vy = s.speed, time = 0;
-    while (vy > 0) {
-        const float before = vy;
-        verticalStep(y, vy, dt);
-        time += dt;
-        if (vy <= 0)
-            returnTime_ = time - dt * (-vy / (before - vy)) + returnDelay;
-    }
-    constexpr float lowFloor = wallHeight + lowGravityHeight;
-    while (y > lowFloor) {
-        const float before = y;
-        verticalStep(y, vy, dt);
-        time += dt;
-        if (y <= lowFloor)
-            returnTime_ = std::max(returnTime_, time - dt * (lowFloor - y) / (before - y));
-    }
-    predictContact();
+    s.landingX = s.x;
+    s.landingY = s.y;
+    s.landingAngle = s.slope;
+    landingImpact_ = 0;
 }
 
 Halfpipe::Flight Halfpipe::flightStep(Flight point, float seconds, int steer) const {
     point.time += seconds;
     verticalStep(point.y, point.vy, seconds);
-    if (steered_) {
-        const float previousVx = point.vx;
-        if (steer) {
-            const float zone = smooth((point.y - wallHeight - lowGravityHeight) / .25f);
-            const float response = state_.power == Power::Focus ? 1.85f : 1.f;
-            const float acceleration = response * std::lerp(driftAcceleration, guideAcceleration, zone);
-            const float limit = std::lerp(driftSpeed, guideSpeed, zone);
-            const float room = std::max(0.f, limit - steer * previousVx);
-            point.vx += steer * std::min(room, acceleration * seconds);
-        }
-        point.x = std::clamp(point.x + .5f * (previousVx + point.vx) * seconds, -width / 2, width / 2);
-        if (point.y > wallHeight && std::abs(point.x) == width / 2 && point.x * point.vx > 0)
-            point.vx = 0;
-    } else {
-        const float time = std::max(0.f, point.time - returnTime_);
-        point.x = state_.direction * (width / 2 - .5f * returnAcceleration * time * time);
-        point.vx = -state_.direction * returnAcceleration * time;
+    const float previousVx = point.vx;
+    if (steer) {
+        const float zone = smooth((point.y - wallHeight - lowGravityHeight) / .25f);
+        const float response = state_.power == Power::Focus ? 1.85f : 1.f;
+        const float acceleration = response * std::lerp(driftAcceleration, guideAcceleration, zone);
+        const float limit = std::lerp(driftSpeed, guideSpeed, zone);
+        const float room = std::max(0.f, limit - steer * previousVx);
+        point.vx += steer * std::min(room, acceleration * seconds);
     }
+    point.x = std::clamp(point.x + .5f * (previousVx + point.vx) * seconds, -width / 2, width / 2);
+    if (point.y > wallHeight && std::abs(point.x) == width / 2 && point.x * point.vx > 0)
+        point.vx = 0;
     return point;
 }
 
@@ -397,6 +367,7 @@ void Halfpipe::fly() {
     const float previousX = s.x - riderCenter * std::sin(s.slope);
     const float previousY = s.y + riderCenter * std::cos(s.slope);
     const int steer = s.steering;
+    const float previousTime = flight_.time;
     steered_ |= steer != 0;
     const auto next = flightStep(flight_, dt, steer);
     const bool touching = hitsSnow(next);
@@ -416,22 +387,13 @@ void Halfpipe::fly() {
     const bool brake = held(Control::Down);
     s.extending = brake;
     s.grabbing = up && !left && !right && !brake;
-    grabHold_ = s.grabbing ? grabHold_ + dt : 0;
+    const float seconds = touching ? point.time - previousTime : dt;
+    grabHold_ = s.grabbing ? grabHold_ + seconds : 0;
     s.grabTime = std::max(s.grabTime, grabHold_);
-    const bool focus = s.power == Power::Focus;
-    s.flipProgress += rotate(flip_, flipRate_, up ? 0 : -side, 7.6f, 2 * pi, brake, focus);
-    s.spinProgress += rotate(s.yaw, spinRate_, up ? side : 0, 10.f, pi, brake, focus);
-    const float launchAngle = s.direction * (pi / 2);
-    s.slope = point.vy >= 0 || s.height >= lowGravityHeight
-                  ? launchAngle
-                  : std::lerp(launchAngle, tangentAt(s.x), smooth(1 - s.height / lowGravityHeight));
-    if (steered_) {
-        const float target = -.16f * steer;
-        bankRate_ += dt * (100 * (target - bank_) - 20 * bankRate_);
-        bank_ += dt * bankRate_;
-        s.slope += bank_ * smooth(s.height / 1.5f) * smooth((lowGravityHeight - s.height) / 1.5f);
-    }
-    s.angle = s.slope + flip_;
+    s.flipProgress += rotate(flipRate_, brake || up ? 0 : -side, 7.6f, seconds);
+    s.yaw += rotate(spinRate_, brake || !up ? 0 : side, 10.f, seconds);
+    s.spinProgress = s.yaw;
+    s.angle = s.slope + s.flipProgress;
     if (ceiling_ > 0 && s.y + 3.9f >= ceiling_) {
         const float riderHeight = halfpipeRider(s).topReach(s.angle) / HalfpipeAtlas::pixelsPerMetre;
         if (s.y + riderHeight >= ceiling_) {
@@ -450,13 +412,13 @@ void Halfpipe::fly() {
     }
     if (steered_ && s.power == Power::None && s.y > wallHeight)
         collect(previousX, previousY);
-    const auto error = std::max(std::abs(std::remainder(flip_, 2 * pi)),
+    const auto error = std::max(std::abs(std::remainder(s.angle - s.landingAngle, 2 * pi)),
                                 std::abs(std::remainder(s.yaw, pi)));
     const auto rate = std::max(std::abs(flipRate_), std::abs(spinRate_));
     const float impact = std::min(1.f, landingImpact_ / 8.f);
     const float alignment = std::lerp(1.02f, .86f, impact);
     s.landingReady = error <= alignment && rate <= std::lerp(5.8f, 4.7f, impact) && !s.grabbing;
-    s.flips = unsigned((std::abs(flip_) + .68f) / (2 * pi));
+    s.flips = unsigned((std::abs(s.flipProgress) + .68f) / (2 * pi));
     s.spins = unsigned((std::abs(s.yaw) + .68f) / pi);
     const unsigned tricks = 100 + 300 * s.flips + 120 * s.spins + (s.grabTime >= grabMinimum ? 140 : 0);
     s.pending = tricks * (4 + std::min(s.combo, 8u)) / 4;

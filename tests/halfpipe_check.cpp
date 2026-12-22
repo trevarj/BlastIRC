@@ -58,7 +58,6 @@ void turnPitch(Halfpipe &game, float target) {
 void pitchForCoast(Halfpipe &game) {
     auto coast = game;
     land(coast);
-    assert(coast.scene().phase != Phase::Ceiling);
     turnPitch(game, coast.scene().landingAngle);
 }
 
@@ -418,8 +417,8 @@ void timedExtension() {
 void powerCircuit() {
     Halfpipe game;
     const auto &s = game.scene();
-    const auto compact = HalfpipeProjection::fit(599, 118, 100).ceiling();
-    game.setCeiling(compact);
+    const auto compact = HalfpipeProjection::fit(599, 118, 100).viewportTop();
+    game.setViewportTop(compact);
     const auto ready = [&] {
         return std::ranges::count_if(s.pickups, &HalfpipePickup::available);
     };
@@ -442,9 +441,9 @@ void powerCircuit() {
     };
     for (const auto &p : s.pickups) {
         assert(game.pickupFits(p) && p.y > Halfpipe::wallHeight + Halfpipe::lowGravityHeight);
-        game.setCeiling(p.y);
+        game.setViewportTop(p.y);
         assert(!game.pickupFits(p));
-        game.setCeiling(compact);
+        game.setViewportTop(compact);
     }
 
     steer(false, 36);
@@ -452,13 +451,13 @@ void powerCircuit() {
     auto batched = game;
     const float priorContact = s.landingX;
     until(game, [](const auto &s) { return s.power == Power::Lift; });
-    const auto hitY = s.y;
+    const float hitY = s.y, hitAt = s.airTime;
     assert(ready() == 2 && !s.rocketTricks && s.landingX < priorContact);
     game.advance(24 * tick);
     assert(s.y > hitY + .4f && s.powerTime > .19f);
     game.clearInput();
-    game.setCeiling(compact + 2);
-    game.setCeiling(compact);
+    game.setViewportTop(compact + 2);
+    game.setViewportTop(compact);
     assert(s.power == Power::Lift && ready() == 2);
     pitchForCoast(game);
     land(game);
@@ -472,10 +471,12 @@ void powerCircuit() {
     assert(batched.scene().phase == Phase::Carve && batched.scene().landingX == s.landingX &&
            batched.scene().airTime == s.airTime &&
            !batched.scene().pickups[0].available);
-    missed.setCeiling(missed.scene().y + .5f);
-    missed.advance(tick);
-    assert(missed.scene().phase == Phase::Ceiling && !missed.scene().score &&
-           missed.scene().power == Power::None && missed.scene().pickups[0].available);
+    missed.setViewportTop(missed.scene().pickups[0].y);
+    until(missed, [hitAt](const auto &state) {
+        assert(state.phase == Phase::Air && !state.score && state.power == Power::None &&
+               state.pickups[0].available);
+        return state.airTime >= hitAt;
+    });
     rideToCenter(1);
     steer(false, 36);
     land(game);
@@ -847,65 +848,98 @@ void rocketCycle() {
     assert(!s.rocketTricks && !s.rocketFlight && s.best == best && !s.score);
 }
 
-void viewportCeiling() {
+void viewportOverflight() {
     const auto tall = HalfpipeProjection::fit(599, 118, 407);
-    const auto shortView = HalfpipeProjection::fit(599, 118, 135);
-    assert(tall.scale == shortView.scale && tall.floor - shortView.floor == 272);
+    const auto compact = HalfpipeProjection::fit(599, 118, 50);
+    constexpr float halfSprite = .5f * HalfpipeAtlas::cell * HalfpipeRider::scale;
+    const auto fullyAbove = [&](const HalfpipeScene &s, const HalfpipeProjection &view) {
+        return s.y * view.unit() > view.floor + halfSprite * view.scale;
+    };
+
+    Halfpipe ordinary;
+    ordinary.setViewportTop(compact.viewportTop());
+    prepare(ordinary);
+    until(ordinary, [](const auto &s) { return s.sweetSpot && s.y >= 4.7f; });
+    release(ordinary);
+    const auto &o = ordinary.scene();
+    until(ordinary, [&](const auto &s) {
+        assert(s.phase == Phase::Air && !s.rocketFlight);
+        return fullyAbove(s, compact);
+    });
+    until(ordinary, [&](const auto &s) {
+        assert(s.phase == Phase::Air);
+        return s.y * compact.unit() + halfSprite * compact.scale < compact.floor;
+    });
+    land(ordinary);
+    assert(o.landing == Landing::Clean && o.y == Halfpipe::wallHeight && o.score == o.best && o.score > 0);
 
     Halfpipe banked;
-    banked.setCeiling(tall.ceiling());
+    banked.setViewportTop(tall.viewportTop());
     for (unsigned i = 0; i < Halfpipe::rocketCost; ++i) {
         launch(banked);
         grabAndLand(banked);
     }
-    const auto launchLate = [](Halfpipe &game) {
-        prepare(game);
-        assert(!game.ceilingShotReady());
-        until(game, [&](const auto &) { return game.ceilingShotReady(); });
-        release(game);
-        assert(game.scene().rocketFlight);
-    };
-    const auto hit = [&](Halfpipe &game, HalfpipeProjection view) {
-        const auto &s = game.scene();
-        const auto score = s.score;
-        const auto best = s.best;
-        until(game, [](const auto &s) { return s.phase != Phase::Air; });
-        assert(s.phase == Phase::Ceiling && s.landing == Landing::Bail && !s.pending);
-        const float riderTop = view.floor - s.y * view.unit() - halfpipeRider(s).topReach(s.angle) * view.scale;
-        assert(std::abs(riderTop) < .001f && s.resultTime > .6f && s.score == score && s.best == best);
-        game.set(Control::Down, true);
-        for (int i = 0; i < 80; ++i) {
-            game.advance(tick);
-            assert(s.phase == Phase::Ceiling && s.score == score);
-        }
-        until(game, [](const auto &s) { return s.phase == Phase::Carve; });
-        assert(!s.elapsed && !s.score && !s.combo && !s.rocketTricks && s.best == best);
-        for (int i = 0; i < 300; ++i) {
-            game.advance(tick);
-            assert(s.phase == Phase::Carve && !s.loading && !s.score);
-        }
-    };
-
     auto normal = banked;
+    auto compactNormal = banked;
+    compactNormal.setViewportTop(compact.viewportTop());
     launch(normal);
-    const float normalSpeed = normal.scene().speed, normalLip = normal.scene().x;
+    launch(compactNormal);
+    const float normalSpeed = normal.scene().speed;
+    assert(normalSpeed == compactNormal.scene().speed);
     land(normal);
-    assert(normal.scene().landing == Landing::Clean && normal.scene().x == normalLip);
+    land(compactNormal);
+    assert(normal.scene().landing == Landing::Clean && compactNormal.scene().landing == Landing::Clean &&
+           normal.scene().airTime == compactNormal.scene().airTime);
 
     auto late = banked;
-    launchLate(late);
-    assert(late.scene().speed > normalSpeed + 3);
-    auto resized = late;
-    resized.setCeiling(shortView.ceiling());
-    assert(resized.scene().speed == late.scene().speed && resized.scene().y == late.scene().y);
-    hit(late, tall);
-    hit(resized, shortView);
+    prepare(late);
+    assert(!late.overflightReady());
+    until(late, [&](const auto &) { return late.overflightReady(); });
+    release(late);
+    const auto &s = late.scene();
+    const unsigned score = s.score, best = s.best, combo = s.combo;
+    const float lip = s.x, launchedAt = s.elapsed;
+    assert(s.rocketFlight && s.speed > normalSpeed + 3);
+    until(late, [&](const auto &state) {
+        assert(state.phase == Phase::Air && state.score == score && state.best == best);
+        return fullyAbove(state, tall);
+    });
+    assert(s.lowGravity && s.guiding && s.height > Halfpipe::rocketAirHeight && s.pending > 0);
 
-    auto shortNormal = banked;
-    shortNormal.setCeiling(shortView.ceiling());
-    launch(shortNormal);
-    assert(shortNormal.scene().speed == normalSpeed);
-    hit(shortNormal, shortView);
+    auto resized = late;
+    const auto &r = resized.scene();
+    resized.setViewportTop(compact.viewportTop());
+    auto bail = late;
+    bail.set(Control::Up, true);
+    land(bail);
+    assert(bail.scene().phase == Phase::Bail && bail.scene().y == Halfpipe::wallHeight &&
+           bail.scene().landing == Landing::Bail && bail.scene().score == score && bail.scene().best == best);
+
+    late.set(Control::Up, true);
+    resized.set(Control::Up, true);
+    bool reentered = false;
+    float peak = s.y;
+    do {
+        late.advance(tick);
+        resized.advance(tick);
+        assert(r.phase == s.phase && r.x == s.x && r.y == s.y && r.angle == s.angle &&
+               r.speed == s.speed && r.airTime == s.airTime && r.pending == s.pending);
+        peak = std::max(peak, s.y);
+        if (s.phase == Phase::Air) {
+            assert(s.score == score && s.best == best && s.combo == combo);
+            if (s.grabbing && s.grabTime >= Halfpipe::grabMinimum) {
+                assert(fullyAbove(s, tall) && s.lowGravity);
+                late.set(Control::Up, false);
+                resized.set(Control::Up, false);
+            }
+            reentered |= s.y * tall.unit() + halfSprite * tall.scale < tall.floor;
+        }
+    } while (s.phase == Phase::Air && s.elapsed - launchedAt < 12);
+    const float clearance = peak - tall.viewportTop() - halfSprite / HalfpipeAtlas::pixelsPerMetre;
+    assert(reentered && clearance > .2f && clearance < .5f && s.grabTime >= Halfpipe::grabMinimum);
+    assert(s.phase == Phase::Carve && s.landing == Landing::Clean && r.landing == Landing::Clean &&
+           s.x == lip && s.y == Halfpipe::wallHeight && s.speed > normalSpeed &&
+           s.score == score + s.lastAward && s.score > score && s.best == s.score && s.combo == combo + 1);
 }
 
 void sketchySave() {
@@ -983,7 +1017,7 @@ int main() {
     manualRotationHold();
     rocketQualification();
     rocketCycle();
-    viewportCeiling();
+    viewportOverflight();
     sketchySave();
     focusAndCadence();
 }

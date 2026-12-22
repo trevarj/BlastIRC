@@ -13222,34 +13222,66 @@ void runHalfpipeUiCheck() {
     frame();
     bankRocket();
     rideKey(XKB_KEY_Down, KEY_DOWN, true);
-    waitFor([&] { return visibleLabelContaining(*dock, "Ceiling shot · Release ↓"); });
-    assert(ride.y >= games::Halfpipe::ceilingReleaseHeight && ride.loaded && ride.popWindow);
+    waitFor([&] { return visibleLabelContaining(*dock, "Overflight · Release ↓"); });
+    assert(ride.y >= games::Halfpipe::overflightReleaseHeight && ride.loaded && ride.popWindow);
     rideKey(XKB_KEY_Down, KEY_DOWN, false);
     waitFor([&] { return ride.phase == HalfpipePhase::Air; });
     assert(ride.rocketFlight);
-    waitFor([&] { return ride.phase == HalfpipePhase::Ceiling; });
-    assert(ride.height > games::Halfpipe::rocketAirHeight && ride.score &&
-           visibleLabelContaining(*dock, "Ceiling hit · Restarting"));
     const auto &paint = HalfpipeNativeTestAccess::paint(*dock);
+    const auto projection = [&] {
+        return games::HalfpipeProjection::fit(paint.width(), paint.height() + paint.y(), -paint.y());
+    };
+    constexpr float halfSprite = .5f * games::HalfpipeAtlas::cell * games::HalfpipeRider::scale;
+    const auto fullyAbove = [&] {
+        const auto view = projection();
+        return ride.y * view.unit() > view.floor + halfSprite * view.scale;
+    };
     float unusedX, viewportTop, paintTop;
     Node::mapToScene(scroll, 0, 0, unusedX, viewportTop);
     Node::mapToScene(&paint, 0, 0, unusedX, paintTop);
     assert(std::abs(viewportTop - paintTop) < .1f);
-    const auto projection = games::HalfpipeProjection::fit(paint.width(), paint.height() + paint.y(), -paint.y());
-    assert(std::abs(projection.floor - ride.y * projection.unit() -
-                    games::halfpipeRider(ride).topReach(ride.angle) * projection.scale) < .1f);
+    const unsigned flightScore = ride.score, flightBest = ride.best, flightCombo = ride.combo;
+    const float launchLip = ride.x;
+    waitFor([&] {
+        assert(ride.phase == HalfpipePhase::Air && ride.score == flightScore && ride.best == flightBest);
+        return fullyAbove();
+    });
+    assert(ride.height > games::Halfpipe::rocketAirHeight && ride.lowGravity && ride.pending &&
+           flightScore && visibleLabelContaining(*dock, "Low G · Shift+A/D"));
+    const auto offscreen = pose();
+    const float offscreenSpeed = ride.speed;
+    const float oldTop = projection().viewportTop();
+    windowHeight = 720;
+    frame();
+    assert(dock->visible() && projection().viewportTop() < oldTop && fullyAbove() &&
+           pose() == offscreen && ride.speed == offscreenSpeed);
 
-    const unsigned impactBest = ride.best;
-    const auto impactDraft = composer->value();
+    const auto overflightDraft = composer->value();
     click(pointerPoint(*composer));
     hostKey(ui, dispatcher, XKB_KEY_c, 0, 'c');
-    waitFor([&] { return ride.phase == HalfpipePhase::Carve; });
-    for (int i = 0; i < 10; ++i)
+    for (int i = 0; i < 60; ++i)
         tick();
-    assert(dispatcher.focusedArea() == composer->inputArea() && !ride.elapsed &&
-           !ride.score && !ride.rocketTricks && ride.best == impactBest &&
-           composer->value().size() == impactDraft.size() + 1 &&
-           visibleLabelContaining(*dock, "Best " + std::to_string(impactBest)));
+    assert(dispatcher.focusedArea() == composer->inputArea() && pose() == offscreen && fullyAbove() &&
+           ride.phase == HalfpipePhase::Air && ride.score == flightScore && ride.best == flightBest &&
+           composer->value().size() == overflightDraft.size() + 1 &&
+           visibleLabelContaining(*dock, "Paused · Resume or press ↓"));
+    click(pointerPoint(*resume));
+    rideKey(XKB_KEY_Up, KEY_UP, true);
+    waitFor([&] { return ride.grabTime > .25f; });
+    assert(ride.phase == HalfpipePhase::Air && fullyAbove() && ride.lowGravity && trick.text() == "Grab");
+    rideKey(XKB_KEY_Up, KEY_UP, false);
+    waitFor([&] {
+        const auto view = projection();
+        assert(ride.phase == HalfpipePhase::Air && ride.score == flightScore && ride.best == flightBest);
+        return ride.y * view.unit() + halfSprite * view.scale < view.floor;
+    });
+    waitFor([&] { return ride.phase != HalfpipePhase::Air; });
+    assert(ride.phase == HalfpipePhase::Carve && ride.landing == games::HalfpipeLanding::Clean &&
+           ride.x == launchLip && ride.landingY == games::Halfpipe::wallHeight &&
+           ride.y > games::Halfpipe::radius && ride.speed > offscreenSpeed &&
+           ride.score == flightScore + ride.lastAward && ride.score > flightScore &&
+           ride.best == std::max(ride.score, flightBest) && ride.combo == flightCombo + 1 &&
+           visibleLabelContaining(*dock, "Clean +"));
     windowWidth = 1200;
     windowHeight = 800;
     frame();

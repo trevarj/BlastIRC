@@ -83,7 +83,7 @@ HalfpipeDock::HalfpipeDock(std::string prefix, std::function<void()> compose,
     field_->setTooltip("Down pumps on snow and braces in the air. Left/Right flip; Up grabs; "
                        "Up + Left/Right spins. Release the rotation keys to hold your angle. "
                        "Land three full flips, 180° spins or held grabs to bank a Rocket. "
-                       "Release early for a Rocket or wait for the late ceiling shot. Shift+A/D steers on snow and in the air. "
+                       "Release early for a Rocket or wait for the late Overflight. Shift+A/D steers on snow and in the air. "
                        "Steering is stronger in Low G, where Shift+Left/Right also works. "
                        "Release steering to coast; steer the other way to slow the drift. "
                        "Lift gives extra air, Surge carries carving speed, and Focus strengthens steering. Esc returns to chat.");
@@ -198,28 +198,20 @@ void HalfpipeDock::setPlayable(bool playable, float overscan, float scale) {
 void HalfpipeDock::sync(double now, bool reducedMotion) {
     const bool changed = reduced_ != reducedMotion;
     reduced_ = reducedMotion;
-    const bool impact = game_.scene().phase == Phase::Ceiling;
-    if (!running_ && !impact) {
+    if (!running_) {
         if (changed && visible())
             updatePaint();
         return;
     }
     const bool guiding = game_.scene().guiding;
     if (game_.advance(now - previous_.value_or(now)) || changed) {
-        if (impact != (game_.scene().phase == Phase::Ceiling)) {
-            keyboard_ = letters_ = pointer_ = padKeys_ = shifts_ = heldLetters_ = 0;
-        } else if (guiding && !game_.scene().guiding) {
+        if (guiding && !game_.scene().guiding)
             setControls(guideArrows, keyboard_, false);
-        }
         updatePaint();
         updateHud();
     }
-    if (running_ || game_.scene().phase == Phase::Ceiling) {
-        previous_ = now;
-        requestFrame_();
-    } else {
-        previous_.reset();
-    }
+    previous_ = now;
+    requestFrame_();
 }
 
 void HalfpipeDock::setControls(unsigned controls, unsigned &held, bool down) {
@@ -351,9 +343,7 @@ void HalfpipeDock::updateHud() {
     if (next.airborne)
         next.trick = {trickDegrees(s.direction * s.flipProgress), trickDegrees(s.spinProgress),
                       s.grabbing || s.grabTime >= Game::grabMinimum};
-    if (s.phase == Phase::Ceiling)
-        next.cue = "Ceiling hit · Restarting";
-    else if (!running_)
+    if (!running_)
         next.cue = "Paused · Resume or press ↓";
     else if (s.phase == Phase::Bail)
         next.cue = s.crossed ? "Cross bail · Recovering" : "Bail · Recovering";
@@ -365,10 +355,10 @@ void HalfpipeDock::updateHud() {
         else if (!next.rocketFlight && s.airTime < .68f)
             next.cue = s.pop == Pop::Perfect ? "Perfect pop" : s.pop == Pop::High ? "High pop" : "Low pop";
     } else if (s.loading && s.loaded && s.popWindow) {
-        next.cue = game_.ceilingShotReady() ? "Ceiling shot · Release ↓"
-                   : ready                 ? "Release ↓ for Rocket"
-                   : next.sweet            ? "Perfect · Release ↓ now"
-                                           : "Loaded · Release ↓ now";
+        next.cue = game_.overflightReady() ? "Overflight · Release ↓"
+                   : ready                ? "Release ↓ for Rocket"
+                   : next.sweet           ? "Perfect · Release ↓ now"
+                                          : "Loaded · Release ↓ now";
     } else if (s.loading) {
         next.cue = s.y > Game::wallHeight - .3f ? "Too late · Keep pumping" :
                    s.loaded ? "Loaded · Keep climbing" : "Hold ↓ through the curve";
@@ -472,7 +462,7 @@ void HalfpipeDock::doLayout(Renderer &renderer) {
     paint_->setPosition(0, -overscan_);
     paint_->setSize(width(), rideHeight + overscan_);
     paint_->setProjection(projection);
-    game_.setCeiling(projection.ceiling());
+    game_.setViewportTop(projection.viewportTop());
     updatePaint();
     updateHud();
     field_->setSize(width(), height());

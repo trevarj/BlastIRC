@@ -23,6 +23,8 @@ constexpr float releaseStart = .75f, readyStart = 3.25f, readyEnd = Halfpipe::wa
 constexpr float chargeReady = .55f;
 constexpr float pressureSpan = turnHeight - readyStart;
 constexpr float riderCenter = 44 * HalfpipeRider::scale / HalfpipeAtlas::pixelsPerMetre;
+constexpr float lipSpriteHalfHeight = .5f * HalfpipeAtlas::cell * HalfpipeRider::scale /
+                                      HalfpipeAtlas::pixelsPerMetre;
 
 float smooth(float x) {
     x = std::clamp(x, 0.f, 1.f);
@@ -98,7 +100,7 @@ HalfpipeProjection HalfpipeProjection::fit(float width, float dockHeight, float 
 HalfpipeRider halfpipeRider(const HalfpipeScene &s) {
     using Atlas = HalfpipeAtlas;
     constexpr float standingCenter = 44, tuckedCenter = 32;
-    const bool air = s.phase == Phase::Air || s.phase == Phase::Ceiling;
+    const bool air = s.phase == Phase::Air;
     const bool turning = s.angle != s.slope || s.yaw != 0;
     const bool tucked = air && !s.extending && (s.grabbing || turning);
     float dx = 0, dy = 0;
@@ -117,14 +119,6 @@ HalfpipeRider halfpipeRider(const HalfpipeScene &s) {
     return {row, column, dx, dy};
 }
 
-float HalfpipeRider::topReach(float angle) const {
-    constexpr float top[] = {97, 79, 78, 72, 34};
-    constexpr float bottom[] = {2, 3, 3, 2, 2};
-    const float c = std::cos(angle);
-    return scale * (57 * std::abs(std::sin(angle)) +
-                    (c >= 0 ? top[row] * c : -bottom[row] * c)) - dy;
-}
-
 Halfpipe::Halfpipe() { reset(); }
 
 void Halfpipe::reset() {
@@ -139,15 +133,13 @@ void Halfpipe::reset() {
 
 bool Halfpipe::held(Control control) const { return held_[static_cast<unsigned>(control)]; }
 
-bool Halfpipe::ceilingShotReady() const {
+bool Halfpipe::overflightReady() const {
     const auto &s = state_;
-    return ceiling_ > wallHeight && s.y >= ceilingReleaseHeight && s.rocketTricks == rocketCost &&
+    return viewportTop_ > wallHeight && s.y >= overflightReleaseHeight && s.rocketTricks == rocketCost &&
            s.loaded && s.popWindow;
 }
 
 void Halfpipe::set(Control control, bool down) {
-    if (state_.phase == Phase::Ceiling)
-        return;
     auto &key = held_[static_cast<unsigned>(control)];
     if (key == down)
         return;
@@ -159,7 +151,7 @@ void Halfpipe::set(Control control, bool down) {
     }
     if (control != Control::Down || s.phase != Phase::Carve)
         return;
-    const bool ceilingShot = !down && ceilingShotReady();
+    const bool overflight = !down && overflightReady();
     const bool perfect = s.sweetSpot;
     s.loading = down && queuedPop_ == Pop::None;
     s.loaded = s.sweetSpot = false;
@@ -177,8 +169,9 @@ void Halfpipe::set(Control control, bool down) {
         const float pressure = s.y < readyStart ? std::max(0.f, head) : compression_;
         const float transfer = pressure / (1 + .17f * pressure);
         const float stroke = .32f + s.charge * (.27f + 4.88f * s.timing);
-        const float target = ceilingShot ? std::max(rocketAirHeight, ceiling_ - wallHeight + .35f)
-                                         : rocketAirHeight;
+        const float target = overflight ? std::max(rocketAirHeight,
+                                                  viewportTop_ - wallHeight + lipSpriteHalfHeight + .35f)
+                                        : rocketAirHeight;
         const float energy = rocket ? airPotential(target) :
                                       gravity * (transfer + stroke + turnHeight - wallHeight);
         extension_ = (energy + gravity * (wallHeight - s.y) - .5f * s.speed * s.speed) /
@@ -394,22 +387,6 @@ void Halfpipe::fly() {
     s.yaw += rotate(spinRate_, brake || !up ? 0 : side, 10.f, seconds);
     s.spinProgress = s.yaw;
     s.angle = s.slope + s.flipProgress;
-    if (ceiling_ > 0 && s.y + 3.9f >= ceiling_) {
-        const float riderHeight = halfpipeRider(s).topReach(s.angle) / HalfpipeAtlas::pixelsPerMetre;
-        if (s.y + riderHeight >= ceiling_) {
-            s.y = ceiling_ - riderHeight;
-            s.height = std::max(0.f, s.y - wallHeight);
-            s.phase = Phase::Ceiling;
-            s.landing = Landing::Bail;
-            s.resultTime = ceilingResetDelay;
-            s.pending = 0;
-            s.speed = 0;
-            s.guiding = s.lowGravity = false;
-            s.power = Power::None;
-            clearInput();
-            return;
-        }
-    }
     if (steered_ && s.power == Power::None && s.y > wallHeight)
         collect(previousX, previousY);
     const auto error = std::max(std::abs(std::remainder(s.angle - s.landingAngle, 2 * pi)),
@@ -494,12 +471,7 @@ bool Halfpipe::advance(double seconds) {
             fly();
         else if (state_.phase == Phase::Carve)
             ride();
-        else if (state_.phase == Phase::Ceiling) {
-            if (state_.resultTime == 0) {
-                reset();
-                return true;
-            }
-        } else if (state_.resultTime < .78f) {
+        else if (state_.resultTime < .78f) {
             state_.phase = Phase::Carve;
             state_.steering = held(Control::GuideRight) - held(Control::GuideLeft);
             speed_ = state_.direction * 4.f;

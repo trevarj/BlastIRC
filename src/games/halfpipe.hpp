@@ -5,7 +5,7 @@
 namespace blast::games {
 
 enum class HalfpipeControl { Down, Left, Right, Up, GuideLeft, GuideRight };
-enum class HalfpipePhase { Carve, Air, Bail, Ceiling };
+enum class HalfpipePhase { Carve, Air, Bail };
 enum class HalfpipeLanding { None, Clean, Sketchy, Bail };
 enum class HalfpipePop { None, Missed, Low, High, Perfect, Rocket };
 enum class HalfpipePower { None, Lift, Surge, Focus };
@@ -51,14 +51,13 @@ struct HalfpipeProjection {
     float scale = 0, floor = 0, transcriptReach = 0;
     static HalfpipeProjection fit(float width, float dockHeight, float transcriptReach);
     float unit() const { return scale * HalfpipeAtlas::pixelsPerMetre; }
-    float ceiling() const { return scale > 0 ? floor / unit() : 0; }
+    float viewportTop() const { return scale > 0 ? floor / unit() : 0; }
 };
 
 struct HalfpipeRider {
     static constexpr float scale = .62f;
     int row, column;
     float dx, dy;
-    float topReach(float angle) const;
 };
 
 HalfpipeRider halfpipeRider(const HalfpipeScene &scene);
@@ -68,19 +67,19 @@ class Halfpipe {
     static constexpr float width = 21, wallHeight = 6.7f, radius = 5.5f;
     static constexpr float earthGravity = 9.81f;
     static constexpr float rocketAirHeight = 12.4f, lowGravityHeight = 5.6f, grabMinimum = .2f;
-    static constexpr float ceilingReleaseHeight = 5.65f, ceilingResetDelay = .72f;
+    static constexpr float overflightReleaseHeight = 5.65f;
     static constexpr unsigned rocketCost = 3;
 
     Halfpipe();
     const HalfpipeScene &scene() const { return state_; }
-    void setCeiling(float height) { ceiling_ = height; }
+    void setViewportTop(float height) { viewportTop_ = height; }
     bool pickupFits(const HalfpipePickup &pickup) const {
-        return ceiling_ <= 0 || pickup.y + pickup.radius <= ceiling_;
+        return viewportTop_ <= 0 || pickup.y + pickup.radius <= viewportTop_;
     }
     bool landingGuideVisible() const {
         return state_.phase == HalfpipePhase::Air && !state_.guiding && !steered_;
     }
-    bool ceilingShotReady() const;
+    bool overflightReady() const;
     void set(HalfpipeControl control, bool down);
     void clearInput();
     bool advance(double seconds);
@@ -90,7 +89,7 @@ class Halfpipe {
     HalfpipeScene state_;
     std::array<bool, 6> held_{};
     double accumulator_ = 0;
-    float distance_ = 0, speed_ = 0, popTime_ = 0, ceiling_ = 0;
+    float distance_ = 0, speed_ = 0, popTime_ = 0, viewportTop_ = 0;
     float compression_ = 0, extension_ = 0;
     HalfpipePop queuedPop_ = HalfpipePop::None;
     struct Flight {

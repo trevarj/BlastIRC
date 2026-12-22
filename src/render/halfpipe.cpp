@@ -92,11 +92,6 @@ void main() {
         float alpha = (core * .67 + glow * .33) * taper * Effect * Clip.w;
         vec3 color = mix(vec3(1., .30, .12), vec3(1., .95, .65), core);
         gl_FragColor = vec4(color * alpha, alpha);
-    } else if (Effect < 0.) {
-        vec2 delta = vec2((quad.x - .5) * 2., quad.y);
-        float flare = 1. - smoothstep(.08, 1., length(delta));
-        float alpha = min(flare * -Effect, 1.) * Clip.w;
-        gl_FragColor = vec4(mix(vec3(1., .48, .16), vec3(1., .95, .75), flare) * alpha, alpha);
     } else {
         gl_FragColor = texture2D(Art, uv) * Clip.w;
     }
@@ -268,19 +263,7 @@ void HalfpipePaint::draw(RenderBackend &backend, const CustomDrawContext &contex
         drawBeacon(s.power, x, y - .78f * unit, (2.f - .6f * shade) * unit, .62f * shade, .55f);
     }
     const auto rider = games::halfpipeRider(s);
-    const bool impact = s.phase == Phase::Ceiling;
-    const float riderX = x + rider.dx * scale;
-    const float riderY = (impact ? rider.topReach(s.angle) * scale : y) + rider.dy * scale;
-    sprite(rider.row, rider.column, riderX, riderY, s.angle, games::HalfpipeRider::scale,
-           s.direction, 1, true);
-    if (impact) {
-        const float glow = s.resultTime / games::Halfpipe::ceilingResetDelay;
-        glUniform4f(gpu.box, riderX, 0, 3.8f * unit, 1.5f * unit);
-        glUniform4f(gpu.rotation, 1, 0, .5f, 0);
-        glUniform4f(gpu.clip, w, 0, h, context.opacity);
-        glUniform1f(gpu.effect, reduced_ ? -.65f : -1.5f * glow);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glUniform1f(gpu.effect, 0);
-    }
+    sprite(rider.row, rider.column, x + rider.dx * scale, y + rider.dy * scale, s.angle,
+           games::HalfpipeRider::scale, s.direction, 1, true);
 }
 } // namespace blast

@@ -26,8 +26,8 @@ constexpr struct Pad {
     float width;
 } pads[] = {{Control::Pedal, "↑ Pedal", "Accelerate forward on the ground or in the air", 78},
             {Control::Brake, "↓ Brake", "Slow down on the ground or in the air", 82},
-            {Control::Left, "← ↶", "While rolling, hold to pull up into a backflip; release at the landing cue", 44},
-            {Control::Right, "→ ↷", "Shift weight forward on the ground; spin clockwise in the air", 44},
+            {Control::Left, "← ↶", "Pull up while rolling; spin back in the air. Release to hold the angle", 44},
+            {Control::Right, "→ ↷", "Lean forward while rolling; spin forward in the air. Release to hold the angle", 44},
             {Control::Trick, "Shift Trick", "Hold in the air for a one-hander; release for a clean landing", 108}};
 constexpr float padWidths = [] {
     float width = 0;
@@ -53,7 +53,7 @@ BmxDock::BmxDock(std::string prefix, std::function<void()> compose, std::functio
     field_->setTabFocusKey(prefix + "field");
     field_->setRetainsFocusOnPointerRelease(true);
     field_->setTooltip("Up accelerates · Down brakes · Left leans back, Right leans forward · "
-                       "Flat backflip: roll, hold Left to pull up, then release it at the landing cue · "
+                       "Flat backflip: roll, hold Left to pull up, release when wheels point down again · "
                        "Hold Shift for a one-hander · Ride to the checkered flag · Replay (R) · Esc returns to chat");
     field_->setOnClick([this](const auto &) { resume(); });
     for (auto *label : {score_, cue_}) {
@@ -273,14 +273,11 @@ void BmxDock::updateHud() {
     else if (s.phase == Phase::Air) {
         next.pending = s.pending;
         if (s.trick)
-            next.cue = "One-hander · Release to land clean";
-        else if (s.releaseWindow)
-            next.cue = s.angularVelocity > 0 ? "Release ← to land the backflip"
-                                            : "Release → to land the frontflip";
-        else if (s.landingReady && s.vy < 0 && s.height < 1)
-            next.cue = "Lined up · Release rotation arrows";
+            next.cue = "One-hander · Release Shift to land clean";
+        else if (s.landingReady && s.vy < 0 && s.height < 1 && std::abs(s.angularVelocity) < .5f)
+            next.cue = "Lined up";
         else
-            next.cue = "← backflip · → frontflip";
+            next.cue = "←/→ spin · Release to hold";
     } else if (s.wheelie) {
         const unsigned lean =
             (keyboard_ | pointer_ | padKeys_) & (bit(Control::Left) | bit(Control::Right));

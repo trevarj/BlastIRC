@@ -13747,7 +13747,9 @@ void runBmxUiCheck() {
     tick(51);
     assert(ride.phase == games::BmxPhase::Air);
     rideKey(XKB_KEY_Right, KEY_RIGHT, false);
+    rideKey(XKB_KEY_Left, KEY_LEFT, true);
     rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
+    rideKey(XKB_KEY_Left, KEY_LEFT, false);
     assert(ride.phase == games::BmxPhase::Ride && ride.frontContact && ride.frontFlips == 1 &&
            ride.landing == games::BmxLanding::Sketchy && ride.lastAward > 400 &&
            ride.score == preTrickScore + ride.lastAward);
@@ -13819,16 +13821,15 @@ void runBmxUiCheck() {
     rideUntil([&] { return ride.phase != games::BmxPhase::Air || ride.angle >= 3; });
     assert(ride.phase == games::BmxPhase::Air && ride.angle < 3.5f && ride.score == 0 &&
            ride.angularVelocity > 0 && ride.height > .75f);
-    rideUntil([&] { return ride.phase != games::BmxPhase::Air || ride.releaseWindow; });
-    assert(ride.releaseWindow && visibleLabelContaining(*dock, "Release ← to land the backflip"));
-    tick(6);
+    rideUntil([&] { return ride.phase != games::BmxPhase::Air || ride.flips; });
+    assert(ride.phase == games::BmxPhase::Air && visibleLabelContaining(*dock, "Release to hold"));
     rideKey(XKB_KEY_Left, KEY_LEFT, false);
     rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
     rideKey(XKB_KEY_Up, KEY_UP, false);
     assert(ride.phase == games::BmxPhase::Ride && ride.landing == games::BmxLanding::Clean &&
            ride.flips == 1 && ride.lastAward == 490 && ride.score == 490 &&
-           game.ground(ride.x + games::Bmx::wheelBase * .5).y == 0 &&
-           visibleLabelContaining(*dock, "Clean backflip +490"));
+           game.ground(ride.x + games::Bmx::wheelBase * .5).y == 0);
+    rideUntil([&] { return visibleLabelContaining(*dock, "Clean backflip +490"); });
     windowWidth = 1200;
     frame();
     hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
@@ -13844,20 +13845,31 @@ void runBmxUiCheck() {
         rideKey(sym, physical, true);
         rideUntil([&] { return ride.phase != games::BmxPhase::Ride; });
         assert(ride.phase == games::BmxPhase::Air &&
-               visibleLabelContaining(*dock, "← backflip · → frontflip"));
+               visibleLabelContaining(*dock, "Release to hold"));
         tick(6);
         rideKey(sym, physical, true, true);
         rideKey(XKB_KEY_Up, KEY_UP, true, true);
         assert(ride.pedaling && (back ? ride.angularVelocity > 2 : ride.angularVelocity < -2));
-        rideUntil([&] { return ride.releaseWindow || ride.phase != games::BmxPhase::Air; });
-        assert(ride.releaseWindow && visibleLabelContaining(
-                   *dock, back ? "Release ← to land the backflip" : "Release → to land the frontflip"));
-        tick(8);
+        const auto counter = back ? XKB_KEY_Right : XKB_KEY_Left;
+        const auto counterKey = back ? KEY_RIGHT : KEY_LEFT;
+        const auto angle = ride.angle;
+        const auto x = ride.x;
+        rideKey(counter, counterKey, true);
+        tick(5);
+        assert(ride.angularVelocity == 0 && ride.angle == angle && ride.x > x);
+        rideKey(counter, counterKey, false);
+        tick(1);
+        assert(back ? ride.angularVelocity > 0 : ride.angularVelocity < 0);
+        rideUntil([&] {
+            return ride.phase != games::BmxPhase::Air || (back ? ride.flips : ride.frontFlips);
+        });
+        assert(ride.phase == games::BmxPhase::Air);
         rideKey(sym, physical, false);
         rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
         rideKey(XKB_KEY_Up, KEY_UP, false);
-        assert(ride.landing == games::BmxLanding::Clean &&
-               visibleLabelContaining(*dock, back ? "Clean backflip" : "Clean frontflip"));
+        assert(ride.phase == games::BmxPhase::Ride && ride.landing == games::BmxLanding::Clean &&
+               (back ? ride.flips : ride.frontFlips) == 1);
+        rideUntil([&] { return visibleLabelContaining(*dock, back ? "Clean backflip" : "Clean frontflip"); });
     };
     flip(XKB_KEY_Left, KEY_LEFT, true, false);
     hostKey(ui, dispatcher, XKB_KEY_r, 0, 'r');
@@ -13867,7 +13879,7 @@ void runBmxUiCheck() {
     rideUntil([&] { return ride.phase == games::BmxPhase::Air; });
     tick(12);
     rideKey(XKB_KEY_Left, KEY_LEFT, true);
-    tick(8);
+    tick(10);
     rideKey(XKB_KEY_Left, KEY_LEFT, false);
     rideUntil([&] { return ride.phase != games::BmxPhase::Air; });
     assert(ride.phase == games::BmxPhase::Ride && ride.rearContact && !ride.frontContact &&

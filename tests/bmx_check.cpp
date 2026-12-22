@@ -18,6 +18,15 @@ void until(Bmx &game, auto condition, double frame = step) {
     assert(condition(game.scene()));
 }
 
+Control opposite(Control spin) {
+    return spin == Control::Left ? Control::Right : Control::Left;
+}
+
+bool fullTurn(const BmxScene &s, Control spin, float margin) {
+    const float angle = spin == Control::Left ? s.angle : -s.angle;
+    return angle >= 2 * std::numbers::pi_v<float> + margin;
+}
+
 struct WheelClearance {
     double rear, front;
 };
@@ -216,10 +225,16 @@ void rearLeanCarriesThroughTheRamp() {
     assert(a.weight < -.95f && b.weight > .95f && a.angle > b.angle + .4f);
     assert(a.vx > 0 && b.vx > 0);
     const auto rearLaunch = a, frontLaunch = b;
+    Bmx released = rear;
+    released.set(Control::Left, false);
+    released.advance(step);
+    const auto &held = released.scene();
+    assert(held.phase == Phase::Air && held.angle == rearLaunch.angle &&
+           held.angularVelocity == 0 && held.x > rearLaunch.x && held.y > rearLaunch.y);
     for (auto *game : {&rear, &front})
         for (int i = 0; i < 19; ++i)
             game->advance(step);
-    assert(a.phase == Phase::Air && b.phase == Phase::Air && !a.releaseWindow && !b.releaseWindow);
+    assert(a.phase == Phase::Air && b.phase == Phase::Air);
     assert(a.angularVelocity > rearLaunch.angularVelocity + .9f &&
            b.angularVelocity < frontLaunch.angularVelocity - .9f);
 }
@@ -279,7 +294,7 @@ void shortFlatPullStaysSupported() {
     }
 }
 
-void flatBackflip(double frame, float leanAt, float reaction, bool coastInAir = false) {
+void flatBackflip(double frame, float leanAt, float margin, bool coastInAir = false) {
     constexpr float tau = 2 * std::numbers::pi_v<float>;
     Bmx game;
     const auto flat = [&](const auto &s) {
@@ -312,7 +327,7 @@ void flatBackflip(double frame, float leanAt, float reaction, bool coastInAir = 
     Bmx shortTurn = game;
     const auto &shortPose = shortTurn.scene();
     until(shortTurn, [](const auto &pose) { return pose.angle > 1.8f; }, frame);
-    assert(shortPose.phase == Phase::Air && !shortPose.releaseWindow);
+    assert(shortPose.phase == Phase::Air);
     shortTurn.set(Control::Left, false);
     until(shortTurn, [](const auto &pose) { return pose.phase != Phase::Air; }, frame);
     assert(!shortPose.flips && shortPose.score < 490);
@@ -331,28 +346,9 @@ void flatBackflip(double frame, float leanAt, float reaction, bool coastInAir = 
     };
     until(game, [&](const auto &pose) {
         sample(pose);
-        return pose.phase != Phase::Air || pose.releaseWindow;
+        return pose.phase != Phase::Air || fullTurn(pose, Control::Left, margin);
     }, frame);
-    assert(inverted && s.phase == Phase::Air && s.releaseWindow && s.angularVelocity > 0);
-    if (frame == step) {
-        for (const int heldSteps : {0, 12, 24}) {
-            Bmx atCue = game;
-            const auto &land = atCue.scene();
-            for (int i = 0; i < heldSteps; ++i)
-                atCue.advance(step);
-            assert(land.phase == Phase::Air);
-            atCue.set(Control::Left, false);
-            until(atCue, [](const auto &pose) { return pose.phase != Phase::Air; });
-            assert(flat(land) && land.phase == Phase::Ride && land.landing == Landing::Clean &&
-                   land.flips == 1 && land.lastAward == 490);
-        }
-    }
-    const float releaseCueTime = s.airTime;
-    until(game, [&](const auto &pose) {
-        sample(pose);
-        return pose.phase != Phase::Air || pose.airTime >= releaseCueTime + reaction;
-    }, frame);
-    assert(s.phase == Phase::Air);
+    assert(inverted && s.phase == Phase::Air && s.angularVelocity > 0);
     game.set(Control::Left, false);
     until(game, [&](const auto &pose) {
         sample(pose);
@@ -379,10 +375,10 @@ void flatBackflipAfterFirstRamp() {
     until(game, [](const auto &pose) { return pose.phase != Phase::Ride; }, frame);
     assert(s.phase == Phase::Air && s.x > 29 && s.vx > 3 && s.pedaling &&
            game.ground(s.x - Bmx::wheelBase * .5).y == 0);
-    until(game, [](const auto &pose) { return pose.phase != Phase::Air || pose.releaseWindow; }, frame);
-    assert(s.releaseWindow && s.score == 40);
-    for (int i = 0; i < 6; ++i)
-        game.advance(frame);
+    until(game, [](const auto &pose) {
+        return pose.phase != Phase::Air || fullTurn(pose, Control::Left, .06f);
+    }, frame);
+    assert(s.phase == Phase::Air && s.score == 40);
     game.set(Control::Left, false);
     until(game, [](const auto &pose) { return pose.phase != Phase::Air; }, frame);
     assert(s.phase == Phase::Ride && s.landing == Landing::Clean && s.flips == 1 &&
@@ -493,15 +489,47 @@ void airborneRotationAndSpeedAreSeparate() {
            faster.angularVelocity == neutral.angularVelocity && slower.angularVelocity == neutral.angularVelocity);
     assert(neutral.vx == launched.vx && std::abs(neutral.vy - (launched.vy - .2 * airGravity)) < .02);
     assert(std::abs(neutral.x - (launched.x + .2 * launched.vx)) < .01);
+    Bmx chord = left;
+    chord.set(Control::Right, true);
+    const auto spinning = ccw;
     left.set(Control::Left, false);
-    left.advance(.25);
-    assert(left.scene().phase == Phase::Air && left.scene().angle > .7f &&
-           std::abs(left.scene().angularVelocity) < 1);
+    for (int i = 0; i < 60; ++i) {
+        left.advance(step);
+        chord.advance(step);
+    }
+    assert(ccw.phase == Phase::Air && ccw.angularVelocity == 0 && ccw.angle == spinning.angle &&
+           ccw.x > spinning.x && ccw.y > spinning.y &&
+           chord.scene().angle == ccw.angle && chord.scene().angularVelocity == 0);
+    left.set(Control::Right, true);
+    chord.set(Control::Left, false);
+    left.advance(step);
+    chord.advance(step);
+    assert(ccw.phase == Phase::Air && ccw.angularVelocity < 0 && ccw.angle < spinning.angle &&
+           chord.scene().angle == ccw.angle && chord.scene().angularVelocity == ccw.angularVelocity);
     until(brake, [](const auto &s) { return s.phase != Phase::Air || s.vx <= 0; });
     assert(slower.phase == Phase::Air && slower.vx == 0);
     const double stopped = slower.x;
     brake.advance(.1);
     assert(slower.phase == Phase::Air && slower.x == stopped && slower.vx == 0);
+}
+
+void releaseHoldsAngleBeforeFullTurn() {
+    Bmx game;
+    const auto &s = game.scene();
+    game.set(Control::Pedal, true);
+    until(game, [](const auto &pose) { return pose.phase == Phase::Air; });
+    game.set(Control::Left, true);
+    until(game, [](const auto &pose) { return pose.angle >= 6.15f; });
+    assert(s.phase == Phase::Air && !s.flips && s.angularVelocity > 0);
+    const auto release = s;
+    game.set(Control::Left, false);
+    for (int i = 0; i < 36; ++i)
+        game.advance(step);
+    assert(s.phase == Phase::Air && !s.flips && !s.score &&
+           s.angularVelocity == 0 && s.angle == release.angle && s.x > release.x);
+    game.set(Control::Left, true);
+    until(game, [](const auto &pose) { return pose.phase != Phase::Air || pose.flips; });
+    assert(s.phase == Phase::Air && s.flips == 1 && s.angle > release.angle);
 }
 
 void fixedStepCadence() {
@@ -520,7 +548,7 @@ void fixedStepCadence() {
 
 enum class FlipStart { Crest, Takeoff, Late };
 
-void rideFlip(bool forward, double frame, FlipStart start, float reaction) {
+void rideFlip(bool forward, double frame, FlipStart start, float margin) {
     Bmx game;
     const auto lean = forward ? Control::Right : Control::Left;
     game.set(Control::Pedal, true);
@@ -539,12 +567,10 @@ void rideFlip(bool forward, double frame, FlipStart start, float reaction) {
     const float onset = s.airTime;
     until(game, [&](const auto &pose) { return pose.airTime >= onset + .1f; }, frame);
     assert(s.phase == Phase::Air && s.pedaling && (forward ? s.angularVelocity < -2 : s.angularVelocity > 2));
-    game.set(lean, true);
-    game.set(Control::Pedal, true);
-    until(game, [](const auto &pose) { return pose.phase != Phase::Air || pose.releaseWindow; }, frame);
-    assert(s.phase == Phase::Air && s.releaseWindow && s.pending > 0 && s.score == 0);
-    const float cue = s.airTime;
-    until(game, [&](const auto &pose) { return pose.airTime >= cue + reaction; }, frame);
+    until(game, [&](const auto &pose) {
+        return pose.phase != Phase::Air || fullTurn(pose, lean, margin);
+    }, frame);
+    assert(s.phase == Phase::Air && s.pending > 0 && s.score == 0);
     game.set(lean, false);
     until(game, [](const auto &pose) { return pose.phase != Phase::Air; }, frame);
     assert(s.phase == Phase::Ride && s.landing == Landing::Clean);
@@ -598,7 +624,7 @@ void bothWheelsSettleUnderBrakeAndTrick() {
     game.set(Control::Brake, true);
     game.set(Control::Trick, true);
     game.set(Control::Right, true);
-    for (int i = 0; i < 31; ++i)
+    for (int i = 0; i < 45; ++i)
         game.advance(step);
     game.set(Control::Right, false);
     const auto airborne = beforeTouchdown(game);
@@ -626,9 +652,9 @@ void progressiveTireContactDoesNotPullOrAwardTwice() {
     const auto &s = game.scene();
     reachAir(game);
     game.set(Control::Trick, true);
-    until(game, [](const auto &pose) { return pose.airTime >= .09999f; });
+    until(game, [](const auto &pose) { return pose.airTime >= .04166f; });
     game.set(Control::Right, true);
-    for (int i = 0; i < 25; ++i)
+    for (int i = 0; i < 38; ++i)
         game.advance(step);
     game.set(Control::Right, false);
     const auto free = nextAirPose(beforeTouchdown(game));
@@ -697,7 +723,7 @@ void fastBalancedTrickLandingsKeepRolling() {
         int rotation;
         bool heldTrick;
         unsigned award;
-    } trials[] = {{Front, 205, false, 481}, {Front, 205, true, 368}, {Both, 196, true, 368},
+    } trials[] = {{Front, 202, false, 481}, {Front, 202, true, 368}, {Both, 196, true, 368},
                   {Rear, 196, false, 502}};
     const auto firstKicker = highKicker(75), secondKicker = highKicker(109);
     for (const auto trial : trials) {
@@ -716,7 +742,9 @@ void fastBalancedTrickLandingsKeepRolling() {
         for (int i = 0; i < trial.rotation; ++i)
             game.advance(step);
         game.set(rotation, false);
+        game.set(opposite(rotation), true);
         const auto free = nextAirPose(beforeTouchdown(game));
+        game.set(opposite(rotation), false);
         const auto approach = clearance(free);
         const auto seated = clearance(s);
         const int side = rear ? -1 : 1;
@@ -757,7 +785,7 @@ void highHeadStrikeStillBails() {
     const auto &s = game.scene();
     const auto score = s.score;
     game.set(Control::Left, true);
-    for (int i = 0; i < 64; ++i)
+    for (int i = 0; i < 92; ++i)
         game.advance(step);
     game.set(Control::Left, false);
     const auto free = nextAirPose(beforeTouchdown(game));
@@ -817,7 +845,7 @@ void assertRearLanding(Bmx &game, bool flat) {
 void rearFirstImpactCarriesSupportedMotion() {
     Bmx ramp;
     reachAir(ramp);
-    leanDuringAir(ramp, 30);
+    leanDuringAir(ramp, 38);
     assertRearLanding(ramp, false);
 
     const auto pullAndTrim = [](Bmx &game, int trim) {
@@ -837,7 +865,7 @@ void rearFirstImpactCarriesSupportedMotion() {
     flat.set(Control::Pedal, true);
     for (int i = 0; i < 36; ++i)
         flat.advance(step);
-    pullAndTrim(flat, 100);
+    pullAndTrim(flat, 118);
     assertRearLanding(flat, true);
 
     Bmx dish;
@@ -848,7 +876,7 @@ void rearFirstImpactCarriesSupportedMotion() {
         dish.advance(step);
     dish.clearInput();
     until(dish, [](const auto &pose) { return pose.x >= 36; });
-    pullAndTrim(dish, 96);
+    pullAndTrim(dish, 116);
     assertRearLanding(dish, false);
     assert(dish.ground(dish.scene().x).y < 0);
 }
@@ -856,7 +884,7 @@ void rearFirstImpactCarriesSupportedMotion() {
 void unrecoverableRearImpactsBail() {
     Bmx steep, fast;
     reachAir(steep);
-    leanDuringAir(steep, 50);
+    leanDuringAir(steep, 70);
     until(steep, [](const auto &pose) { return pose.phase != Phase::Air; });
     assert(steep.scene().phase == Phase::Bail && !steep.scene().score && !steep.scene().lastAward);
 
@@ -1058,11 +1086,12 @@ int main() {
     flatWheelieOverbalanceDoesNotLaunch();
     flowRewardsDoNotDriveTheBike();
     airborneRotationAndSpeedAreSeparate();
+    releaseHoldsAngleBeforeFullTurn();
     fixedStepCadence();
     for (bool forward : {false, true})
         for (auto start : {FlipStart::Crest, FlipStart::Takeoff, FlipStart::Late}) {
             rideFlip(forward, step, start, 0);
-            rideFlip(forward, 1. / 60, start, .15f);
+            rideFlip(forward, 1. / 60, start, .07f);
         }
     wheelieAwardsOnContact();
     headFirstBailDoesNotBankOrTeleport();

@@ -13,7 +13,7 @@ using Landing = BmxLanding;
 constexpr double step = 1. / 240, groundGravity = 9.81, airGravity = 8.9,
                  axle = Bmx::wheelBase / 2, wheel = Bmx::wheelRadius;
 constexpr float tau = std::numbers::pi_v<float> * 2;
-constexpr float brakeTorque = 36, spotTorque = 145, airDrive = 5, brake = 14;
+constexpr float airTorque = 36, airDrive = 5, brake = 14;
 constexpr double inertia = .61, separationSlop = .000001, contactSlop = .0001;
 constexpr double contactTravel = airGravity * step * step;
 
@@ -114,16 +114,6 @@ float approach(float value, float target, float change) {
     return value + std::clamp(target - value, -change, change);
 }
 
-std::optional<float> landingSpot(const BmxScene &s) {
-    const float target = tau * std::round(s.angle / tau);
-    if (target * s.angularVelocity <= 0)
-        return std::nullopt;
-    const float error = std::abs(s.angle) - std::abs(target);
-    const float stopping = s.angularVelocity * s.angularVelocity / (2 * brakeTorque);
-    if (error < -stopping || error > .7f)
-        return std::nullopt;
-    return target;
-}
 } // namespace
 
 Bmx::Surface Bmx::interpolate(const Knot &a, const Knot &b, double x) {
@@ -249,23 +239,10 @@ void Bmx::reset() {
 
 bool Bmx::held(Control control) const { return held_[static_cast<unsigned>(control)]; }
 
-void Bmx::clearInput() {
-    held_.fill(false);
-    spot_.reset();
-}
+void Bmx::clearInput() { held_.fill(false); }
 
 void Bmx::set(Control control, bool down) {
-    auto &key = held_[static_cast<unsigned>(control)];
-    if (key == down)
-        return;
-    key = down;
-    auto &s = state_;
-    if (control == Control::Left || control == Control::Right) {
-        if (down)
-            spot_.reset();
-        else if (!held(Control::Left) && !held(Control::Right) && s.releaseWindow)
-            spot_ = landingSpot(s);
-    }
+    held_[static_cast<unsigned>(control)] = down;
 }
 
 void Bmx::place() {
@@ -339,8 +316,8 @@ void Bmx::ride() {
         s.trickTime = 0;
         s.flips = s.frontFlips = 0;
         rearCleared_ = !s.rearContact || wheels.rear.gap > contactSlop + contactTravel;
+        manualSpin_ = lean != 0;
         s.rearContact = s.frontContact = s.wheelie = false;
-        spinning_ = false;
         manualTime_ = 0;
         return;
     }
@@ -404,17 +381,16 @@ void Bmx::fly() {
         s.trickTime += dt;
     s.height = std::max(0., s.y - ground(s.x).y - wheel);
     const int lean = held(Control::Left) - held(Control::Right);
-    spinning_ |= lean != 0;
-    const float previous = s.angularVelocity;
-    if (spot_ && std::abs(s.angle) >= std::abs(*spot_))
-        s.angularVelocity = approach(previous, std::clamp(12 * (*spot_ - s.angle), -8.5f, 8.5f),
-                                     float(dt * spotTorque));
-    else if (spinning_)
-        s.angularVelocity = approach(previous, lean * 8.5f,
-                                     float(dt * (lean ? 36 : brakeTorque)));
-    s.angle += .5f * (previous + s.angularVelocity) * dt;
+    if (lean) {
+        manualSpin_ = true;
+        const float previous = s.angularVelocity;
+        s.angularVelocity = approach(previous, lean * 8.5f, float(dt * airTorque));
+        s.angle += .5f * (previous + s.angularVelocity) * dt;
+    } else if (manualSpin_)
+        s.angularVelocity = 0;
+    else
+        s.angle += s.angularVelocity * dt;
     const float rate = std::abs(s.angularVelocity);
-    s.releaseWindow = lean * s.angularVelocity > 0 && landingSpot(s).has_value();
     const int rotations = int(s.angle / tau);
     if (rotations > 0)
         s.flips = std::max(s.flips, unsigned(rotations));
@@ -493,7 +469,7 @@ void Bmx::fly() {
         s.trickTime = 0;
     if (rearRecontact) {
         s.phase = Phase::Ride;
-        s.trick = s.releaseWindow = s.landingReady = false;
+        s.trick = s.landingReady = false;
         s.pending = 0;
     } else
         settle(clean ? Landing::Clean : Landing::Sketchy);
@@ -517,8 +493,7 @@ void Bmx::settle(Landing landing) {
         s.flow = linked ? std::min(maxFlow, s.flow + 1) : 0;
     }
     manualTime_ = 0;
-    spot_.reset();
-    s.trick = s.releaseWindow = s.landingReady = false;
+    s.trick = s.landingReady = false;
     s.pending = 0;
 }
 
@@ -570,7 +545,7 @@ bool Bmx::advance(double seconds) {
             s.x = finishX;
             s.phase = Phase::Finished;
             s.pending = 0;
-            s.pedaling = s.trick = s.wheelie = s.releaseWindow = s.landingReady = false;
+            s.pedaling = s.trick = s.wheelie = s.landingReady = false;
             s.vx = s.vy = s.speed = s.angularVelocity = 0;
             accumulator_ = 0;
             clearInput();

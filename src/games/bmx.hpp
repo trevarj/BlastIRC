@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <optional>
 
 namespace blast::games {
 
@@ -20,7 +19,7 @@ struct BmxScene {
     unsigned flips = 0, frontFlips = 0, wheeliePoints = 0;
     bool rearContact = true, frontContact = true;
     bool trick = false, landingReady = false;
-    bool releaseWindow = false, wheelie = false, pedaling = false;
+    bool wheelie = false, pedaling = false;
     unsigned flow = 0;
     float weight = 0;
     double x = 0, y = 0;
@@ -53,9 +52,8 @@ class Bmx {
     BmxScene state_;
     std::array<bool, static_cast<unsigned>(BmxControl::Trick) + 1> held_{};
     double accumulator_ = 0;
-    std::optional<float> spot_;
     float manualTime_ = 0, wheelSpeed_ = 0;
-    bool spinning_ = false, rearCleared_ = true;
+    bool rearCleared_ = true, manualSpin_ = false;
     static Surface interpolate(const Knot &a, const Knot &b, double x);
     static Surface surface(double x);
     bool held(BmxControl control) const;

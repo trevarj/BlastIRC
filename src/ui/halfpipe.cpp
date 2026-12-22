@@ -43,8 +43,8 @@ constexpr struct Pad {
             {rightArrow, "Flip →", "Hold Right to flip right in the air"},
             {upArrow | leftArrow, "Spin ↖", "Hold Up + Left to spin left in the air"},
             {upArrow | rightArrow, "Spin ↗", "Hold Up + Right to spin right in the air"},
-            {guideLeft, "⇧←", "Hold this pad or Shift+Left to guide left after entering Low G"},
-            {guideRight, "⇧→", "Hold this pad or Shift+Right to guide right after entering Low G"}};
+            {guideLeft, "⇧A", "Hold this pad or Shift+A to steer left on snow or in the air"},
+            {guideRight, "⇧D", "Hold this pad or Shift+D to steer right on snow or in the air"}};
 
 unsigned rideControl(std::uint32_t sym) {
     switch (sym) {
@@ -82,7 +82,8 @@ HalfpipeDock::HalfpipeDock(std::string prefix, std::function<void()> compose,
     field_->setRetainsFocusOnPointerRelease(true);
     field_->setTooltip("Down pumps and aligns; Left/Right flip; Up grabs; Up + Left/Right spins. "
                        "Land three full flips, 180° spins or held grabs to bank a Rocket. "
-                       "Release early for a Rocket or wait for the late ceiling shot. Once in Low G, hold Shift+Left or Shift+Right to guide. "
+                       "Release early for a Rocket or wait for the late ceiling shot. Shift+A/D steers on snow and in the air. "
+                       "Steering is stronger in Low G, where Shift+Left/Right also works. "
                        "Release to coast, press the other direction to brake. Reach floating drops: Lift gives extra air, "
                        "Surge carries speed into your next carve, and Focus improves steering and alignment. Esc returns to chat.");
     field_->setOnClick([this](const auto &) { resume(); });
@@ -168,7 +169,7 @@ void HalfpipeDock::pause() {
         return;
     running_ = false;
     previous_.reset();
-    keyboard_ = pointer_ = padKeys_ = shifts_ = 0;
+    keyboard_ = letters_ = pointer_ = padKeys_ = shifts_ = heldLetters_ = 0;
     game_.clearInput();
     updatePaint();
     updateHud();
@@ -205,11 +206,9 @@ void HalfpipeDock::sync(double now, bool reducedMotion) {
     const bool guiding = game_.scene().guiding;
     if (game_.advance(now - previous_.value_or(now)) || changed) {
         if (impact != (game_.scene().phase == Phase::Ceiling)) {
-            keyboard_ = pointer_ = padKeys_ = shifts_ = 0;
+            keyboard_ = letters_ = pointer_ = padKeys_ = shifts_ = heldLetters_ = 0;
         } else if (guiding && !game_.scene().guiding) {
-            keyboard_ &= ~guideArrows;
-            pointer_ &= ~guideArrows;
-            padKeys_ &= ~guideArrows;
+            setControls(guideArrows, keyboard_, false);
         }
         updatePaint();
         updateHud();
@@ -227,9 +226,9 @@ void HalfpipeDock::setControls(unsigned controls, unsigned &held, bool down) {
 }
 
 void HalfpipeDock::replaceControls(unsigned next, unsigned &source) {
-    const unsigned before = keyboard_ | pointer_ | padKeys_;
+    const unsigned before = keyboard_ | letters_ | pointer_ | padKeys_;
     source = next;
-    const unsigned after = keyboard_ | pointer_ | padKeys_;
+    const unsigned after = keyboard_ | letters_ | pointer_ | padKeys_;
     if (const unsigned changed = before ^ after) {
         for (const auto control : {Control::Down, Control::Up, Control::Left, Control::Right,
                                    Control::GuideLeft, Control::GuideRight})
@@ -246,17 +245,34 @@ bool HalfpipeDock::handleKey(InputArea *area, const InputArea::KeyData &key, boo
     if (shift) {
         if (!key.pressed) {
             shifts_ &= ~shift;
-            if (!shifts_)
+            if (!shifts_) {
+                replaceControls(0, letters_);
                 setControls(guideArrows, keyboard_, false);
+            }
         } else if (local && !repeat && running_) {
             shifts_ |= shift;
             if (game_.scene().guiding)
                 replaceControls((keyboard_ & ~flipArrows) | guideFor(keyboard_), keyboard_);
+            replaceControls(heldLetters_, letters_);
         }
         return false;
     }
     if (key.pressed && !local)
         return false;
+    const bool left = key.sym == XKB_KEY_a || key.sym == XKB_KEY_A;
+    const bool right = key.sym == XKB_KEY_d || key.sym == XKB_KEY_D;
+    if (left || right) {
+        const unsigned control = left ? guideLeft : guideRight;
+        if (!key.pressed) {
+            heldLetters_ &= ~control;
+            setControls(control, letters_, false);
+        } else if (!repeat && running_) {
+            heldLetters_ |= control;
+            if (shifts_ || (key.modifiers & KeyMod::Shift))
+                setControls(control, letters_, true);
+        }
+        return true;
+    }
     if (const unsigned control = rideControl(key.sym)) {
         if (control & flipArrows) {
             if (!key.pressed) {
@@ -297,11 +313,6 @@ bool HalfpipeDock::handleKey(InputArea *area, const InputArea::KeyData &key, boo
     if (!key.pressed)
         return false;
     switch (key.sym) {
-    case XKB_KEY_a:
-    case XKB_KEY_A:
-    case XKB_KEY_d:
-    case XKB_KEY_D:
-        return true;
     case XKB_KEY_Escape:
         if (!repeat) {
             pause();
@@ -334,7 +345,7 @@ void HalfpipeDock::updateHud() {
     }));
     const auto pressure = s.loading && running_ ? unsigned(std::clamp(s.charge, 0.f, 1.f) * 20.f) : 0u;
     Hud next{s.score, s.best, s.combo, s.rocketTricks, {}, 0, {}, s.power, drops, pressure,
-             running_, s.phase == Phase::Air, s.rocketFlight, s.guiding, s.sweetSpot};
+             running_, s.phase == Phase::Air, s.rocketFlight, s.sweetSpot};
     const bool ready = next.rocketTricks == Game::rocketCost;
     if (next.airborne)
         next.trick = {trickDegrees(s.direction * s.flipProgress), trickDegrees(s.spinProgress),
@@ -346,8 +357,10 @@ void HalfpipeDock::updateHud() {
     else if (s.phase == Phase::Bail)
         next.cue = s.crossed ? "Cross bail · Recovering" : "Bail · Recovering";
     else if (next.airborne) {
-        if (s.guiding)
-            next.cue = s.lowGravity ? "Low G · Shift+←/→" : "Shift+←/→ · ↓ align";
+        if (s.lowGravity)
+            next.cue = "Low G · Shift+A/D";
+        else if (s.steering)
+            next.cue = s.steering < 0 ? "Air steer ←" : "Air steer →";
         else if (!next.rocketFlight && s.airTime < .68f)
             next.cue = s.pop == Pop::Perfect ? "Perfect pop" : s.pop == Pop::High ? "High pop" : "Low pop";
     } else if (s.loading && s.loaded && s.popWindow) {
@@ -368,6 +381,8 @@ void HalfpipeDock::updateHud() {
         next.award = s.lastAward;
     } else if (s.pop == Pop::Missed) {
         next.cue = "Missed · Release ↓ while climbing";
+    } else if (s.steering) {
+        next.cue = s.steering < 0 ? "Edge ←" : "Edge →";
     } else
         next.cue = ready ? "Hold ↓ for Rocket" : "Hold ↓ to pump · Release while climbing";
 
@@ -385,9 +400,6 @@ void HalfpipeDock::updateHud() {
     }
     if (!hud_ || hud_->airborne != next.airborne)
         pads_.front()->setText(next.airborne ? "Align ↓" : "Pump ↓");
-    if (!hud_ || hud_->guiding != next.guiding)
-        for (unsigned i = guidePadStart; i < pads_.size(); ++i)
-            pads_[i]->setVisible(next.guiding);
     if (!hud_ || hud_->cue != next.cue || hud_->award != next.award) {
         cue_->setVisible(next.award || !next.cue.empty());
         if (next.award)
@@ -508,10 +520,7 @@ void HalfpipeDock::doLayout(Renderer &renderer) {
         trick_->setMaxWidth(hudWidth);
         trick_->arrange(renderer, {pad, pad + buttonHeight, hudWidth, buttonHeight});
     }
-    const bool guiding = game_.scene().guiding;
-    const unsigned count = guiding ? pads_.size() : guidePadStart;
-    const float small = guiding ? 26 * s : 0;
-    const float gaps = gap * (count - 1);
+    const float small = 26 * s, gaps = gap * (pads_.size() - 1);
     const float buttonWidth = std::min(68 * s, (width() - 2 * pad - gaps - 2 * small) / guidePadStart);
     float x = (width() - buttonWidth * guidePadStart - gaps - 2 * small) / 2;
     const float meterWidth = buttonWidth - 8 * s;
@@ -519,11 +528,11 @@ void HalfpipeDock::doLayout(Renderer &renderer) {
     pressureTrack_->setSize(meterWidth, 2 * s);
     pressureFill_->setPosition(pressureTrack_->x(), pressureTrack_->y());
     pressureFill_->setSize(meterWidth * (hud_ ? hud_->pressure / 20.f : 0.f), 2 * s);
-    for (unsigned i = 0; i < count; ++i) {
+    for (unsigned i = 0; i < pads_.size(); ++i) {
         auto *b = pads_[i];
         const float extent = i < guidePadStart ? buttonWidth : small;
         b->setFontSize(11 * s);
-        b->setPadding(0, (guiding ? 1 : 4) * s);
+        b->setPadding(0, s);
         b->setControlHeight(buttonHeight);
         b->arrange(renderer, {x, height() - buttonHeight - pad, extent, buttonHeight});
         x += extent + gap;

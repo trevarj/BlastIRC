@@ -12954,7 +12954,8 @@ void runHalfpipeUiCheck() {
                           dock->field()->tabFocusKey().size() - std::string_view("field").size()));
     auto *resume = areaWithKey(*dock, prefix + "pause");
     auto *spin = areaWithKey(*dock, prefix + "pad-5");
-    assert(resume && spin);
+    auto *replay = areaWithKey(*dock, prefix + "replay");
+    assert(resume && spin && replay);
     const auto &trick = HalfpipeNativeTestAccess::trick(*dock);
     const auto chargeAndLaunch = [&](bool rocket = false, bool perfect = false) {
         rideKey(XKB_KEY_Down, KEY_DOWN, true);
@@ -12972,6 +12973,31 @@ void runHalfpipeUiCheck() {
                                                                                       : "High pop"));
     };
     assert(visibleLabelContaining(*dock, "Rocket 0/3 tricks"));
+    assert(visibleLabelContaining(*dock, "⇧A") && visibleLabelContaining(*dock, "⇧D"));
+    for (int i = 0; i < 24; ++i)
+        tick();
+    const float coastX = ride.x;
+    click(pointerPoint(*replay));
+    rideKey(XKB_KEY_a, KEY_A, true);
+    tick();
+    assert(ride.steering == 0);
+    shift(true, true);
+    for (int i = 0; i < 23; ++i)
+        tick();
+    assert(ride.phase == HalfpipePhase::Carve && ride.steering < 0 && ride.x < coastX - .03f &&
+           visibleLabelContaining(*dock, "Edge ←"));
+    rideKey(XKB_KEY_D, KEY_D, true, false, KeyMod::Shift);
+    tick();
+    assert(ride.steering == 0);
+    rideKey(XKB_KEY_A, KEY_A, false, false, KeyMod::Shift);
+    tick();
+    assert(ride.steering > 0 && visibleLabelContaining(*dock, "Edge →"));
+    shift(true, false, KeyMod::Shift);
+    rideKey(XKB_KEY_D, KEY_D, true, true, KeyMod::Shift);
+    tick();
+    assert(ride.steering == 0);
+    rideKey(XKB_KEY_d, KEY_D, false);
+    click(pointerPoint(*replay));
     chargeAndLaunch();
 
     const auto spinPoint = pointerPoint(*spin);
@@ -13061,8 +13087,6 @@ void runHalfpipeUiCheck() {
     windowHeight = 800;
     frame();
     assert(dock->visible() && pose() == beforeResize);
-    auto *replay = areaWithKey(*dock, prefix + "replay");
-    assert(replay);
     click(pointerPoint(*replay));
     assert(ride.phase == HalfpipePhase::Carve && !ride.elapsed && !ride.score);
 
@@ -13126,10 +13150,11 @@ void runHalfpipeUiCheck() {
     dispatcher.setFocus(dock->field());
     chargeAndLaunch(true);
     const int launchWall = ride.direction;
-    waitFor([&] { return ride.guiding; });
-    assert(ride.lowGravity && !ride.crossed && visibleLabelContaining(*dock, "Low G · Shift+←/→"));
+    waitFor([&] { return ride.lowGravity; });
+    const float lowGAt = ride.airTime;
+    assert(!ride.crossed && visibleLabelContaining(*dock, "Low G · Shift+A/D"));
     auto *inwardGuide = areaWithKey(*dock, prefix + (launchWall > 0 ? "pad-6" : "pad-7"));
-    assert(inwardGuide && visibleLabelContaining(*dock, "⇧←") && visibleLabelContaining(*dock, "⇧→"));
+    assert(inwardGuide && visibleLabelContaining(*dock, "⇧A") && visibleLabelContaining(*dock, "⇧D"));
     const float rocketLip = ride.x;
     const auto *inwardSpin = areaWithKey(*dock, prefix + (launchWall > 0 ? "pad-4" : "pad-5"));
     assert(inwardSpin);
@@ -13138,6 +13163,7 @@ void runHalfpipeUiCheck() {
     waitFor([&] { return std::abs(ride.spinProgress) > .015f; });
     assert(ride.x == rocketLip && ride.guiding);
     pointer(chordPoint, false);
+    waitFor([&] { return ride.airTime >= lowGAt + .125f; });
     const auto inward = launchWall > 0 ? XKB_KEY_Left : XKB_KEY_Right;
     const auto inwardKey = launchWall > 0 ? KEY_LEFT : KEY_RIGHT;
     const auto brake = launchWall > 0 ? XKB_KEY_Right : XKB_KEY_Left;
@@ -13173,11 +13199,11 @@ void runHalfpipeUiCheck() {
     shift(false, true);
     rideKey(inward, inwardKey, true, false, KeyMod::Shift);
     rideKey(XKB_KEY_Down, KEY_DOWN, true, false, KeyMod::Shift);
-    waitFor([&] { return ride.x * launchWall < -3.75f; });
+    waitFor([&] { return ride.x * launchWall < -4.5f; });
     rideKey(inward, inwardKey, false, false, KeyMod::Shift);
     rideKey(brake, brakeKey, true, false, KeyMod::Shift);
     const float brakeAt = ride.airTime;
-    waitFor([&] { return ride.airTime > brakeAt + 1.34f; });
+    waitFor([&] { return ride.airTime > brakeAt + 1.35f; });
     rideKey(brake, brakeKey, false, false, KeyMod::Shift);
     shift(false, false, KeyMod::Shift);
     waitFor([&] { return ride.phase != HalfpipePhase::Air; });
@@ -13260,12 +13286,45 @@ void runHalfpipeUiCheck() {
 
     click(pointerPoint(*replay));
     chargeAndLaunch();
-    waitFor([&] { return ride.guiding; });
+    const float airLip = ride.x;
     shift(false, true);
-    rideKey(XKB_KEY_Left, KEY_LEFT, true, false, KeyMod::Shift);
+    rideKey(XKB_KEY_A, KEY_A, true, false, KeyMod::Shift);
+    for (int i = 0; i < 16; ++i)
+        tick();
+    assert(!ride.lowGravity && ride.steering < 0 && ride.x < airLip - .04f &&
+           ride.flipProgress == 0 && visibleLabelContaining(*dock, "Air steer ←"));
+    rideKey(XKB_KEY_A, KEY_A, false, false, KeyMod::Shift);
+    shift(false, false, KeyMod::Shift);
+    rideKey(XKB_KEY_Right, KEY_RIGHT, true);
+    tick();
+    assert(ride.flipProgress < 0 && !ride.steering);
+    shift(false, true);
+    rideKey(XKB_KEY_A, KEY_A, true, false, KeyMod::Shift);
+    for (int i = 0; i < 5; ++i)
+        tick();
+    assert(!ride.lowGravity && ride.steering < 0 && trick.text().starts_with("Frontflip"));
+    rideKey(XKB_KEY_Right, KEY_RIGHT, false, false, KeyMod::Shift);
+    const auto airPaused = pose();
+    click(pointerPoint(*composer));
+    shift(false, false, KeyMod::Shift);
+    rideKey(XKB_KEY_a, KEY_A, false);
+    hostKey(ui, dispatcher, XKB_KEY_d, 0, 'd');
+    tick();
+    assert(pose() == airPaused && composer->value() == "d");
+    composer->selectAll();
+    hostKey(ui, dispatcher, XKB_KEY_BackSpace);
+    click(pointerPoint(*resume));
+    waitFor([&] { return ride.elapsed > airPaused.back(); });
+    assert(ride.steering == 0);
+
+    click(pointerPoint(*replay));
+    chargeAndLaunch();
+    waitFor([&] { return ride.lowGravity; });
+    shift(false, true);
+    rideKey(XKB_KEY_A, KEY_A, true, false, KeyMod::Shift);
     for (int i = 0; i < 18; ++i)
         tick();
-    rideKey(XKB_KEY_Left, KEY_LEFT, false, false, KeyMod::Shift);
+    rideKey(XKB_KEY_A, KEY_A, false, false, KeyMod::Shift);
     shift(false, false, KeyMod::Shift);
     waitFor([&] { return ride.power == games::HalfpipePower::Lift; });
     const auto *lift = visibleLabelContaining(*dock, "Lift · Extra air");

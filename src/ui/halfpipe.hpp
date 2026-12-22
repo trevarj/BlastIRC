@@ -66,11 +66,12 @@ class HalfpipeDock final : public Node {
         Trick trick;
         games::HalfpipePower power;
         unsigned drops, pressure;
-        bool running, airborne, rocketFlight, guiding, sweet;
+        bool running, airborne, rocketFlight, sweet;
     };
     std::optional<Hud> hud_;
     float overscan_ = 0, scale_ = 1;
-    unsigned keyboard_ = 0, pointer_ = 0, padKeys_ = 0, shifts_ = 0;
+    unsigned keyboard_ = 0, letters_ = 0, pointer_ = 0, padKeys_ = 0;
+    unsigned shifts_ = 0, heldLetters_ = 0;
     bool playable_ = false, running_ = false, reduced_ = false;
 };
 } // namespace blast

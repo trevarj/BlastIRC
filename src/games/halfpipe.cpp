@@ -11,13 +11,14 @@ using Landing = HalfpipeLanding;
 using Pop = HalfpipePop;
 using Power = HalfpipePower;
 constexpr float pi = std::numbers::pi_v<float>, dt = 1.f / 120;
-constexpr float groundGravity = 9.81f, airGravity = 8.65f, thinGravity = 3.45f;
+constexpr float gravity = Halfpipe::earthGravity, thinGravity = 3.45f;
 constexpr float lowGravitySpan = 6.f;
 constexpr float flat = Halfpipe::width / 2 - Halfpipe::radius;
 constexpr float curveEnd = flat + Halfpipe::radius * pi / 2;
 constexpr float lip = curveEnd + Halfpipe::wallHeight - Halfpipe::radius;
-constexpr float returnAcceleration = .0625f * airGravity, returnDelay = .32f;
-constexpr float guideAcceleration = 7.f, guideSpeed = 8.6f;
+constexpr float returnAcceleration = .0625f * gravity, returnDelay = .32f;
+constexpr float driftAcceleration = .24f * gravity, driftSpeed = 3.f;
+constexpr float guideAcceleration = 8.f, guideSpeed = 8.6f;
 constexpr float turnHeight = Halfpipe::wallHeight - .16f;
 constexpr float releaseStart = .75f, readyStart = 3.25f, readyEnd = Halfpipe::wallHeight - .32f;
 constexpr float chargeReady = .55f;
@@ -30,7 +31,7 @@ float smooth(float x) {
 }
 
 float speedForHead(float head, float height) {
-    return std::sqrt(2 * groundGravity * std::max(0.f, head - height));
+    return std::sqrt(2 * gravity * std::max(0.f, head - height));
 }
 
 float timingAt(float height) {
@@ -50,15 +51,14 @@ float tangentAt(float x) {
 
 float gravityAt(float y) {
     const float height = y - Halfpipe::wallHeight;
-    return std::lerp(airGravity, thinGravity, smooth((height - Halfpipe::lowGravityHeight) /
-                                                    lowGravitySpan));
+    return std::lerp(gravity, thinGravity, smooth((height - Halfpipe::lowGravityHeight) / lowGravitySpan));
 }
 
 float airPotential(float height) {
     const float u = std::max(0.f, (height - Halfpipe::lowGravityHeight) / lowGravitySpan);
     const float q = std::min(u, 1.f);
-    return airGravity * height - (airGravity - thinGravity) * lowGravitySpan *
-                                     (q * q * q * (1 - .5f * q) + (u - q));
+    return gravity * height - (gravity - thinGravity) * lowGravitySpan *
+                                  (q * q * q * (1 - .5f * q) + (u - q));
 }
 
 void verticalStep(float &y, float &vy, float seconds) {
@@ -156,14 +156,17 @@ bool Halfpipe::ceilingShotReady() const {
 }
 
 void Halfpipe::set(Control control, bool down) {
-    if (state_.phase == Phase::Ceiling ||
-        (down && !state_.guiding && (control == Control::GuideLeft || control == Control::GuideRight)))
+    if (state_.phase == Phase::Ceiling)
         return;
     auto &key = held_[static_cast<unsigned>(control)];
     if (key == down)
         return;
     key = down;
     auto &s = state_;
+    if (control == Control::GuideLeft || control == Control::GuideRight) {
+        s.steering = s.phase == Phase::Bail ? 0 : held(Control::GuideRight) - held(Control::GuideLeft);
+        return;
+    }
     if (control != Control::Down || s.phase != Phase::Carve)
         return;
     const bool ceilingShot = !down && ceilingShotReady();
@@ -180,16 +183,15 @@ void Halfpipe::set(Control control, bool down) {
     } else {
         const bool high = s.popWindow && s.charge >= chargeReady;
         const bool rocket = high && s.rocketTricks == rocketCost;
-        const float head = s.y - turnHeight + .5f * s.speed * s.speed / groundGravity;
+        const float head = s.y - turnHeight + .5f * s.speed * s.speed / gravity;
         const float pressure = s.y < readyStart ? std::max(0.f, head) : compression_;
-        const float transfer = groundGravity * pressure / (1 + .17f * pressure);
-        const float work = 3 + s.charge * (2 + 40.5f * s.timing);
+        const float transfer = pressure / (1 + .17f * pressure);
+        const float stroke = .32f + s.charge * (.27f + 4.88f * s.timing);
         const float target = ceilingShot ? std::max(rocketAirHeight, ceiling_ - wallHeight + .35f)
                                          : rocketAirHeight;
         const float energy = rocket ? airPotential(target) :
-                                      transfer + work + groundGravity * (turnHeight - wallHeight);
-        launchSpeed_ = std::sqrt(2 * energy);
-        extension_ = (energy + groundGravity * (wallHeight - s.y) - .5f * s.speed * s.speed) /
+                                      gravity * (transfer + stroke + turnHeight - wallHeight);
+        extension_ = (energy + gravity * (wallHeight - s.y) - .5f * s.speed * s.speed) /
                      (lip - std::abs(distance_));
         s.pop = queuedPop_ = rocket ? Pop::Rocket : perfect ? Pop::Perfect : high ? Pop::High : Pop::Low;
         s.popWindow = false;
@@ -199,6 +201,7 @@ void Halfpipe::set(Control control, bool down) {
 
 void Halfpipe::clearInput() {
     held_.fill(false);
+    state_.steering = 0;
     state_.charge = grabHold_ = 0;
     state_.sweetSpot = state_.loaded = false;
     if (queuedPop_ != Pop::None) {
@@ -217,14 +220,17 @@ void Halfpipe::ride() {
     const float direction = std::copysign(1.f, speed_);
     const bool outward = distance_ * speed_ > 0;
     s.loading = held(Control::Down) && queuedPop_ == Pop::None;
-    float acceleration = -groundGravity * std::sin(slope);
+    float acceleration = -gravity * std::sin(slope);
+    float lean = s.steering ? s.steering * driftAcceleration * std::cos(slope) : 0.f;
     if (queuedPop_ != Pop::None) {
         acceleration += direction * extension_;
     } else if (outward && s.y >= readyStart) {
         const float strain = (s.y - readyStart) / pressureSpan;
         acceleration *= 1 + 2 * strain * compression_ / pressureSpan;
+        compression_ = std::max(0.f, compression_ + lean * speed_ * dt / gravity);
+        lean *= 1 - strain * strain;
     } else {
-        const float excess = std::max(0.f, speed_ * speed_ + 2 * groundGravity * (s.y - turnHeight));
+        const float excess = std::max(0.f, speed_ * speed_ + 2 * gravity * (s.y - turnHeight));
         acceleration -= direction * .007f * excess;
         if (std::abs(midpoint) < flat)
             acceleration += direction * std::clamp(3.f * (cruiseSpeed() - std::abs(speed_)), 0.f, 4.f);
@@ -239,6 +245,7 @@ void Halfpipe::ride() {
         s.charge = std::min(1.f, s.charge + dt * (.28f + .022f * speed_ * speed_ * curve));
     s.loaded = s.loading && s.charge >= chargeReady;
     const float previousY = s.y;
+    acceleration += lean;
     distance_ += (speed_ + .5f * acceleration * dt) * dt;
     speed_ += acceleration * dt;
     if (queuedPop_ != Pop::None && distance_ * speed_ <= 0) {
@@ -251,7 +258,7 @@ void Halfpipe::ride() {
     s.x = std::copysign(std::min(flat, span), distance_) + radius * std::sin(s.slope);
     s.y = radius * (1 - std::cos(s.slope)) + std::max(0.f, span - curveEnd);
     if (outward && previousY < readyStart && s.y >= readyStart)
-        compression_ = std::max(0.f, s.y - turnHeight + .5f * speed_ * speed_ / groundGravity);
+        compression_ = std::max(0.f, s.y - turnHeight + .5f * speed_ * speed_ / gravity);
     if (outward && distance_ * speed_ <= 0 && s.power == Power::Surge)
         s.power = Power::None;
     s.direction = speed_ < 0 ? -1 : 1;
@@ -268,7 +275,7 @@ void Halfpipe::ride() {
     queuedPop_ = Pop::None;
     s.phase = Phase::Air;
     s.power = Power::None;
-    s.speed = launchSpeed_;
+    s.speed = std::sqrt(std::max(0.f, speed_ * speed_ - 2 * direction * acceleration * (span - lip)));
     s.x = s.direction * width / 2;
     s.y = wallHeight;
     s.slope = s.angle = s.direction * (pi / 2);
@@ -277,6 +284,7 @@ void Halfpipe::ride() {
     s.flips = s.spins = 0;
     s.airTime = s.grabTime = s.yaw = 0;
     flip_ = flipRate_ = spinRate_ = grabHold_ = 0;
+    bank_ = bankRate_ = 0;
     s.lowGravity = s.guiding = s.crossed = steered_ = false;
     flight_ = {0, s.x, s.y, 0, s.speed};
     float y = s.y, vy = s.speed, time = 0;
@@ -303,8 +311,14 @@ Halfpipe::Flight Halfpipe::flightStep(Flight point, float seconds, int steer) co
     verticalStep(point.y, point.vy, seconds);
     if (steered_) {
         const float previousVx = point.vx;
-        const float response = state_.power == Power::Focus ? 1.85f : 1.f;
-        point.vx = std::clamp(previousVx + steer * response * guideAcceleration * seconds, -guideSpeed, guideSpeed);
+        if (steer) {
+            const float zone = smooth((point.y - wallHeight - lowGravityHeight) / .25f);
+            const float response = state_.power == Power::Focus ? 1.85f : 1.f;
+            const float acceleration = response * std::lerp(driftAcceleration, guideAcceleration, zone);
+            const float limit = std::lerp(driftSpeed, guideSpeed, zone);
+            const float room = std::max(0.f, limit - steer * previousVx);
+            point.vx += steer * std::min(room, acceleration * seconds);
+        }
         point.x = std::clamp(point.x + .5f * (previousVx + point.vx) * seconds, -width / 2, width / 2);
         if (point.y > wallHeight && std::abs(point.x) == width / 2 && point.x * point.vx > 0)
             point.vx = 0;
@@ -382,7 +396,7 @@ void Halfpipe::fly() {
     auto &s = state_;
     const float previousX = s.x - riderCenter * std::sin(s.slope);
     const float previousY = s.y + riderCenter * std::cos(s.slope);
-    const int steer = s.guiding ? held(Control::GuideRight) - held(Control::GuideLeft) : 0;
+    const int steer = s.steering;
     steered_ |= steer != 0;
     const auto next = flightStep(flight_, dt, steer);
     const bool touching = hitsSnow(next);
@@ -411,6 +425,12 @@ void Halfpipe::fly() {
     s.slope = point.vy >= 0 || s.height >= lowGravityHeight
                   ? launchAngle
                   : std::lerp(launchAngle, tangentAt(s.x), smooth(1 - s.height / lowGravityHeight));
+    if (steered_) {
+        const float target = -.16f * steer;
+        bankRate_ += dt * (100 * (target - bank_) - 20 * bankRate_);
+        bank_ += dt * bankRate_;
+        s.slope += bank_ * smooth(s.height / 1.5f) * smooth((lowGravityHeight - s.height) / 1.5f);
+    }
     s.angle = s.slope + flip_;
     if (ceiling_ > 0 && s.y + 3.9f >= ceiling_) {
         const float riderHeight = halfpipeRider(s).topReach(s.angle) / HalfpipeAtlas::pixelsPerMetre;
@@ -441,8 +461,7 @@ void Halfpipe::fly() {
     const unsigned tricks = 100 + 300 * s.flips + 120 * s.spins + (s.grabTime >= grabMinimum ? 140 : 0);
     s.pending = tricks * (4 + std::min(s.combo, 8u)) / 4;
     if (touching) {
-        const float along = std::abs(point.vx * std::cos(s.landingAngle) +
-                                     point.vy * std::sin(s.landingAngle));
+        const float along = point.vx * std::cos(s.landingAngle) + point.vy * std::sin(s.landingAngle);
         touchDown(along, error, rate);
     }
 }
@@ -452,14 +471,13 @@ void Halfpipe::touchDown(float along, float turnError, float rate) {
     const bool onFlat = std::abs(s.x) <= flat;
     const int launchDirection = s.direction;
     s.crossed = !onFlat && s.x * launchDirection < 0;
+    s.direction = along != 0 ? (along > 0 ? 1 : -1) : -launchDirection;
     if (onFlat) {
         distance_ = s.x;
-        s.direction = flight_.vx != 0 ? (flight_.vx > 0 ? 1 : -1) : -launchDirection;
     } else {
         const float contactDistance = flat + radius * std::abs(s.landingAngle) +
                                       std::max(0.f, s.landingY - radius);
         distance_ = std::copysign(contactDistance, s.x);
-        s.direction = s.x > 0 ? -1 : 1;
     }
     s.slope = s.angle = s.landingAngle;
     s.y = s.landingY;
@@ -484,6 +502,7 @@ void Halfpipe::touchDown(float along, float turnError, float rate) {
     } else {
         s.phase = Phase::Bail;
         s.landing = Landing::Bail;
+        s.steering = 0;
         s.lastAward = s.combo = 0;
         s.speed = 0;
     }
@@ -493,7 +512,6 @@ void Halfpipe::touchDown(float along, float turnError, float rate) {
     s.yaw = s.flipProgress = s.spinProgress = 0;
     s.landingReady = s.grabbing = s.extending = s.rocketFlight = false;
     s.lowGravity = s.guiding = false;
-    held_[static_cast<unsigned>(Control::GuideLeft)] = held_[static_cast<unsigned>(Control::GuideRight)] = false;
     s.pending = 0;
 }
 
@@ -521,6 +539,7 @@ bool Halfpipe::advance(double seconds) {
             }
         } else if (state_.resultTime < .78f) {
             state_.phase = Phase::Carve;
+            state_.steering = held(Control::GuideRight) - held(Control::GuideLeft);
             speed_ = state_.direction * 4.f;
         }
     }

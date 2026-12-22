@@ -231,10 +231,10 @@ void HalfpipePaint::draw(RenderBackend &backend, const CustomDrawContext &contex
     }
     const float x = w * .5f + s.x * unit, y = floor - s.y * unit;
     const bool air = s.phase == Phase::Air;
+    if (game_->landingGuideVisible())
+        sprite(4, s.landingReady ? 2 : 3, w * .5f + s.landingX * unit, floor - s.landingY * unit,
+               s.landingAngle, .75f, 1, .95f, false);
     if (air) {
-        if (!s.guiding)
-            sprite(4, s.landingReady ? 2 : 3, w * .5f + s.landingX * unit, floor - s.landingY * unit,
-                   s.landingAngle, .75f, 1, .95f, false);
         if (s.rocketFlight && s.airTime < 1.45f) {
             const float plume = 1 - s.airTime / 1.45f;
             glUniform4f(gpu.box, x, y, .95f * unit,
@@ -254,6 +254,14 @@ void HalfpipePaint::draw(RenderBackend &backend, const CustomDrawContext &contex
         sprite(4, 1, x - std::cos(s.angle) * s.direction * 1.2f * unit,
                y + std::sin(s.angle) * s.direction * 1.2f * unit, s.angle, spread, s.direction,
                std::min(.82f, s.speed / 18), false);
+    }
+    if (s.phase == Phase::Carve && s.steering) {
+        sprite(Atlas::steeringRow, Atlas::edgeCell, x, y, s.slope, .72f, s.steering, .94f, false);
+    } else if (air && s.lowGravity) {
+        sprite(Atlas::steeringRow, Atlas::lowGCell, x, y, 0, .86f,
+               s.steering ? s.steering : s.direction, s.steering ? .93f : .52f, true);
+    } else if (air && s.steering) {
+        sprite(Atlas::steeringRow, Atlas::driftCell, x, y, 0, .81f, s.steering, .90f, true);
     }
     if (air && !reduced_ && s.power != Power::None && s.powerTime < .48f) {
         const float shade = 1.f - s.powerTime / .48f;

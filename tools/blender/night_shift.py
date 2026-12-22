@@ -23,6 +23,7 @@ cell, views = dimension("cell"), dimension("views")
 contact, row = dimension("contact"), dimension("firstRow")
 floor, panorama = dimension("floorY"), dimension("panorama")
 scale = dimension("pixelsPerMetre")
+gravity = dimension("earthGravity")
 wall = dimension("wallHeight") * scale
 radius = dimension("radius") * scale
 span = dimension("width") * scale / 2
@@ -33,6 +34,9 @@ rng = random.Random(931)
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
 scene.name = "Night Shift"
+scene.unit_settings.system = "METRIC"
+scene.unit_settings.scale_length = 1 / scale
+scene.gravity = (0, -gravity * scale, 0)
 scene.render.engine = "CYCLES"
 scene.cycles.device = "CPU"
 scene.cycles.samples = 4
@@ -349,6 +353,41 @@ for i, color in enumerate(["73ffcf", "ffbf67"]):
         guide.stroke((x, contact - 19), (x - side * 8, contact - 11), 4, color)
         guide.stroke((x, contact - 19), (x + side * 8, contact - 11), 4, color)
     instance(guide.build("Return edge", sky), "Return edge", (2 + i) * cell, row + 4 * cell)
+
+def steering_sprite(model, name, column):
+    instance(model.build(name, suit), name, (dimension(column) + .5) * cell,
+             row + dimension("steeringRow") * cell + contact)
+
+
+edge = Model()
+edge.polygon([(-61, -1, 2), (-34, -4, 2), (7, -1, 3), (41, 4, 3), (6, 8, 6),
+              (-32, 1, 4)], ["3d779b", "539dc2", "69c8e4", "ffeeab", "f6d778", "bbf8fd"])
+edge.polygon([(-46, 0, 5), (3, 4, 6), (33, 5, 6), (1, 10, 7)],
+             ["81c4dc", "ffdb7a", "ffffde", "fce5a1"])
+for x, y, length in [(-52, 6, 8), (-42, 11, 12), (-30, 15, 7), (-18, 19, 6), (-8, 12, 11)]:
+    edge.polygon([(x, y, 8), (x - length * .5, y + 1, 9), (x + length * .5, y + 5, 7)],
+                 ["fead59", "acdcff", "fff6cb"])
+steering_sprite(edge, "Steering | snow edge pressure", "edgeCell")
+
+drift = Model()
+for y, length in [(9, 49), (22, 34)]:
+    drift.polygon([(-57, y + 1, 1), (-57 + length, y - 3, 8), (-48 + length, y + 2, 7),
+                   (-57 + length, y + 6, 8)], ["325578", "93d9fb", "e4fcff", "7ebbe0"])
+drift.polygon([(-2, 29, 6), (9, 26, 8), (14, 30, 7), (8, 33, 8)],
+              ["549bca", "90deff", "d9faff", "9ae5ff"])
+steering_sprite(drift, "Steering | normal air drift", "driftCell")
+
+orbit = Model()
+for start, end, span_x, span_y, y in [(0, 23, 50, 14, 6), (26, 46, 39, 10, 17)]:
+    def point(t, inset):
+        return ((span_x - inset) * cos(t), y + (span_y - inset) * sin(t), 12 * sin(t))
+    for i in range(start, end):
+        a, b = i * tau / 48, (i + 1) * tau / 48
+        orbit.polygon([point(a, 0), point(b, 0), point(b, 4), point(a, 4)],
+                      ["3bcabf", "75ffe2", "bafff7", "77ffe9"])
+for x, y in [(-51, 8), (-36, 24), (38, 1), (53, 15)]:
+    orbit.polygon([(x - 4, y, 7), (x, y - 3, 8), (x + 5, y, 10), (x, y + 4, 8)], "97ffed")
+steering_sprite(orbit, "Steering | Low G slipstream", "lowGCell")
 
 output = Path(sys.argv[sys.argv.index("--") + 1])
 scene.render.filepath = "//night-shift.png"

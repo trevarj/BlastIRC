@@ -162,7 +162,7 @@ void pumpAndRelease() {
 }
 
 void verticalFlights() {
-    constexpr float g = 8.65f;
+    constexpr float g = 9.81f;
     for (const int side : {1, -1}) {
         for (const bool full : {false, true}) {
             Halfpipe game;
@@ -215,11 +215,94 @@ void verticalFlights() {
                 assert(side * s.x <= priorX);
                 priorX = side * s.x;
             }
-            assert(ascentFrames * tick > speed / 9.81f &&
+            assert(std::abs(ascentFrames * tick - speed / g) < tick &&
                    std::abs(highest - height) < (enteredLowGravity ? .025f : .001f));
             assert(s.phase == Phase::Carve && s.landing == Landing::Clean && s.direction == -side);
             assert(s.x == predictedX && s.y == predictedY && s.angle == s.landingAngle);
         }
+    }
+}
+
+void snowWeighting() {
+    Halfpipe coast, left, right, both;
+    left.set(Control::GuideLeft, true);
+    right.set(Control::GuideRight, true);
+    both.set(Control::GuideLeft, true);
+    both.set(Control::GuideRight, true);
+    for (auto *game : {&coast, &left, &right, &both})
+        game->advance(.25);
+    assert(left.scene().x > 0 && left.scene().x < coast.scene().x - .05f);
+    assert(right.scene().x > coast.scene().x + .05f && right.scene().speed > left.scene().speed + .9f);
+    assert(both.scene().x == coast.scene().x && both.scene().steering == 0);
+    const float before = right.scene().x;
+    right.clearInput();
+    assert(!right.scene().steering && right.scene().x == before);
+    until(coast, [](const auto &s) { return s.y > Halfpipe::radius + .1f; });
+    const float v = coast.scene().speed;
+    coast.advance(.1);
+    assert(std::abs(v - coast.scene().speed - .981f) < .001f);
+
+    for (auto *game : {&left, &both}) {
+        if (game == &both) {
+            game->set(Control::GuideLeft, false);
+            game->set(Control::Down, true);
+        }
+        const auto &s = game->scene();
+        bool returned = false;
+        for (int i = 0; i < 1200; ++i) {
+            const float previous = s.x;
+            game->advance(tick);
+            assert(s.phase == Phase::Carve && s.y < Halfpipe::wallHeight &&
+                   std::abs(s.x - previous) < .2f);
+            returned |= s.x < -flat;
+        }
+        assert(returned && !s.score);
+    }
+}
+
+void airWeighting() {
+    for (int side : {-1, 1}) {
+        const auto inward = side > 0 ? Control::GuideLeft : Control::GuideRight;
+        const auto outward = side > 0 ? Control::GuideRight : Control::GuideLeft;
+        Halfpipe game;
+        if (side < 0)
+            until(game, [](const auto &s) { return s.x < 0 && s.direction < 0; });
+        game.set(Control::Down, true);
+        until(game, [](const auto &s) { return s.y > 1.4f; });
+        game.set(inward, true);
+        release(game);
+        const auto &s = game.scene();
+        assert(s.direction == side && s.steering == -side && s.pop == Pop::Low);
+        const float speed = s.speed;
+        game.advance(.1);
+        const float drift = halfSpan - side * s.x;
+        assert(drift > .01f && drift < .014f && !s.lowGravity);
+        game.advance(.15);
+        assert(std::abs(s.height - .25f * (speed - .125f * 9.81f)) < .001f);
+        assert(side * s.angle > pi / 2 + .07f && !s.flipProgress && !s.spinProgress);
+        game.set(outward, true);
+        const float x = s.x;
+        game.advance(.1);
+        assert(!s.steering && side * (x - s.x) > .05f);
+        assert(!s.guiding && !game.landingGuideVisible());
+        game.set(inward, false);
+        game.advance(.25);
+        const float stop = s.x;
+        game.advance(.25);
+        assert(side * (s.x - stop) > .06f && side * s.angle < pi / 2 - .07f);
+        land(game);
+        assert(s.landing == Landing::Clean && s.steering == side && !s.rocketTricks &&
+               s.x == s.landingX && s.y == s.landingY);
+        game.set(outward, false);
+        assert(!s.steering);
+        launch(game);
+        assert(game.landingGuideVisible());
+        until(game, [](const auto &s) { return s.height > Halfpipe::lowGravityHeight + .25f; });
+        assert(s.guiding && !game.landingGuideVisible());
+        const float lipX = s.x;
+        game.set(s.direction > 0 ? Control::GuideLeft : Control::GuideRight, true);
+        game.advance(.1);
+        assert(s.lowGravity && std::abs(s.x - lipX) > drift * 3 && !s.flipProgress);
     }
 }
 
@@ -407,7 +490,7 @@ void powerCircuit() {
     rideToCenter(-1);
     steer(true, 90);
     assert(s.power == Power::Focus && !ready());
-    game.advance(30 * tick);
+    game.advance(6 * tick);
     const auto x = s.x;
     game.advance(12 * tick);
     const float coast = s.x - x;
@@ -416,7 +499,7 @@ void powerCircuit() {
     game.set(Control::GuideLeft, true);
     game.advance(12 * tick);
     game.set(Control::GuideLeft, false);
-    assert(s.x < x + 3 * coast - .055f);
+    assert(s.lowGravity && s.x < x + 3 * coast - .055f);
     game.set(Control::Left, true);
     game.advance(28 * tick);
     assert(s.flipProgress > 1 && !s.landingReady);
@@ -552,8 +635,7 @@ void guideFlight(Halfpipe launched, int side) {
         while (ticks--)
             game.advance(tick);
     };
-    launched.set(steer, true);
-    until(launched, [](const auto &s) { return s.guiding; });
+    until(launched, [](const auto &s) { return s.lowGravity; });
     step(launched, 15);
     const auto &s = launched.scene();
     assert(s.lowGravity && s.x == lipX && !s.flipProgress);
@@ -578,7 +660,7 @@ void guideFlight(Halfpipe launched, int side) {
 
     Halfpipe center = launched;
     center.set(steer, true);
-    step(center, 46);
+    step(center, 40);
     center.set(steer, false);
     land(center);
     const float floorX = center.scene().x;
@@ -596,7 +678,7 @@ void guideFlight(Halfpipe launched, int side) {
     until(bad, [side](const auto &s) { return side * s.x <= -halfSpan; });
     assert(bad.scene().phase == Phase::Air && bad.scene().x == -lipX);
     land(bad);
-    assert(bad.scene().crossed && bad.scene().landing == Landing::Bail &&
+    assert(bad.scene().crossed && bad.scene().landing == Landing::Bail && !bad.scene().steering &&
            bad.scene().x == -lipX && bad.scene().y == Halfpipe::wallHeight && !bad.scene().rocketTricks);
 
     launched.set(steer, true);
@@ -606,7 +688,7 @@ void guideFlight(Halfpipe launched, int side) {
     assert(s.flipProgress * side > 0 && side * s.x < halfSpan - 2);
     launched.set(Control::Down, true);
     launched.set(flip, false);
-    until(launched, [side](const auto &s) { return side * s.x < -3.75f; });
+    until(launched, [side](const auto &s) { return side * s.x < -4.5f; });
     assert(s.phase == Phase::Air && s.y > Halfpipe::wallHeight);
     launched.set(steer, false);
     launched.set(opposite, true);
@@ -688,7 +770,7 @@ void rocketCycle() {
         guideFlight(boosted, side);
         const float predictedX = b.landingX, predictedY = b.landingY;
         bool lowAltitude = false, highAltitude = false;
-        float lastGravity = 8.65f;
+        float lastGravity = 9.81f;
         for (int i = 0; i < 480; ++i) {
             const float previousHeight = b.height, previousSpeed = b.speed;
             boosted.advance(tick);
@@ -702,7 +784,7 @@ void rocketCycle() {
             assert(std::abs(g - lastGravity) < .18f);
             lastGravity = g;
             if (b.height > 2 && b.height < 5)
-                lowAltitude |= g > 8.6f && g < 8.7f && !b.lowGravity;
+                lowAltitude |= std::abs(g - 9.81f) < .01f && !b.lowGravity;
             if (b.height > 11.65f)
                 highAltitude |= g > 3.4f && g < 3.5f && b.lowGravity;
         }
@@ -864,6 +946,8 @@ int main() {
     profile();
     pumpAndRelease();
     verticalFlights();
+    snowWeighting();
+    airWeighting();
     popAndReentry();
     curveAndLipContacts();
     momentumChain();

@@ -555,8 +555,9 @@ int run(int argc, char **argv, Restart &restart) {
         bool desktopIdle = false;
         Notifications notifications;
         std::optional<blast::Tray> tray;
+        bool hiddenForSummary = false;
         const auto canHide = [&] {
-            return (tray && tray->available()) || profile.widgetAvailable();
+            return hiddenForSummary || (tray && tray->available()) || profile.widgetAvailable();
         };
         const auto quitting = [&] {
             return stopping || quitRequested || restart.requested || model.quit;
@@ -853,8 +854,10 @@ int run(int argc, char **argv, Restart &restart) {
                                              {}});
                     activateWindow(std::move(destination->token));
                 }
-                if (!window.isRunning() && (restoreRequested || !canHide()))
+                if (!window.isRunning() && (restoreRequested || !canHide())) {
+                    hiddenForSummary = false;
                     showWindow();
+                }
                 restoreRequested = false;
                 if (windowRendered && activationToken) {
                     window.activate(*activationToken);
@@ -919,6 +922,7 @@ int run(int argc, char **argv, Restart &restart) {
                 if (wakeFd >= 0 && fds[1].revents & POLLIN)
                     DeferredCall::drainWakeFd();
                 if (std::exchange(closeRequested, false)) {
+                    hiddenForSummary = view && view->chatSummaryRunning();
                     if (canHide())
                         hideWindow();
                     else

@@ -148,6 +148,7 @@ app_core_sources = application_sources + files(
   'src/ui/sidebar.cpp',
   'src/ui/dialogs.cpp',
   'src/ui/summary_markdown.cpp',
+  'src/ui/summary_pane.cpp',
   'src/ui/workspace.cpp',
   'src/ui/editor.cpp',
   'src/ui/command_completion.cpp',

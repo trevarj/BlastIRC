@@ -1,6 +1,7 @@
 #include "application.hpp"
 #include "application_detail.hpp"
 #include "irc/protocol.hpp"
+#include "ui/irc_format.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -945,6 +946,12 @@ void Application::chatSummaryHistory(const Action &action) {
     }
     while (nextLive < liveCount && selected.size() < limit)
         takeLive();
+    for (auto &row : selected)
+        if (std::ranges::any_of(row.text, [](unsigned char ch) { return ch < 32 || ch == 127; }))
+            row.text = parseIrcFormatting(row.text, {}, {}).text;
+    std::erase_if(selected, [](const auto &row) {
+        return row.text.find_first_not_of(" \t\r\n") == std::string::npos;
+    });
     std::ranges::reverse(selected);
 }
 

@@ -337,6 +337,8 @@ Application::Application(bool exclusiveWriter, std::stop_token credentialStop,
     for (auto &[id, b] : model.buffers) {
         b.id = id;
         reviseMessages(b);
+        if (b.kind == "summary")
+            continue;
         b.joined = false;
         b.loading = false;
         b.initialHistorySync = HistorySyncState::Idle;
@@ -357,7 +359,7 @@ Application::Application(bool exclusiveWriter, std::stop_token credentialStop,
     messageCount_ = 0;
     typingEnabled_ = model.settings.typingSend;
     for (const auto &[id, b] : model.buffers)
-        if (b.kind != "search")
+        if (b.kind != "search" && b.kind != "summary")
             messageCount_ += b.messages.size();
     set<string> interrupted;
     for (const auto &[id, b] : model.buffers)
@@ -1445,7 +1447,7 @@ void Application::report(const string &text, const string &server, const string 
     if (name.empty() && !model.servers.empty())
         name = model.servers.front().name;
     auto destination = origin.empty() ? nullptr : findBuffer(origin);
-    if (destination && destination->kind == "mentions")
+    if (destination && (destination->kind == "mentions" || destination->kind == "summary"))
         destination = nullptr;
     auto &b = destination ? *destination : buffer(name, "*server*", "server");
     Message m;
@@ -1461,7 +1463,7 @@ void Application::report(const string &text, const string &server, const string 
 }
 bool Application::store(Buffer &b, Message &m, bool update, const string &completedSend,
                         bool confirmed) {
-    if (b.kind == "search" || b.kind == "mentions")
+    if (b.kind == "search" || b.kind == "mentions" || b.kind == "summary")
         return false;
     if (update)
         ++b.messagesContentRevision;
@@ -1957,9 +1959,10 @@ int Application::unreadAfter(const Buffer &b, const std::optional<ReadPosition> 
     return unread;
 }
 void Application::recount(Buffer &b) {
-    const auto position = b.kind == "search" ? std::nullopt : readPosition(b);
+    const bool readOnly = b.kind == "search" || b.kind == "summary";
+    const auto position = readOnly ? std::nullopt : readPosition(b);
     b.readKey = position ? std::optional(position->first) : std::nullopt;
-    b.unread = b.kind == "search" ? 0 : unreadAfter(b, position);
+    b.unread = readOnly ? 0 : unreadAfter(b, position);
 }
 void Application::receive(Event e, bool previewCatchup) {
     auto &network = model.networks[e.server];
@@ -3733,7 +3736,7 @@ void Application::reduce(const Event &input, bool previewCatchup) {
     }
 }
 bool Application::markRead(Buffer &b, bool includeStored, std::string_view through) {
-    if (b.kind == "search" || b.kind == "mentions")
+    if (!inReadAllScope(b))
         return true;
     string marker;
     std::optional<ReadPosition> position;
@@ -3832,9 +3835,11 @@ void Application::clear(Buffer *b) {
             report(e.what(), b ? b->server : "");
             return;
         }
-    if (!b)
+    if (!b) {
+        ++model.chatSummaryResetRevision;
         for (const auto &[server, network] : model.networks)
             cancelHistorySession(server);
+    }
     if (searchJump_ &&
         (!b || searchJump_->sourceBuffer == b->id || searchJump_->searchBuffer == b->id))
         cancelSearchJump();
@@ -3858,7 +3863,7 @@ void Application::clear(Buffer *b) {
                 return !localOutboxDraft(row) &&
                        !(row.pending && row.label.starts_with(outboxLabelPrefix));
             });
-            if (value.kind != "search" && value.kind != "mentions")
+            if (value.kind != "search" && value.kind != "mentions" && value.kind != "summary")
                 messageCount_ -= removed;
             if (removed)
                 reviseMessages(value);
@@ -5091,7 +5096,7 @@ void Application::clearLoaded(Buffer &b, bool preserveRecovery) {
         });
     else
         b.messages.clear();
-    if (b.kind != "search" && b.kind != "mentions")
+    if (b.kind != "search" && b.kind != "mentions" && b.kind != "summary")
         messageCount_ -= removed;
     if (removed)
         reviseMessages(b);
@@ -5134,6 +5139,7 @@ void Application::clearLocalData(const Action &a) {
                 disconnect(clients_.begin()->first);
             if (scope == "all") {
                 localResetInProgress_ = true;
+                ++model.chatSummaryResetRevision;
                 storage_.clearLocalData(LocalData::All);
                 model.actions.clear();
                 model.quit = true;
@@ -5155,6 +5161,7 @@ void Application::clearLocalData(const Action &a) {
             cancelSearchJump();
             searchRequests_.clear();
             if (!logs) {
+                ++model.chatSummaryResetRevision;
                 for (auto &[server, network] : model.networks) {
                     network.automaticHistoryPaused = true;
                     cancelHistorySession(server);
@@ -5196,7 +5203,7 @@ void Application::clearLocalData(const Action &a) {
                     return true;
                 });
                 if (removed) {
-                    if (b.kind != "search" && b.kind != "mentions")
+                    if (b.kind != "search" && b.kind != "mentions" && b.kind != "summary")
                         messageCount_ -= removed;
                     reviseMessages(b);
                 }
@@ -5246,6 +5253,14 @@ void Application::dispatchActions() {
     activeActions_.clear();
     nextAction_ = 0;
 }
+Buffer &Application::chatSummariesBuffer() {
+    if (auto *existing = findBuffer(ChatSummariesBufferId))
+        return *existing;
+    auto archive = storage_.chatSummaries();
+    reviseMessages(archive);
+    return model.buffers.emplace(archive.id, std::move(archive)).first->second;
+}
+
 void Application::action(const Action &a) {
     if (a.type == "clear-local-data") {
         clearLocalData(a);
@@ -5257,6 +5272,36 @@ void Application::action(const Action &a) {
     }
     if (localResetInProgress_)
         return;
+    if (a.type == "show-chat-summaries") {
+        try {
+            auto &archive = chatSummariesBuffer();
+            cancelSearchJump();
+            model.activeBuffer = archive.id;
+        } catch (const std::exception &error) {
+            report("Could not open Chat Summaries: " + string(error.what()));
+        }
+        return;
+    }
+    if (a.type == "save-chat-summary") {
+        if (a.requestId != model.chatSummaryResetRevision)
+            return;
+        try {
+            if (!savingAllowed_)
+                throw std::runtime_error("Fix the configuration and restart BlastIRC.");
+            auto *archive = findBuffer(ChatSummariesBufferId);
+            std::optional<Buffer> restored;
+            if (!archive)
+                archive = &restored.emplace(storage_.chatSummaries());
+            archive->messages.push_back(storage_.saveChatSummary(a.buffer, a.extra, a.text, epoch()));
+            if (restored) {
+                reviseMessages(*archive);
+                model.buffers.emplace(archive->id, std::move(*archive));
+            }
+        } catch (const std::exception &error) {
+            report("Could not save chat summary: " + string(error.what()));
+        }
+        return;
+    }
     if (a.type == "remember-insert-text") {
         if (!validInsertTextId(a.text))
             return;
@@ -5411,11 +5456,14 @@ void Application::action(const Action &a) {
         refreshMentions();
         return;
     }
-    if (a.type == "close_buffer" && (a.buffer == GlobalSearchBufferId || a.buffer == BookmarksBufferId)) {
+    if (a.type == "close_buffer" &&
+        (a.buffer == GlobalSearchBufferId || a.buffer == BookmarksBufferId ||
+         a.buffer == ChatSummariesBufferId)) {
         model.buffers.erase(a.buffer);
         if (model.activeBuffer == a.buffer)
             model.activeBuffer = model.buffers.empty() ? "" : model.buffers.begin()->first;
-        ++mentionsLiveRevision_;
+        if (a.buffer != ChatSummariesBufferId)
+            ++mentionsLiveRevision_;
         return;
     }
     if (a.type == "search-jump") {
@@ -5861,7 +5909,7 @@ void Application::action(const Action &a) {
         return;
     }
     // Aggregate rows have no network, composer or mutable source identity.
-    if (b->kind == "mentions")
+    if (b->kind == "mentions" || b->kind == "summary")
         return;
     auto c = client(b->server);
     if (a.type == "channel-tools-open") {
@@ -6833,7 +6881,7 @@ void Application::trim() {
             wall - static_cast<int64_t>(std::max(0, model.settings.retentionDays)) * 86400;
         if (model.settings.retentionDays > 0)
             for (auto &[id, b] : model.buffers) {
-                if (b.kind == "search" || b.kind == "mentions")
+                if (b.kind == "search" || b.kind == "mentions" || b.kind == "summary")
                     continue;
                 auto removed = std::erase_if(b.messages, [&](const auto &m) {
                     const auto at = m.orderingTimestamp > 0 ? m.orderingTimestamp : m.timestamp;
@@ -6861,7 +6909,8 @@ void Application::trim() {
         std::deque<Message>::iterator oldestRow;
         int64_t when = std::numeric_limits<int64_t>::max();
         for (auto &[id, b] : model.buffers)
-            if (b.kind != "search" && b.kind != "mentions" && !b.messages.empty() &&
+            if (b.kind != "search" && b.kind != "mentions" && b.kind != "summary" &&
+                !b.messages.empty() &&
                 !(searchJump_ && searchJump_->sourceBuffer == id) &&
                 !(model.pendingSourceJump.buffer == id && model.now <= sourceJumpProtectedUntil_)) {
                 const auto eligible = std::ranges::find_if(b.messages, [](const auto &row) {
@@ -6999,7 +7048,8 @@ bool Application::save() {
         }
         storage_.prune(model.settings);
         for (auto &[id, value] : model.buffers)
-            storage_.loadHistoryState(value);
+            if (value.kind != "summary")
+                storage_.loadHistoryState(value);
         storage_.takeHistoryInvalidations();
         rememberProfilePublication();
         return true;

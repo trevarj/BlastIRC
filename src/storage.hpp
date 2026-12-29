@@ -64,6 +64,10 @@ class Storage {
     // other own non-presence rows are Confirmed. Incoming rows retain None.
     // Activity kinds round-trip explicitly; legacy rows remain ActivityKind::None.
     void load(Model &);
+    // A read-only global archive, ordered by local insertion (not by wall clock).
+    Buffer chatSummaries();
+    Message saveChatSummary(const string &sourceBuffer, const string &sourceTarget,
+                            const string &markdown, int64_t timestamp);
     // While firstRun is true, only preferences/workspace are saved, not profiles.
     // Global presence inheritance is valid only for channel overrides, not the global mode.
     // Saves canonical people_mode; legacy people_visible is accepted only on load.

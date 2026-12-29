@@ -450,6 +450,9 @@ struct Statement {
     string text(int index) const { return string(textView(index)); }
     int64_t integer(int index) const { return sqlite3_column_int64(statement, index); }
 };
+string chatSummaryId(int64_t sequence) {
+    return "local:summary:" + std::to_string(sequence);
+}
 std::optional<int64_t> localSequence(std::string_view id) {
     if (!id.starts_with("local:"))
         return {};
@@ -1940,7 +1943,7 @@ struct Storage::Impl {
                 if (query.step())
                     version = query.integer(0);
             }
-            if (version > 14)
+            if (version > 15)
                 fail("database schema " + std::to_string(version) +
                      " is newer than this BlastIRC supports; schema was not modified");
             if (version < 1)
@@ -2085,6 +2088,11 @@ struct Storage::Impl {
                 execute(db, "ALTER TABLE messages ADD COLUMN preview_origin INTEGER NOT NULL "
                             "DEFAULT 0 CHECK(preview_origin IN (0,1,2));"
                             "PRAGMA user_version=14;");
+            if (version < 15)
+                execute(db, "CREATE TABLE chat_summaries(seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                            "source_buffer TEXT NOT NULL,source_target TEXT NOT NULL,"
+                            "timestamp INTEGER NOT NULL,markdown TEXT NOT NULL);"
+                            "PRAGMA user_version=15;");
             migration.commit();
         } catch (...) {
             sqlite3_close(db);
@@ -3045,6 +3053,42 @@ map<string, Buffer> Storage::mentionSources(const map<string, Network> &networks
         impl->mentionScans.insert_or_assign(id, std::move(scan));
     return sources;
 }
+Buffer Storage::chatSummaries() {
+    Buffer archive;
+    archive.id = ChatSummariesBufferId;
+    archive.kind = "summary";
+    archive.title = archive.target = "Chat Summaries";
+    Statement query(impl->db, "SELECT seq,source_buffer,source_target,timestamp,markdown "
+                              "FROM chat_summaries ORDER BY seq");
+    while (query.step()) {
+        auto &row = archive.messages.emplace_back();
+        row.id = chatSummaryId(query.integer(0));
+        row.sourceBuffer = query.text(1);
+        row.sourceTarget = query.text(2);
+        row.timestamp = query.integer(3);
+        row.text = query.text(4);
+    }
+    return archive;
+}
+
+Message Storage::saveChatSummary(const string &sourceBuffer, const string &sourceTarget,
+                                 const string &markdown, int64_t timestamp) {
+    Message row;
+    row.sourceBuffer = sourceBuffer;
+    row.sourceTarget = sourceTarget;
+    row.text = markdown;
+    row.timestamp = timestamp;
+    Statement insert(impl->db, "INSERT INTO chat_summaries(source_buffer,source_target,timestamp,"
+                               "markdown) VALUES(?,?,?,?)");
+    insert.bind(1, sourceBuffer);
+    insert.bind(2, sourceTarget);
+    insert.bind(3, timestamp);
+    insert.bind(4, markdown);
+    insert.step();
+    row.id = chatSummaryId(sqlite3_last_insert_rowid(impl->db));
+    return row;
+}
+
 void Storage::load(Model &model) {
     Model loaded;
     loaded.settings = defaultSettings();
@@ -3217,6 +3261,9 @@ void Storage::load(Model &model) {
         while (query.step())
             buffer.messages.push_back(storedMessage(impl->db, query));
     }
+    auto summaries = chatSummaries();
+    if (!summaries.messages.empty())
+        loaded.buffers.emplace(summaries.id, std::move(summaries));
     {
         Statement query(impl->db, "SELECT value FROM meta WHERE key='active_buffer'");
         if (query.step())
@@ -3294,7 +3341,7 @@ void Storage::save(Model &model) {
     model.credentialMigrationError.clear();
     Transaction transaction(impl->db);
     for (const auto &[id, buffer] : model.buffers) {
-        if (buffer.kind == "mentions" || buffer.kind == "search")
+        if (buffer.kind == "mentions" || buffer.kind == "search" || buffer.kind == "summary")
             continue;
         impl->writeBuffer(buffer);
         Statement reopen(impl->db, "DELETE FROM closed_buffers WHERE id=?");
@@ -4020,7 +4067,8 @@ void Storage::read(const string &buffer, const string &marker, int unread) {
 void Storage::clearHistory() {
     Transaction transaction(impl->db);
     execute(impl->db, "DELETE FROM messages; DELETE FROM history_state; DELETE FROM history_gaps;"
-                      "DELETE FROM history_discovery; UPDATE buffers SET unread=0,read_marker='';");
+                      "DELETE FROM history_discovery; DELETE FROM chat_summaries;"
+                      "UPDATE buffers SET unread=0,read_marker='';");
     transaction.commit();
     // Checkpoint deletion without blocking other connections' read transactions.
     if (sqlite3_get_autocommit(impl->db))
@@ -4106,7 +4154,7 @@ void Storage::clearLocalData(LocalData scope) {
             if (!logs) {
                 clear("DELETE FROM history_state", "history_state.buffer");
                 clear("DELETE FROM history_gaps", "history_gaps.buffer");
-                execute(db, "DELETE FROM history_discovery");
+                execute(db, "DELETE FROM history_discovery; DELETE FROM chat_summaries;");
             }
             break;
         }
@@ -4122,7 +4170,8 @@ void Storage::clearLocalData(LocalData scope) {
             execute(db, "DELETE FROM messages; DELETE FROM history_state; DELETE FROM history_gaps;"
                         "DELETE FROM history_discovery; DELETE FROM queued_sends;"
                         "DELETE FROM buffers; DELETE FROM closed_buffers; DELETE FROM meta;"
-                        "DELETE FROM nick_notes; DELETE FROM sqlite_sequence;");
+                        "DELETE FROM nick_notes; DELETE FROM chat_summaries;"
+                        "DELETE FROM sqlite_sequence;");
             break;
         case LocalData::Connections: // Handled before opening the database transaction.
         case LocalData::Preferences:

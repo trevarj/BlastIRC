@@ -377,7 +377,9 @@ struct ApplicationRegression {
                 save(row);
             }
             // Insertion order differs from both fractional time and playback tie order.
-            save(message("fraction-late", "2020-09-13T13:16:40.700Z"));
+            auto colored = message("fraction-late", "2020-09-13T13:16:40.700Z");
+            colored.text = "\00304fraction\003-late";
+            save(colored);
             save(message("tie-a", "2020-09-13T13:16:40.100Z"));
             save(message("tie-b", "2020-09-13T13:16:40.100Z", "Dimmed"));
             batch.reconcileOrder(source.id, {"tie-b", "tie-a"}, false);
@@ -441,12 +443,12 @@ struct ApplicationRegression {
         assert(recent.size() == 6);
         assert(recent[0].text == "backlog-2004" && recent[1].text == "tie-b" &&
                recent[2].text == "live edit" && recent[3].text == "fraction-late" &&
-               recent[4].text == "sent-without-echo" && recent[5].text == live.text &&
+               recent[4].text == "sent-without-echo" && recent[5].text == "latest action" &&
                recent[5].action);
 
         const auto &capped = request("2500").messages;
         assert(capped.size() == 2000 && capped.front().text == "backlog-10" &&
-               capped.back().text == live.text);
+               capped.back().text == "latest action");
         DesktopProjection projection;
         DesktopFrontend frontend;
         Model desktop;
@@ -461,7 +463,78 @@ struct ApplicationRegression {
         app.savingAllowed_ = false;
         const auto &loadedOnly = request("2000").messages;
         assert(loadedOnly.size() == 2 && loadedOnly.front().text == "live edit" &&
-               loadedOnly.back().text == live.text);
+               loadedOnly.back().text == "latest action");
+    }
+    static void chatSummaryArchive() {
+        const string room = "test/#archive-source";
+        const string pending = "send while the archive is active";
+        std::deque<Message> expected;
+        {
+            Application app;
+            prepare(app);
+            app.model.identities.emplace_back();
+            auto &profile = app.model.servers.emplace_back();
+            profile.name = "test";
+            profile.sojuEnabled = false;
+            auto &source = app.buffer("test", "#archive-source", "channel");
+            app.model.activeBuffer = room;
+            app.model.settings.maxMessages = 1;
+            app.model.settings.retentionDays = 1;
+            app.model.actions = {
+                {"save-chat-summary", room, "# Notes\n\nFirst summary\n", "#archive-source / Test"},
+                {"save-chat-summary", room, "- Second summary", "#archive-source / Test"},
+            };
+            app.dispatchActions();
+            assert(app.model.activeBuffer == room);
+            const auto &archive = app.model.buffers.at(ChatSummariesBufferId);
+            assert(archive.title == "Chat Summaries" && archive.kind == "summary" &&
+                   archive.messages.size() == 2 &&
+                   archive.messages[0].text == "# Notes\n\nFirst summary\n" &&
+                   archive.messages[1].text == "- Second summary");
+            expected = archive.messages;
+            app.model.actions = {
+                {"show-chat-summaries", {}, {}, {}},
+                {"read", ChatSummariesBufferId, expected.back().id, {}},
+                {"read-all", {}, {}, {}},
+                {"send", ChatSummariesBufferId, "not an IRC destination", {}},
+                {"send", room, pending, {}},
+            };
+            app.dispatchActions();
+            app.trim();
+            assert(app.model.activeBuffer == ChatSummariesBufferId && archive.messages == expected);
+            assert(archive.draft.empty() && archive.readMarker.empty() && archive.unread == 0);
+            assert(source.messages.size() == 1 && source.messages.back().text == pending &&
+                   source.messages.back().sendStatus == SendStatus::Waiting);
+            app.action({"close_buffer", ChatSummariesBufferId, {}, {}});
+            assert(!app.model.buffers.contains(ChatSummariesBufferId) &&
+                   app.model.activeBuffer != ChatSummariesBufferId);
+            app.action({"show-chat-summaries", {}, {}, {}});
+            assert(app.model.buffers.at(ChatSummariesBufferId).messages == expected);
+            app.action({"close_buffer", ChatSummariesBufferId, {}, {}});
+            assert(app.save());
+        }
+        {
+            Application reopened;
+            assert(reopened.model.buffers.at(ChatSummariesBufferId).messages == expected);
+            assert(reopened.model.buffers.at(room).draft == pending);
+            reopened.action({"show-chat-summaries", {}, {}, {}});
+            assert(reopened.model.activeBuffer == ChatSummariesBufferId);
+            Action late{"save-chat-summary", room, "late result", "#archive-source / Test",
+                        reopened.model.chatSummaryResetRevision};
+            reopened.action({"clear-local-data", {}, "history", {}});
+            reopened.action(late);
+            assert(reopened.model.buffers.at(ChatSummariesBufferId).messages.empty() &&
+                   reopened.model.buffers.at(room).draft == pending);
+            reopened.action({"close_buffer", ChatSummariesBufferId, {}, {}});
+            reopened.savingAllowed_ = false;
+            late.requestId = reopened.model.chatSummaryResetRevision;
+            reopened.action(late);
+            assert(!reopened.model.buffers.contains(ChatSummariesBufferId) &&
+                   reopened.model.status.starts_with("Could not save chat summary:"));
+            reopened.savingAllowed_ = true;
+            reopened.action({"show-chat-summaries", {}, {}, {}});
+            assert(reopened.model.buffers.at(ChatSummariesBufferId).messages.empty());
+        }
     }
     static void runDeferredCoreCb() {
         Application app;
@@ -535,9 +608,10 @@ int main(int argc, char **argv) {
         runTranscriptCheck();
     else if (check == "chat-summary-ui")
         runChatSummaryUiCheck();
-    else if (check == "chat-summary-history")
+    else if (check == "chat-summary-history") {
         blast::ApplicationRegression::chatSummaryHistory();
-    else if (check == "furnace")
+        blast::ApplicationRegression::chatSummaryArchive();
+    } else if (check == "furnace")
         runFurnaceUiCheck();
     else if (check == "halfpipe")
         runHalfpipeUiCheck();

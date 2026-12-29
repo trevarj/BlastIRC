@@ -37,6 +37,7 @@ class Ui {
     Ui(Model &, TextClipboard &);
     void setInputDispatcher(InputDispatcher &);
     void setWindowActive(bool);
+    bool chatSummaryRunning() const;
     ~Ui();
     Node &root();
     void update(float logicalWidth, float logicalHeight, float nativeRenderScale);

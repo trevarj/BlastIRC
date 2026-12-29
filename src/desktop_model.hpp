@@ -90,6 +90,7 @@ struct DesktopUpdate {
     SettingsSaveResult settingsSaveResult;
     ReadAllResult readAllResult;
     std::optional<ChatSummaryHistory> chatSummaryHistory;
+    uint64_t chatSummaryResetRevision = 0;
     WhoisProfile whoisProfile;
     std::optional<ChannelToolsState> channelTools;
     ChannelDirectoryState channelDirectory;

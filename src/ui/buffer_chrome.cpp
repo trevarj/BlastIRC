@@ -147,7 +147,7 @@ struct BufferTitleLine::Impl {
     float scale = 1;
     bool compact = false, active = false;
     SidebarMode navigationMode = SidebarMode::Expanded;
-    bool hasConversation = false, channel = false, canSummarize = false;
+    bool hasConversation = false, archive = false, channel = false, canSummarize = false;
     bool hiddenTools = false;
     float measuredScale = 0, measuredRenderScale = 0;
     std::uint64_t measuredGeneration = 0;
@@ -290,8 +290,10 @@ struct BufferTitleLine::Impl {
         }
         const auto found = model.buffers.find(state.buffer);
         const auto *buffer = found == model.buffers.end() ? nullptr : &found->second;
-        if (hasConversation != (buffer != nullptr)) {
+        const bool summaryBuffer = buffer && buffer->kind == "summary";
+        if (hasConversation != (buffer != nullptr) || archive != summaryBuffer) {
             hasConversation = buffer != nullptr;
+            archive = summaryBuffer;
             owner.markLayoutDirty();
         }
         const auto nextHistorySync = buffer ? buffer->initialHistorySync : HistorySyncState::Idle;
@@ -351,8 +353,9 @@ struct BufferTitleLine::Impl {
                         : std::string_view(buffer->target);
         const std::string_view server = (mentions || (search && buffer->server.empty()))
                                             ? std::string_view("All networks")
-                                        : buffer ? serverDisplayName(model, buffer->server)
-                                                 : "";
+                                        : buffer && !summaryBuffer
+                                            ? serverDisplayName(model, buffer->server)
+                                            : "";
         std::string_view searchOrigin;
         if (search && !buffer->searchSource.empty()) {
             if (const auto source = model.buffers.find(buffer->searchSource);
@@ -481,15 +484,16 @@ struct BufferTitleLine::Impl {
         const bool showSummary =
             canSummarize && available - controlsWidth(2) - gap >= readableTitleWidth;
         const int baseCount = 1 + int(showSummary);
-        const int fullCount = baseCount + (channel ? 3 : hasConversation ? 1 : 0);
+        const bool searchable = hasConversation && !archive;
+        const int fullCount = baseCount + (channel ? 3 : searchable ? 1 : 0);
         const bool showSearch =
-            hasConversation && available - controlsWidth(fullCount) - gap >= readableTitleWidth;
+            searchable && available - controlsWidth(fullCount) - gap >= readableTitleWidth;
         const int searchCount = baseCount + int(showSearch);
         const bool showPeople =
             channel && available - controlsWidth(searchCount + 1) - gap >= minimumTitleWidth;
         const bool showTopic =
             showPeople && available - controlsWidth(searchCount + 2) - gap >= minimumTitleWidth;
-        hiddenTools = hasConversation && !showSearch;
+        hiddenTools = searchable && !showSearch;
         const std::array<bool, 3> visible{showPeople, showSearch, true};
         const int count = searchCount + int(showPeople) + int(showTopic);
         const float controlExtent = std::min(extent, available);

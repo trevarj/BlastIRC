@@ -91,6 +91,7 @@ static void sql(const fs::path &file, const char *command) {
 }
 static void dropHistoryOrderSchema(const fs::path &database) {
     sql(database,
+        "DROP TABLE chat_summaries;"
         "DROP INDEX messages_buffer_order; DROP INDEX messages_order; DROP INDEX messages_time;"
         "DROP INDEX messages_chat_activity;"
         "ALTER TABLE messages DROP COLUMN tie_order;"
@@ -1943,7 +1944,7 @@ static void activitySchema6Migration(const fs::path &database, const fs::path &c
         scalar(database, "SELECT seq FROM messages WHERE id='migration-server-id'");
     {
         Storage storage;
-        assert(scalar(database, "PRAGMA user_version") == 14);
+        assert(scalar(database, "PRAGMA user_version") == 15);
         assert(scalar(database, "SELECT COUNT(*) FROM messages WHERE activity<>0") == 0);
         assert(scalar(database, "SELECT seq FROM messages WHERE id='migration-server-id'") ==
                sequence);
@@ -1982,7 +1983,7 @@ static void activitySchema6Migration(const fs::path &database, const fs::path &c
                   "ALTER TABLE buffers DROP COLUMN archived; PRAGMA user_version=7;");
     {
         Storage storage;
-        assert(scalar(database, "PRAGMA user_version") == 14);
+        assert(scalar(database, "PRAGMA user_version") == 15);
         const auto nick = storage.message(id, "schema7-nick");
         assert(nick && nick->activity == ActivityKind::Nick && nick->activityTarget.empty() &&
                nick->text == "opaque nick-change display text");
@@ -2019,7 +2020,7 @@ static void chatFlags(const fs::path &database, const fs::path &config, int64_t 
         Model model;
         storage.load(model);
         const auto &buffer = model.buffers.at(id);
-        assert(scalar(database, "PRAGMA user_version") == 14);
+        assert(scalar(database, "PRAGMA user_version") == 15);
         assert(!buffer.muted && !buffer.archived);
         assert(model.activeBuffer == id && buffer.draft == "retained flag migration draft" &&
                buffer.readMarker == "flag-read" && buffer.unread == 1 &&
@@ -2118,15 +2119,15 @@ static void chatFlags(const fs::path &database, const fs::path &config, int64_t 
                                renamed.archived == (sourceArchived && destinationArchived));
                     }
                 }
-    sql(database, "PRAGMA user_version=15;");
+    sql(database, "PRAGMA user_version=16;");
     bool rejected = false;
     try {
         Storage future;
     } catch (const std::runtime_error &) {
         rejected = true;
     }
-    assert(rejected && scalar(database, "PRAGMA user_version") == 15);
-    sql(database, "PRAGMA user_version=14;");
+    assert(rejected && scalar(database, "PRAGMA user_version") == 16);
+    sql(database, "PRAGMA user_version=15;");
 }
 static void retainedMentions(const fs::path &database, int64_t now) {
     Storage storage;
@@ -2344,7 +2345,7 @@ static void protocolHistoryStorage(const fs::path &database, int64_t now) {
     sql(database, "PRAGMA user_version=9;");
     {
         Storage migrated;
-        assert(scalar(database, "PRAGMA user_version") == 14);
+        assert(scalar(database, "PRAGMA user_version") == 15);
         assert(migrated.message(legacy.id, "legacy-row"));
         assert(migrated.sourceBuffer(legacy.id)->target == legacy.target);
         assert(migrated.historyDiscarded(legacy.id) == std::optional<string>(""));
@@ -2741,7 +2742,7 @@ static void historyPlaybackOrdering(const fs::path &database, int64_t now) {
     const vector<string> expected{"pre1", "pre2", "A", "D", "X", "C", "B", "tailY", "tailZ"};
     {
         Storage storage;
-        assert(scalar(database, "PRAGMA user_version") == 14);
+        assert(scalar(database, "PRAGMA user_version") == 15);
         storage.loadHistoryState(source);
         assert(source.historyState.newest == (HistoryCursor{"B", time}));
         assert(storage.message(source.id, "B")->historyOrder == originalSequence);
@@ -3423,6 +3424,56 @@ static void chatSummaryPreferences(const fs::path &config) {
            disabled.messageCount == ChatSummarySettings::minMessages);
 }
 
+static void chatSummaryArchive(const fs::path &database, int64_t now) {
+    // Simulate upgrading from the immediately preceding schema, as well as an unclean exit
+    // after individual saves: nothing depends on persisting ordinary buffer metadata.
+    sql(database, "DROP TABLE chat_summaries; PRAGMA user_version=14;");
+    const string source = "Libera/#original", target = "#original on Test Network";
+    const string markdown = "  ## Résumé\n\n- One *item*\r\n\n```text\nTwo\n```\n ";
+    Message first, second;
+    {
+        Storage storage;
+        Model model;
+        storage.load(model);
+        assert(!model.buffers.contains(ChatSummariesBufferId));
+        first = storage.saveChatSummary(source, target, markdown, now - 2 * 86400);
+        second = storage.saveChatSummary(source, target, markdown + "\n", first.timestamp - 1);
+        assert(first.id != second.id && first.timestamp > second.timestamp);
+    }
+    {
+        Storage storage;
+        Model model;
+        storage.load(model);
+        auto &archive = model.buffers.at(ChatSummariesBufferId);
+        assert(archive.kind == "summary" && archive.server.empty());
+        assert(archive.messages.size() == 2 && archive.messages[0] == first &&
+               archive.messages[1] == second);
+        assert(first.sourceBuffer == source && first.sourceTarget == target &&
+               first.text == markdown && first.timestamp == now - 2 * 86400);
+        model.settings.maxMessages = 1;
+        model.settings.retentionDays = 1;
+        model.buffers[source] = sendBuffer(source);
+        storage.append(source, message("old", first.timestamp));
+        storage.append(source, message("recent", now));
+        storage.save(model);
+        assert(storage.history(ChatSummariesBufferId, -1).empty());
+        assert(scalar(database, "SELECT count(*) FROM buffers WHERE id='!chat-summaries'") == 0);
+        storage.clearLocalData(LocalData::ServerLogs);
+        storage.load(model);
+        assert(model.buffers.at(ChatSummariesBufferId).messages ==
+               (std::deque<Message>{first, second}));
+        assert(storage.history(source, -1).size() == 1 && storage.message(source, "recent"));
+        storage.clearLocalData(LocalData::ChatHistory);
+        storage.load(model);
+        assert(!model.buffers.contains(ChatSummariesBufferId));
+        const auto afterClear = storage.saveChatSummary(source, target, markdown, now);
+        assert(afterClear.id != first.id && afterClear.id != second.id);
+        storage.clearLocalData(LocalData::All);
+        storage.load(model);
+        assert(!model.buffers.contains(ChatSummariesBufferId));
+    }
+}
+
 int main(int argc, char **argv) {
     char temporary[] = "/tmp/blastirc-storage-XXXXXX";
     const char *directory = ::mkdtemp(temporary);
@@ -3449,6 +3500,7 @@ int main(int argc, char **argv) {
             }
             if (check == "--chat-summary") {
                 chatSummaryPreferences(config);
+                chatSummaryArchive(data / "state.sqlite3", now);
                 fs::remove_all(root);
                 return 0;
             }
@@ -3465,7 +3517,7 @@ int main(int argc, char **argv) {
         }
         recentInsertTextPersistence(config);
         chatSummaryPreferences(config);
-        fs::remove(config / "settings.toml");
+        chatSummaryArchive(data / "state.sqlite3", now);
         Model expected;
         {
             Storage storage;

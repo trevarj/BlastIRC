@@ -28,6 +28,7 @@ class ChatSummaryRequest {
 
     static std::unique_ptr<ChatSummaryRequest> testAgent(std::string command, std::string model,
                                                          std::string workDirectory);
+    void cancel();
     std::optional<ChatSummaryResult> takeResult();
 
   private:

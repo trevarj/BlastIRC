@@ -32,7 +32,7 @@ class Dialogs final : public Node {
                               std::function<void(std::string)> submit);
     void showChatSummary(std::string_view conversation, std::string_view topic);
     void setChatSummaryMessageCount(std::size_t count);
-    void finishChatSummary(std::string text, bool error);
+    void failChatSummary(std::string text);
     bool chatSummaryOpen() const;
     static std::string_view certificateReviewNetwork(const Model &, std::string_view name);
     static bool moderationAllowed(const Model &, std::string_view buffer, std::string_view nick);

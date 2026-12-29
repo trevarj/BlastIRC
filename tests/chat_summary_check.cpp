@@ -214,6 +214,9 @@ void fakeAgent(std::string_view mode, const fs::path &marker) {
     const auto boundary = text.find("\n\n");
     assert(boundary != std::string::npos);
     const auto instructions = std::string_view(text).substr(0, boundary);
+    assert(instructions.find("level-two heading (##) followed by bullet points") !=
+           std::string_view::npos);
+    assert(instructions.find("by their IRC nicks") != std::string_view::npos);
     constexpr std::string_view topicLabel = "\nTopic (JSON string): ";
     const auto topicStart = instructions.find(topicLabel);
     if (mode == "focused") {

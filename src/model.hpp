@@ -282,6 +282,7 @@ bool actualNickMention(std::string_view text, std::string_view nick, std::string
 inline constexpr const char *GlobalMentionsBufferId = "!global-mentions";
 inline constexpr const char *GlobalSearchBufferId = "!global-search";
 inline constexpr const char *BookmarksBufferId = "!bookmarks";
+inline constexpr const char *ChatSummariesBufferId = "!chat-summaries";
 struct CollectionFilter {
     string text, server, target, sender;
     bool operator==(const CollectionFilter &) const = default;
@@ -400,7 +401,7 @@ struct Buffer {
     }
 };
 inline bool inReadAllScope(const Buffer &buffer) {
-    return buffer.kind != "search" && buffer.kind != "mentions";
+    return buffer.kind != "search" && buffer.kind != "mentions" && buffer.kind != "summary";
 }
 inline std::optional<MessageReadPosition> loadedMessageReadPosition(const Buffer &buffer,
                                                                     std::string_view marker) {
@@ -719,6 +720,7 @@ struct Model {
     SettingsSaveResult settingsSaveResult;
     ReadAllResult readAllResult;
     uint64_t chatSummaryRequest = 0; // Frontend request sequence.
+    uint64_t chatSummaryResetRevision = 0; // Reject completions started before history was cleared.
     std::optional<ChatSummaryHistory> chatSummaryHistory;
     WhoisProfile whoisProfile;
     ChannelToolsState channelTools;

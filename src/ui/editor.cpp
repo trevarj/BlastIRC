@@ -76,7 +76,7 @@ void shown(Node &node, bool visible) {
 bool composerWritable(const Model &model, const std::string &id) {
     const auto buffer = model.buffers.find(id);
     return buffer != model.buffers.end() && buffer->second.kind != "mentions" &&
-           buffer->second.kind != "search";
+           buffer->second.kind != "search" && buffer->second.kind != "summary";
 }
 float inputMinimumWidth(float scale) {
     // Preserve Noctalia Input's native 48-unit baseline and the scaled hit target.
@@ -1069,7 +1069,8 @@ bool EditorStore::Impl::execute(std::string_view op, PaneState &pane) {
                          op[prefillPrefix.size()] == '/';
     const bool composerAction = prefill || op == "toggle-formatting" || op == "upload";
     if (const auto buffer = model.buffers.find(pane.buffer);
-        buffer != model.buffers.end() && buffer->second.kind == "mentions")
+        buffer != model.buffers.end() &&
+        (buffer->second.kind == "mentions" || buffer->second.kind == "summary"))
         return composerAction;
     if (op.starts_with("insert-nick:")) {
         insert(pane, std::string(op.substr(12)) + ": ");

@@ -707,6 +707,7 @@ void DesktopFrontend::apply(Model &model, DesktopUpdate &&update) {
     model.draftResetRevision = update.draftResetRevision;
     model.preferencesResetRevision = update.preferencesResetRevision;
     model.cacheResetRevision = update.cacheResetRevision;
+    model.chatSummaryResetRevision = update.chatSummaryResetRevision;
     model.settingsSaveResult = std::move(update.settingsSaveResult);
     if (model.readAllResult.requestId != update.readAllResult.requestId) {
         model.readAllResult = update.readAllResult;
@@ -871,6 +872,7 @@ DesktopUpdate DesktopProjection::publish(Model &model, uint64_t acknowledged) {
     update.draftResetRevision = model.draftResetRevision;
     update.preferencesResetRevision = model.preferencesResetRevision;
     update.cacheResetRevision = model.cacheResetRevision;
+    update.chatSummaryResetRevision = model.chatSummaryResetRevision;
     update.settingsSaveResult = model.settingsSaveResult;
     update.readAllResult = model.readAllResult;
     update.chatSummaryHistory = std::exchange(model.chatSummaryHistory, std::nullopt);

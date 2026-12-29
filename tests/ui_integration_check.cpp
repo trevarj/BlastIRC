@@ -271,10 +271,12 @@ class PangoRenderer final : public Renderer {
         text.measureCursorStopsWrapped(measurementScale(), value, size, offsets, width, stops, font,
                                        false, useMarkup);
     }
+    std::size_t largestCaretRequest = 0;
     void measureTextCaretStops(std::string_view value, float size,
                                const std::vector<std::size_t> &offsets, float width,
                                std::vector<TextCursorStop> &stops, const TextFont &font,
                                bool useMarkup) override {
+        largestCaretRequest = std::max(largestCaretRequest, offsets.size());
         text.measureCursorStopsWrapped(measurementScale(), value, size, offsets, width, stops, font,
                                        true, useMarkup);
     }
@@ -14741,7 +14743,20 @@ esac
 case "$message" in *must-not-send*|*04first-eligible*) exit 1;; esac
 case "$message" in *first-eligible*last-eligible*) ;; *) exit 1;; esac
 case "$message" in
-    *telescope-calibration*) text='Focused decision: calibrate.';;
+    *telescope-calibration*|*cancel-probe*)
+        : > prompted
+        while [ ! -f release ]; do sleep 0.01; done
+        text='## Telescope\n\n- Calibrate the mirror.'
+        ;;
+    *large-case*)
+        text='## Long discussion\n\n'
+        i=0
+        while [ "$i" -lt 96 ]; do
+            text="$text"'- **Antti** measured the bracket while _Obsoleszenz_ checked the tools.\n'
+            i=$((i + 1))
+        done
+        text="$text"'- Long discussion ended.'
+        ;;
     *) text='## Switch mounting\n\n**Antti** tried `SolidCraft`. _Obsoleszenz_ stayed with FreeCAD.\n\n- First &amp; final note\n- <b>literal</b> [reference](https://example.test/)';;
 esac
 printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$text"
@@ -14751,6 +14766,11 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
     model.settings.chatSummary.command = BLASTIRC_TEST_SHELL " -c ";
     model.settings.chatSummary.command += quoted;
     g_free(quoted);
+    auto *path = g_dir_make_tmp("blastirc-summary-ui-XXXXXX", nullptr);
+    assert(path);
+    const std::filesystem::path work(path);
+    g_free(path);
+    model.settings.chatSummary.workDirectory = work.string();
     frame();
     assert(visible(*summary));
     model.actions.clear();
@@ -14782,14 +14802,15 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
         }
         ui.root().layout(renderer);
     };
-    const auto dialogButton = [&](std::string_view caption) {
-        auto *label = labelWithText(*dialog, caption);
-        auto *button = label ? dynamic_cast<Button *>(label->parent()) : nullptr;
-        assert(button && visible(*button) && button->enabled());
+    const auto buttonIn = [&](Node &parent, std::string_view caption) {
+        auto *label = visibleLabelContaining(parent, caption);
+        auto *button = label && label->text() == caption ? dynamic_cast<Button *>(label->parent())
+                                                       : nullptr;
+        assert(button && button->enabled());
         return button->inputArea();
     };
 
-    click(dispatcher, *dialogButton("Test agent"));
+    click(dispatcher, *buttonIn(*dialog, "Test agent"));
     waitFor([&] { return visibleLabelContaining(*dialog, "Discovered models"); });
     auto *modelLabel = visibleLabelContaining(*dialog, "Discovered models");
     Select *models = nullptr;
@@ -14821,48 +14842,60 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
     frame();
     assert(model.actions.empty() && !dialog->active());
 
-    const auto supplyHistory = [&](const Buffer &buffer, std::vector<ChatSummaryMessage> rows) {
+    const auto hasAction = [&](std::string_view kind) {
+        return std::ranges::find(model.actions, kind, &Action::type) != model.actions.end();
+    };
+    const auto supplyHistory = [&](const Buffer &buffer, std::vector<ChatSummaryMessage> rows,
+                                   std::string_view count = "2") {
         const auto action = std::ranges::find(model.actions, "chat-summary-history", &Action::type);
-        assert(action != model.actions.end() && action->buffer == buffer.id && action->text == "2");
+        assert(action != model.actions.end() && action->buffer == buffer.id && action->text == count);
         model.chatSummaryHistory = ChatSummaryHistory{action->requestId, std::move(rows), {}};
         model.actions.erase(action);
     };
-    const auto verifyResult = [&](const std::string &text, std::string_view markdown) {
-        Input *result = nullptr;
-        waitFor([&] { return (result = inputWithText(*dialog, text)); });
-        assert(result && visible(*result) && result->width() > 0 && result->height() > 0);
-        assert(visibleLabelContaining(*dialog, "2 messages"));
-        assert(!visibleLabelContaining(*dialog, "Summarizing conversation"));
-        const auto *projection = result->displayProjection();
-        assert(projection);
+    const auto applySaved = [&](std::string_view markdown, bool opens) {
+        const auto action = std::ranges::find(model.actions, "save-chat-summary", &Action::type);
+        assert(action != model.actions.end() && action->buffer == source.id &&
+               action->text == markdown && !action->extra.empty());
+        auto &archive = model.buffers[ChatSummariesBufferId];
+        archive.id = ChatSummariesBufferId;
+        archive.kind = "summary";
+        archive.title = archive.target = "Chat Summaries";
+        auto &row = archive.messages.emplace_back();
+        row.id = std::to_string(archive.messages.size());
+        row.sourceTarget = action->extra;
+        row.sourceBuffer = action->buffer;
+        row.text = std::move(action->text);
+        model.actions.erase(action);
+        const auto open = std::ranges::find(model.actions, "show-chat-summaries", &Action::type);
+        assert((open != model.actions.end()) == (opens && model.activeBuffer != archive.id));
+        if (open != model.actions.end()) {
+            model.activeBuffer = archive.id;
+            model.actions.erase(open);
+        }
+        frame();
+    };
+    const auto verifyResult = [&](std::string_view heading, std::string_view text,
+                                  std::string_view markdown) {
+        assert(model.activeBuffer == ChatSummariesBufferId && !dialog->active());
+        auto *label = visibleLabelContaining(ui.root(), heading);
+        assert(label && label->width() > 0 && label->height() > 0);
         PangoAttrList *styles = nullptr;
         char *painted = nullptr;
-        assert(pango_parse_markup(projection->markup.c_str(), -1, 0, &styles, &painted, nullptr,
-                                  nullptr));
+        assert(pango_parse_markup(label->text().c_str(), -1, 0, &styles, &painted, nullptr, nullptr));
         assert(painted == text);
-        if (markdown.starts_with("##")) {
-            auto *heading = pango_attr_list_get_iterator(styles);
-            const auto *weight = pango_attr_iterator_get(heading, PANGO_ATTR_WEIGHT);
-            assert(weight &&
-                   reinterpret_cast<const PangoAttrInt *>(weight)->value == PANGO_WEIGHT_BOLD);
-            pango_attr_iterator_destroy(heading);
-        }
+        auto *attributes = pango_attr_list_get_iterator(styles);
+        const auto *weight = pango_attr_iterator_get(attributes, PANGO_ATTR_WEIGHT);
+        assert(weight && reinterpret_cast<const PangoAttrInt *>(weight)->value == PANGO_WEIGHT_BOLD);
+        pango_attr_iterator_destroy(attributes);
         pango_attr_list_unref(styles);
         g_free(painted);
-        result->selectAll();
-        assert(!result->insertText("no") && result->value() == text);
-        click(dispatcher, *dialogButton("Copy Markdown"));
+        click(dispatcher, *buttonIn(ui.root(), "Copy Markdown"));
         assert(clipboard.value == markdown);
-        assert(composer->value() == draft && model.activeBuffer == source.id);
-        assert(std::ranges::none_of(model.actions, [](const Action &action) {
-            return action.type == "send" || action.type == "command";
-        }));
-        hostKey(ui, dispatcher, XKB_KEY_Escape);
-        frame();
-        assert(!dialog->active());
+        assert(!visible(*composer) && composer->value() == draft);
+        assert(!hasAction("send") && !hasAction("command"));
     };
     const auto rows = [] {
-        return std::vector<ChatSummaryMessage>{{"Peer", "\x03" "04first-eligible"},
+        return std::vector<ChatSummaryMessage>{{"Peer", "first-eligible"},
                                                {"Peer", "last-eligible", true}};
     };
 
@@ -14873,18 +14906,93 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
     assert(dialog->chatSummaryOpen() && visibleLabelContaining(*dialog, "Focus: telescope-calibration"));
     assert(visibleLabelContaining(*dialog, "Loading saved messages"));
     assert(!visibleNode<Input>(*dialog));
+    click(dispatcher, *buttonIn(*dialog, "Close"));
+    frame();
+    assert(!dialog->active() && ui.chatSummaryRunning());
     supplyHistory(source, rows());
-    verifyResult("Focused decision: calibrate.", "Focused decision: calibrate.");
+    waitFor([&] { return std::filesystem::exists(work / "prompted"); });
+    click(dispatcher, *summary);
+    frame();
+    assert(dialog->chatSummaryOpen() && visibleLabelContaining(*dialog, "2 messages"));
+    assert(!hasAction("chat-summary-history"));
+    hostKey(ui, dispatcher, XKB_KEY_Escape);
+    frame();
+    assert(!dialog->active() && ui.chatSummaryRunning());
+    std::ofstream(work / "release").close();
+    waitFor([&] { return hasAction("save-chat-summary"); });
+    constexpr auto focused = "## Telescope\n\n- Calibrate the mirror.";
+    applySaved(focused, false);
+    assert(model.activeBuffer == source.id && !dialog->active());
 
+    ui.execute("switch-buffer");
+    frame();
+    auto *picker = dynamic_cast<Input *>(dispatcher.focusedArea()->textInputClient());
+    assert(picker && picker->insertText("Chat Summaries"));
+    frame();
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    verifyResult("Telescope", "Telescope\n\n• Calibrate the mirror.", focused);
+
+    ui.execute("buffer:" + source.id);
+    frame();
     click(dispatcher, *summary);
     frame();
     assert(dialog->chatSummaryOpen() && !visibleLabelContaining(*dialog, "Focus:"));
     supplyHistory(source, rows());
-    verifyResult("Switch mounting\n\nAntti tried SolidCraft. Obsoleszenz stayed with FreeCAD."
-                 "\n\n• First & final note\n• <b>literal</b> reference",
-                 "## Switch mounting\n\n**Antti** tried `SolidCraft`. _Obsoleszenz_ stayed with "
-                 "FreeCAD.\n\n- First &amp; final note\n- <b>literal</b> "
-                 "[reference](https://example.test/)");
+    waitFor([&] { return hasAction("save-chat-summary"); });
+    constexpr auto general =
+        "## Switch mounting\n\n**Antti** tried `SolidCraft`. _Obsoleszenz_ stayed with FreeCAD."
+        "\n\n- First &amp; final note\n- <b>literal</b> [reference](https://example.test/)";
+    applySaved(general, true);
+    verifyResult("Switch mounting",
+                 "Switch mounting\n\nAntti tried SolidCraft. Obsoleszenz stayed with FreeCAD."
+                 "\n\n• First & final note\n• <b>literal</b> reference", general);
+    click(dispatcher, *buttonIn(ui.root(), "Older"));
+    frame();
+    verifyResult("Telescope", "Telescope\n\n• Calibrate the mirror.", focused);
+    click(dispatcher, *buttonIn(ui.root(), "Copy text"));
+    assert(clipboard.value == "Telescope\n\n• Calibrate the mirror.");
+    click(dispatcher, *buttonIn(ui.root(), "Newer"));
+    frame();
+    assert(visibleLabelContaining(ui.root(), "Switch mounting"));
+
+    ui.execute("buffer:" + source.id);
+    frame();
+    std::filesystem::remove(work / "prompted");
+    std::filesystem::remove(work / "release");
+    topic = openTopic();
+    assert(topic && topic->insertText("cancel-probe"));
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    supplyHistory(source, rows());
+    waitFor([&] { return std::filesystem::exists(work / "prompted"); });
+    click(dispatcher, *buttonIn(*dialog, "Cancel"));
+    frame();
+    assert(!dialog->active() && !ui.chatSummaryRunning());
+    std::ofstream(work / "release").close();
+    model.settings.chatSummary.messageCount = 500;
+    waitFor([&] {
+        if (!hasAction("chat-summary-history"))
+            ui.execute("buffer-command:" + source.id + "\nsummarize-topic:large-case");
+        return hasAction("chat-summary-history");
+    });
+    auto largeRows = rows();
+    largeRows.insert(largeRows.begin() + 1, 498, ChatSummaryMessage{"Peer", "A test contribution."});
+    supplyHistory(source, std::move(largeRows), "500");
+    frame();
+    assert(visibleLabelContaining(*dialog, "500 messages") || !dialog->active());
+    waitFor([&] { return hasAction("save-chat-summary"); });
+    std::string large = "## Long discussion\n\n";
+    for (int i = 0; i < 96; ++i)
+        large += "- **Antti** measured the bracket while _Obsoleszenz_ checked the tools.\n";
+    large += "- Long discussion ended.";
+    renderer.largestCaretRequest = 0;
+    applySaved(large, true);
+    assert(visibleLabelContaining(ui.root(), "Long discussion ended."));
+    assert(renderer.largestCaretRequest < 512);
+    click(dispatcher, *buttonIn(ui.root(), "Copy Markdown"));
+    assert(clipboard.value == large);
+    model.settings.chatSummary.messageCount = 2;
 
     ui.execute("buffer:" + empty.id);
     frame();
@@ -14897,6 +15005,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
     supplyHistory(empty, {});
     frame();
     assert(inputWithText(*dialog, "No eligible retained messages to summarize."));
+    std::filesystem::remove_all(work);
     dispatcher.setFocus(nullptr);
     dispatcher.setSceneRoot(nullptr);
     Input::setTextClipboard(previousClipboard);

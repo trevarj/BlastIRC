@@ -324,6 +324,7 @@ class Application {
     bool zncPlayback(const string &server) const;
     size_t loadLocalHistory(Buffer &, int limit, const string &before);
     void chatSummaryHistory(const Action &);
+    Buffer &chatSummariesBuffer();
     void requestHistory(Buffer &, const string &before, bool initial);
     vector<string> historyOrder(const string &server) const;
     void scheduleHistory();

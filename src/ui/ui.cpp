@@ -25,6 +25,7 @@
 #include "mode_line.hpp"
 #include "presentation.hpp"
 #include "sidebar.hpp"
+#include "summary_pane.hpp"
 #include "symbols.hpp"
 #include "transcript.hpp"
 #include "workspace.hpp"
@@ -301,6 +302,8 @@ std::string_view paletteBufferIcon(const Buffer &buffer) {
         return "server";
     if (buffer.id == BookmarksBufferId)
         return "bookmark";
+    if (buffer.kind == "summary")
+        return "robot";
     if (buffer.kind == "mentions")
         return "at";
     return "search";
@@ -973,13 +976,17 @@ struct Ui::Impl {
     Sidebar *sidebar = nullptr;
     People *people = nullptr;
     Dialogs *dialogs = nullptr;
-    struct PendingChatSummary {
-        std::uint64_t id;
-        ChatSummarySettings settings;
-        std::string topic;
+    struct ChatSummaryJob {
+        std::uint64_t id, resetRevision;
+        std::string buffer, conversation, topic;
+        std::optional<ChatSummarySettings> history;
+        std::optional<std::size_t> count;
+        std::unique_ptr<ChatSummaryRequest> agent;
+        bool cancelled = false;
     };
-    std::optional<PendingChatSummary> pendingChatSummary;
-    std::unique_ptr<ChatSummaryRequest> chatSummary;
+    std::optional<ChatSummaryJob> chatSummary;
+    std::string summaryReadySource;
+    std::uint64_t summaryResetSeen = 0;
     std::map<std::uint64_t, PaneView *> views;
     FurnaceSessions furnace;
     PaneView *activePaneView() const;
@@ -1386,8 +1393,13 @@ struct Ui::Impl {
             return jumpOpen;
         });
         createPalette();
-        dialogs =
-            static_cast<Dialogs *>(scene->addChild(std::make_unique<Dialogs>(model, callback)));
+        dialogs = static_cast<Dialogs *>(
+            scene->addChild(std::make_unique<Dialogs>(model, [this](std::string command) {
+                if (command == "cancel-chat-summary")
+                    cancelChatSummary();
+                else
+                    pending.push_back(std::move(command));
+            })));
         dialogs->setZIndex(1100);
         createUploadPanel();
         static constexpr std::array<std::uint32_t, 8> edges = {5, 1, 9, 8, 10, 2, 6, 4};
@@ -1502,6 +1514,8 @@ struct Ui::Impl {
     void finishPicker(std::string glyph = {}, bool restoreFocus = true);
     bool statusControlsAvailable() const;
     void summarizeChat(const Buffer &, std::string_view intent);
+    void openChatSummaries(bool newest = false);
+    void cancelChatSummary();
     void pollChatSummary();
     void run(std::string command, std::optional<InputArea::PointerData> pointer = {});
     void drainPending();
@@ -1677,6 +1691,7 @@ struct Ui::Impl::PaneView final : Node {
     BufferTitleLine *titleLine = nullptr;
     Box *titleDivider = nullptr;
     TranscriptView *transcript = nullptr;
+    SummaryPane *summaryPane = nullptr;
     HalfpipeDock *halfpipe = nullptr;
     BmxDock *bmx = nullptr;
     DoomDock *doom = nullptr;
@@ -2072,16 +2087,27 @@ struct Ui::Impl::PaneView final : Node {
         userScale = ui.scale;
         const auto found = ui.model.buffers.find(pane.buffer);
         const bool exists = found != ui.model.buffers.end();
-        const bool readOnly =
-            exists && (found->second.kind == "search" || found->second.kind == "mentions");
+        const bool summary = exists && found->second.kind == "summary";
+        const bool readOnly = summary || (exists && (found->second.kind == "search" ||
+                                                     found->second.kind == "mentions"));
         const auto *setup = onboardingProfile();
         const bool guide = setup || !exists;
         conversationSurface->setFill(themeSurfaceColor("surface_container_low"));
         conversationSurface->setRadius(themeCornerRadius());
         titleDivider->setFill(withAlpha(themeColor("outline_variant"), .25f * themeSurfaceAlpha()));
-        if (guide && transcript->visible())
+        if ((guide || summary) && transcript->visible())
             ui.retireSubtreePointerCapture(*transcript);
-        const bool gamePane = !guide && ui.workspace.focused == pane.id;
+        if (summary && !summaryPane)
+            summaryPane = static_cast<SummaryPane *>(addChild(std::make_unique<SummaryPane>()));
+        if (summaryPane) {
+            if (!summary && summaryPane->visible())
+                ui.retireSubtreePointerCapture(*summaryPane);
+            summaryPane->setVisible(summary && !guide);
+            summaryPane->setExcludeSubtreeFromTabOrder(!summary || guide);
+            if (summary && !guide)
+                summaryPane->sync(found->second, userScale);
+        }
+        const bool gamePane = !guide && !summary && ui.workspace.focused == pane.id;
         const bool gameInput = ui.windowActive && ui.statusControlsAvailable();
         bool dockOpen = false;
         withRide([&](auto &ride) {
@@ -2101,7 +2127,7 @@ struct Ui::Impl::PaneView final : Node {
         if (!gameInput)
             if (auto *game = transcript->gameSurface(); game && !game->actionGame())
                 game->pause();
-        transcript->setVisible(exists && !guide);
+        transcript->setVisible(exists && !guide && !summary);
         transcript->setReadEligible(!guide && !readOnly && ui.windowActive &&
                                     ui.conversationFocus == pane.id &&
                                     ui.workspace.focused == pane.id && selected && !ui.paletteOpen &&
@@ -2109,7 +2135,8 @@ struct Ui::Impl::PaneView final : Node {
         if (ui.paletteOpen || ui.jumpOpen || ui.pickerOpen() || ui.dialogs->active() ||
             ui.topicSource || ui.uploadStage != UploadStage::Closed || ui.media->modalActive())
             transcript->cancelAutoscroll();
-        transcript->sync();
+        if (!summary)
+            transcript->sync();
         syncGameChrome();
         composer->setVisible(exists && !readOnly && !guide);
         if (!guide && welcomeScroll->visible())
@@ -2143,6 +2170,13 @@ struct Ui::Impl::PaneView final : Node {
             *this, left, headerTop, innerWidth, std::max(0.f, height() - headerTop - 96 * s), s);
         const float top = headerTop + (dockHeight > 0 ? dockHeight + panelGap : 0);
         const float available = std::max(0.f, height() - top);
+        if (summaryPane && summaryPane->visible()) {
+            ui.editors.setComposerHeightLimit(pane.id, 0);
+            replyHost->setVisible(false);
+            place(*summaryPane, left, top, innerWidth, available);
+            Node::doLayout(renderer);
+            return;
+        }
         const bool composing = composer->visible();
         const auto activeBuffer = ui.model.buffers.find(pane.buffer);
         const float messageSize = activeBuffer == ui.model.buffers.end()
@@ -2573,6 +2607,10 @@ void Ui::Impl::remapBuffer(std::string_view oldId, std::string_view newId) {
     if (scene->popupContext())
         scene->popupContext()->closeSelectDropdown();
     editors.remapBuffer(oldId, newId, workspace.focused);
+    if (chatSummary && chatSummary->buffer == oldId)
+        chatSummary->buffer = newId;
+    if (summaryReadySource == oldId)
+        summaryReadySource = newId;
     for (const auto &[id, view] : views)
         view->transcript->remapBuffer(oldId, newId);
     std::uint64_t oldPane = 0, newPane = 0;
@@ -3939,7 +3977,8 @@ void Ui::Impl::rebuildMatches(bool keepSelection) {
                     continue;
             }
             auto label = std::string(name);
-            if (buffer.kind != "server" && (!universalPalette || !buffer.server.empty()))
+            if (buffer.kind != "server" && buffer.kind != "summary" &&
+                (!universalPalette || !buffer.server.empty()))
                 label += "  ·  " + std::string(caption);
             if (scope == PaletteScope::Buffers && !text.empty() &&
                 ui_logic::fuzzy(text, label) <= -100000 &&
@@ -4106,6 +4145,8 @@ void Ui::Impl::focus(std::uint64_t id, bool focusComposer) {
 void Ui::Impl::changeBuffer(std::string_view id) {
     if (!model.buffers.contains(std::string(id)))
         return;
+    if (id == ChatSummariesBufferId)
+        summaryReadySource.clear();
     if (auto *game = activeFurnace(); game && game->playing()) {
         if (!game->actionGame())
             game->pause();
@@ -4239,6 +4280,8 @@ void Ui::Impl::paneMenu(std::uint64_t id, Node &anchor, bool includeHiddenTools,
     navigation.children.push_back(menuLeaf(commands, "Mentions and reactions", "at", "global-mentions"));
     navigation.children.push_back(menuLeaf(commands, "Global history search…", "search", "global-search"));
     navigation.children.push_back(menuLeaf(commands, "Message bookmarks", "bookmark", "bookmarks"));
+    navigation.children.push_back(
+        menuLeaf(commands, "Chat summary history", "robot", "show-chat-summaries"));
     const auto nextNavigation = nextSidebarChoice(workspace.navigationMode, navigationRegularMode);
     navigation.children.push_back(
         menuLeaf(commands,
@@ -4251,6 +4294,11 @@ void Ui::Impl::paneMenu(std::uint64_t id, Node &anchor, bool includeHiddenTools,
                                                           : "eye-off",
                  "toggle-navigation"));
     entries.push_back(std::move(navigation));
+    if (source != model.buffers.end() && source->second.kind == "summary") {
+        entries.push_back(menuLeaf(commands, "Close buffer", "trash", prefix + "close-buffer"));
+        menu(anchor, std::move(entries), std::move(commands), std::move(pointer));
+        return;
+    }
     if (source != model.buffers.end() && source->second.kind == "mentions") {
         entries.push_back(menuLeaf(commands, "Filter activity…", "filter", "activity-filter"));
         menu(anchor, std::move(entries), std::move(commands), std::move(pointer));
@@ -4279,6 +4327,9 @@ void Ui::Impl::paneMenu(std::uint64_t id, Node &anchor, bool includeHiddenTools,
             if (configured) {
                 entries.push_back(menuLeaf(commands, "Summarize a topic…", "target",
                                            prefix + "choose-summary-topic"));
+                if (includeHiddenTools)
+                    entries.push_back(menuLeaf(commands, "Chat summary history", "history",
+                                               "show-chat-summaries"));
                 ContextMenuEntry count{};
                 count.label = "Summary message count";
                 count.children =
@@ -4548,6 +4599,8 @@ BufferChromeCallbacks Ui::Impl::chromeCallbacks() {
                 entries.push_back(menuLeaf(commands, "Summarize a topic…", "target",
                                            "buffer-command:" + pane->second.buffer +
                                                "\nchoose-summary-topic"));
+                entries.push_back(
+                    menuLeaf(commands, "Chat summary history", "history", "show-chat-summaries"));
                 menu(anchor, std::move(entries), std::move(commands), pointer);
             }};
 }
@@ -4613,6 +4666,22 @@ void Ui::Impl::summarizeChat(const Buffer &buffer, std::string_view intent) {
     if (!statusControlsAvailable() || model.activeBuffer != buffer.id ||
         (buffer.kind != "channel" && buffer.kind != "query"))
         return;
+    if (chatSummary) {
+        if (chatSummary->cancelled)
+            model.status = "Cancelling the previous chat summary…";
+        else if (chatSummary->buffer != buffer.id)
+            model.status = "A summary is already running for " + chatSummary->conversation + ".";
+        else {
+            dialogs->showChatSummary(chatSummary->conversation, chatSummary->topic);
+            if (chatSummary->count)
+                dialogs->setChatSummaryMessageCount(*chatSummary->count);
+        }
+        return;
+    }
+    if (intent == "summarize-chat" && summaryReadySource == buffer.id) {
+        openChatSummaries(true);
+        return;
+    }
     const auto &settings = model.settings.chatSummary;
     if (settings.command.empty()) {
         dialogs->openSetting("2/chat.summary/section");
@@ -4635,50 +4704,93 @@ void Ui::Impl::summarizeChat(const Buffer &buffer, std::string_view intent) {
     dialogs->showChatSummary(conversation, topic);
     if (!dialogs->chatSummaryOpen())
         return;
-    chatSummary.reset();
     const auto requestId = ++model.chatSummaryRequest;
-    pendingChatSummary.emplace(PendingChatSummary{requestId, settings, std::string(topic)});
+    chatSummary.emplace(ChatSummaryJob{.id = requestId,
+                                       .resetRevision = model.chatSummaryResetRevision,
+                                       .buffer = buffer.id,
+                                       .conversation = std::move(conversation),
+                                       .topic = std::string(topic),
+                                       .history = settings,
+                                       .count = {},
+                                       .agent = {}});
     model.actions.push_back({"chat-summary-history", buffer.id,
                              std::to_string(settings.messageCount), {}, requestId});
 }
 
-void Ui::Impl::pollChatSummary() {
-    if (!dialogs->chatSummaryOpen()) {
-        pendingChatSummary.reset();
+void Ui::Impl::openChatSummaries(bool newest) {
+    summaryReadySource.clear();
+    if (model.buffers.contains(ChatSummariesBufferId)) {
+        changeBuffer(ChatSummariesBufferId);
+        if (newest)
+            if (const auto *pane = activePaneView(); pane && pane->summaryPane)
+                pane->summaryPane->showNewest();
+    } else {
+        queue(model, "show-chat-summaries");
+    }
+}
+
+void Ui::Impl::cancelChatSummary() {
+    if (!chatSummary)
+        return;
+    if (chatSummary->agent) {
+        chatSummary->cancelled = true;
+        chatSummary->agent->cancel();
+    } else {
         chatSummary.reset();
     }
+}
+
+void Ui::Impl::pollChatSummary() {
+    const auto fail = [this](std::string error) {
+        if (dialogs->chatSummaryOpen())
+            dialogs->failChatSummary(std::move(error));
+        else
+            model.status = "Chat summary for " + chatSummary->conversation + ": " + error;
+        chatSummary.reset();
+    };
     if (auto history = std::exchange(model.chatSummaryHistory, std::nullopt);
-        history && pendingChatSummary && history->requestId == pendingChatSummary->id) {
-        auto request = std::move(*pendingChatSummary);
-        pendingChatSummary.reset();
+        history && chatSummary && chatSummary->history && history->requestId == chatSummary->id) {
         if (!history->error.empty()) {
-            dialogs->finishChatSummary(std::move(history->error), true);
+            fail(std::move(history->error));
             return;
         }
-        auto &messages = history->messages;
-        for (auto &row : messages)
-            if (std::ranges::any_of(row.text, [](unsigned char ch) { return ch < 32 || ch == 127; }))
-                row.text = parseIrcFormatting(row.text, {}, {}).text;
-        std::erase_if(messages, [](const auto &row) {
-            return row.text.find_first_not_of(" \t\r\n") == std::string::npos;
-        });
-        dialogs->setChatSummaryMessageCount(messages.size());
-        if (messages.empty()) {
-            dialogs->finishChatSummary("No eligible retained messages to summarize.", true);
+        if (history->messages.empty()) {
+            fail("No eligible retained messages to summarize.");
             return;
         }
-        auto &settings = request.settings;
-        chatSummary = std::make_unique<ChatSummaryRequest>(
-            std::move(settings.command), std::move(settings.model), std::move(messages),
-            std::move(settings.workDirectory), std::move(request.topic));
+        chatSummary->count = history->messages.size();
+        dialogs->setChatSummaryMessageCount(*chatSummary->count);
+        auto settings = std::move(*chatSummary->history);
+        chatSummary->history.reset();
+        chatSummary->agent = std::make_unique<ChatSummaryRequest>(
+            std::move(settings.command), std::move(settings.model), std::move(history->messages),
+            std::move(settings.workDirectory), chatSummary->topic);
     }
-    if (chatSummary) {
-        if (auto result = chatSummary->takeResult()) {
-            const bool failed = !result->error.empty();
-            dialogs->finishChatSummary(failed ? std::move(result->error) : std::move(result->text),
-                                       failed);
-            chatSummary.reset();
-        }
+    if (!chatSummary || !chatSummary->agent)
+        return;
+    auto result = chatSummary->agent->takeResult();
+    if (!result)
+        return;
+    if (chatSummary->cancelled) {
+        chatSummary.reset();
+        return;
+    }
+    if (!result->error.empty()) {
+        fail(std::move(result->error));
+        return;
+    }
+    const bool show = dialogs->chatSummaryOpen();
+    if (!show) {
+        summaryReadySource = chatSummary->buffer;
+        model.status = "Summary ready for " + chatSummary->conversation + ". Open Chat Summaries.";
+    }
+    model.actions.push_back({"save-chat-summary", std::move(chatSummary->buffer),
+                             std::move(result->text), std::move(chatSummary->conversation),
+                             chatSummary->resetRevision});
+    chatSummary.reset();
+    if (show) {
+        dialogs->dismiss();
+        openChatSummaries(true);
     }
 }
 
@@ -4847,6 +4959,11 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
         if (const auto pane = workspace.panes.find(workspace.focused);
             pane != workspace.panes.end())
             editors.execute("prefill-command:" + command, pane->second);
+        return;
+    }
+    if (command == "show-chat-summaries") {
+        if (statusControlsAvailable())
+            openChatSummaries();
         return;
     }
     if (command == "direct-transfers") {
@@ -5405,6 +5522,13 @@ void Ui::Impl::drainPending() {
     }
 }
 void Ui::Impl::observeLocalResets() {
+    if (std::exchange(summaryResetSeen, model.chatSummaryResetRevision) !=
+        model.chatSummaryResetRevision) {
+        cancelChatSummary();
+        summaryReadySource.clear();
+        if (dialogs->chatSummaryOpen())
+            dialogs->dismiss();
+    }
     if (std::exchange(preferencesResetRevision, model.preferencesResetRevision) !=
         model.preferencesResetRevision) {
         if (widthDrag)
@@ -6458,6 +6582,9 @@ void Ui::setWindowActive(bool active) {
         if (!active)
             view->transcript->setReadEligible(false);
     }
+}
+bool Ui::chatSummaryRunning() const {
+    return impl_->chatSummary && !impl_->chatSummary->cancelled;
 }
 void Ui::update(float width, float height, float nativeRenderScale) {
     width = std::max(1.f, width);

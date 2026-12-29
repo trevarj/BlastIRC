@@ -88,6 +88,7 @@
         tomlplusplus
         libsecret
         libxml2
+        md4c
         mpv-unwrapped
         hunspell
         icu

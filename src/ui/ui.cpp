@@ -3,6 +3,7 @@
 #include "../irc/protocol.hpp"
 #include "../key_bindings.hpp"
 #include "../model.hpp"
+#include "../platform/chat_summary.hpp"
 #include "../platform/clipboard.hpp"
 #include "../platform/file_picker.hpp"
 #include "../preview.hpp"
@@ -244,6 +245,26 @@ ContextMenuEntry menuRadio(std::vector<std::string> &commands, std::string label
     entry.radio = true;
     entry.toggleState = selected ? 1 : 0;
     return entry;
+}
+constexpr std::string_view summaryCountCommand = "chat-summary-count:";
+constexpr std::string_view summaryTopicCommand = "summarize-topic:";
+std::vector<ContextMenuEntry> summaryCountChoices(std::vector<std::string> &commands, int current,
+                                                  bool showHeading = false) {
+    std::vector<ContextMenuEntry> entries;
+    entries.reserve(8 + int(showHeading));
+    if (showHeading) {
+        ContextMenuEntry heading{};
+        heading.label = "Messages to summarize · " + std::to_string(current);
+        heading.header = true;
+        entries.push_back(std::move(heading));
+    }
+    for (const int count : {10, 25, 50, 100, 500, 1000, ChatSummarySettings::maxMessages})
+        entries.push_back(menuRadio(commands, std::to_string(count) + " messages", "",
+                                    std::string(summaryCountCommand) + std::to_string(count),
+                                    current == count));
+    entries.push_back(menuLeaf(commands, "Custom…", "settings",
+                               std::string(summaryCountCommand) + "custom"));
+    return entries;
 }
 enum class PaletteKind { Buffer, Setting, Command, History };
 enum class PaletteScope { All, Buffers, Channels, Dms, Settings, Commands, History };
@@ -952,6 +973,13 @@ struct Ui::Impl {
     Sidebar *sidebar = nullptr;
     People *people = nullptr;
     Dialogs *dialogs = nullptr;
+    struct PendingChatSummary {
+        std::uint64_t id;
+        ChatSummarySettings settings;
+        std::string topic;
+    };
+    std::optional<PendingChatSummary> pendingChatSummary;
+    std::unique_ptr<ChatSummaryRequest> chatSummary;
     std::map<std::uint64_t, PaneView *> views;
     FurnaceSessions furnace;
     PaneView *activePaneView() const;
@@ -1473,6 +1501,8 @@ struct Ui::Impl {
     void validateTextInsertion();
     void finishPicker(std::string glyph = {}, bool restoreFocus = true);
     bool statusControlsAvailable() const;
+    void summarizeChat(const Buffer &, std::string_view intent);
+    void pollChatSummary();
     void run(std::string command, std::optional<InputArea::PointerData> pointer = {});
     void drainPending();
     void focus(std::uint64_t id, bool focusComposer = true);
@@ -4242,6 +4272,19 @@ void Ui::Impl::paneMenu(std::uint64_t id, Node &anchor, bool includeHiddenTools,
                     "users", prefix + "toggle-people"));
         }
         if (buffer.kind == "channel" || buffer.kind == "query") {
+            const bool configured = !model.settings.chatSummary.command.empty();
+            entries.push_back(
+                menuLeaf(commands, configured ? "Summarize recent messages" : "Set up chat summaries…",
+                         "robot", prefix + "summarize-chat"));
+            if (configured) {
+                entries.push_back(menuLeaf(commands, "Summarize a topic…", "target",
+                                           prefix + "choose-summary-topic"));
+                ContextMenuEntry count{};
+                count.label = "Summary message count";
+                count.children =
+                    summaryCountChoices(commands, model.settings.chatSummary.messageCount);
+                entries.push_back(std::move(count));
+            }
             const auto &pins = model.settings.pinnedBuffers;
             const bool pinned = std::find(pins.begin(), pins.end(), source->first) != pins.end();
             entries.push_back(menuLeaf(commands, pinned ? "Unpin chat" : "Pin chat",
@@ -4493,7 +4536,20 @@ BufferChromeCallbacks Ui::Impl::chromeCallbacks() {
                     paneMenu(id, anchor, includeHiddenTools, std::move(pointer));
                 },
             .topic = [this](std::uint64_t id, Node &anchor,
-                            std::optional<InputArea::PointerData>) { showTopic(id, anchor); }};
+                            std::optional<InputArea::PointerData>) { showTopic(id, anchor); },
+            .summaryMenu = [this](std::uint64_t id, Node &anchor,
+                                  const InputArea::PointerData &pointer) {
+                const auto pane = workspace.panes.find(id);
+                if (pane == workspace.panes.end() || !statusControlsAvailable())
+                    return;
+                std::vector<std::string> commands;
+                auto entries =
+                    summaryCountChoices(commands, model.settings.chatSummary.messageCount, true);
+                entries.push_back(menuLeaf(commands, "Summarize a topic…", "target",
+                                           "buffer-command:" + pane->second.buffer +
+                                               "\nchoose-summary-topic"));
+                menu(anchor, std::move(entries), std::move(commands), pointer);
+            }};
 }
 
 void Ui::Impl::showTopic(std::uint64_t id, Node &anchor) {
@@ -4551,6 +4607,79 @@ void Ui::Impl::dismissTopic(bool restoreFocus) {
 bool Ui::Impl::statusControlsAvailable() const {
     return !paletteOpen && !jumpOpen && !pickerOpen() && !dialogs->active() && !topicSource &&
            uploadStage == UploadStage::Closed && !media->modalActive();
+}
+
+void Ui::Impl::summarizeChat(const Buffer &buffer, std::string_view intent) {
+    if (!statusControlsAvailable() || model.activeBuffer != buffer.id ||
+        (buffer.kind != "channel" && buffer.kind != "query"))
+        return;
+    const auto &settings = model.settings.chatSummary;
+    if (settings.command.empty()) {
+        dialogs->openSetting("2/chat.summary/section");
+        return;
+    }
+    auto conversation = buffer.target;
+    if (const auto network = serverDisplayName(model, buffer.server); !network.empty())
+        conversation.append(" · ").append(network);
+    if (intent == "choose-summary-topic") {
+        dialogs->showChatSummaryTopic(conversation, [this, bufferId = buffer.id](std::string topic) {
+            std::string command = "buffer-command:" + bufferId + '\n';
+            command.append(summaryTopicCommand).append(topic);
+            pending.push_back(std::move(command));
+        });
+        return;
+    }
+
+    const auto topic = intent.starts_with(summaryTopicCommand)
+                           ? intent.substr(summaryTopicCommand.size()) : std::string_view{};
+    dialogs->showChatSummary(conversation, topic);
+    if (!dialogs->chatSummaryOpen())
+        return;
+    chatSummary.reset();
+    const auto requestId = ++model.chatSummaryRequest;
+    pendingChatSummary.emplace(PendingChatSummary{requestId, settings, std::string(topic)});
+    model.actions.push_back({"chat-summary-history", buffer.id,
+                             std::to_string(settings.messageCount), {}, requestId});
+}
+
+void Ui::Impl::pollChatSummary() {
+    if (!dialogs->chatSummaryOpen()) {
+        pendingChatSummary.reset();
+        chatSummary.reset();
+    }
+    if (auto history = std::exchange(model.chatSummaryHistory, std::nullopt);
+        history && pendingChatSummary && history->requestId == pendingChatSummary->id) {
+        auto request = std::move(*pendingChatSummary);
+        pendingChatSummary.reset();
+        if (!history->error.empty()) {
+            dialogs->finishChatSummary(std::move(history->error), true);
+            return;
+        }
+        auto &messages = history->messages;
+        for (auto &row : messages)
+            if (std::ranges::any_of(row.text, [](unsigned char ch) { return ch < 32 || ch == 127; }))
+                row.text = parseIrcFormatting(row.text, {}, {}).text;
+        std::erase_if(messages, [](const auto &row) {
+            return row.text.find_first_not_of(" \t\r\n") == std::string::npos;
+        });
+        dialogs->setChatSummaryMessageCount(messages.size());
+        if (messages.empty()) {
+            dialogs->finishChatSummary("No eligible retained messages to summarize.", true);
+            return;
+        }
+        auto &settings = request.settings;
+        chatSummary = std::make_unique<ChatSummaryRequest>(
+            std::move(settings.command), std::move(settings.model), std::move(messages),
+            std::move(settings.workDirectory), std::move(request.topic));
+    }
+    if (chatSummary) {
+        if (auto result = chatSummary->takeResult()) {
+            const bool failed = !result->error.empty();
+            dialogs->finishChatSummary(failed ? std::move(result->error) : std::move(result->text),
+                                       failed);
+            chatSummary.reset();
+        }
+    }
 }
 
 void Ui::Impl::runFurnace(FurnaceGame game, std::string_view boundBuffer) {
@@ -4629,6 +4758,24 @@ void Ui::Impl::runRide(std::string_view game, std::string_view boundBuffer) {
 void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> pointer) {
     if (command.empty())
         return;
+    if (command.starts_with(summaryCountCommand)) {
+        if (!statusControlsAvailable())
+            return;
+        const auto value = std::string_view(command).substr(summaryCountCommand.size());
+        if (value == "custom") {
+            dialogs->openSetting("2/chat.summary/label:Messages to summarize");
+            return;
+        }
+        int count = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), count);
+        auto &current = model.settings.chatSummary.messageCount;
+        if (error == std::errc{} && end == value.data() + value.size() && count != current &&
+            count >= ChatSummarySettings::minMessages && count <= ChatSummarySettings::maxMessages) {
+            current = count;
+            queue(model, "save");
+        }
+        return;
+    }
     if (command.starts_with('/')) {
         const auto route = std::string_view(command).substr(1);
         const auto split = route.find('\n');
@@ -4836,9 +4983,15 @@ void Ui::Impl::run(std::string command, std::optional<InputArea::PointerData> po
         if (split == std::string::npos || split + 1 == command.size())
             return;
         const auto buffer = command.substr(prefix, split - prefix);
-        if (!model.buffers.contains(buffer))
+        const auto source = model.buffers.find(buffer);
+        if (source == model.buffers.end())
             return;
         const auto action = std::string_view(command).substr(split + 1);
+        if (!insertNick && (action == "summarize-chat" || action == "choose-summary-topic" ||
+                            action.starts_with(summaryTopicCommand))) {
+            summarizeChat(source->second, action);
+            return;
+        }
         if (!insertNick &&
             (action == "mention-older" || action == "mention-newer" || action == "mention-read")) {
             const auto view = views.find(workspace.focused);
@@ -6320,6 +6473,7 @@ void Ui::update(float width, float height, float nativeRenderScale) {
     (void)nativeRenderScale; // Output density is exclusively renderer-owned.
     impl_->observeLocalResets();
     impl_->pollUpload();
+    impl_->pollChatSummary();
     impl_->refresh(viewportResized ? Impl::ShellResize::Viewport : Impl::ShellResize::None);
 }
 void Ui::applyPendingResize() {

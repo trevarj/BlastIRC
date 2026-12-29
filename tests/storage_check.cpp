@@ -3382,6 +3382,47 @@ recent_insert_text = [
     assert(contents(file) == saved);
 }
 
+static void chatSummaryPreferences(const fs::path &config) {
+    Storage storage;
+    const auto file = config / "settings.toml";
+    std::ofstream(file) << "schema_version = 1\n";
+    Model loaded;
+    storage.load(loaded);
+    auto &summary = loaded.settings.chatSummary;
+    assert(summary.command.empty() && summary.model.empty() && summary.workDirectory.empty() &&
+           summary.messageCount == 2000);
+
+    const ChatSummarySettings configured{
+        "'/opt/Test Agent/omp' --mode acp --no-tools --no-session", "provider/model",
+        "/opt/Allowed Workspace", 48};
+    summary = configured;
+    storage.saveSettings(loaded.settings);
+    Model reopened;
+    storage.load(reopened);
+    assert(reopened.settings.chatSummary == configured);
+
+    summary.messageCount = 1500;
+    storage.saveSettings(loaded.settings);
+    storage.load(reopened);
+    assert(reopened.settings.chatSummary.messageCount == 1500);
+
+    summary.command.clear();
+    summary.messageCount = std::numeric_limits<int>::max();
+    storage.saveSettings(loaded.settings);
+    const auto persisted = toml::parse_file(file.string());
+    assert(persisted["chat_summary"]["message_count"].value<int>() ==
+           ChatSummarySettings::maxMessages);
+    storage.load(reopened);
+    const auto &disabled = reopened.settings.chatSummary;
+    assert(disabled.command.empty() && disabled.model == configured.model &&
+           disabled.messageCount == ChatSummarySettings::maxMessages);
+
+    std::ofstream(file) << "[chat_summary]\nmessage_count = -9223372036854775808\n";
+    storage.load(reopened);
+    assert(disabled.command.empty() && disabled.model.empty() && disabled.workDirectory.empty() &&
+           disabled.messageCount == ChatSummarySettings::minMessages);
+}
+
 int main(int argc, char **argv) {
     char temporary[] = "/tmp/blastirc-storage-XXXXXX";
     const char *directory = ::mkdtemp(temporary);
@@ -3406,6 +3447,11 @@ int main(int argc, char **argv) {
                 fs::remove_all(root);
                 return 0;
             }
+            if (check == "--chat-summary") {
+                chatSummaryPreferences(config);
+                fs::remove_all(root);
+                return 0;
+            }
             if (check == "--keyring" || check == "--fool-rules" || check == "--recent-insert-text") {
                 if (check == "--keyring")
                     keyringMigration(root / "credentials");
@@ -3418,6 +3464,7 @@ int main(int argc, char **argv) {
             }
         }
         recentInsertTextPersistence(config);
+        chatSummaryPreferences(config);
         fs::remove(config / "settings.toml");
         Model expected;
         {

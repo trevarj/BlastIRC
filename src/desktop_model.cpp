@@ -78,6 +78,7 @@ constexpr auto settingsFields = std::tuple{
     &Settings::directMessageLayout,
     &Settings::pinnedBuffers,
     &Settings::notifications,
+    &Settings::chatSummary,
 };
 static_assert(std::tuple_size_v<decltype(settingsFields)> <= desktopSettingsFieldCapacity);
 
@@ -711,6 +712,8 @@ void DesktopFrontend::apply(Model &model, DesktopUpdate &&update) {
         model.readAllResult = update.readAllResult;
         model.desktopActivityChanged = true;
     }
+    if (update.chatSummaryHistory)
+        model.chatSummaryHistory = std::move(update.chatSummaryHistory);
     if (whoisOpen_.revision > ack) {
         update.whoisProfile.open = model.whoisProfile.open;
         update.whoisProfile.loading = model.whoisProfile.loading;
@@ -870,6 +873,7 @@ DesktopUpdate DesktopProjection::publish(Model &model, uint64_t acknowledged) {
     update.cacheResetRevision = model.cacheResetRevision;
     update.settingsSaveResult = model.settingsSaveResult;
     update.readAllResult = model.readAllResult;
+    update.chatSummaryHistory = std::exchange(model.chatSummaryHistory, std::nullopt);
     update.whoisProfile = model.whoisProfile;
     const auto &tools = model.channelTools;
     const std::array toolsStamp{tools.revision, tools.sessionGeneration, uint64_t(tools.open)};

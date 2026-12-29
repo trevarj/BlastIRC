@@ -142,12 +142,12 @@ struct BufferTitleLine::Impl {
     static constexpr std::array<std::string_view, 3> mentionActions{"mention-older", "mention-read",
                                                                     "mention-newer"};
     std::array<ChromeButton *, 3> tools{};
-    ChromeButton *topic;
+    ChromeButton *topic, *summary;
     std::uint64_t pane = 0;
     float scale = 1;
     bool compact = false, active = false;
     SidebarMode navigationMode = SidebarMode::Expanded;
-    bool hasConversation = false, channel = false;
+    bool hasConversation = false, channel = false, canSummarize = false;
     bool hiddenTools = false;
     float measuredScale = 0, measuredRenderScale = 0;
     std::uint64_t measuredGeneration = 0;
@@ -255,6 +255,18 @@ struct BufferTitleLine::Impl {
                 callbacks.topic(pane, anchor, pointer);
             })));
         topic->hint("Channel topic");
+        summary = static_cast<ChromeButton *>(owner.addChild(std::make_unique<ChromeButton>(
+            "bot", [this](Node &anchor, std::optional<InputArea::PointerData> pointer) {
+                if (pointer && pointer->button == BTN_RIGHT)
+                    callbacks.summaryMenu(pane, anchor, *pointer);
+                else
+                    callbacks.command(pane, "summarize-chat");
+            })));
+        summary->setAcceptedButtons(InputArea::buttonMask({BTN_LEFT, BTN_RIGHT}));
+        summary->hint("Summarize recent messages\nRight-click for topic and message count");
+        summary->setFocusOnPointerPress(false);
+        summary->setVisible(false);
+        summary->setExcludeSubtreeFromTabOrder(true);
     }
     void sync(const PaneState &state, bool focused, float userScale, SidebarMode peopleEffective,
               SidebarMode navigationEffective) {
@@ -271,6 +283,7 @@ struct BufferTitleLine::Impl {
                 tools[i]->setTabFocusKey("buffer-tool:" + std::to_string(pane) + ":" +
                                          std::to_string(i));
             topic->setTabFocusKey("buffer-tool:" + std::to_string(pane) + ":topic");
+            summary->setTabFocusKey("buffer-tool:" + std::to_string(pane) + ":summary");
             for (size_t i = 0; i < mentionButtons.size(); ++i)
                 mentionButtons[i]->inputArea()->setTabFocusKey(
                     "transcript:" + std::to_string(pane) + ":" + std::string(mentionActions[i]));
@@ -310,6 +323,12 @@ struct BufferTitleLine::Impl {
         labelStyle(*historyStatus, 11 * scale, statusInk);
         const bool nextChannel = buffer && buffer->kind == "channel";
         const bool query = buffer && buffer->kind == "query";
+        const bool nextCanSummarize =
+            (nextChannel || query) && !model.settings.chatSummary.command.empty();
+        if (canSummarize != nextCanSummarize) {
+            canSummarize = nextCanSummarize;
+            owner.markLayoutDirty();
+        }
         const bool serverLog = buffer && buffer->kind == "server";
         const bool changedSource =
             changedPane || cachedBuffer != state.buffer || channel != nextChannel;
@@ -404,6 +423,8 @@ struct BufferTitleLine::Impl {
         for (std::size_t i = 0; i < tools.size(); ++i)
             tools[i]->sync(scale, backdrop, i == 0 && peopleEffective != SidebarMode::Hidden);
         topic->sync(scale, backdrop);
+        if (canSummarize)
+            summary->sync(scale, backdrop);
         const bool hintsChanged =
             bindings != model.settings.bindings || changedIdentity || !tools[0]->hasTooltip();
         if (hintsChanged) {
@@ -457,16 +478,20 @@ struct BufferTitleLine::Impl {
         const float padding = std::min((compact ? 8.f : 12.f) * scale, owner.width() / 4);
         const float available = std::max(0.f, owner.width() - 2 * padding);
         const auto controlsWidth = [&](int count) { return count * extent + (count - 1) * gap; };
-        const int fullCount = channel ? 4 : hasConversation ? 2 : 1;
+        const bool showSummary =
+            canSummarize && available - controlsWidth(2) - gap >= readableTitleWidth;
+        const int baseCount = 1 + int(showSummary);
+        const int fullCount = baseCount + (channel ? 3 : hasConversation ? 1 : 0);
         const bool showSearch =
             hasConversation && available - controlsWidth(fullCount) - gap >= readableTitleWidth;
+        const int searchCount = baseCount + int(showSearch);
         const bool showPeople =
-            channel && available - controlsWidth(2 + int(showSearch)) - gap >= minimumTitleWidth;
+            channel && available - controlsWidth(searchCount + 1) - gap >= minimumTitleWidth;
         const bool showTopic =
-            showPeople && available - controlsWidth(3 + int(showSearch)) - gap >= minimumTitleWidth;
+            showPeople && available - controlsWidth(searchCount + 2) - gap >= minimumTitleWidth;
         hiddenTools = hasConversation && !showSearch;
         const std::array<bool, 3> visible{showPeople, showSearch, true};
-        const int count = 1 + int(showPeople) + int(showTopic) + int(showSearch);
+        const int count = searchCount + int(showPeople) + int(showTopic);
         const float controlExtent = std::min(extent, available);
         const float reserved = count == 1 ? controlExtent : controlsWidth(count);
         // Reserve only header space. The transcript never changes size when mentions arrive.
@@ -588,6 +613,11 @@ struct BufferTitleLine::Impl {
         const bool moveTopicFocus = !showTopic && topic->focused();
         topic->setVisible(showTopic);
         topic->setExcludeSubtreeFromTabOrder(!showTopic);
+        if (!showSummary && summary->visible())
+            summary->dispatchCancel();
+        const bool moveSummaryFocus = !showSummary && summary->focused();
+        summary->setVisible(showSummary);
+        summary->setExcludeSubtreeFromTabOrder(!showSummary);
         for (std::size_t i = 0; i < tools.size(); ++i) {
             if (!visible[i] && tools[i]->visible())
                 tools[i]->dispatchCancel();
@@ -595,6 +625,10 @@ struct BufferTitleLine::Impl {
             tools[i]->setExcludeSubtreeFromTabOrder(!visible[i]);
             if (!visible[i])
                 continue;
+            if (i == tools.size() - 1 && showSummary) {
+                place(*summary, x, (chromeHeight - extent) / 2, extent, extent);
+                x += extent + gap;
+            }
             place(*tools[i], x, (chromeHeight - extent) / 2, controlExtent, extent);
             x += extent + gap;
             if (i == 0 && showTopic) {
@@ -602,7 +636,7 @@ struct BufferTitleLine::Impl {
                 x += extent + gap;
             }
         }
-        if ((moveToolFocus || moveTopicFocus || moveMentionFocus) && dispatcher)
+        if ((moveToolFocus || moveTopicFocus || moveSummaryFocus || moveMentionFocus) && dispatcher)
             dispatcher->setFocus(tools[2]);
     }
 };

@@ -1176,6 +1176,16 @@ void parseSettings(const toml::table &document, Settings &settings, bool &migrat
         exactField(*row, "show_tray_icon", settings.showTrayIcon);
         exactField(*row, "activity_previews", settings.activityPreviews);
     }
+    if (const auto *row = table(document, "chat_summary")) {
+        auto &summary = settings.chatSummary;
+        exactField(*row, "command", summary.command);
+        exactField(*row, "model", summary.model);
+        exactField(*row, "work_directory", summary.workDirectory);
+        int64_t count = summary.messageCount;
+        exactField(*row, "message_count", count);
+        summary.messageCount = static_cast<int>(std::clamp<int64_t>(
+            count, ChatSummarySettings::minMessages, ChatSummarySettings::maxMessages));
+    }
     if (const auto *row = table(document, "uploads")) {
         auto &uploads = settings.uploads;
         string provider(uploadProviderToken(uploads.provider));
@@ -1675,6 +1685,7 @@ toml::table settingsDocument(Settings &settings, PasswordWrites &passwords) {
                         "Upload password");
     if (!reference.empty())
         uploads.insert("password_ref", reference);
+    const auto &summary = settings.chatSummary;
     return toml::table{
         {"schema_version", 1},
         {"uploads", std::move(uploads)},
@@ -1684,6 +1695,13 @@ toml::table settingsDocument(Settings &settings, PasswordWrites &passwords) {
                                 {"check_releases", settings.checkReleases},
                                 {"show_tray_icon", settings.showTrayIcon},
                                 {"activity_previews", settings.activityPreviews}}},
+        {"chat_summary",
+         toml::table{{"command", summary.command},
+                     {"model", summary.model},
+                     {"work_directory", summary.workDirectory},
+                     {"message_count", std::clamp(summary.messageCount,
+                                                  ChatSummarySettings::minMessages,
+                                                  ChatSummarySettings::maxMessages)}}},
         {"friends", array(settings.friends)},
         {"fools",
          toml::table{{"rules", std::move(foolRules)}, {"buffers", std::move(bufferFools)}}},
@@ -3951,6 +3969,21 @@ vector<Message> Storage::historyAround(const string &buffer, const Message &anch
     while (query.step())
         rows.push_back(storedMessage(impl->db, query));
     return rows;
+}
+void Storage::visitChatSummaryRows(const string &buffer,
+                                   const std::function<bool(const ChatSummaryRow &)> &visit) {
+    // Use the history index in reverse, without opening reaction queries or materializing pages.
+    Statement query(
+        impl->db,
+        "SELECT sort_time,server_nanoseconds(time),tie_order,seq,COALESCE(id,'local:' || seq),"
+        "nick,text,own,action FROM messages WHERE buffer=? AND presence=0 AND deleted=0 "
+        "AND pending=0 AND local_echo<>1 AND nick<>'' AND text<>'' "
+        "ORDER BY sort_time DESC,server_nanoseconds(time) DESC,tie_order DESC,seq DESC");
+    query.bind(1, buffer);
+    while (query.step())
+        if (!visit({storedReadPosition(query), query.textView(4), query.textView(5),
+                    query.textView(6), query.integer(7) != 0, query.integer(8) != 0}))
+            break;
 }
 void Storage::visitRecentSpeakers(const string &buffer, int limit,
                                   const std::function<void(std::string_view, int64_t)> &visit) {

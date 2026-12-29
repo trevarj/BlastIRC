@@ -5251,6 +5251,10 @@ void Application::action(const Action &a) {
         clearLocalData(a);
         return;
     }
+    if (a.type == "chat-summary-history") {
+        chatSummaryHistory(a);
+        return;
+    }
     if (localResetInProgress_)
         return;
     if (a.type == "remember-insert-text") {

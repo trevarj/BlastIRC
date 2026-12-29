@@ -854,7 +854,7 @@ void settingsTreeControls() {
         {"keyboard.messaging", "keyboard.cursor", "keyboard.editing", "keyboard.navigation",
          "keyboard.other", "keyboard.formatting", "keyboard.irc"},
         {"chat.uploads", "chat.typing", "chat.people", "chat.colors", "chat.history",
-         "chat.notifications"},
+         "chat.summary", "chat.notifications"},
         {"effects.general", "effects.sending", "effects.receiving", "effects.physics"},
         {"sounds.playback", "sounds.cues"},
         {"networks.saved", "networks.notifications", "networks.endpoint", "networks.proxy",

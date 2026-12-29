@@ -7,6 +7,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace blast {
@@ -866,6 +867,85 @@ size_t Application::loadLocalHistory(Buffer &b, int limit, const string &before)
         report(e.what(), b.server);
         return 0;
     }
+}
+
+void Application::chatSummaryHistory(const Action &action) {
+    auto &result = model.chatSummaryHistory.emplace();
+    result.requestId = action.requestId;
+    if (localResetInProgress_) {
+        result.error = "Local history is being cleared. Try summarizing again afterward.";
+        return;
+    }
+    const auto buffer = model.buffers.find(action.buffer);
+    if (buffer == model.buffers.end() ||
+        (buffer->second.kind != "channel" && buffer->second.kind != "query") ||
+        buffer->second.server.empty() || buffer->second.target.empty() ||
+        buffer->second.target == "*server*") {
+        result.error = "Open the conversation before trying to summarize it again.";
+        return;
+    }
+    const auto &source = buffer->second;
+    int requested = 0;
+    const auto *end = action.text.data() + action.text.size();
+    const auto parsed = std::from_chars(action.text.data(), end, requested);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+        result.error = "Invalid chat summary message count.";
+        return;
+    }
+    const auto limit = static_cast<size_t>(std::clamp(requested, ChatSummarySettings::minMessages,
+                                                      ChatSummarySettings::maxMessages));
+    const auto eligibleBody = [&](std::string_view nick, std::string_view body, bool own) {
+        return !nick.empty() && body.find_first_not_of(" \n") != body.npos &&
+               sourceBodyVisible(model, source, nick, own);
+    };
+
+    std::unordered_set<int64_t> liveSequences;
+    std::unordered_set<std::string_view> liveIds;
+    vector<MessageReadPosition> live;
+    live.reserve(std::min(source.messages.size(), limit));
+    for (auto i = source.messages.size(); i > 0; --i) {
+        const auto &row = source.messages[i - 1];
+        // An authoritative redaction or pending update must also shadow its saved version.
+        const bool uniqueSequence =
+            row.storageSequence <= 0 || liveSequences.insert(row.storageSequence).second;
+        const bool uniqueId = row.id.empty() || liveIds.insert(row.id).second;
+        if (uniqueSequence && uniqueId && !row.deleted && !row.pending && !row.presence &&
+            (row.sendStatus == SendStatus::None || row.sendStatus == SendStatus::Sent ||
+             row.sendStatus == SendStatus::Confirmed) &&
+            eligibleBody(row.nick, row.text, row.own))
+            live.emplace_back(messageReadKey(row), i - 1);
+    }
+    const auto liveCount = std::min(live.size(), limit);
+    std::ranges::partial_sort(live, live.begin() + liveCount, std::ranges::greater{});
+    size_t nextLive = 0;
+    auto &selected = result.messages;
+    selected.reserve(liveCount);
+    const auto takeLive = [&] {
+        const auto &row = source.messages[live[nextLive++].second];
+        selected.push_back({row.nick, row.text, row.action});
+    };
+
+    try {
+        if (savingAllowed_)
+            storage_.visitChatSummaryRows(source.id, [&](const Storage::ChatSummaryRow &row) {
+                while (nextLive < liveCount && selected.size() < limit &&
+                       live[nextLive].first > row.position)
+                    takeLive();
+                if (selected.size() == limit)
+                    return false;
+                if (!liveSequences.contains(std::get<3>(row.position)) &&
+                    !liveIds.contains(row.id) && eligibleBody(row.nick, row.text, row.own))
+                    selected.push_back({string(row.nick), string(row.text), row.action});
+                return selected.size() < limit;
+            });
+    } catch (const std::exception &) {
+        selected.clear();
+        result.error = "Could not read saved chat history. Check local storage access and try again.";
+        return;
+    }
+    while (nextLive < liveCount && selected.size() < limit)
+        takeLive();
+    std::ranges::reverse(selected);
 }
 
 void Application::preloadScrollback() {

@@ -3,6 +3,7 @@
 #include <render/scene/input_area.h>
 #include <render/scene/node.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -27,6 +28,12 @@ class Dialogs final : public Node {
     };
     std::vector<SettingMatch> matchSettings(std::span<const std::string_view> terms);
     void openSetting(std::string_view id);
+    void showChatSummaryTopic(std::string_view conversation,
+                              std::function<void(std::string)> submit);
+    void showChatSummary(std::string_view conversation, std::string_view topic);
+    void setChatSummaryMessageCount(std::size_t count);
+    void finishChatSummary(std::string text, bool error);
+    bool chatSummaryOpen() const;
     static std::string_view certificateReviewNetwork(const Model &, std::string_view name);
     static bool moderationAllowed(const Model &, std::string_view buffer, std::string_view nick);
     void moderate(std::string_view buffer, std::string_view nick, std::string_view operation);

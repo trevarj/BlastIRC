@@ -1,4 +1,5 @@
 #pragma once
+#include "chat_summary_data.hpp"
 #include "irc/protocol.hpp"
 #include "sidebar_settings.hpp"
 #include "upload.hpp"
@@ -197,9 +198,16 @@ inline bool validInsertTextId(std::string_view id) {
                return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
            });
 }
+struct ChatSummarySettings {
+    static constexpr int minMessages = 1, maxMessages = 2000;
+    string command, model, workDirectory;
+    int messageCount = maxMessages;
+    bool operator==(const ChatSummarySettings &) const = default;
+};
 struct Settings {
     UploadConfig uploads;
     NotificationSettings notifications;
+    ChatSummarySettings chatSummary;
     FxLevel fx = FxLevel::Subtle;
     SendMotion sendMotion = SendMotion::Flight;
     SendReveal sendReveal = SendReveal::None;
@@ -710,6 +718,8 @@ struct Model {
     uint64_t settingsSaveRequest = 0;
     SettingsSaveResult settingsSaveResult;
     ReadAllResult readAllResult;
+    uint64_t chatSummaryRequest = 0; // Frontend request sequence.
+    std::optional<ChatSummaryHistory> chatSummaryHistory;
     WhoisProfile whoisProfile;
     ChannelToolsState channelTools;
     ChannelDirectoryState channelDirectory;

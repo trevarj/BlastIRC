@@ -42,6 +42,7 @@ mpv_dep = dependency('mpv')
 hunspell_dep = dependency('hunspell')
 icu_dep = dependency('icu-uc')
 pango_dep = dependency('pango')
+md4c_dep = dependency('md4c', version: '>=0.5.3')
 sqlite_dep = dependency('sqlite3')
 toml_dep = dependency('tomlplusplus')
 fontconfig_dep = dependency('fontconfig')
@@ -133,18 +134,20 @@ word_completion_dep = declare_dependency(
 )
 
 app_deps = [irc_dep, avatar_dep, preview_dep, picker_dep, spell_dep, word_completion_dep, noctalia_ui_codecs_dep,
-  mpv_dep, sdl_dep, sdl_mixer_dep, fontconfig_dep, icu_dep] + storage_deps
+  mpv_dep, sdl_dep, sdl_mixer_dep, fontconfig_dep, icu_dep, json_dep, md4c_dep] + storage_deps
 application_sources = files('src/application.cpp', 'src/application_history.cpp', 'src/application_dcc.cpp')
 app_core_sources = application_sources + files(
   'src/desktop_core.cpp',
   'src/desktop_model.cpp',
   'src/storage.cpp',
+  'src/platform/chat_summary.cpp',
   'src/platform/clipboard.cpp',
   'src/ui/ui.cpp',
   'src/ui/mode_line.cpp',
   'src/ui/buffer_chrome.cpp',
   'src/ui/sidebar.cpp',
   'src/ui/dialogs.cpp',
+  'src/ui/summary_markdown.cpp',
   'src/ui/workspace.cpp',
   'src/ui/editor.cpp',
   'src/ui/command_completion.cpp',
@@ -242,6 +245,12 @@ if get_option('tests')
     dependencies: [irc_dep, gio_dep, curl_dep, json_dep],
     cpp_args: check_args + app_cpp_args)
   test('desktop_services', desktop_services_check, timeout: 8)
+  chat_summary_check = executable('blastirc-chat-summary-check',
+    'tests/chat_summary_check.cpp', 'src/platform/chat_summary.cpp',
+    include_directories: src_inc,
+    dependencies: [gio_dep, json_dep, threads_dep],
+    cpp_args: check_args + app_cpp_args)
+  test('chat_summary', chat_summary_check, timeout: 10)
   check_driver_options = get_option('optimization') in ['2', '3'] ? ['optimization=1'] : []
   protocol_check = executable('blastirc-protocol-check', 'src/irc/core_check.cpp',
     dependencies: irc_dep, cpp_args: check_args)
@@ -403,6 +412,8 @@ if get_option('tests')
   test('native_sidebar_check', native_ui_check, args: ['sidebar'])
   test('native_channel_tools', native_ui_check, args: ['channels'])
   test('native_dcc_check', native_ui_check, args: ['dcc-ui'])
+  test('native_chat_summary_check', native_ui_check, args: ['chat-summary-ui'])
+  test('chat_summary_history', native_ui_check, args: ['chat-summary-history'])
   test('native_media_preview_check', native_ui_check, args: ['media-preview'],
     env: ['ALSOFT_DRIVERS=null'])
 
@@ -415,6 +426,7 @@ if get_option('tests')
   test('storage_history_anchor', storage_check, args: ['--history-anchor'])
   test('storage_outbox', storage_check, args: ['--outbox'])
   test('fool_storage', storage_check, args: ['--fool-rules'])
+  test('chat_summary_storage', storage_check, args: ['--chat-summary'])
   test('credentials', python_test, args: keyring_fixture + [storage_check, '--keyring'])
 
   fx_check = executable('blastirc-fx-check', 'tests/fx_check.cpp', cpp_args: check_args)

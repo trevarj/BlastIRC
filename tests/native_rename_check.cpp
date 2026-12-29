@@ -1,4 +1,5 @@
 #include "../src/application.hpp"
+#include "../src/desktop_model.hpp"
 #include "../src/theme/theme.hpp"
 #include "../src/ui/transcript.hpp"
 #include "../src/ui/ui.hpp"
@@ -341,6 +342,127 @@ struct ApplicationRegression {
                 assert(buffer && app.insert(*buffer, std::move(message), false));
             });
     }
+    static void chatSummaryHistory() {
+        Application app;
+        prepare(app);
+        app.storage_.prune(app.model.settings);
+        auto &source = app.buffer("test", "#history", "channel");
+        const auto &other = app.buffer("test", "#other", "channel");
+        app.model.activeBuffer = other.id;
+        setFoolRule(app.model, {"Hidden", "test", FoolDisplay::Hidden});
+        setFoolRule(app.model, {"Dimmed", "test", FoolDisplay::Dimmed});
+        source.readMarker = "backlog-2003";
+        source.unread = 4;
+        source.draft = "unsent draft";
+
+        constexpr int64_t base = 1'600'000'000;
+        const auto message = [&](string id, string time, string nick = "Visitor") {
+            Message row;
+            row.id = row.text = std::move(id);
+            row.nick = std::move(nick);
+            row.time = std::move(time);
+            row.timestamp = irc::parseTimestampParts(row.time)->seconds;
+            return row;
+        };
+        {
+            auto batch = app.storage_.historyWrite();
+            const auto save = [&](const Message &row) {
+                app.storage_.append(source.id, row, "", 0, false, &source);
+            };
+            for (int i = 0; i < 2005; ++i) {
+                Message row;
+                row.id = row.text = "backlog-" + std::to_string(i);
+                row.nick = "Visitor";
+                row.timestamp = base + i;
+                save(row);
+            }
+            // Insertion order differs from both fractional time and playback tie order.
+            save(message("fraction-late", "2020-09-13T13:16:40.700Z"));
+            save(message("tie-a", "2020-09-13T13:16:40.100Z"));
+            save(message("tie-b", "2020-09-13T13:16:40.100Z", "Dimmed"));
+            batch.reconcileOrder(source.id, {"tie-b", "tie-a"}, false);
+            auto sent = message("sent-without-echo", "2020-09-13T13:16:40.800Z", "Me");
+            sent.own = true;
+            sent.sendStatus = SendStatus::Sent;
+            save(sent);
+            auto excluded = message("live-redaction", "2020-09-13T13:16:41Z");
+            save(excluded);
+            excluded = message("hidden-body", "2020-09-13T13:16:41Z", "Hidden");
+            save(excluded);
+            excluded = message("no-nick", "2020-09-13T13:16:41Z", "");
+            save(excluded);
+            excluded = message("no-body", "2020-09-13T13:16:41Z");
+            excluded.text.clear();
+            save(excluded);
+            excluded = message("presence", "2020-09-13T13:16:41Z");
+            excluded.presence = true;
+            save(excluded);
+            excluded = message("durable-redaction", "2020-09-13T13:16:41Z");
+            excluded.deleted = true;
+            save(excluded);
+            excluded = message("provisional", "2020-09-13T13:16:41Z", "Me");
+            excluded.own = true;
+            excluded.sendStatus = SendStatus::Unknown;
+            save(excluded);
+            app.storage_.append(other.id, message("other-buffer", "2020-09-13T13:16:42Z"),
+                                "", 0, false, &other);
+            batch.commit();
+        }
+
+        auto edited = app.storage_.message(source.id, "tie-a").value();
+        edited.storageSequence = 0; // ID alone identifies the saved overlap.
+        edited.text = "live edit";
+        auto redacted = app.storage_.message(source.id, "live-redaction").value();
+        redacted.id = "different-live-id"; // Sequence alone identifies the saved overlap.
+        redacted.deleted = true;
+        auto live = message("latest-live", "2020-09-13T13:16:40.900Z");
+        live.text = "\002latest action";
+        live.action = true;
+        source.messages = {live, std::move(edited), std::move(redacted)};
+        for (auto status : {SendStatus::Queued, SendStatus::Waiting, SendStatus::Failed,
+                            SendStatus::Unknown}) {
+            auto ghost = message("live-ghost-" + std::to_string(static_cast<int>(status)),
+                                 "2020-09-13T13:16:43Z", "Me");
+            ghost.own = true;
+            ghost.sendStatus = status;
+            source.messages.push_back(std::move(ghost));
+        }
+        const auto transcript = source.messages;
+        uint64_t requestId = 0;
+        const auto request = [&](const char *limit) -> const ChatSummaryHistory & {
+            app.action({.type = "chat-summary-history", .buffer = source.id, .text = limit,
+                        .extra = {}, .requestId = ++requestId});
+            const auto &result = app.model.chatSummaryHistory.value();
+            assert(result.requestId == requestId && result.error.empty());
+            return result;
+        };
+
+        const auto &recent = request("6").messages;
+        assert(recent.size() == 6);
+        assert(recent[0].text == "backlog-2004" && recent[1].text == "tie-b" &&
+               recent[2].text == "live edit" && recent[3].text == "fraction-late" &&
+               recent[4].text == "sent-without-echo" && recent[5].text == live.text &&
+               recent[5].action);
+
+        const auto &capped = request("2500").messages;
+        assert(capped.size() == 2000 && capped.front().text == "backlog-10" &&
+               capped.back().text == live.text);
+        DesktopProjection projection;
+        DesktopFrontend frontend;
+        Model desktop;
+        frontend.apply(desktop, projection.publish(app.model, 0));
+        frontend.apply(desktop, projection.publish(app.model, 0));
+        assert(!app.model.chatSummaryHistory && desktop.chatSummaryHistory &&
+               desktop.chatSummaryHistory->messages.front().text == "backlog-10");
+        assert(source.messages == transcript && source.readMarker == "backlog-2003" &&
+               source.unread == 4 && source.draft == "unsent draft" && !source.loading &&
+               app.model.activeBuffer == other.id);
+
+        app.savingAllowed_ = false;
+        const auto &loadedOnly = request("2000").messages;
+        assert(loadedOnly.size() == 2 && loadedOnly.front().text == "live edit" &&
+               loadedOnly.back().text == live.text);
+    }
     static void runDeferredCoreCb() {
         Application app;
         prepare(app);
@@ -374,6 +496,7 @@ void runFindAnythingCheck();
 void runSettingsCheck();
 void runTranscriptCheck();
 void runUiIntegrationCheck();
+void runChatSummaryUiCheck();
 void runFurnaceUiCheck();
 void runHalfpipeUiCheck();
 void runBmxUiCheck();
@@ -410,6 +533,10 @@ int main(int argc, char **argv) {
         runSettingsCheck();
     else if (check == "transcript")
         runTranscriptCheck();
+    else if (check == "chat-summary-ui")
+        runChatSummaryUiCheck();
+    else if (check == "chat-summary-history")
+        blast::ApplicationRegression::chatSummaryHistory();
     else if (check == "furnace")
         runFurnaceUiCheck();
     else if (check == "halfpipe")

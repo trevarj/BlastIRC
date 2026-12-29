@@ -25,6 +25,7 @@ struct BufferChromeCallbacks {
                        std::optional<InputArea::PointerData>)>
         paneMenu;
     std::function<void(std::uint64_t, Node &, std::optional<InputArea::PointerData>)> topic;
+    std::function<void(std::uint64_t, Node &, const InputArea::PointerData &)> summaryMenu;
 };
 
 struct MentionNavigation {

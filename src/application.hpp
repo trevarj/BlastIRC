@@ -323,6 +323,7 @@ class Application {
     bool historyUsesMsgid(const string &server, const string &id) const;
     bool zncPlayback(const string &server) const;
     size_t loadLocalHistory(Buffer &, int limit, const string &before);
+    void chatSummaryHistory(const Action &);
     void requestHistory(Buffer &, const string &before, bool initial);
     vector<string> historyOrder(const string &server) const;
     void scheduleHistory();

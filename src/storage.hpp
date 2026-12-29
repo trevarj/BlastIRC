@@ -113,6 +113,15 @@ class Storage {
     vector<Message> history(const string &buffer, int limit = 200, const string &before = "",
                             const HistoryAnchor *retained = nullptr);
     vector<Message> historyAround(const string &buffer, const Message &anchor);
+    struct ChatSummaryRow {
+        MessageReadKey position;
+        std::string_view id, nick, text;
+        bool own, action;
+    };
+    // Visit content newest-first in durable order; stop when the callback returns false.
+    // Views are valid only during the callback.
+    void visitChatSummaryRows(const string &buffer,
+                              const std::function<bool(const ChatSummaryRow &)> &visit);
     // Visit eligible SMART speakers from the positive history window.
     // Each nick view is valid only during the callback.
     void visitRecentSpeakers(const string &buffer, int limit,

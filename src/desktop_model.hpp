@@ -89,6 +89,7 @@ struct DesktopUpdate {
     uint64_t draftResetRevision = 0, preferencesResetRevision = 0, cacheResetRevision = 0;
     SettingsSaveResult settingsSaveResult;
     ReadAllResult readAllResult;
+    std::optional<ChatSummaryHistory> chatSummaryHistory;
     WhoisProfile whoisProfile;
     std::optional<ChannelToolsState> channelTools;
     ChannelDirectoryState channelDirectory;

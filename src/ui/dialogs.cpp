@@ -4,6 +4,7 @@
 #include "../irc/protocol.hpp"
 #include "../key_bindings.hpp"
 #include "../model.hpp"
+#include "../platform/chat_summary.hpp"
 #include "../platform/file_picker.hpp"
 #include "../spellcheck.hpp"
 #include "../platform/desktop_services.hpp"
@@ -12,12 +13,14 @@
 #include "channel_avatar.hpp"
 #include "foundry_avatar.hpp"
 #include "logic.hpp"
+#include "summary_markdown.hpp"
 #include "transcript.hpp"
 #include "ui.hpp"
 
 #include <core/input/key_modifiers.h>
 #include <core/input/keybind_matcher.h>
 #include <core/log.h>
+#include <core/text_clipboard.h>
 #include <fontconfig/fontconfig.h>
 #include <gio/gio.h>
 #include <glib.h>
@@ -33,6 +36,7 @@
 #include <ui/controls/select.h>
 #include <ui/controls/select_popup_context.h>
 #include <ui/controls/slider.h>
+#include <ui/controls/spinner.h>
 #include <ui/controls/toggle.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
@@ -45,6 +49,7 @@
 #include <ctime>
 #include <initializer_list>
 #include <iterator>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -123,6 +128,7 @@ std::string_view settingsAliases(std::string_view name) {
         {"Join, quit & nickname changes", "presence rows leave part events"},
         {"Smooth blink fade (ms)", "cursor blink speed"},
         {"Typing sounds", "composer keyboard tap keypress audio space backspace delete"},
+        {"Chat summaries", "summary summarize ai acp omp"},
         {"Retention days (1–3650)", "scrollback keep messages"},
         {"Reset BlastIRC…", "factory reset erase all data"},
     };
@@ -433,6 +439,22 @@ struct Dialogs::Impl {
     bool indexingSettings = false, searchingSettings = false;
     std::string currentSection;
     std::string statusSnapshot;
+    enum class ChatSummaryStage { Loading, Ready, Failed };
+    ChatSummaryStage chatSummaryStage = ChatSummaryStage::Loading;
+    bool chatSummaryFocused = false;
+    Label *chatSummaryStatus = nullptr, *chatSummaryCount = nullptr, *chatSummaryCopied = nullptr;
+    Flex *chatSummaryProgress = nullptr, *chatSummaryFooter = nullptr;
+    Spinner *chatSummarySpinner = nullptr;
+    Button *chatSummaryClose = nullptr, *chatSummaryCopy = nullptr, *chatSummarySelect = nullptr;
+    Input *chatSummaryResult = nullptr, *chatSummaryTopicField = nullptr;
+    std::string chatSummaryMarkdown;
+    std::function<void(std::string)> chatSummaryTopicSubmit;
+    std::unique_ptr<ChatSummaryRequest> chatAgentTest;
+    Button *chatAgentTestButton = nullptr;
+    Label *chatAgentTestStatus = nullptr;
+    Input *chatAgentModelInput = nullptr;
+    Select *chatAgentModelPicker = nullptr;
+    std::vector<ChatSummaryModel> chatAgentModels;
     std::string currentSectionId, selectedSection;
     struct SettingsSection {
         std::string id, title;
@@ -785,9 +807,10 @@ struct Dialogs::Impl {
                 control->setControlHeight(std::max(32.f, Style::controlHeight * zoom));
                 control->setHorizontalPadding(Style::spaceMd * zoom);
                 control->setFrameRadius(corners);
-                if (metric.kind == MetricKind::ProfileInput)
-                    control->setSize(control->width(),
-                                     (mode == "status-details" ? 200.f : 72.f) * zoom);
+                if (metric.kind == MetricKind::ProfileInput) {
+                    const float height = mode == "status-details" ? 200.f : 72.f;
+                    control->setSize(control->width(), height * zoom);
+                }
                 break;
             }
             case MetricKind::Toggle:
@@ -1246,7 +1269,8 @@ struct Dialogs::Impl {
                 std::function<void(const std::string &)> changed, bool password = false,
                 std::string_view id = {}) {
         auto group = column(4);
-        label(*group, name)->setColor(colorSpecFromRole(ColorRole::OnSurface));
+        if (!name.empty())
+            label(*group, name)->setColor(colorSpecFromRole(ColorRole::OnSurface));
         auto result = std::make_unique<Input>();
         auto *ptr = result.get();
         if (!catalogOnly)
@@ -1272,7 +1296,8 @@ struct Dialogs::Impl {
                 scroll->requestScrollIntoView(unit);
         });
         track(ptr, MetricKind::Input);
-        indexSetting(name, ptr, &parent, id);
+        if (!name.empty())
+            indexSetting(name, ptr, &parent, id);
         group->addChild(std::move(result));
         parent.addChild(std::move(group));
         return ptr;
@@ -1691,6 +1716,12 @@ struct Dialogs::Impl {
     }
 
     void beginPanel(std::string name, std::string_view title, bool tabs) {
+        chatAgentTest.reset();
+        chatAgentTestButton = nullptr;
+        chatAgentTestStatus = nullptr;
+        chatAgentModels.clear();
+        stopChatSummaryProgress();
+        chatSummaryTopicSubmit = {};
         if (mode == "dcc") {
             dccPicker.cancel();
             dccPicking = false;
@@ -1770,7 +1801,9 @@ struct Dialogs::Impl {
         auto *header = row(*chrome, false);
         auto *heading = label(*header, title, true);
         heading->setFlexGrow(tabs ? 0.f : 1.f);
-        if (!tabs)
+        if (mode == "chat-summary")
+            chatSummaryClose = button(*header, "Cancel", [this] { dismiss(); }, ButtonVariant::Ghost);
+        else if (!tabs && mode != "chat-summary-topic")
             button(*header, "Close", [this] { dismiss(); }, ButtonVariant::Ghost);
         if (tabs) {
             settingsSearch = text(*chrome, "Search settings", {},
@@ -1954,6 +1987,32 @@ struct Dialogs::Impl {
             button(*footer, renamingCategory ? "Rename" : "Create",
                    [this] { submitSidebarCategory(); }, ButtonVariant::Primary);
             button(*footer, "Cancel", [this] { dismiss(); });
+        } else if (mode == "chat-summary-topic") {
+            button(*footer, "Cancel", [this] { dismiss(); });
+            button(*footer, "Summarize", [this] { submitChatSummaryTopic(); },
+                   ButtonVariant::Primary);
+        } else if (mode == "chat-summary") {
+            chatSummaryFooter = footer;
+            footer->setJustify(FlexJustify::End);
+            setSummaryVisible(*footer, false);
+            chatSummaryCopied = label(*footer, "");
+            chatSummaryCopied->setFlexGrow(1.f);
+            chatSummarySelect = button(*footer, "Select all", [this] {
+                if (dispatcher)
+                    dispatcher->setFocus(chatSummaryResult->inputArea());
+                chatSummaryResult->selectAll();
+            });
+            chatSummaryCopy = button(
+                *footer, "Copy Markdown",
+                [this] {
+                    if (auto *clipboard = Input::textClipboard()) {
+                        clipboard->setClipboardText(chatSummaryStage == ChatSummaryStage::Failed
+                                                        ? chatSummaryResult->value()
+                                                        : chatSummaryMarkdown);
+                        chatSummaryCopied->setText("Copied");
+                    }
+                },
+                ButtonVariant::Primary);
         } else if (mode == "search") {
             button(*footer, "Find", [this] { search(); }, ButtonVariant::Primary);
             button(*footer, "Cancel", [this] { dismiss(); });
@@ -1991,7 +2050,7 @@ struct Dialogs::Impl {
                 save({}, true);
             });
         } else if (mode != "whois" && mode != "channel-tools" && mode != "channel-directory" &&
-                   mode != "status-details" && mode != "dcc") {
+                   mode != "status-details" && mode != "chat-summary" && mode != "dcc") {
             button(*footer, "OK", [this] { dismiss(); }, ButtonVariant::Primary);
         }
         panel->addChild(std::move(layout));
@@ -3152,6 +3211,104 @@ struct Dialogs::Impl {
         refreshFoolRuleList();
     }
 
+    void showChatAgentTestStatus(std::string_view message = {}, bool error = false) {
+        chatAgentTestButton->setEnabled(!chatAgentTest && !model.settings.chatSummary.command.empty());
+        chatAgentTestStatus->setText(message);
+        chatAgentTestStatus->setColor(
+            colorSpecFromRole(error ? ColorRole::Error : ColorRole::OnSurfaceVariant));
+        chatAgentTestStatus->setVisible(!message.empty());
+        chatAgentTestStatus->setParticipatesInLayout(!message.empty());
+    }
+
+    void updateChatAgentModelSelection() {
+        const auto &id = model.settings.chatSummary.model;
+        const auto selected = std::ranges::find(chatAgentModels, id, &ChatSummaryModel::id);
+        if (id.empty())
+            chatAgentModelPicker->setSelectedIndexSilently(0);
+        else if (selected == chatAgentModels.end()) {
+            chatAgentModelPicker->clearSelection();
+            chatAgentModelPicker->setPlaceholder("Choose an advertised model");
+        } else {
+            chatAgentModelPicker->setSelectedIndexSilently(1 + (selected - chatAgentModels.begin()));
+        }
+    }
+
+    void updateChatAgentModels() {
+        std::vector<std::string> options;
+        options.reserve(chatAgentModels.size() + 1);
+        options.emplace_back("Agent default");
+        for (const auto &model : chatAgentModels)
+            options.push_back(model.label.empty() || model.label == model.id
+                                  ? model.id : model.label + " · " + model.id);
+        chatAgentModelPicker->setOptions(std::move(options));
+        setSummaryVisible(*chatAgentModelPicker->parent(), !chatAgentModels.empty());
+        updateChatAgentModelSelection();
+    }
+
+    void resetChatAgentTest(bool agentChanged) {
+        chatAgentTest.reset();
+        if (agentChanged) {
+            chatAgentModels.clear();
+            updateChatAgentModels();
+        } else {
+            updateChatAgentModelSelection();
+        }
+        showChatAgentTestStatus();
+    }
+
+    void chatSummarySettings() {
+        const auto &summary = model.settings.chatSummary;
+        auto *group = section("chat.summary", "Chat summaries",
+                              "When you summarize a conversation, recent retained messages are "
+                              "sent to the configured agent and its provider. "
+                              "Only run agents you trust.");
+        text(*group, "Agent command", summary.command, [this](const std::string &value) {
+            model.settings.chatSummary.command = value;
+            resetChatAgentTest(true);
+        });
+        label(*group, "Leave blank to disable summaries. The command uses shell-style quoting but "
+                      "does not run in a shell.");
+        label(*group, "OMP: omp --mode acp --no-tools --no-session");
+        label(*group, "Codex: codex-acp. Claude: claude-agent-acp. Install the ACP adapter first.");
+        text(*group, "Agent work directory", summary.workDirectory, [this](const std::string &value) {
+            model.settings.chatSummary.workDirectory = value;
+            resetChatAgentTest(true);
+        });
+        label(*group, "Absolute path to the folder where the command and ACP session run. Leave "
+                      "blank to use a private temporary directory.");
+        chatAgentTestButton = button(*group, "Test agent", [this] {
+            const auto &settings = model.settings.chatSummary;
+            chatAgentModels.clear();
+            updateChatAgentModels();
+            chatAgentTest = ChatSummaryRequest::testAgent(settings.command, settings.model,
+                                                          settings.workDirectory);
+            showChatAgentTestStatus("Connecting and requesting models…");
+        });
+        chatAgentTestStatus = label(*group, "");
+        chatAgentModelPicker =
+            select(*group, "Discovered models", {}, "", [this](std::size_t selected, std::string_view) {
+                if (selected <= chatAgentModels.size()) {
+                    auto &id = model.settings.chatSummary.model;
+                    id = selected ? chatAgentModels[selected - 1].id : "";
+                    chatAgentModelInput->setValue(id);
+                    showChatAgentTestStatus();
+                }
+            });
+        chatAgentModelInput =
+            text(*group, "Default model", summary.model, [this](const std::string &value) {
+                model.settings.chatSummary.model = value;
+                resetChatAgentTest(false);
+            });
+        label(*group, "Choose a discovered model or enter its exact ACP ID. Leave blank for the "
+                      "agent’s default.");
+        integer(*group, "Messages to summarize", summary.messageCount,
+                ChatSummarySettings::minMessages, ChatSummarySettings::maxMessages,
+                [this](int value) { model.settings.chatSummary.messageCount = value; });
+        label(*group, "Use a value from 1 to 2000.");
+        updateChatAgentModels();
+        showChatAgentTestStatus(chatAgentTest ? "Connecting and requesting models…" : "");
+    }
+
     void chat() {
         auto *uploads = section("chat.uploads", "Uploads");
         const auto uploadGroup = [this, uploads](std::string_view title) -> Flex & {
@@ -3376,6 +3533,7 @@ struct Dialogs::Impl {
         button(
             *history, "Clear saved chat history…", [this] { clearHistory(); },
             ButtonVariant::Destructive);
+        chatSummarySettings();
         auto *attention = section("chat.notifications", "Highlight rules");
         label(*attention, "Match a word or phrase without regard to case. Rules are applied to new "
                           "messages and replay as they arrive. An exception suppresses only its rule.");
@@ -6128,6 +6286,126 @@ struct Dialogs::Impl {
         }
     }
 
+    void showChatSummaryTopic(std::string_view conversation,
+                              std::function<void(std::string)> submit) {
+        if (pendingData || (setupOpen() && pendingSaveRequest))
+            return;
+        beginPanel("chat-summary-topic", "Summarize a topic", false);
+        rebuildPage(false);
+        label(*page, conversation, true);
+        chatSummaryTopicField = text(*page, "Topic to focus on", "", {});
+        chatSummaryTopicField->setPlaceholder("e.g. installation problems");
+        chatSummaryTopicField->inputArea()->setTabFocusKey("blastirc.chat-summary.topic");
+        chatSummaryTopicField->setOnSubmit([this](const std::string &) { submitChatSummaryTopic(); });
+        label(*page, "Uses the same recent messages as a regular summary.");
+        chatSummaryTopicSubmit = std::move(submit);
+        focusFirst();
+    }
+
+    void submitChatSummaryTopic() {
+        const auto &value = chatSummaryTopicField->value();
+        constexpr std::string_view whitespace = " \t\r\n";
+        const auto first = value.find_first_not_of(whitespace);
+        if (first == std::string::npos) {
+            setFeedback("Enter a topic to summarize.");
+            return;
+        }
+        auto topic = value.substr(first, value.find_last_not_of(whitespace) - first + 1);
+        auto submit = std::move(chatSummaryTopicSubmit);
+        dismiss();
+        submit(std::move(topic));
+    }
+
+    static void setSummaryVisible(Node &node, bool show) {
+        node.setVisible(show);
+        node.setParticipatesInLayout(show);
+        node.setExcludeSubtreeFromTabOrder(!show);
+    }
+
+    void stopChatSummaryProgress() {
+        if (chatSummarySpinner) {
+            chatSummarySpinner->stop();
+            chatSummarySpinner = nullptr;
+        }
+    }
+
+    void showChatSummary(std::string_view conversation, std::string_view topic) {
+        if (pendingData || (setupOpen() && pendingSaveRequest))
+            return;
+        beginPanel("chat-summary", "Chat summary", false);
+        rebuildPage(false);
+        chatSummaryStage = ChatSummaryStage::Loading;
+        chatSummaryFocused = !topic.empty();
+        chatSummaryResult = nullptr;
+        auto *metadata = row(*page, false);
+        auto *source = label(*metadata, conversation);
+        source->setFlexGrow(1.f);
+        source->setMaxLines(1);
+        source->setEllipsize(TextEllipsize::End);
+        source->setColor(colorSpecFromRole(ColorRole::OnSurfaceVariant));
+        chatSummaryCount = label(*metadata, "");
+        chatSummaryCount->setColor(colorSpecFromRole(ColorRole::OnSurfaceVariant));
+        setSummaryVisible(*chatSummaryCount, false);
+        if (chatSummaryFocused) {
+            auto focusText = "Focus: " + std::string(topic);
+            auto *focus = label(*page, focusText);
+            focus->setTooltip(focusText);
+            focus->setMaxLines(2);
+            focus->setEllipsize(TextEllipsize::End);
+        }
+        chatSummaryProgress = row(*page, false);
+        padding(*chatSummaryProgress, 10);
+        track(chatSummaryProgress, MetricKind::Section);
+        auto spinner = std::make_unique<Spinner>();
+        spinner->setHitTestVisible(false);
+        chatSummarySpinner = spinner.get();
+        chatSummaryProgress->addChild(std::move(spinner));
+        chatSummaryStatus = label(*chatSummaryProgress, "Loading saved messages…");
+        focusFirst();
+    }
+
+    void setChatSummaryMessageCount(std::size_t count) {
+        if (mode != "chat-summary")
+            return;
+        chatSummaryCount->setText(std::to_string(count) + (count == 1 ? " message" : " messages"));
+        setSummaryVisible(*chatSummaryCount, true);
+        chatSummaryStatus->setText("Summarizing conversation…");
+    }
+
+    void finishChatSummary(const std::string &text, bool error) {
+        if (mode != "chat-summary")
+            return;
+        chatSummaryStage = error ? ChatSummaryStage::Failed : ChatSummaryStage::Ready;
+        stopChatSummaryProgress();
+        setSummaryVisible(*chatSummaryProgress, false);
+        chatSummaryClose->setText("Close");
+        if (error)
+            label(*page, "Could not summarize", true)->setColor(colorSpecFromRole(ColorRole::Error));
+        chatSummaryResult = profileField(*page, "", "blastirc.chat-summary.result");
+        chatSummaryResult->setMultiline(true);
+        if (error) {
+            profileValue(*chatSummaryResult, text);
+        } else {
+            chatSummaryMarkdown = text;
+            auto rendered = renderSummaryMarkdown(text);
+            profileValue(*chatSummaryResult, rendered.text);
+            chatSummaryResult->setDisplayProjector(
+                [markup = std::move(rendered.markup)](std::string_view plain) {
+                    std::vector<std::size_t> offsets(plain.size() + 1);
+                    std::iota(offsets.begin(), offsets.end(), std::size_t{0});
+                    return Input::DisplayProjection{std::string(plain), markup, markup,
+                                                    std::move(offsets)};
+                });
+        }
+        chatSummaryResult->selectAll();
+        chatSummaryResult->moveCaretLeft();
+        chatSummaryCopy->setText(error ? "Copy details" : "Copy Markdown");
+        chatSummaryCopy->setEnabled(Input::textClipboard() != nullptr);
+        setSummaryVisible(*chatSummarySelect, !error);
+        setSummaryVisible(*chatSummaryFooter, true);
+        focusFirst();
+    }
+
     void open(std::string_view name) {
         if (pendingData || (setupOpen() && pendingSaveRequest))
             return;
@@ -6339,6 +6617,22 @@ struct Dialogs::Impl {
         }
         if (dispatcher)
             dispatcher->setFocus(nullptr);
+        if (mode == "chat-summary") {
+            stopChatSummaryProgress();
+            if (chatSummaryResult) {
+                chatSummaryResult->setDisplayProjector({});
+                chatSummaryResult->setValue("");
+            }
+            chatSummaryMarkdown.clear();
+            chatSummaryResult = nullptr;
+            chatSummaryStatus = chatSummaryCount = nullptr;
+        } else if (mode == "chat-summary-topic") {
+            chatSummaryTopicField->setValue("");
+            chatSummaryTopicField = nullptr;
+            chatSummaryTopicSubmit = {};
+        } else if (mode == "settings") {
+            chatAgentTest.reset();
+        }
         mode.clear();
         pendingAddresses.clear();
         saveFeedbackActive = false;
@@ -6700,12 +6994,34 @@ struct Dialogs::Impl {
                     caption->setFontWeight(FontWeight::Bold);
                 }
         }
+        if (chatAgentTest) {
+            if (auto result = chatAgentTest->takeResult()) {
+                chatAgentTest.reset();
+                chatAgentModels = std::move(result->models);
+                updateChatAgentModels();
+                if (!result->error.empty()) {
+                    showChatAgentTestStatus(result->error, true);
+                } else {
+                    if (!result->currentModel.empty())
+                        result->text.append(" Active model: ").append(result->currentModel);
+                    showChatAgentTestStatus(result->text);
+                }
+            }
+        }
         const bool confirming = !confirmation.empty();
         Box *visible = confirming ? confirmPanel : panel;
         const bool showing = !mode.empty() || confirming;
         const std::string &dialog = confirming ? confirmation : mode;
         if (showing && visible) {
-            const float preferredWidth = confirming ? 540.f : mode == "settings" ? 1000.f : 630.f;
+            const bool summary = !confirming && mode == "chat-summary";
+            const bool summaryLoading = summary && chatSummaryStage == ChatSummaryStage::Loading;
+            const bool summaryFailed = summary && chatSummaryStage == ChatSummaryStage::Failed;
+            const float preferredWidth = confirming                                        ? 540.f
+                                         : mode == "settings"                              ? 1000.f
+                                         : summaryLoading || mode == "chat-summary-topic"  ? 460.f
+                                         : summaryFailed                                  ? 480.f
+                                         : summary                                        ? 640.f
+                                                                                          : 630.f;
             const float preferredHeight = confirming                 ? 250.f
                                           : mode == "settings"       ? 720.f
                                           : setupOpen()              ? 500.f
@@ -6713,13 +7029,34 @@ struct Dialogs::Impl {
                                           : mode == "channel-tools" || mode == "dcc" ? 720.f
                                           : mode == "channel-directory" ? 620.f
                                           : mode == "search"         ? 270.f
+                                          : mode == "chat-summary-topic" ? 240.f
                                           : mode == "status-details" ? 300.f
-                                                                     : 400.f;
+                                          : summary ? (summaryLoading ? 168.f : summaryFailed ? 245.f : 440.f) +
+                                                          (chatSummaryFocused ? 40.f : 0.f)
+                                                    : 400.f;
             const float w = std::min(preferredWidth * zoom, std::max(0.f, width - 24.f));
             const float verticalMargin = !confirming && mode == "whois" ? 48.f * zoom : 24.f;
             const float h =
                 std::min(preferredHeight * zoom, std::max(0.f, height - verticalMargin));
             const float x = (width - w) * .5f, y = (height - h) * .5f;
+            if (summary) {
+                if (chatSummarySpinner) {
+                    const bool motion =
+                        !model.settings.reducedMotion && model.settings.fx != FxLevel::Off;
+                    chatSummarySpinner->setSpinnerSize(16.f * zoom);
+                    setSummaryVisible(*chatSummarySpinner, motion);
+                    if (motion)
+                        chatSummarySpinner->start();
+                    else
+                        chatSummarySpinner->stop();
+                }
+                if (chatSummaryResult) {
+                    const float reserved =
+                        (summaryFailed ? 184.f : 168.f) + (chatSummaryFocused ? 40.f : 0.f);
+                    chatSummaryResult->setSize(chatSummaryResult->width(),
+                                               std::max(48.f * zoom, h - reserved * zoom));
+                }
+            }
             visible->setPosition(x, y);
             visible->setSize(w, h);
             (confirming ? confirmChrome : chrome)->setSize(w, h);
@@ -6743,7 +7080,8 @@ struct Dialogs::Impl {
                 else if (dispatcher && !compact && focusInPicker)
                     dispatcher->setFocus(categoryNavigation->focusArea());
             }
-            if (geometryX != x || geometryY != y || geometryWidth != w || geometryHeight != h) {
+            if (!mode.starts_with("chat-summary") &&
+                (geometryX != x || geometryY != y || geometryWidth != w || geometryHeight != h)) {
                 geometryX = x;
                 geometryY = y;
                 geometryWidth = w;
@@ -6757,7 +7095,7 @@ struct Dialogs::Impl {
                 }
             }
         }
-        if (!setupOpen() && lastDialog != dialog) {
+        if (!setupOpen() && !mode.starts_with("chat-summary") && lastDialog != dialog) {
             lastDialog = dialog;
             model.settings.workspace["native_dialog"] = dialog;
         }
@@ -6778,6 +7116,20 @@ std::vector<Dialogs::SettingMatch> Dialogs::matchSettings(std::span<const std::s
     return impl_->matchSettings(terms);
 }
 void Dialogs::openSetting(std::string_view id) { impl_->openSetting(id); }
+void Dialogs::showChatSummaryTopic(std::string_view conversation,
+                                   std::function<void(std::string)> submit) {
+    impl_->showChatSummaryTopic(conversation, std::move(submit));
+}
+void Dialogs::showChatSummary(std::string_view conversation, std::string_view topic) {
+    impl_->showChatSummary(conversation, topic);
+}
+void Dialogs::setChatSummaryMessageCount(std::size_t count) {
+    impl_->setChatSummaryMessageCount(count);
+}
+void Dialogs::finishChatSummary(std::string text, bool error) {
+    impl_->finishChatSummary(text, error);
+}
+bool Dialogs::chatSummaryOpen() const { return impl_->mode == "chat-summary"; }
 bool Dialogs::moderationAllowed(const Model &model, std::string_view buffer,
                                 std::string_view nick) {
     const auto source = model.buffers.find(std::string(buffer));

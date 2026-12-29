@@ -26,6 +26,7 @@
 #include <cairo.h>
 #include <cassert>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <core/input/key_modifiers.h>
 #include <core/input/key_symbols.h>
@@ -39,6 +40,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <optional>
+#include <pango/pango-markup.h>
 #include <render/animation/animation_manager.h>
 #include <render/animation/motion_service.h>
 #include <render/codecs/codecs.h>
@@ -51,6 +53,7 @@
 #include <render/text/cairo_text_renderer.h>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <ui/controls/box.h>
 #include <ui/controls/button.h>
 #include <ui/controls/glyph.h>
@@ -14665,6 +14668,238 @@ void runUiIntegrationCheck() {
     alphaForegroundCheck();
     deferredSettingsTouchGeometryCheck();
     pendingComposerWidthGeometryCheck();
+}
+
+void runChatSummaryUiCheck() {
+    using namespace blast;
+    using namespace std::chrono_literals;
+    codecs::installImageDecoder();
+    auto model = edgeModel();
+    auto &source = model.buffers.at(edgeBuffers[0]);
+    auto &empty = model.buffers.at(edgeBuffers[1]);
+    empty.kind = "channel";
+    empty.target = "#empty";
+    const auto add = [](Buffer &buffer, std::string text) -> Message & {
+        auto &row = buffer.messages.emplace_back();
+        row.id = std::to_string(++buffer.messagesRevision);
+        row.nick = "Peer";
+        row.text = std::move(text);
+        return row;
+    };
+    add(source, "loaded-row-must-not-send");
+    const auto draft = source.draft;
+
+    struct SummaryClipboard final : TextClipboard {
+        std::optional<std::string> value;
+        std::optional<std::string> clipboardText() override { return value; }
+        void setClipboardText(std::string text) override { value = std::move(text); }
+    } clipboard;
+    auto *previousClipboard = Input::textClipboard();
+    Input::setTextClipboard(&clipboard);
+    Theme theme;
+    theme.update(model);
+    InputDispatcher dispatcher;
+    PangoRenderer renderer;
+    MenuHost menu;
+    Ui ui(model, clipboard);
+    ui.root().setPopupContext(&menu);
+    dispatcher.setSceneRoot(&ui.root());
+    ui.setInputDispatcher(dispatcher);
+    ui.setWindowActive(true);
+    const auto frame = [&] {
+        ui.update(1600, 1000, 1);
+        ui.root().layout(renderer);
+    };
+    frame();
+    auto *composer = inputWithText(ui.root(), draft);
+    assert(composer && visible(*composer));
+    auto *summary = headerTool(*composer, "Summarize recent messages");
+    assert(summary && !visible(*summary));
+    click(dispatcher, *headerTool(*composer, "More conversation actions"));
+    menu.select("Set up chat summaries…");
+    frame();
+    auto *dialog = visibleNode<Dialogs>(ui.root());
+    assert(dialog && dialog->settingsOpen());
+    hostKey(ui, dispatcher, XKB_KEY_Escape);
+    frame();
+
+    constexpr auto agent = R"ACP(
+read_id() {
+    IFS= read -r message || exit 1
+    id=${message#*\"id\":}
+    id=${id%%[,\}]*}
+    case "$id" in ''|*[!0-9]*) exit 1;; esac
+}
+read_id
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+read_id
+printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture","models":{"currentModelId":"fixture-default","availableModels":[{"modelId":"fixture-default","name":"Default fixture"},{"modelId":"fixture-other","name":"Other fixture"}]}}}\n' "$id"
+read_id
+case "$message" in
+    *session/set_model*fixture-other*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"; read_id;;
+esac
+case "$message" in *must-not-send*|*04first-eligible*) exit 1;; esac
+case "$message" in *first-eligible*last-eligible*) ;; *) exit 1;; esac
+case "$message" in
+    *telescope-calibration*) text='Focused decision: calibrate.';;
+    *) text='## Switch mounting\n\n**Antti** tried `SolidCraft`. _Obsoleszenz_ stayed with FreeCAD.\n\n- First &amp; final note\n- <b>literal</b> [reference](https://example.test/)';;
+esac
+printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$text"
+printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+)ACP";
+    auto *quoted = g_shell_quote(agent);
+    model.settings.chatSummary.command = BLASTIRC_TEST_SHELL " -c ";
+    model.settings.chatSummary.command += quoted;
+    g_free(quoted);
+    frame();
+    assert(visible(*summary));
+    model.actions.clear();
+    click(dispatcher, *summary, BTN_RIGHT);
+    assert(menu.open && menu.request.pointerContextMenu && !dialog->active());
+    const auto selected =
+        std::ranges::find(menu.request.menu, "2000 messages", &ContextMenuEntry::label);
+    assert(selected != menu.request.menu.end() && selected->radio && selected->toggleState == 1);
+    menu.select("25 messages");
+    frame();
+    assert(model.settings.chatSummary.messageCount == 25 && !dialog->active());
+    assert(std::ranges::any_of(model.actions,
+                               [](const Action &action) { return action.type == "save"; }));
+    click(dispatcher, *summary, BTN_RIGHT);
+    menu.select("Custom…");
+    frame();
+    auto *focus = dispatcher.focusedArea();
+    auto *count = focus ? dynamic_cast<Input *>(focus->textInputClient()) : nullptr;
+    assert(dialog->settingsOpen() && count && count->value() == "25");
+    count->selectAll();
+    assert(count->insertText("2") && model.settings.chatSummary.messageCount == 2);
+
+    const auto waitFor = [&](auto ready) {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (!ready()) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(2ms);
+            ui.update(1600, 1000, 1);
+        }
+        ui.root().layout(renderer);
+    };
+    const auto dialogButton = [&](std::string_view caption) {
+        auto *label = labelWithText(*dialog, caption);
+        auto *button = label ? dynamic_cast<Button *>(label->parent()) : nullptr;
+        assert(button && visible(*button) && button->enabled());
+        return button->inputArea();
+    };
+
+    click(dispatcher, *dialogButton("Test agent"));
+    waitFor([&] { return visibleLabelContaining(*dialog, "Discovered models"); });
+    auto *modelLabel = visibleLabelContaining(*dialog, "Discovered models");
+    Select *models = nullptr;
+    for (const auto &child : modelLabel->parent()->children())
+        if (auto *choice = dynamic_cast<Select *>(child.get()))
+            models = choice;
+    assert(models && models->selectedText() == "Agent default");
+    models->setSelectedIndex(2);
+    assert(model.settings.chatSummary.model == "fixture-other");
+    hostKey(ui, dispatcher, XKB_KEY_Escape);
+    frame();
+
+    const auto openTopic = [&] {
+        click(dispatcher, *summary, BTN_RIGHT);
+        menu.select("Summarize a topic…");
+        frame();
+        auto *field = areaWithKey(*dialog, "blastirc.chat-summary.topic");
+        assert(field && dispatcher.focusedArea() == field);
+        return dynamic_cast<Input *>(field->textInputClient());
+    };
+    model.actions.clear();
+    auto *topic = openTopic();
+    assert(topic && topic->insertText("   "));
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    assert(visibleLabelContaining(*dialog, "Enter a topic to summarize."));
+    assert(model.actions.empty() && !dialog->chatSummaryOpen());
+    hostKey(ui, dispatcher, XKB_KEY_Escape);
+    frame();
+    assert(model.actions.empty() && !dialog->active());
+
+    const auto supplyHistory = [&](const Buffer &buffer, std::vector<ChatSummaryMessage> rows) {
+        const auto action = std::ranges::find(model.actions, "chat-summary-history", &Action::type);
+        assert(action != model.actions.end() && action->buffer == buffer.id && action->text == "2");
+        model.chatSummaryHistory = ChatSummaryHistory{action->requestId, std::move(rows), {}};
+        model.actions.erase(action);
+    };
+    const auto verifyResult = [&](const std::string &text, std::string_view markdown) {
+        Input *result = nullptr;
+        waitFor([&] { return (result = inputWithText(*dialog, text)); });
+        assert(result && visible(*result) && result->width() > 0 && result->height() > 0);
+        assert(visibleLabelContaining(*dialog, "2 messages"));
+        assert(!visibleLabelContaining(*dialog, "Summarizing conversation"));
+        const auto *projection = result->displayProjection();
+        assert(projection);
+        PangoAttrList *styles = nullptr;
+        char *painted = nullptr;
+        assert(pango_parse_markup(projection->markup.c_str(), -1, 0, &styles, &painted, nullptr,
+                                  nullptr));
+        assert(painted == text);
+        if (markdown.starts_with("##")) {
+            auto *heading = pango_attr_list_get_iterator(styles);
+            const auto *weight = pango_attr_iterator_get(heading, PANGO_ATTR_WEIGHT);
+            assert(weight &&
+                   reinterpret_cast<const PangoAttrInt *>(weight)->value == PANGO_WEIGHT_BOLD);
+            pango_attr_iterator_destroy(heading);
+        }
+        pango_attr_list_unref(styles);
+        g_free(painted);
+        result->selectAll();
+        assert(!result->insertText("no") && result->value() == text);
+        click(dispatcher, *dialogButton("Copy Markdown"));
+        assert(clipboard.value == markdown);
+        assert(composer->value() == draft && model.activeBuffer == source.id);
+        assert(std::ranges::none_of(model.actions, [](const Action &action) {
+            return action.type == "send" || action.type == "command";
+        }));
+        hostKey(ui, dispatcher, XKB_KEY_Escape);
+        frame();
+        assert(!dialog->active());
+    };
+    const auto rows = [] {
+        return std::vector<ChatSummaryMessage>{{"Peer", "\x03" "04first-eligible"},
+                                               {"Peer", "last-eligible", true}};
+    };
+
+    topic = openTopic();
+    assert(topic && topic->value().empty() && topic->insertText("telescope-calibration"));
+    hostKey(ui, dispatcher, XKB_KEY_Return);
+    frame();
+    assert(dialog->chatSummaryOpen() && visibleLabelContaining(*dialog, "Focus: telescope-calibration"));
+    assert(visibleLabelContaining(*dialog, "Loading saved messages"));
+    assert(!visibleNode<Input>(*dialog));
+    supplyHistory(source, rows());
+    verifyResult("Focused decision: calibrate.", "Focused decision: calibrate.");
+
+    click(dispatcher, *summary);
+    frame();
+    assert(dialog->chatSummaryOpen() && !visibleLabelContaining(*dialog, "Focus:"));
+    supplyHistory(source, rows());
+    verifyResult("Switch mounting\n\nAntti tried SolidCraft. Obsoleszenz stayed with FreeCAD."
+                 "\n\n• First & final note\n• <b>literal</b> reference",
+                 "## Switch mounting\n\n**Antti** tried `SolidCraft`. _Obsoleszenz_ stayed with "
+                 "FreeCAD.\n\n- First &amp; final note\n- <b>literal</b> "
+                 "[reference](https://example.test/)");
+
+    ui.execute("buffer:" + empty.id);
+    frame();
+    auto *emptyComposer = inputWithText(ui.root(), empty.draft);
+    assert(emptyComposer && visible(*emptyComposer));
+    click(dispatcher, *headerTool(*emptyComposer, "More conversation actions"));
+    menu.select("Summarize recent messages");
+    frame();
+    assert(dialog->chatSummaryOpen());
+    supplyHistory(empty, {});
+    frame();
+    assert(inputWithText(*dialog, "No eligible retained messages to summarize."));
+    dispatcher.setFocus(nullptr);
+    dispatcher.setSceneRoot(nullptr);
+    Input::setTextClipboard(previousClipboard);
 }
 
 namespace blast {
